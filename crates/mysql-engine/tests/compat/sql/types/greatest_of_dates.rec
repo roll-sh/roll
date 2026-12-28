@@ -1,0 +1,114 @@
+>>> ffe771da s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, z INT DEFAULT 0)
+  ok 0
+>>> c40e2285 s1 INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', 0), (2, '1999-12-31', '1999-12-31 23:5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c51f2243 s1 SELECT id, LEAST('x', d), LEAST(90, d), LEAST(20240101, d), LEAST('2024-01-01', d) FROM a ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('x', d) var_string(40,31) charset 255
+# LEAST(90, d) var_string(40,31) charset 255
+# LEAST(20240101, d) var_string(40,31) charset 255
+# LEAST('2024-01-01', d) var_string(40,31) charset 255
+  = id | LEAST('x', d) | LEAST(90, d) | LEAST(20240101, d) | LEAST('2024-01-01', d)
+  1 | 2024-02-29 | 2024-02-29 | 2024-01-01 | 2024-01-01
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 | 1999-12-31
+  3 | \N | \N | \N | \N
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: '90' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: '90' for column 'd' at row 3
+>>> 58b91f6f s1 SELECT id, GREATEST('x', d), GREATEST(90, d), GREATEST(20240101, d), GREATEST('2024-01-01', d) FROM 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST('x', d) var_string(40,31) charset 255
+# GREATEST(90, d) var_string(40,31) charset 255
+# GREATEST(20240101, d) var_string(40,31) charset 255
+# GREATEST('2024-01-01', d) var_string(40,31) charset 255
+  = id | GREATEST('x', d) | GREATEST(90, d) | GREATEST(20240101, d) | GREATEST('2024-01-01', d)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 | 2024-01-01 | 2024-01-01
+  3 | \N | \N | \N | \N
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: '90' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: '90' for column 'd' at row 3
+>>> 7d601763 s1 SELECT id, LEAST('x', t), LEAST(90, t), LEAST(20240101, t), LEAST('2024-01-01', t) FROM a ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('x', t) var_string(104,31) charset 255
+# LEAST(90, t) var_string(76,31) charset 255
+# LEAST(20240101, t) var_string(76,31) charset 255
+# LEAST('2024-01-01', t) var_string(76,31) charset 255
+  = id | LEAST('x', t) | LEAST(90, t) | LEAST(20240101, t) | LEAST('2024-01-01', t)
+  1 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  2 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N | \N
+  rows 3
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 3
+>>> fe0f2a6f s1 SELECT id, GREATEST('x', t), GREATEST(90, t), GREATEST(20240101, t), GREATEST('2024-01-01', t) FROM 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST('x', t) var_string(104,31) charset 255
+# GREATEST(90, t) var_string(76,31) charset 255
+# GREATEST(20240101, t) var_string(76,31) charset 255
+# GREATEST('2024-01-01', t) var_string(76,31) charset 255
+  = id | GREATEST('x', t) | GREATEST(90, t) | GREATEST(20240101, t) | GREATEST('2024-01-01', t)
+  1 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  3 | \N | \N | \N | \N
+  rows 3
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 3
+>>> a4aa7f80 s1 SELECT id FROM a WHERE LEAST('x', d) = d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> aae148cf s1 SELECT id FROM a WHERE GREATEST(t, 90) = t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 2
+>>> 1a5523a8 s1 SELECT id FROM a WHERE GREATEST(t, 20240101) = t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 2700c687 s1 UPDATE a SET z = z + 1 WHERE LEAST(20240101, t) = t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3ffeace1 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 20240101) = t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9444dc03 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 3a3e9a22 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') = '1999-12-31'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 66f0fffd s1 UPDATE a SET z = z + 1 WHERE NULLIF(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 1
+  2 | 2
+  3 | 0
+  rows 3
+>>> 18fea8da s1 DROP TABLE a
+  ok 0

@@ -1,0 +1,3132 @@
+>>> 932cd0c0 s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, h TIME, z INT)
+  ok 0
+>>> 8e8f168f s1 INSERT INTO a VALUES (1,'2024-02-29','2024-02-29 10:00:00','10:00:00',0),(2,'1999-12-31','1999-12-31
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a5db6bfa s1 CREATE TABLE b LIKE a
+  ok 0
+>>> fc40b19f s1 INSERT INTO b SELECT * FROM a WHERE id < 3
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 43fff6ed s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> f2e834d2 s1 UPDATE b SET z = z WHERE COALESCE(d, 'x') = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 362797e5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> 24aae4da s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 4b79fc89 s1 UPDATE b SET z = z WHERE COALESCE(d, 'x') = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 52f303c2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 19469f9f s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> aa8d485e s1 UPDATE b SET z = z WHERE COALESCE(d, 'x') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a5827c47 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 96c1ed7e s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b18c5497 s1 UPDATE b SET z = z WHERE COALESCE(d, 'x') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2d563cd6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7b2f1a31 s1 UPDATE a SET z = z WHERE COALESCE(d, '') = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 7d3d8bc9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> 1ed89c95 s1 UPDATE a SET z = z WHERE COALESCE(d, '2024-01-01') = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fafce24d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '2024-01-01') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> c0e57b92 s1 UPDATE a SET z = z WHERE COALESCE(d, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 09d0c33a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '2024-01-01') = DATE '1999-12-
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 9798e9d7 s1 UPDATE a SET z = z WHERE COALESCE(d, '2024-01-01') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 995e347f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 055df126 s1 UPDATE a SET z = z WHERE COALESCE(d, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 48260ede s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8e32a384 s1 UPDATE a SET z = z WHERE COALESCE(d, '2024-13-45') = d
+  error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 3
+>>> 0980aadc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '2024-13-45') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45'
+>>> c7436158 s1 UPDATE a SET z = z WHERE COALESCE(d, '10:00:00') = d
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 3
+>>> feb10a70 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, '10:00:00') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+>>> 89064744 s1 UPDATE a SET z = z WHERE COALESCE(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 3
+>>> a1c2f5b1 s1 UPDATE b SET z = z WHERE COALESCE(d, 90) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 296da3ec s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 90) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90'
+>>> f1f81a2b s1 UPDATE a SET z = z WHERE COALESCE(d, 90) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> 39e41cce s1 UPDATE b SET z = z WHERE COALESCE(d, 90) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 657621c3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+>>> 547f675c s1 UPDATE a SET z = z WHERE COALESCE(d, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f2b1d7bb s1 UPDATE b SET z = z WHERE COALESCE(d, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b9cf26b4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2bcc3fbd s1 UPDATE a SET z = z WHERE COALESCE(d, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 73f3094a s1 UPDATE b SET z = z WHERE COALESCE(d, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5f99d5c5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b0931db5 s1 UPDATE a SET z = z WHERE COALESCE(d, 0) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 3
+>>> 4744795d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 0) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '0'
+>>> 7351bb7b s1 UPDATE a SET z = z WHERE COALESCE(d, 20240101) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a32ad6f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 20240101) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> a4908544 s1 UPDATE a SET z = z WHERE COALESCE(d, 2.5) = d
+  error 1292 22007 Incorrect date value: '2.5' for column 'd' at row 3
+>>> a24802bc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 2.5) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5'
+>>> c2cf1800 s1 UPDATE a SET z = z WHERE COALESCE(d, 0x32) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 3
+>>> b16b5fc8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 0x32) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> d5293dac s1 UPDATE a SET z = z WHERE COALESCE(d, NULL) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5ed7eb54 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, NULL) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 3ec11bcd s1 UPDATE a SET z = z WHERE COALESCE(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> c772f792 s1 UPDATE b SET z = z WHERE COALESCE(t, 'x') = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 25f97c45 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 'x') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> 0964454a s1 UPDATE a SET z = z WHERE COALESCE(t, 'x') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> cd3cd2f9 s1 UPDATE b SET z = z WHERE COALESCE(t, 'x') = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> edf0d9f2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 9b3ea78f s1 UPDATE a SET z = z WHERE COALESCE(t, 'x') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9676b7ce s1 UPDATE b SET z = z WHERE COALESCE(t, 'x') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3bebf237 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> dfeeca6e s1 UPDATE a SET z = z WHERE COALESCE(t, 'x') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ac10c47 s1 UPDATE b SET z = z WHERE COALESCE(t, 'x') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6040ae06 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 851ca231 s1 UPDATE a SET z = z WHERE COALESCE(t, '') = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 3
+>>> eeb28f49 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> 239a1055 s1 UPDATE a SET z = z WHERE COALESCE(t, '2024-01-01') = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ab0adc2d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '2024-01-01') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> b8cc5102 s1 UPDATE a SET z = z WHERE COALESCE(t, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5aeade2a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '2024-01-01') = DATE '1999-12-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> eda79207 s1 UPDATE a SET z = z WHERE COALESCE(t, '2024-01-01') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f7ea0e6f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 1e581e96 s1 UPDATE a SET z = z WHERE COALESCE(t, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a25774e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2238f064 s1 UPDATE a SET z = z WHERE COALESCE(t, '2024-13-45') = t
+  error 1292 22007 Incorrect datetime value: '2024-13-45' for column 't' at row 3
+>>> 1a00f1dc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '2024-13-45') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45'
+>>> ca4a2c38 s1 UPDATE a SET z = z WHERE COALESCE(t, '10:00:00') = t
+  error 1292 22007 Incorrect datetime value: '10:00:00' for column 't' at row 3
+>>> d304dab0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, '10:00:00') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+>>> d509e3e4 s1 UPDATE a SET z = z WHERE COALESCE(t, 90) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 3
+>>> b2c87331 s1 UPDATE b SET z = z WHERE COALESCE(t, 90) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f4f11f4c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 90) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90'
+>>> 02b9201b s1 UPDATE a SET z = z WHERE COALESCE(t, 90) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> 60eef87e s1 UPDATE b SET z = z WHERE COALESCE(t, 90) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b7bee873 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+>>> 361a4d4c s1 UPDATE a SET z = z WHERE COALESCE(t, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> daf2876b s1 UPDATE b SET z = z WHERE COALESCE(t, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79489a64 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9ffd05ad s1 UPDATE a SET z = z WHERE COALESCE(t, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 28aeea7a s1 UPDATE b SET z = z WHERE COALESCE(t, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 771cbc35 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3a1a3c35 s1 UPDATE a SET z = z WHERE COALESCE(t, 0) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 3
+>>> 1a27fedd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 0) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '0'
+>>> f87042bb s1 UPDATE a SET z = z WHERE COALESCE(t, 20240101) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 227143b3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 20240101) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 695343c4 s1 UPDATE a SET z = z WHERE COALESCE(t, 2.5) = t
+  error 1292 22007 Incorrect datetime value: '2.5' for column 't' at row 3
+>>> 2f7c261c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 2.5) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5'
+>>> 3f84cfe0 s1 UPDATE a SET z = z WHERE COALESCE(t, 0x32) = t
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 3
+>>> d15ba508 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, 0x32) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> c872242c s1 UPDATE a SET z = z WHERE COALESCE(t, NULL) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7f2d0b74 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(t, NULL) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 9d8a2c5d s1 UPDATE a SET z = z WHERE COALESCE(h, 'x') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f759e722 s1 UPDATE b SET z = z WHERE COALESCE(h, 'x') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 46566bf5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 'x') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 147651b6 s1 UPDATE a SET z = z WHERE COALESCE(h, 'x') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> dafccc35 s1 UPDATE b SET z = z WHERE COALESCE(h, 'x') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> ed59506e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 456c76c3 s1 UPDATE a SET z = z WHERE COALESCE(h, 'x') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9f53be92 s1 UPDATE b SET z = z WHERE COALESCE(h, 'x') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8ca368db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5919f1e2 s1 UPDATE a SET z = z WHERE COALESCE(h, 'x') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c33c2c0b s1 UPDATE b SET z = z WHERE COALESCE(h, 'x') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d144baea s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e048ffe1 s1 UPDATE a SET z = z WHERE COALESCE(h, '') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5b5bd299 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> d008b325 s1 UPDATE a SET z = z WHERE COALESCE(h, '2024-01-01') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f3e21dbd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '2024-01-01') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 272a61fe s1 UPDATE a SET z = z WHERE COALESCE(h, '2024-01-01') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 00ce4796 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '2024-01-01') = DATE '1999-12-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 6ae7d7eb s1 UPDATE a SET z = z WHERE COALESCE(h, '2024-01-01') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e99ca2a3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> aa4fdefa s1 UPDATE a SET z = z WHERE COALESCE(h, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 58e4f642 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9932dfe4 s1 UPDATE a SET z = z WHERE COALESCE(h, '2024-13-45') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> af6e0f7c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '2024-13-45') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 07206f48 s1 UPDATE a SET z = z WHERE COALESCE(h, '10:00:00') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 260a2940 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, '10:00:00') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 5a86398c s1 UPDATE a SET z = z WHERE COALESCE(h, 90) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7bcd51f1 s1 UPDATE b SET z = z WHERE COALESCE(h, 90) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a25a6d74 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 90) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 616f9e1f s1 UPDATE a SET z = z WHERE COALESCE(h, 90) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 8756c512 s1 UPDATE b SET z = z WHERE COALESCE(h, 90) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 701f6627 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+  warning 1292 Truncated incorrect date value: '90'
+>>> e04fbb68 s1 UPDATE a SET z = z WHERE COALESCE(h, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b8f8da57 s1 UPDATE b SET z = z WHERE COALESCE(h, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 98ee5b70 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 32a430e9 s1 UPDATE a SET z = z WHERE COALESCE(h, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f2a685a6 s1 UPDATE b SET z = z WHERE COALESCE(h, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b27892c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 69ce3f55 s1 UPDATE a SET z = z WHERE COALESCE(h, 0) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9c49d5bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 0) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> d1fcdca3 s1 UPDATE a SET z = z WHERE COALESCE(h, 20240101) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b50ab67b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 20240101) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 07e91744 s1 UPDATE a SET z = z WHERE COALESCE(h, 2.5) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> efff63fc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 2.5) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 9d5894a0 s1 UPDATE a SET z = z WHERE COALESCE(h, 0x32) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 26d45008 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 0x32) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> de6de114 s1 UPDATE a SET z = z WHERE COALESCE(h, NULL) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 08146fdc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, NULL) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> ab50d6c0 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 'x', d) = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> fb6da129 s1 UPDATE b SET z = z WHERE IF(d IS NULL, 'x', d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 242734c8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 'x', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> a1af9a57 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 'x', d) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> bc12a176 s1 UPDATE b SET z = z WHERE IF(d IS NULL, 'x', d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7a08ea4f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 'x', d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 1e086120 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 'x', d) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7eb9b103 s1 UPDATE b SET z = z WHERE IF(d IS NULL, 'x', d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1f33d658 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 'x', d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 3d6163f1 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 'x', d) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7dd0e022 s1 UPDATE b SET z = z WHERE IF(d IS NULL, 'x', d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bbc42c59 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 'x', d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> eee294d6 s1 UPDATE a SET z = z WHERE IF(d IS NULL, '', d) = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 8b12287e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> ebb454aa s1 UPDATE a SET z = z WHERE IF(d IS NULL, '2024-01-01', d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 08241132 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '2024-01-01', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 37704011 s1 UPDATE a SET z = z WHERE IF(d IS NULL, '2024-01-01', d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 78b9aa69 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '2024-01-01', d) = DATE '199
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 36b9ea26 s1 UPDATE a SET z = z WHERE IF(d IS NULL, '2024-01-01', d) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 10bbfabe s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '2024-01-01', d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> dcc5116f s1 UPDATE a SET z = z WHERE IF(d IS NULL, '2024-01-01', d) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 40050f77 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '2024-01-01', d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5f2e8ebd s1 UPDATE a SET z = z WHERE IF(d IS NULL, '2024-13-45', d) = d
+  error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 3
+>>> 893ad905 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '2024-13-45', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45'
+>>> 5354043d s1 UPDATE a SET z = z WHERE IF(d IS NULL, '10:00:00', d) = d
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 3
+>>> 93ee77c5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, '10:00:00', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+>>> 9f06e6f9 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 90, d) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 3
+>>> 9d8e573a s1 UPDATE b SET z = z WHERE IF(d IS NULL, 90, d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 67a20191 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 90, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90'
+>>> 556d7426 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 90, d) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> 31206c81 s1 UPDATE b SET z = z WHERE IF(d IS NULL, 90, d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f9daab2e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 90, d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+>>> b2773ab3 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 90, d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3ca25196 s1 UPDATE b SET z = z WHERE IF(d IS NULL, 90, d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f4c87a1b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 90, d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2bc2eb92 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 90, d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f44c485f s1 UPDATE b SET z = z WHERE IF(d IS NULL, 90, d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1350542a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 90, d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 173d0d50 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 0, d) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 3
+>>> 81353008 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 0, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '0'
+>>> e5762074 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 20240101, d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> dedf6bfc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 20240101, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 589363ff s1 UPDATE a SET z = z WHERE IF(d IS NULL, 2.5, d) = d
+  error 1292 22007 Incorrect date value: '2.5' for column 'd' at row 3
+>>> 9da88b67 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 2.5, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5'
+>>> eb95d4f1 s1 UPDATE a SET z = z WHERE IF(d IS NULL, 0x32, d) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 3
+>>> fe71d049 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, 0x32, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> 4231afe5 s1 UPDATE a SET z = z WHERE IF(d IS NULL, NULL, d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 16eaa61d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(d IS NULL, NULL, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 729b5770 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 'x', t) = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> f2915479 s1 UPDATE b SET z = z WHERE IF(t IS NULL, 'x', t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b12d8298 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 'x', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> c2ea9097 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 'x', t) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> c7d99276 s1 UPDATE b SET z = z WHERE IF(t IS NULL, 'x', t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 924e15cf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 'x', t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 92c2d9e0 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 'x', t) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 906b3c03 s1 UPDATE b SET z = z WHERE IF(t IS NULL, 'x', t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e218dcd8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 'x', t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> a3cb6fb1 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 'x', t) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 988f8322 s1 UPDATE b SET z = z WHERE IF(t IS NULL, 'x', t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4a3c06d9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 'x', t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 38fad7e6 s1 UPDATE a SET z = z WHERE IF(t IS NULL, '', t) = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 3
+>>> a24d2cae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> bb7858da s1 UPDATE a SET z = z WHERE IF(t IS NULL, '2024-01-01', t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 68350e82 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '2024-01-01', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 1643a431 s1 UPDATE a SET z = z WHERE IF(t IS NULL, '2024-01-01', t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6f4e3be9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '2024-01-01', t) = DATE '199
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> da9d83c6 s1 UPDATE a SET z = z WHERE IF(t IS NULL, '2024-01-01', t) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 2afd833e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '2024-01-01', t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> c8e9188f s1 UPDATE a SET z = z WHERE IF(t IS NULL, '2024-01-01', t) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 8711fbf7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '2024-01-01', t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5b947e8d s1 UPDATE a SET z = z WHERE IF(t IS NULL, '2024-13-45', t) = t
+  error 1292 22007 Incorrect datetime value: '2024-13-45' for column 't' at row 3
+>>> 80fa2615 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '2024-13-45', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45'
+>>> 26e7180d s1 UPDATE a SET z = z WHERE IF(t IS NULL, '10:00:00', t) = t
+  error 1292 22007 Incorrect datetime value: '10:00:00' for column 't' at row 3
+>>> 6174a5d5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, '10:00:00', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+>>> 849387a9 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 90, t) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 3
+>>> 412c250a s1 UPDATE b SET z = z WHERE IF(t IS NULL, 90, t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3176e361 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 90, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90'
+>>> b913d726 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 90, t) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> db3a2361 s1 UPDATE b SET z = z WHERE IF(t IS NULL, 90, t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7eb5412e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 90, t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+>>> 43d80bb3 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 90, t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c2367176 s1 UPDATE b SET z = z WHERE IF(t IS NULL, 90, t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 06b90c1b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 90, t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7a988492 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 90, t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 931656bf s1 UPDATE b SET z = z WHERE IF(t IS NULL, 90, t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 59bdf62a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 90, t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c505b2c0 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 0, t) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 3
+>>> 881ff658 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 0, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '0'
+>>> f74cd064 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 20240101, t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 16c56d6c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 20240101, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 1d8075ef s1 UPDATE a SET z = z WHERE IF(t IS NULL, 2.5, t) = t
+  error 1292 22007 Incorrect datetime value: '2.5' for column 't' at row 3
+>>> 3359a277 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 2.5, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5'
+>>> 41d9cd21 s1 UPDATE a SET z = z WHERE IF(t IS NULL, 0x32, t) = t
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 3
+>>> 366f1119 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, 0x32, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> bd8d6475 s1 UPDATE a SET z = z WHERE IF(t IS NULL, NULL, t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 64577aed s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(t IS NULL, NULL, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 0038356c s1 UPDATE a SET z = z WHERE IF(h IS NULL, 'x', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2307c6dd s1 UPDATE b SET z = z WHERE IF(h IS NULL, 'x', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a4089a64 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 'x', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 0ab43fff s1 UPDATE a SET z = z WHERE IF(h IS NULL, 'x', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> ad4f8c36 s1 UPDATE b SET z = z WHERE IF(h IS NULL, 'x', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> f78ddf77 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 'x', h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 7bd03cc8 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 'x', h) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 9798f243 s1 UPDATE b SET z = z WHERE IF(h IS NULL, 'x', h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4c71a1c0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 'x', h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 9bf08849 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 'x', h) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> fdd42962 s1 UPDATE b SET z = z WHERE IF(h IS NULL, 'x', h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 163c1811 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 'x', h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 4f2dc922 s1 UPDATE a SET z = z WHERE IF(h IS NULL, '', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a498427a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> fa625e4e s1 UPDATE a SET z = z WHERE IF(h IS NULL, '2024-01-01', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0f592b86 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '2024-01-01', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 8f97a579 s1 UPDATE a SET z = z WHERE IF(h IS NULL, '2024-01-01', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> cab076f1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '2024-01-01', h) = DATE '199
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 45c13b4e s1 UPDATE a SET z = z WHERE IF(h IS NULL, '2024-01-01', h) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> de035906 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '2024-01-01', h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 11db8bc7 s1 UPDATE a SET z = z WHERE IF(h IS NULL, '2024-01-01', h) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 91a14acf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '2024-01-01', h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> e995ec19 s1 UPDATE a SET z = z WHERE IF(h IS NULL, '2024-13-45', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 290853f1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '2024-13-45', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 2bdc8891 s1 UPDATE a SET z = z WHERE IF(h IS NULL, '10:00:00', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3f6f5929 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, '10:00:00', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> bcb4b62d s1 UPDATE a SET z = z WHERE IF(h IS NULL, 90, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cf7b0a6e s1 UPDATE b SET z = z WHERE IF(h IS NULL, 90, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5f5a3055 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 90, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> d87af3a6 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 90, h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 253c8999 s1 UPDATE b SET z = z WHERE IF(h IS NULL, 90, h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 90dac34e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 90, h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+  warning 1292 Truncated incorrect date value: '90'
+>>> 4e679d33 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 90, h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 083fc66e s1 UPDATE b SET z = z WHERE IF(h IS NULL, 90, h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d2c6373b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 90, h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d1d00212 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 90, h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f595ac67 s1 UPDATE b SET z = z WHERE IF(h IS NULL, 90, h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 50f544ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 90, h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d996f1bc s1 UPDATE a SET z = z WHERE IF(h IS NULL, 0, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 414c9f44 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 0, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> ec86c040 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 20240101, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2f97a718 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 20240101, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 8ac0656b s1 UPDATE a SET z = z WHERE IF(h IS NULL, 2.5, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 358e62c3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 2.5, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 4ea76cb5 s1 UPDATE a SET z = z WHERE IF(h IS NULL, 0x32, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 96852c1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, 0x32, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 38d085a9 s1 UPDATE a SET z = z WHERE IF(h IS NULL, NULL, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e74d09f1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(h IS NULL, NULL, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 6361f955 s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> e6a651b0 s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fdcb506d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = 
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> a49a26d2 s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> b9aa2ae7 s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 653f9e5a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = 
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+>>> af7c9597 s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b5ede7b0 s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0f51601f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 36414de6 s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6e4f3f01 s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 91dfd1fe s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 8a2fae76 s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 3
+>>> d5ccced1 s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4e22c73e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90'
+>>> 8cf7f1cd s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> fe9f52ee s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4b65ff05 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = D
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+>>> de4034ca s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c4a1fc5b s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b2697a22 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = 2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> cbdf4593 s1 UPDATE a SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4d57ca6a s1 UPDATE b SET z = z WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 16214f1b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN d IS NULL THEN 90 ELSE d END = i
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 21ba97e5 s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 51e59b80 s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7a66533d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = 
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> 008cb492 s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 063e5e27 s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ae6230ba s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 76bb0cd7 s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 17518370 s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d88670ff s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 9ca7ec26 s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 16cefac1 s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c7444f5e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> c47f3ea6 s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 3
+>>> 41bb3ae1 s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7805c3ae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90'
+>>> 6f2dac8d s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> 6efe78ae s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 22da6f25 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = D
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+>>> dd54610a s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 96acd69b s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> feb25f42 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = 2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 37d791d3 s1 UPDATE a SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7553b4aa s1 UPDATE b SET z = z WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 00a6cebb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN t IS NULL THEN 90 ELSE t END = i
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3e207e61 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a96da034 s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f4fa1149 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = 
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> c85dd2e2 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> c97f6767 s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 88d577ca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 8e113b67 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 04ded930 s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8fb14b0f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 3edee5f6 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 090b1c81 s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 32ba69ee s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 'x' ELSE h END = 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> d3179912 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a7483f55 s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2015b44a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 5c9daac5 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 0cea924e s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 701c863d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = D
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+  warning 1292 Truncated incorrect date value: '90'
+>>> 8b275262 s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e192ec3b s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5c16c7fa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = 2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 84405c5b s1 UPDATE a SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8cb6e1ca s1 UPDATE b SET z = z WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 37d59743 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CASE WHEN h IS NULL THEN 90 ELSE h END = i
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d68f218f s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d1447aa2 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 14296347 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 839601cc s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0dd10e39 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 83471094 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 2a11b795 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> addb388e s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 88bb035d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 727742cc s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e0776007 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e6727304 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ee05624c s1 UPDATE a SET z = z WHERE IF(id > 90, 90, d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4f86c38f s1 UPDATE b SET z = z WHERE IF(id > 90, 90, d) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e4769cd4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 100f75a3 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 90ba23cc s1 UPDATE b SET z = z WHERE IF(id > 90, 90, d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6bfc811b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 02775494 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d158d95 s1 UPDATE b SET z = z WHERE IF(id > 90, 90, d) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 19f9a84c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7bb82025 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e04b48cc s1 UPDATE b SET z = z WHERE IF(id > 90, 90, d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 60ebf8ad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e1ed8fef s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 52d6a822 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f7426ce7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 55a519bc s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 283bad89 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 492e7f64 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 01592005 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1809135e s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a9c097ed s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 012488fc s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c3773797 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a3ef2d4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ad00fcac s1 UPDATE a SET z = z WHERE IF(id > 90, 90, t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5ae531ef s1 UPDATE b SET z = z WHERE IF(id > 90, 90, t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e98ebb14 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 119a3853 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 62c93bbc s1 UPDATE b SET z = z WHERE IF(id > 90, 90, t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1494e78b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 43211f44 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 645cf605 s1 UPDATE b SET z = z WHERE IF(id > 90, 90, t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9440bebc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 64bcf995 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6ef88efc s1 UPDATE b SET z = z WHERE IF(id > 90, 90, t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c9458b9d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 023b7507 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 42dc4b52 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4903395f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> ddee7240 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> c04e0b85 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 357cb058 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> a00538b1 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 44305ba2 s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb1defc9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 14fd9b48 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2a3e9c9b s1 UPDATE b SET z = z WHERE IF(id > 90, 'x', h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8dbf3eb0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 'x', h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 35a53354 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7b331707 s1 UPDATE b SET z = z WHERE IF(id > 90, 90, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a037bc9c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 02d45d07 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> eb129440 s1 UPDATE b SET z = z WHERE IF(id > 90, 90, h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 2b1c750f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 2d64e850 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 03090eb1 s1 UPDATE b SET z = z WHERE IF(id > 90, 90, h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a3852098 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b26baba1 s1 UPDATE a SET z = z WHERE IF(id > 90, 90, h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 82d1a148 s1 UPDATE b SET z = z WHERE IF(id > 90, 90, h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 11360699 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE IF(id > 90, 90, h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f2b55088 s1 UPDATE a SET z = z WHERE NULLIF(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 02c97ebb s1 UPDATE b SET z = z WHERE NULLIF(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 9193fa20 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 'x') = d
+  error 1525 HY000 Incorrect DATE value: 'x'
+>>> 4d61808f s1 UPDATE a SET z = z WHERE NULLIF(d, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 928a0bd8 s1 UPDATE b SET z = z WHERE NULLIF(d, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 5d7eec37 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 'x') = DATE '1999-12-31'
+  error 1525 HY000 Incorrect DATE value: 'x'
+>>> a962c718 s1 UPDATE a SET z = z WHERE NULLIF(d, 'x') = 20240101
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b8a60649 s1 UPDATE b SET z = z WHERE NULLIF(d, 'x') = 20240101
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7be1b400 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 'x') = 20240101
+  error 1525 HY000 Incorrect DATE value: 'x'
+>>> 18d38119 s1 UPDATE a SET z = z WHERE NULLIF(d, 'x') = id
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 2456a930 s1 UPDATE b SET z = z WHERE NULLIF(d, 'x') = id
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> d911af51 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 'x') = id
+  error 1525 HY000 Incorrect DATE value: 'x'
+>>> cda9658a s1 UPDATE a SET z = z WHERE NULLIF(d, '') = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> cb1ea382 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '') = d
+  error 1525 HY000 Incorrect DATE value: ''
+>>> fb8886f6 s1 UPDATE a SET z = z WHERE NULLIF(d, '2024-01-01') = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7547a1ee s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '2024-01-01') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 67f7ea4d s1 UPDATE a SET z = z WHERE NULLIF(d, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8b1f1915 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '2024-01-01') = DATE '1999-12-31
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> d0aa7a4a s1 UPDATE a SET z = z WHERE NULLIF(d, '2024-01-01') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2333a172 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> babc1713 s1 UPDATE a SET z = z WHERE NULLIF(d, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb293feb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0705953f s1 UPDATE a SET z = z WHERE NULLIF(d, '2024-13-45') = d
+  error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 1
+>>> 6b15d417 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '2024-13-45') = d
+  error 1525 HY000 Incorrect DATE value: '2024-13-45'
+>>> e3540fbf s1 UPDATE a SET z = z WHERE NULLIF(d, '10:00:00') = d
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 180f4357 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, '10:00:00') = d
+  error 1525 HY000 Incorrect DATE value: '10:00:00'
+>>> 1baa3c73 s1 UPDATE a SET z = z WHERE NULLIF(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 0cea018e s1 UPDATE b SET z = z WHERE NULLIF(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> e4434ffb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 90) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> 33625ae0 s1 UPDATE a SET z = z WHERE NULLIF(d, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 35bcd4b5 s1 UPDATE b SET z = z WHERE NULLIF(d, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 5b0c6198 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> d66e19d1 s1 UPDATE a SET z = z WHERE NULLIF(d, 90) = 20240101
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 8881b412 s1 UPDATE b SET z = z WHERE NULLIF(d, 90) = 20240101
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 50687489 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> f6681de8 s1 UPDATE a SET z = z WHERE NULLIF(d, 90) = id
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 5fc62d8b s1 UPDATE b SET z = z WHERE NULLIF(d, 90) = id
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> e3c16b70 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> e53ae7f8 s1 UPDATE a SET z = z WHERE NULLIF(d, 0) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2a96a2e0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 0) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> dd34ecc4 s1 UPDATE a SET z = z WHERE NULLIF(d, 20240101) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e182ba5c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 20240101) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> aeb78ee5 s1 UPDATE a SET z = z WHERE NULLIF(d, 2.5) = d
+  error 1292 22007 Incorrect date value: '2.5' for column 'd' at row 1
+>>> cb45b0bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 2.5) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+>>> 4730048b s1 UPDATE a SET z = z WHERE NULLIF(d, 0x32) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 511b9073 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 0x32) = d
+  error 1525 HY000 Incorrect DATE value: '2'
+>>> 397c0187 s1 UPDATE a SET z = z WHERE NULLIF(d, NULL) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 28a82c6f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, NULL) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 30b7f108 s1 UPDATE a SET z = z WHERE NULLIF(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> e2a5723b s1 UPDATE b SET z = z WHERE NULLIF(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 787c4e40 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 'x') = t
+  error 1525 HY000 Incorrect DATETIME value: 'x'
+>>> f0bf40bf s1 UPDATE a SET z = z WHERE NULLIF(t, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 2f5232c8 s1 UPDATE b SET z = z WHERE NULLIF(t, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> a701df67 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 'x') = DATE '1999-12-31'
+  error 1525 HY000 Incorrect DATETIME value: 'x'
+>>> 27be9008 s1 UPDATE a SET z = z WHERE NULLIF(t, 'x') = 20240101
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> b4dc73f9 s1 UPDATE b SET z = z WHERE NULLIF(t, 'x') = 20240101
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 2b308130 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 'x') = 20240101
+  error 1525 HY000 Incorrect DATETIME value: 'x'
+>>> e660a889 s1 UPDATE a SET z = z WHERE NULLIF(t, 'x') = id
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 74ae4c60 s1 UPDATE b SET z = z WHERE NULLIF(t, 'x') = id
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 09640481 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 'x') = id
+  error 1525 HY000 Incorrect DATETIME value: 'x'
+>>> f691578a s1 UPDATE a SET z = z WHERE NULLIF(t, '') = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 2405e162 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '') = t
+  error 1525 HY000 Incorrect DATETIME value: ''
+>>> 3a68bd56 s1 UPDATE a SET z = z WHERE NULLIF(t, '2024-01-01') = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3fa7e24e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '2024-01-01') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> f229efbd s1 UPDATE a SET z = z WHERE NULLIF(t, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f756ffc5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '2024-01-01') = DATE '1999-12-31
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 6572187a s1 UPDATE a SET z = z WHERE NULLIF(t, '2024-01-01') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c115e962 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b38c8bc3 s1 UPDATE a SET z = z WHERE NULLIF(t, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a39f6b5b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d2d8267f s1 UPDATE a SET z = z WHERE NULLIF(t, '2024-13-45') = t
+  error 1292 22007 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+>>> 001b1fb7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '2024-13-45') = t
+  error 1525 HY000 Incorrect DATETIME value: '2024-13-45'
+>>> c0320eff s1 UPDATE a SET z = z WHERE NULLIF(t, '10:00:00') = t
+  error 1292 22007 Incorrect datetime value: '10:00:00' for column 't' at row 1
+>>> b9415577 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, '10:00:00') = t
+  error 1525 HY000 Incorrect DATETIME value: '10:00:00'
+>>> bc6f7073 s1 UPDATE a SET z = z WHERE NULLIF(t, 90) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 56fda62e s1 UPDATE b SET z = z WHERE NULLIF(t, 90) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> b1b8123b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 90) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 23698650 s1 UPDATE a SET z = z WHERE NULLIF(t, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 244ff1a5 s1 UPDATE b SET z = z WHERE NULLIF(t, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 184cd2c8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 0f67e081 s1 UPDATE a SET z = z WHERE NULLIF(t, 90) = 20240101
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> e5a372c2 s1 UPDATE b SET z = z WHERE NULLIF(t, 90) = 20240101
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 8d9f53f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 768e1b58 s1 UPDATE a SET z = z WHERE NULLIF(t, 90) = id
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 80e05e3b s1 UPDATE b SET z = z WHERE NULLIF(t, 90) = id
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 6f002c60 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 532d1a98 s1 UPDATE a SET z = z WHERE NULLIF(t, 0) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5ac02200 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 0) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 220bd124 s1 UPDATE a SET z = z WHERE NULLIF(t, 20240101) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 857c755c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 20240101) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> d43779a5 s1 UPDATE a SET z = z WHERE NULLIF(t, 2.5) = t
+  error 1292 22007 Incorrect datetime value: '2.5' for column 't' at row 1
+>>> 85bea29d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 2.5) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5' for column 't' at row 1
+>>> dde7f26b s1 UPDATE a SET z = z WHERE NULLIF(t, 0x32) = t
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 621c4cb3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, 0x32) = t
+  error 1525 HY000 Incorrect DATETIME value: '2'
+>>> 2786fce7 s1 UPDATE a SET z = z WHERE NULLIF(t, NULL) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4e6361af s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(t, NULL) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 78c88578 s1 UPDATE a SET z = z WHERE NULLIF(h, 'x') = h
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 04ae9bbb s1 UPDATE b SET z = z WHERE NULLIF(h, 'x') = h
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 4991a9d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 'x') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect time value: 'x' for column 'h' at row 1
+>>> 3acfe123 s1 UPDATE a SET z = z WHERE NULLIF(h, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 0c3062fc s1 UPDATE b SET z = z WHERE NULLIF(h, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 7d44ab1b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: 'x' for column 'h' at row 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 65c41b14 s1 UPDATE a SET z = z WHERE NULLIF(h, 'x') = 20240101
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> e86256c5 s1 UPDATE b SET z = z WHERE NULLIF(h, 'x') = 20240101
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 940b564c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: 'x' for column 'h' at row 1
+>>> 1145baa5 s1 UPDATE a SET z = z WHERE NULLIF(h, 'x') = id
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 1ada88bc s1 UPDATE b SET z = z WHERE NULLIF(h, 'x') = id
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 81a296ad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: 'x' for column 'h' at row 1
+>>> a10e36fa s1 UPDATE a SET z = z WHERE NULLIF(h, '') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7d8873f2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> dbe98e06 s1 UPDATE a SET z = z WHERE NULLIF(h, '2024-01-01') = h
+  error 1292 22007 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 97e36b9e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '2024-01-01') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 10de7971 s1 UPDATE a SET z = z WHERE NULLIF(h, '2024-01-01') = DATE '1999-12-31'
+  error 1292 22007 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 97f8f2e9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '2024-01-01') = DATE '1999-12-31
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: '2024-01-01' for column 'h' at row 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 0779ec86 s1 UPDATE a SET z = z WHERE NULLIF(h, '2024-01-01') = 20240101
+  error 1292 22007 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 013db03e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 18ec5a4f s1 UPDATE a SET z = z WHERE NULLIF(h, '2024-01-01') = id
+  error 1292 22007 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 34f0d0f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> a2c784b7 s1 UPDATE a SET z = z WHERE NULLIF(h, '2024-13-45') = h
+  error 1292 22007 Incorrect time value: '2024-13-45' for column 'h' at row 1
+>>> 9e74560f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '2024-13-45') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect time value: '2024-13-45' for column 'h' at row 1
+>>> 6e37dc1f s1 UPDATE a SET z = z WHERE NULLIF(h, '10:00:00') = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed0faab7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, '10:00:00') = h
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> e12916cb s1 UPDATE a SET z = z WHERE NULLIF(h, 90) = h
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> 7a850fc6 s1 UPDATE b SET z = z WHERE NULLIF(h, 90) = h
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> e7cb6613 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 90) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect time value: '90' for column 'h' at row 1
+>>> ac03acac s1 UPDATE a SET z = z WHERE NULLIF(h, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> 30f889b1 s1 UPDATE b SET z = z WHERE NULLIF(h, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> 7421e314 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: '90' for column 'h' at row 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> e5c445f5 s1 UPDATE a SET z = z WHERE NULLIF(h, 90) = 20240101
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> c5326846 s1 UPDATE b SET z = z WHERE NULLIF(h, 90) = 20240101
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> ef8586dd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: '90' for column 'h' at row 1
+>>> d9a6952c s1 UPDATE a SET z = z WHERE NULLIF(h, 90) = id
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> fb13410f s1 UPDATE b SET z = z WHERE NULLIF(h, 90) = id
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> 210cf284 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect time value: '90' for column 'h' at row 1
+>>> 9b3f6bd8 s1 UPDATE a SET z = z WHERE NULLIF(h, 0) = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d909bc40 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 0) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 7253850c s1 UPDATE a SET z = z WHERE NULLIF(h, 20240101) = h
+  error 1292 22007 Incorrect time value: '20240101' for column 'h' at row 1
+>>> a8d24ae4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 20240101) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect time value: '20240101' for column 'h' at row 1
+>>> b00ea6fd s1 UPDATE a SET z = z WHERE NULLIF(h, 2.5) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cf3e49f5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 2.5) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 7e86c543 s1 UPDATE a SET z = z WHERE NULLIF(h, 0x32) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b433000b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 0x32) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 98466b97 s1 UPDATE a SET z = z WHERE NULLIF(h, NULL) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fd26ac1f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, NULL) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> b45dfc0d s1 UPDATE a SET z = z WHERE GREATEST(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 757ac2ae s1 UPDATE b SET z = z WHERE GREATEST(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 534d2945 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 'x') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> f9c42a7a s1 UPDATE a SET z = z WHERE GREATEST(d, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 9af44755 s1 UPDATE b SET z = z WHERE GREATEST(d, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 53c79a22 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 1172b83f s1 UPDATE a SET z = z WHERE GREATEST(d, 'x') = 20240101
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 50fa7932 s1 UPDATE b SET z = z WHERE GREATEST(d, 'x') = 20240101
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> e030f827 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 68a7f29e s1 UPDATE a SET z = z WHERE GREATEST(d, 'x') = id
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 684c28ab s1 UPDATE b SET z = z WHERE GREATEST(d, 'x') = id
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 241155b6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 3f9541d1 s1 UPDATE a SET z = z WHERE GREATEST(d, '') = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 34d95ba9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 44012935 s1 UPDATE a SET z = z WHERE GREATEST(d, '2024-01-01') = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8ee0b42d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '2024-01-01') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> ca5f8db2 s1 UPDATE a SET z = z WHERE GREATEST(d, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5110109a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '2024-01-01') = DATE '1999-12-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 33b98177 s1 UPDATE a SET z = z WHERE GREATEST(d, '2024-01-01') = 20240101
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 61c271df s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 6570ea46 s1 UPDATE a SET z = z WHERE GREATEST(d, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 433233be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 81591524 s1 UPDATE a SET z = z WHERE GREATEST(d, '2024-13-45') = d
+  error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 1
+>>> c7e95b3c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '2024-13-45') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '2024-13-45' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-13-45' for column 'd' at row 1
+>>> 4612eaf8 s1 UPDATE a SET z = z WHERE GREATEST(d, '10:00:00') = d
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 62eb7ed0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '10:00:00') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '10:00:00' for column 'd' at row 1
+  warning 1292 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 3a6323e4 s1 UPDATE a SET z = z WHERE GREATEST(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 00b19f35 s1 UPDATE b SET z = z WHERE GREATEST(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 41bbabcc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 90) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> e3ace3cb s1 UPDATE a SET z = z WHERE GREATEST(d, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 411983b2 s1 UPDATE b SET z = z WHERE GREATEST(d, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 032b1f23 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> f0fdbf7c s1 UPDATE a SET z = z WHERE GREATEST(d, 90) = 20240101
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> cd253377 s1 UPDATE b SET z = z WHERE GREATEST(d, 90) = 20240101
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 001b6514 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> c2385f5d s1 UPDATE a SET z = z WHERE GREATEST(d, 90) = id
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 6f3aac46 s1 UPDATE b SET z = z WHERE GREATEST(d, 90) = id
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> c3add4a5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> 90572ad5 s1 UPDATE a SET z = z WHERE GREATEST(d, 0) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 1
+>>> f665e63d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 0) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+>>> a7f5071b s1 UPDATE a SET z = z WHERE GREATEST(d, 20240101) = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1a3faad3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 20240101) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 1316e5e4 s1 UPDATE a SET z = z WHERE GREATEST(d, 2.5) = d
+  error 1292 22007 Incorrect date value: '2.5' for column 'd' at row 1
+>>> a669091c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 2.5) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+>>> 441d54a0 s1 UPDATE a SET z = z WHERE GREATEST(d, 0x32) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 09a5a2a8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, 0x32) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+>>> d23ae1cc s1 UPDATE a SET z = z WHERE GREATEST(d, NULL) = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6ed171b4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, NULL) = d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f05e5ced s1 UPDATE a SET z = z WHERE GREATEST(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 78f3ba8e s1 UPDATE b SET z = z WHERE GREATEST(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> a51fb925 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 'x') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> d62e5a6a s1 UPDATE a SET z = z WHERE GREATEST(t, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> a9a40685 s1 UPDATE b SET z = z WHERE GREATEST(t, 'x') = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 4d574452 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 6eef062f s1 UPDATE a SET z = z WHERE GREATEST(t, 'x') = 20240101
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 414934a2 s1 UPDATE b SET z = z WHERE GREATEST(t, 'x') = 20240101
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 69366217 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> d93f800e s1 UPDATE a SET z = z WHERE GREATEST(t, 'x') = id
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 895e7d9b s1 UPDATE b SET z = z WHERE GREATEST(t, 'x') = id
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 41819e66 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 74314751 s1 UPDATE a SET z = z WHERE GREATEST(t, '') = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> ae4a0429 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+>>> b9721d75 s1 UPDATE a SET z = z WHERE GREATEST(t, '2024-01-01') = t
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b90e8e0d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '2024-01-01') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 670230a2 s1 UPDATE a SET z = z WHERE GREATEST(t, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb4d660a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '2024-01-01') = DATE '1999-12-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> fe6da7a7 s1 UPDATE a SET z = z WHERE GREATEST(t, '2024-01-01') = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d5bf0cf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 62b26136 s1 UPDATE a SET z = z WHERE GREATEST(t, '2024-01-01') = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1b334aae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> cfaffc84 s1 UPDATE a SET z = z WHERE GREATEST(t, '2024-13-45') = t
+  error 1292 22007 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+>>> 7d1dfd3c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '2024-13-45') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+>>> 966f8858 s1 UPDATE a SET z = z WHERE GREATEST(t, '10:00:00') = t
+  error 1292 22007 Incorrect datetime value: '10:00:00' for column 't' at row 1
+>>> 5d799d10 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, '10:00:00') = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 't' at row 1
+>>> 1970d504 s1 UPDATE a SET z = z WHERE GREATEST(t, 90) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 3f8311f5 s1 UPDATE b SET z = z WHERE GREATEST(t, 90) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 944be02c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 90) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> ce1b36bb s1 UPDATE a SET z = z WHERE GREATEST(t, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> f6f94522 s1 UPDATE b SET z = z WHERE GREATEST(t, 90) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> b1a4fbd3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 65ac176c s1 UPDATE a SET z = z WHERE GREATEST(t, 90) = 20240101
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> b76b6127 s1 UPDATE b SET z = z WHERE GREATEST(t, 90) = 20240101
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 7cd02dc4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> a163dbcd s1 UPDATE a SET z = z WHERE GREATEST(t, 90) = id
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> ef6346b6 s1 UPDATE b SET z = z WHERE GREATEST(t, 90) = id
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> ffa11c15 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> ae9dafd5 s1 UPDATE a SET z = z WHERE GREATEST(t, 0) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 1
+>>> 6e44553d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 0) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+>>> 2fe234db s1 UPDATE a SET z = z WHERE GREATEST(t, 20240101) = t
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 33352813 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 20240101) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 2d841e64 s1 UPDATE a SET z = z WHERE GREATEST(t, 2.5) = t
+  error 1292 22007 Incorrect datetime value: '2.5' for column 't' at row 1
+>>> c1d64c7c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 2.5) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2.5' for column 't' at row 1
+>>> 5d82b480 s1 UPDATE a SET z = z WHERE GREATEST(t, 0x32) = t
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 444ca668 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, 0x32) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+>>> 5a5435cc s1 UPDATE a SET z = z WHERE GREATEST(t, NULL) = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 13307754 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(t, NULL) = t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> a6c727fd s1 UPDATE a SET z = z WHERE GREATEST(h, 'x') = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e4f53d5e s1 UPDATE b SET z = z WHERE GREATEST(h, 'x') = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6359d955 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 'x') = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ab7c1656 s1 UPDATE a SET z = z WHERE GREATEST(h, 'x') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 2d3b1229 s1 UPDATE b SET z = z WHERE GREATEST(h, 'x') = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 7b96ac4e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 'x') = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 4afbf3e3 s1 UPDATE a SET z = z WHERE GREATEST(h, 'x') = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 59f812fe s1 UPDATE b SET z = z WHERE GREATEST(h, 'x') = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bc2cea3b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 'x') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> c41a7382 s1 UPDATE a SET z = z WHERE GREATEST(h, 'x') = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d4a45cb7 s1 UPDATE b SET z = z WHERE GREATEST(h, 'x') = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 9c6c4fca s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 'x') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 36ab6201 s1 UPDATE a SET z = z WHERE GREATEST(h, '') = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bf53c0f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 1c4c12c5 s1 UPDATE a SET z = z WHERE GREATEST(h, '2024-01-01') = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 09b6c51d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '2024-01-01') = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3f9c0e1e s1 UPDATE a SET z = z WHERE GREATEST(h, '2024-01-01') = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d786a4f6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '2024-01-01') = DATE '1999-12-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2d01930b s1 UPDATE a SET z = z WHERE GREATEST(h, '2024-01-01') = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 57aa7f83 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '2024-01-01') = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 80504c1a s1 UPDATE a SET z = z WHERE GREATEST(h, '2024-01-01') = id
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> eff4c2a2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '2024-01-01') = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> cefd1484 s1 UPDATE a SET z = z WHERE GREATEST(h, '2024-13-45') = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4543805c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '2024-13-45') = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2c26c168 s1 UPDATE a SET z = z WHERE GREATEST(h, '10:00:00') = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c957b2a0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, '10:00:00') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> cb2bee2c s1 UPDATE a SET z = z WHERE GREATEST(h, 90) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 499df1f5 s1 UPDATE b SET z = z WHERE GREATEST(h, 90) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 670493d4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 90) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> a8bb9e3f s1 UPDATE a SET z = z WHERE GREATEST(h, 90) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> b68e566e s1 UPDATE b SET z = z WHERE GREATEST(h, 90) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '90'
+>>> 488cdd87 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 90) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '90'
+  warning 1292 Truncated incorrect date value: '90'
+>>> 230c1c88 s1 UPDATE a SET z = z WHERE GREATEST(h, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5ebcadb s1 UPDATE b SET z = z WHERE GREATEST(h, 90) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e71685d0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 90) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 6642b909 s1 UPDATE a SET z = z WHERE GREATEST(h, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fadcacea s1 UPDATE b SET z = z WHERE GREATEST(h, 90) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eb909521 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 90) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7df2a1f5 s1 UPDATE a SET z = z WHERE GREATEST(h, 0) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fc13eb1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 0) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 35968843 s1 UPDATE a SET z = z WHERE GREATEST(h, 20240101) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6914b25b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 20240101) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0a89c664 s1 UPDATE a SET z = z WHERE GREATEST(h, 2.5) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e6c494dc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 2.5) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 17870cc0 s1 UPDATE a SET z = z WHERE GREATEST(h, 0x32) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fcc681e8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, 0x32) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b9371a34 s1 UPDATE a SET z = z WHERE GREATEST(h, NULL) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 38f73f3c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(h, NULL) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> cd460f03 s1 UPDATE a SET z = z WHERE LEAST('x', d) = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> a180df5e s1 UPDATE b SET z = z WHERE LEAST('x', d) = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> ae251efb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 297b0850 s1 UPDATE a SET z = z WHERE LEAST('x', d) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 99840d25 s1 UPDATE b SET z = z WHERE LEAST('x', d) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> dd7ff098 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 6a20d681 s1 UPDATE a SET z = z WHERE LEAST('x', d) = 20240101
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b619c942 s1 UPDATE b SET z = z WHERE LEAST('x', d) = 20240101
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 22326989 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 8c484158 s1 UPDATE a SET z = z WHERE LEAST('x', d) = id
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 3fe808bb s1 UPDATE b SET z = z WHERE LEAST('x', d) = id
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b23a4870 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 1360eed7 s1 UPDATE a SET z = z WHERE LEAST('', d) = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 9941d2af s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 404928bb s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', d) = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3162f233 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 724835d8 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', d) = DATE '1999-12-31'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d4424c20 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 57e9b449 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', d) = 20240101
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 20789191 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> f44f4730 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', d) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 74d495a8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 6421adb0 s1 UPDATE a SET z = z WHERE LEAST('2024-13-45', d) = d
+  error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 1
+>>> ea6f7528 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-13-45', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '2024-13-45' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-13-45' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-13-45' for column 'd' at row 1
+>>> 0d222504 s1 UPDATE a SET z = z WHERE LEAST('10:00:00', d) = d
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 28d18e1c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('10:00:00', d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '10:00:00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+  warning 1292 Incorrect date value: '10:00:00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+  warning 1292 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 2cff67b8 s1 UPDATE a SET z = z WHERE LEAST(90, d) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> fe48e813 s1 UPDATE b SET z = z WHERE LEAST(90, d) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 538f1180 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> 1bfed49f s1 UPDATE a SET z = z WHERE LEAST(90, d) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 3d3f9080 s1 UPDATE b SET z = z WHERE LEAST(90, d) = DATE '1999-12-31'
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 3d8a6297 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, d) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> a60d4ae8 s1 UPDATE a SET z = z WHERE LEAST(90, d) = 20240101
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> cd9d0f71 s1 UPDATE b SET z = z WHERE LEAST(90, d) = 20240101
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 35c83fe0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, d) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> abc51c69 s1 UPDATE a SET z = z WHERE LEAST(90, d) = id
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> a4137508 s1 UPDATE b SET z = z WHERE LEAST(90, d) = id
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 4ab185b1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, d) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> 48c0ed3b s1 UPDATE a SET z = z WHERE LEAST(0, d) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 1
+>>> 1c81b483 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(0, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+>>> 0c494a2d s1 UPDATE a SET z = z WHERE LEAST(20240101, d) = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a4316ba5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(20240101, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 29a357b0 s1 UPDATE a SET z = z WHERE LEAST(2.5, d) = d
+  error 1292 22007 Incorrect date value: '2.5' for column 'd' at row 1
+>>> fb83e308 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(2.5, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2.5'
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+>>> c0de303c s1 UPDATE a SET z = z WHERE LEAST(0x32, d) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 871e6e84 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(0x32, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+>>> 8febdb90 s1 UPDATE a SET z = z WHERE LEAST(NULL, d) = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 93f656f8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(NULL, d) = d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9d58b3c3 s1 UPDATE a SET z = z WHERE LEAST('x', t) = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 0f6184be s1 UPDATE b SET z = z WHERE LEAST('x', t) = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 2346d1db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 3e01b120 s1 UPDATE a SET z = z WHERE LEAST('x', t) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 4291e3b5 s1 UPDATE b SET z = z WHERE LEAST('x', t) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 3a08da68 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> a24cd891 s1 UPDATE a SET z = z WHERE LEAST('x', t) = 20240101
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> c2c42912 s1 UPDATE b SET z = z WHERE LEAST('x', t) = 20240101
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 3523b019 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> fc92d4a8 s1 UPDATE a SET z = z WHERE LEAST('x', t) = id
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> b59b8a8b s1 UPDATE b SET z = z WHERE LEAST('x', t) = id
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 92b77080 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> b5f49137 s1 UPDATE a SET z = z WHERE LEAST('', t) = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> f9ba1b8f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+>>> b56adb9b s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', t) = t
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 61504d73 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> ced11fa8 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', t) = DATE '1999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bfbba350 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 6adafad9 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', t) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e84c8f81 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d4cc6f40 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', t) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 048a0258 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2bc527b0 s1 UPDATE a SET z = z WHERE LEAST('2024-13-45', t) = t
+  error 1292 22007 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+>>> 101555e8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-13-45', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 't' at row 1
+>>> 9912d7c4 s1 UPDATE a SET z = z WHERE LEAST('10:00:00', t) = t
+  error 1292 22007 Incorrect datetime value: '10:00:00' for column 't' at row 1
+>>> 6898bf3c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('10:00:00', t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+  warning 1292 Incorrect datetime value: '10:00:00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00'
+  warning 1292 Incorrect datetime value: '10:00:00' for column 't' at row 1
+>>> 075986f8 s1 UPDATE a SET z = z WHERE LEAST(90, t) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 2e364353 s1 UPDATE b SET z = z WHERE LEAST(90, t) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 8beb9780 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 2f1b55af s1 UPDATE a SET z = z WHERE LEAST(90, t) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 1d4a53b0 s1 UPDATE b SET z = z WHERE LEAST(90, t) = DATE '1999-12-31'
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 5fbb5a27 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, t) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> ce35ce38 s1 UPDATE a SET z = z WHERE LEAST(90, t) = 20240101
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 20276fe1 s1 UPDATE b SET z = z WHERE LEAST(90, t) = 20240101
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> cdbf9770 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, t) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> 84e02ab9 s1 UPDATE a SET z = z WHERE LEAST(90, t) = id
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> b28c76b8 s1 UPDATE b SET z = z WHERE LEAST(90, t) = id
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 6e3aaec1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, t) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90' for column 't' at row 1
+>>> bde2a01b s1 UPDATE a SET z = z WHERE LEAST(0, t) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 1
+>>> ec945943 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(0, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+>>> 084852cd s1 UPDATE a SET z = z WHERE LEAST(20240101, t) = t
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 53b64de5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(20240101, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> f146d1b0 s1 UPDATE a SET z = z WHERE LEAST(2.5, t) = t
+  error 1292 22007 Incorrect datetime value: '2.5' for column 't' at row 1
+>>> 4f056dc8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(2.5, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2.5'
+  warning 1292 Incorrect datetime value: '2.5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2.5' for column 't' at row 1
+>>> 2e8cfcdc s1 UPDATE a SET z = z WHERE LEAST(0x32, t) = t
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 130f2144 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(0x32, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+>>> 416fcd10 s1 UPDATE a SET z = z WHERE LEAST(NULL, t) = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5503c138 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(NULL, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 1790625b s1 UPDATE a SET z = z WHERE LEAST('x', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2fe90eae s1 UPDATE b SET z = z WHERE LEAST('x', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8e689a53 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> e8d7889c s1 UPDATE a SET z = z WHERE LEAST('x', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> a8281359 s1 UPDATE b SET z = z WHERE LEAST('x', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 8340b1d4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 71af8665 s1 UPDATE a SET z = z WHERE LEAST('x', h) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4305acae s1 UPDATE b SET z = z WHERE LEAST('x', h) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dfcf7d1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> b583cfdc s1 UPDATE a SET z = z WHERE LEAST('x', h) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 762002a7 s1 UPDATE b SET z = z WHERE LEAST('x', h) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 1ddfd8c4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('x', h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 1f23a72f s1 UPDATE a SET z = z WHERE LEAST('', h) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 33a234a7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 39d95913 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 69d42b4b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> c0129614 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 895ce12c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 1586c7dd s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', h) = 20240101
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 2f5f5f75 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4d027b84 s1 UPDATE a SET z = z WHERE LEAST('2024-01-01', h) = id
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 7ef7daac s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-01-01', h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> b7492fd8 s1 UPDATE a SET z = z WHERE LEAST('2024-13-45', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8156c970 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('2024-13-45', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 5350b54c s1 UPDATE a SET z = z WHERE LEAST('10:00:00', h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fe928664 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST('10:00:00', h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 7864d940 s1 UPDATE a SET z = z WHERE LEAST(90, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 22f4902b s1 UPDATE b SET z = z WHERE LEAST(90, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d52dac28 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 35f532ab s1 UPDATE a SET z = z WHERE LEAST(90, h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> f0f3730c s1 UPDATE b SET z = z WHERE LEAST(90, h) = DATE '1999-12-31'
+  error 1292 22007 Truncated incorrect date value: '10:00:00'
+>>> 6256bff3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, h) = DATE '1999-12-31'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '00:00:00'
+>>> 7c400cdc s1 UPDATE a SET z = z WHERE LEAST(90, h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 57a98e55 s1 UPDATE b SET z = z WHERE LEAST(90, h) = 20240101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 005b44e4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, h) = 20240101
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f60a713d s1 UPDATE a SET z = z WHERE LEAST(90, h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 018d1c8c s1 UPDATE b SET z = z WHERE LEAST(90, h) = id
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d405ab5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(90, h) = id
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 42511d93 s1 UPDATE a SET z = z WHERE LEAST(0, h) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 66cc07db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(0, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9b4a82d5 s1 UPDATE a SET z = z WHERE LEAST(20240101, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b6a5420d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(20240101, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 7ccad9d8 s1 UPDATE a SET z = z WHERE LEAST(2.5, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 50b9bdd0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(2.5, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 2e4a2e04 s1 UPDATE a SET z = z WHERE LEAST(0x32, h) = h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cd4cfecc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(0x32, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 36b73f38 s1 UPDATE a SET z = z WHERE LEAST(NULL, h) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> df5bc880 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(NULL, h) = h
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3897a533 s1 UPDATE a SET z = z WHERE d = COALESCE(d, 'x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9c2d7eeb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE d = COALESCE(d, 'x')
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 78d915ac s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') <> d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> dc96b464 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') <> d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> 1ec74273 s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') BETWEEN d AND d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> f707d3bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') BETWEEN d AND d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 296086f3 s1 UPDATE a SET z = z WHERE COALESCE(d, 'x') IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 53726f0b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(d, 'x') IN (d, '1999-12-31')
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> fccc9925 s1 UPDATE a SET z = z WHERE (COALESCE(d, 'x'), id) = (d, id)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> b2f8e0bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (COALESCE(d, 'x'), id) = (d, id)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x'
+>>> daa957f5 s1 UPDATE a SET z = z WHERE NULLIF(d, 90) IS NULL
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> 05ef4c6d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(d, 90) IS NULL
+# found long_blob(65536,31) charset 255
+  = found
+  3
+  rows 1
+  warning 1292 Incorrect date value: '90' for column 'd' at row 1
+>>> 79c8870b s1 UPDATE a SET z = z WHERE NULLIF(h, 'x') = h
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 4a91ab63 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE NULLIF(h, 'x') = h
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect time value: 'x' for column 'h' at row 1
+>>> 90826421 s1 UPDATE a SET z = z WHERE GREATEST(d, t) = t
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9888b7a9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, t) = t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+>>> 2808e79f s1 UPDATE a SET z = z WHERE GREATEST(d, '2024-02-29 10:00:00') = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a08b8f57 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE GREATEST(d, '2024-02-29 10:00:00') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> f6d08189 s1 UPDATE a SET z = z WHERE LEAST(t, d, 'x') = d
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> cbde6ac1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE LEAST(t, d, 'x') = d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 727b6fff s1 SELECT id, GREATEST(d, '2024-02-29 10:00:00'), LEAST(d, 2.5), GREATEST(t, '2030-01-01 00:00:00.5'), 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-02-29 10:00:00') var_string(76,31) charset 255
+# LEAST(d, 2.5) var_string(40,31) charset 255
+# GREATEST(t, '2030-01-01 00:00:00.5') var_string(84,31) charset 255
+# LEAST(d, t) datetime(76) charset 255
+  = id | GREATEST(d, '2024-02-29 10:00:00') | LEAST(d, 2.5) | GREATEST(t, '2030-01-01 00:00:00.5') | LEAST(d, t)
+  1 | 2024-02-29 | 2.5 | 2030-01-01 00:00:00.5 | 2024-02-29 00:00:00
+  2 | 2024-02-29 | 1999-12-31 | 2030-01-01 00:00:00.5 | 1999-12-31 00:00:00
+  3 | \N | \N | \N | \N
+  rows 3
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2.5' for column 'd' at row 2

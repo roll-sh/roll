@@ -335,6 +335,7 @@ impl Binder<'_> {
             }
             if let Some(e) = filter {
                 let e = self.truth(e)?;
+                self.types.constants_hold(&e)?;
                 query::conjuncts(e, &mut f.filter);
             }
             let changed = which(self)?;

@@ -547,33 +547,45 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
 
-**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with:
-a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
-stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
-BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
-doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it.
-That isn't copied.
+**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
+Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
+
+- **A text read as a number.** Of a TEXT or BLOB column anything goes, and is the number it begins with, or 0. In a VARCHAR of
+  more than 255 bytes a word is 0, and `'2x'` is refused; in a shorter one, a CHAR and a text that was computed, both are. (It
+  hangs on how MySQL stores the column.) What COALESCE chose, and a query that stands beside a number by itself, are never refused.
+- **A number column with an index is asked for the number that the text says**, and only the rows that have it are compared with it.
+  So `DELETE m FROM m LEFT JOIN p ON p.id = m.v WHERE p.id IS NULL`, `NOT EXISTS` and `NOT IN (SELECT id …)` clean up whatever
+  is in `v`.
+- **A constant that is no date, time or number** beside a column of those, also in NULLIF, GREATEST, LEAST and lists, and what
+  COALESCE, IF and CASE chose when it's compared with a date. A text read as a time has to be one from beginning to end.
+- **An integer or a YEAR of another table that is no date**, where an index has the dates. Without one the two are compared as
+  numbers, and nothing is refused.
+- **The parts of a condition that are constant all through** before a row is read, whether one gets there or not. Not what stands
+  in an IF, CASE or COALESCE that asks a column.
+
+Some more are refused here than there: a JSON column in a BETWEEN with texts, a text beside a BIT column in rows that aren't
+reached, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
+mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
 operator value` isn't among them, whether the value is written, a variable or sent. Of 4,955 changes at random over such
-columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
+columns 12 were of these kinds.
 
 | Condition | MySQL refuses because |
 | --- | --- |
-| `ti IN (1e0, 0x32, da, f)`, `dt IN (dt, en, vb)`, `vb NOT IN (en, ts)`, `v IN (v, '25:61:00')` with a date's type on the left: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
+| `ti IN (1e0, 0x32, da, f)`, `dt IN (dt, en, vb)`, `vb NOT IN (en, ts)`, `v IN (v, '25:61:00')` with a date's type on the left, `COALESCE(da, 'x') IN (da, '1999-12-31')`: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
 | `o.i NOT IN (o.ts, o.u, t.v, …)` | a text in the list is no number |
-| `i = da` between an integer and a DATE column, in a join, a list or a subquery (`u IN (SELECT da …)`) | the integer is no date |
 | `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
 | `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
-| `NULLIF(da, 2) <> v` | 2 is no date |
 | `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
 | `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
 | a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
-| `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
+| `id > 0 OR ti < ?` with a text that is no time; `id = 1 OR (y, 1) IN (('x', 1), (2, 2))` | it looks at the value although no row gets there |
 
-Queries over the same mixtures answer with other rows in 50 of 2,400 at random: a text or an ENUM column beside a date
-column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), and `i IN (SELECT da …)`. Compare columns of
+Queries over the same mixtures answer with other rows in 51 of 2,400 at random: a text or an ENUM column beside a date
+column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), `i IN (SELECT da …)`, and `LEAST(90, da)`, which is 90
+here and the date there. Compare columns of
 one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
 `tests/compat/sql/review`, and listed in `pending.txt`.
 
