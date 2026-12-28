@@ -409,15 +409,15 @@ async fn nothing_is_well_with_what_was_read_of_a_commit_that_is_lost() {
 async fn a_long_locking_read_waits_for_what_it_read() {
     let (_w, all, id, url) = pair("mysql_long_lock").await;
     let node = &all[owner(&all, &id).await];
-    let values: Vec<String> = (0..20).map(|n| format!("({n}, REPEAT('x', 10000))")).collect();
+    let values: Vec<String> = (0..150).map(|n| format!("({}, REPEAT('x', 10000))", n + 100)).collect();
     let fill = format!("REPLACE INTO l VALUES {}", values.join(", "));
     set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)", &fill]).await;
     let connect = async || node.node.connect(&url).await.unwrap();
     let (mut writes, mut locks, mut plain) = (connect().await, connect().await, connect().await);
     let reads = [connect().await, connect().await, connect().await];
     node.bucket.hold(Some("dblog/"));
-    let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO l VALUES (20, REPEAT('y', 10000))").await });
-    begin_with_a_lock(&mut locks, "l", 21).await;
+    let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO l VALUES (1, REPEAT('y', 10000))").await });
+    begin_with_a_lock(&mut locks, "l", 151).await;
     drop(locks);
     let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
     for (n, mut c) in reads.into_iter().enumerate() {
@@ -432,22 +432,22 @@ async fn a_long_locking_read_waits_for_what_it_read() {
                     c.query_iter("SELECT a, b FROM l FOR SHARE").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len()
                 }
             };
-            assert_eq!(answer, 21);
+            assert_eq!(answer, 151);
         });
     }
     drop(told);
-    assert_eq!(timeout(MS * 5000, plain.query::<(i64, String), _>("SELECT a, b FROM l")).await.expect("a plain read waits for nothing").unwrap().len(), 20);
+    assert_eq!(timeout(MS * 5000, plain.query::<(i64, String), _>("SELECT a, b FROM l")).await.expect("a plain read waits for nothing").unwrap().len(), 150);
     let mut before = [0; 3];
     while let Ok(Some((n, _))) = timeout(MS * 700, hears.recv()).await {
         before[n] += 1;
     }
-    assert_eq!(before, [0, 0, 21], "rows that came before their commit was stored: as text, prepared, in a transaction");
+    assert_eq!(before, [0, 0, 151], "rows that came before their commit was stored: as text, prepared, in a transaction");
     node.bucket.hold(None);
     let mut after = before;
     while let Some((n, _)) = timeout(MS * 15_000, hears.recv()).await.expect("they end") {
         after[n] += 1;
     }
-    assert_eq!(after, [21; 3]);
+    assert_eq!(after, [151; 3]);
     writes.await.unwrap().unwrap();
 }
 
@@ -457,7 +457,8 @@ async fn a_long_locking_read_waits_for_what_it_read() {
 async fn a_locking_read_that_fails_has_told_no_rows() {
     let mut wrong = Vec::new();
     let rounds: usize = std::env::var("ROLL_NODES_ROUNDS").map_or(1, |s| s.parse().unwrap());
-    for (what, size) in [("short", 10), ("long", 10_000)].repeat(rounds) {
+    // (Of the longest, more than is kept until the end: it waits as it goes.)
+    for (what, size) in [("short", 10), ("long", 10_000), ("longest", 80_000)].repeat(rounds) {
         let (_w, all, id, url) = pair(&format!("mysql_untold_{what}")).await;
         let at = owner(&all, &id).await;
         let node = &all[at];

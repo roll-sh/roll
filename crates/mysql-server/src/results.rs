@@ -141,13 +141,19 @@ impl<'c> Results<'c> {
         if self.out.packets.out.len() < SEND_AT {
             return Ok(());
         }
-        if let Err(full) = self.out.count() {
+        // (What was kept for a while finds no room any more: it goes now, and the last row with it, if that is a usual one.)
+        let kept = self.last.0 >= SEND_AT && self.out.packets.out.len() - self.last.0 <= SEND_AT;
+        if let Err(full) = self.out.count()
+            && !kept
+        {
             // The row that is too much isn't sent; those before it may have been.
             self.out.cut(self.last);
             self.out.packets.out.shrink_to(SEND_AT);
             self.failed = Some(no_memory(full));
             return Err(Gone);
         }
+        // Whoever calls this knows that they may go. If the flush is broken off, what it has begun to send isn't taken back.
+        self.certain = self.out.end();
         self.out.flush().await?;
         self.certain = self.out.end();
         Ok(())

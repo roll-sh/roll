@@ -314,7 +314,7 @@ in `tests/compat/pending.txt`.
   `ROLLBACK`, once the commit is stored. If the node is lost in those milliseconds, such a row never was: the client gets
   error 1053 or finds its connection gone, whichever way it ends the transaction. So what a transaction with a lock
   read is certain once its end is answered; a client that closes the connection instead is told nothing. Everybody else
-  reads only what is stored. A locking read outside a transaction is a transaction by itself: none of its rows is sent
+  reads only what is stored (but at `READ UNCOMMITTED`, which reads what nobody has committed). A locking read outside a transaction is a transaction by itself: none of its rows is sent
   before. MySQL has its log on disk before it lets go of the locks (`sync_binlog` and
   `innodb_flush_log_at_trx_commit` at 1).
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
