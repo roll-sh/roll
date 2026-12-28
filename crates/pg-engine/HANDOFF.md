@@ -51091,3 +51091,7 @@ The check meant to refuse such a plan (`uncovered`) was no help, see a371-73. Fo
 The planner's checks on its own plans (`uncovered`: an index-only scan without a column it gives; `misplaced`: a join that reads a column its input hasn't) set `est_error`, which isn't looked at where a level is planned while the
 statement is analyzed (`Step::Planned`): most joins under a sub-select or an aggregate ran the wrong plan. They set `plan_fault` now, looked at there too. It has to be apart from what a function raised as it was run for an estimate:
 that one mustn't be raised there (the parts of a statement 18.6 never plans: an unread WITH, a dead CASE branch, a view's column nobody reads), and as the first error it hid the planner's.
+
+- **One makes a structure, the others wait for it.** Searches that waited while one was given up or piled up found another in its place, or none, and each built its own: twenty at once took the server down. The place is taken by who saw what is in it now
+  (`Watch::replace`), the others look again (`structure`). A builder that is cancelled leaves nothing registered, so that the next one makes it. The size models of GIN and GiST indexes go the same way (`amkeep`): after a VACUUM each waiting planner made one.
+- The log a table's structures follow (`txn/watch.rs`) has a limit in bytes too (128 MB), and a structure that was given up reads none of it: it kept up to 262,144 rows for one that never came.
