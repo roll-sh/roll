@@ -759,7 +759,7 @@ struct KeptCustom {
 pub(super) struct Parsed {
     pub param_types: Vec<DataType>,
     pub param_oids: Vec<(usize, u32)>,
-    pub fixed_result: Option<Vec<(String, u32, i32)>>,
+    pub fixed_result: Option<super::ResultRow>,
     pub bq: Arc<BoundQuery>,
 }
 

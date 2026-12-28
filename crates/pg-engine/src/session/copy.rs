@@ -580,8 +580,9 @@ impl Session {
         self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
         self.with_ctx(params, |ctx| {
             let mut last = None;
+            let mut path = ctx.live_path();
             // (One that isn't there, or can't be read, is refused by what looks at it next.)
-            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &ctx.search_path) {
+            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &path) {
                 if last == Some(r.oid()) {
                     break;
                 }
@@ -590,7 +591,8 @@ impl Session {
                 txn.lock_relation(r.oid(), mode, crate::txn::locks::WaitPolicy::Block, &|| rv.relname.clone())?;
                 last = Some(r.oid());
                 drop(txn);
-                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &ctx.search_path), Ok(Some(n)) if n.oid() == r.oid()) {
+                path = path.over(&ctx.catalog());
+                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &path), Ok(Some(n)) if n.oid() == r.oid()) {
                     ctx.txn.borrow_mut().release_locks_since(mark);
                 }
             }

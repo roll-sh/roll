@@ -366,6 +366,9 @@ pub(crate) struct Ddl<'c, 'a> {
     /// commit's merge then found changed here and dropped there ("could not serialize access
     /// due to concurrent schema change"), on DDL of unrelated objects (grouped regress).
     synced: Arc<Catalog>,
+    /// The schemas names are looked up in: the statement's, worked out again as `refresh_catalog` takes in what others
+    /// committed (a schema closed or opened to the caller while a lock was waited for).
+    path: crate::catalog::names::LivePath,
     pub sql: &'c str,
     /// The types of `$n` in the statement (CREATE TABLE AS EXECUTE: the prepared one's).
     pub params: Vec<crate::types::DataType>,
@@ -459,6 +462,7 @@ macro_rules! moved {
             lock_nowait: std::mem::take(&mut $from.lock_nowait),
             cat: std::mem::take(&mut $from.cat),
             synced: $from.synced.clone(),
+            path: $ctx.live_path(),
             params: std::mem::take(&mut $from.params),
             param_domains: std::mem::take(&mut $from.param_domains),
             typed_cascade: std::mem::take(&mut $from.typed_cascade),
@@ -495,6 +499,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             ctx,
             cat: (*synced).clone(),
             synced,
+            path: ctx.live_path(),
             sql,
             typed_cascade: false,
             altering_attributes: None,
@@ -1639,11 +1644,12 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let mut b = Binder::new(self.ctx, self.params.clone());
         b.cat = Arc::new(self.cat.clone());
         b.param_domains = self.param_domains.clone();
+        b.path = Some((*self.path).clone());
         b
     }
 
     fn search_path(&self) -> &crate::catalog::names::SearchPath {
-        &self.ctx.search_path
+        &self.path
     }
 
     /// does_not_exist_skipping for an object on a relation (DROP TRIGGER / POLICY / RULE IF
@@ -1834,9 +1840,12 @@ impl<'c, 'a> Ddl<'c, 'a> {
     fn afresh<R>(&mut self, f: impl for<'x> FnOnce(&mut Ddl<'x, 'x>) -> R) -> R {
         let caller = self.ctx;
         let ctx = caller.resynced();
+        // (An owner's operation has a path of its own, the caller's is this command's again after it.)
+        let (path, was) = (self.path.clone(), self.synced.version);
         let mut d = moved!(self, &ctx, self.sql);
         let r = f(&mut d);
         *self = moved!(d, caller, self.sql);
+        self.path = if self.synced.version == was { path } else { path.over(&self.synced) };
         ctx.take_input_notices();
         caller.notices.borrow_mut().append(&mut ctx.notices.borrow_mut());
         if ctx.processed.get() != 0 {
@@ -1875,13 +1884,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut last: Option<u32> = None;
         loop {
-            // (A name without a schema: the path is of the rights there were as the statement began. A schema that was closed to
-            // the caller while it waited isn't searched.)
-            let closed = |d: &Self, r: &Relation| {
-                let schema = d.rel_schema(r.oid()).map(|s| d.cat.schema_name(s).to_string());
-                schema.is_some_and(|s| d.search_path().namespace(&d.cat, &s).is_err())
-            };
-            let found = self.lookup(rv)?.filter(|r| last.is_none() || !rv.schemaname.is_empty() || !closed(self, r));
+            // (In the path as it is after the wait: `refresh_catalog`.)
+            let found = self.lookup(rv)?;
             if let Some(oid) = last {
                 if let Some(r) = found.as_ref().filter(|r| r.oid() == oid) {
                     // (The callback runs on every lookup: the owner may have changed meanwhile.)

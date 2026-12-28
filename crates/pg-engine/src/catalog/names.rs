@@ -87,6 +87,42 @@ impl PartialEq for SearchPath {
     }
 }
 
+/// The path of a command that waits for locks: worked out again as it takes in what others committed meanwhile, who may have
+/// closed one of its schemas to the caller, or opened one (recomputeNamespacePath).
+#[derive(Clone, Debug)]
+pub struct LivePath {
+    /// The schemas the setting names; of a path that isn't the session's, those that were open.
+    raw: RawPath,
+    now: SearchPath,
+}
+
+impl LivePath {
+    /// `path`, that of a statement over `cat`; `set`: the session's search_path.
+    pub fn new(path: &SearchPath, set: RawPath, cat: &Catalog) -> LivePath {
+        let whole = match path.asker {
+            Asker::Role { role, db_owner } => SearchPath::of_role(&set, cat, role, db_owner) == *path,
+            Asker::Engine => false,
+        };
+        LivePath { raw: if whole { set } else { path.schemas.clone() }, now: path.clone() }
+    }
+
+    /// The path as the rights are in `cat`.
+    pub fn over(&self, cat: &Catalog) -> LivePath {
+        let now = match self.now.asker {
+            Asker::Role { role, db_owner } => SearchPath::of_role(&self.raw, cat, role, db_owner),
+            Asker::Engine => self.now.clone(),
+        };
+        LivePath { raw: self.raw.clone(), now }
+    }
+}
+
+impl std::ops::Deref for LivePath {
+    type Target = SearchPath;
+    fn deref(&self) -> &SearchPath {
+        &self.now
+    }
+}
+
 impl SearchPath {
     /// A path for names the engine wrote itself: nobody's rights are asked.
     pub fn engine(schemas: impl Into<RawPath>) -> SearchPath {
