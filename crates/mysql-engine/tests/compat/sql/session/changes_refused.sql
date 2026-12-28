@@ -422,4 +422,81 @@ UPDATE t SET k = k WHERE b NOT IN (?, 1);
 UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1;
 -- with: '5'
 DELETE FROM t WHERE b <> ? AND id > 100;
-DROP TABLE t, e;
+CREATE TABLE c (id INT PRIMARY KEY, n INT, v VARCHAR(9), k INT, KEY (n));
+INSERT INTO c VALUES (1, 1, '', 0), (2, 2, '0', 0), (3, 3, 'Bob', 0);
+CREATE TABLE ce LIKE c;
+UPDATE c SET k = k WHERE n IN ('2x', '2x', 1) ORDER BY id DESC;
+-- with: '2x', '2x', 1
+UPDATE c SET k = k WHERE n IN (?, ?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE n IN ('2x', 1) ORDER BY id DESC;
+-- with: '2x', 1
+UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE n IN (1, '2x') ORDER BY id DESC;
+-- with: 1, '2x'
+UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE n IN ('2x', '2x') ORDER BY id DESC;
+-- with: '2x', '2x'
+UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE n IN ('2x') ORDER BY id DESC;
+-- with: '2x'
+UPDATE c SET k = k WHERE n IN (?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE n NOT IN ('2x', 1) ORDER BY id DESC;
+-- with: '2x', 1
+UPDATE c SET k = k WHERE n NOT IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE v IN ('', 0, 0.5) ORDER BY id DESC;
+-- with: '', 0, 0.5
+UPDATE c SET k = k WHERE v IN (?, ?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE v IN (0, 0.5) ORDER BY id DESC;
+-- with: 0, 0.5
+UPDATE c SET k = k WHERE v IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE v IN ('x', 0) ORDER BY id DESC;
+-- with: 'x', 0
+UPDATE c SET k = k WHERE v IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE v NOT IN ('', 0) ORDER BY id DESC;
+-- with: '', 0
+UPDATE c SET k = k WHERE v NOT IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE id = 9 AND n IN ('2x', 1) ORDER BY id DESC;
+-- with: '2x', 1
+UPDATE c SET k = k WHERE id = 9 AND n IN (?, ?) ORDER BY id DESC;
+UPDATE c SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC;
+-- with: '', 0
+UPDATE c SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE n IN ('2x', '2x', 1) ORDER BY id DESC;
+-- with: '2x', '2x', 1
+UPDATE ce SET k = k WHERE n IN (?, ?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE n IN ('2x', 1) ORDER BY id DESC;
+-- with: '2x', 1
+UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE n IN (1, '2x') ORDER BY id DESC;
+-- with: 1, '2x'
+UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE n IN ('2x', '2x') ORDER BY id DESC;
+-- with: '2x', '2x'
+UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE n IN ('2x') ORDER BY id DESC;
+-- with: '2x'
+UPDATE ce SET k = k WHERE n IN (?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE n NOT IN ('2x', 1) ORDER BY id DESC;
+-- with: '2x', 1
+UPDATE ce SET k = k WHERE n NOT IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE v IN ('', 0, 0.5) ORDER BY id DESC;
+-- with: '', 0, 0.5
+UPDATE ce SET k = k WHERE v IN (?, ?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE v IN (0, 0.5) ORDER BY id DESC;
+-- with: 0, 0.5
+UPDATE ce SET k = k WHERE v IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE v IN ('x', 0) ORDER BY id DESC;
+-- with: 'x', 0
+UPDATE ce SET k = k WHERE v IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE v NOT IN ('', 0) ORDER BY id DESC;
+-- with: '', 0
+UPDATE ce SET k = k WHERE v NOT IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE id = 9 AND n IN ('2x', 1) ORDER BY id DESC;
+-- with: '2x', 1
+UPDATE ce SET k = k WHERE id = 9 AND n IN (?, ?) ORDER BY id DESC;
+UPDATE ce SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC;
+-- with: '', 0
+UPDATE ce SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC;
+-- with: '', 'Bob ', '2024-01-01', '2024-02-29 25:00:00'
+DELETE FROM t WHERE k NOT BETWEEN ? AND ? AND d BETWEEN ? AND ? ORDER BY id;
+DROP TABLE t, e, c, ce;

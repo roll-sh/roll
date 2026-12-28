@@ -142,13 +142,13 @@ impl Binder<'_> {
         if v.is_null() && want.is_string() {
             return Ok(typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)));
         }
-        if want.has_date() && sits != Sits::Free && !self.skipped {
+        if want.has_date() && sits != Sits::Free {
             return self.day(at, sent(), want, sits);
         }
-        if want.kind == Kind::Time && sits != Sits::Free && !self.skipped {
+        if want.kind == Kind::Time && sits != Sits::Free {
             return self.time(at, sent());
         }
-        if matches!(want.kind, Kind::Year | Kind::Bit) && sits != Sits::Free && !self.skipped {
+        if matches!(want.kind, Kind::Year | Kind::Bit) && sits != Sits::Free {
             return self.counted(at, sent(), want, sits);
         }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
@@ -160,8 +160,9 @@ impl Binder<'_> {
         if let Some(what) = wrong {
             let message = format!("Truncated incorrect {what} value: '{}'", String::from_utf8_lossy(&cast::to_text(v, ty, &env)));
             if self.types.env.writing && self.types.env.mode.strict {
-                // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value.
-                return if self.skipped { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
+                // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value. (One that is compared in
+                // there ends the change at once.)
+                return if self.skipped && sits == Sits::Free { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
             self.note_sent(at, 1292, message);
         }

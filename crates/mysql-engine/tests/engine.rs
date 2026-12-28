@@ -2307,7 +2307,7 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
     c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = '', @nought = 0, @bare = '0'").await;
     for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2"), ("d > ?", "@nought", "1 2 3"), ("s > ?", "@nought", "1 2 3"), ("d >= ? AND d <= '2024-01-15'", "@nought", "2"), ("d BETWEEN ? AND '2024-01-15'", "@nought", "2"), ("d > ?", "@bare", "")] {
-        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+        let said = c.run(&format!("PREPARE p FROM \"SELECT id FROM k WHERE {at} ORDER BY id\"; EXECUTE p USING {with}")).await;
         let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
         if ours != theirs {
             wrong += &format!("{at} {with}: {said}, not {theirs}\n");

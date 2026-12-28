@@ -482,5 +482,109 @@
   ok 0 Rows matched: 2  Changed: 0  Warnings: 0
 >>> 54d7079f s1 DELETE FROM t WHERE b <> ? AND id > 100
   ok 0
->>> 8c0aef90 s1 DROP TABLE t, e
+>>> 6e204249 s1 CREATE TABLE c (id INT PRIMARY KEY, n INT, v VARCHAR(9), k INT, KEY (n))
+  ok 0
+>>> fc43e11e s1 INSERT INTO c VALUES (1, 1, '', 0), (2, 2, '0', 0), (3, 3, 'Bob', 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ea95ef66 s1 CREATE TABLE ce LIKE c
+  ok 0
+>>> dc113e8e s1 UPDATE c SET k = k WHERE n IN ('2x', '2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 806c1289 s1 UPDATE c SET k = k WHERE n IN (?, ?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 2e9ac76e s1 UPDATE c SET k = k WHERE n IN ('2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> c284b66c s1 UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 101a32e2 s1 UPDATE c SET k = k WHERE n IN (1, '2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e337f1b0 s1 UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> ed2a4cbf s1 UPDATE c SET k = k WHERE n IN ('2x', '2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 6ab0a649 s1 UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> a153a11f s1 UPDATE c SET k = k WHERE n IN ('2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 37ce68a0 s1 UPDATE c SET k = k WHERE n IN (?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 41f65e8b s1 UPDATE c SET k = k WHERE n NOT IN ('2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 63aa02c5 s1 UPDATE c SET k = k WHERE n NOT IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 6e8ac518 s1 UPDATE c SET k = k WHERE v IN ('', 0, 0.5) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> fb55bc45 s1 UPDATE c SET k = k WHERE v IN (?, ?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> d7182dc2 s1 UPDATE c SET k = k WHERE v IN (0, 0.5) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> b5d23010 s1 UPDATE c SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> c1a0116f s1 UPDATE c SET k = k WHERE v IN ('x', 0) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> e94d9ff9 s1 UPDATE c SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> 5de946fa s1 UPDATE c SET k = k WHERE v NOT IN ('', 0) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> d1fa98d8 s1 UPDATE c SET k = k WHERE v NOT IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> 0331665a s1 UPDATE c SET k = k WHERE id = 9 AND n IN ('2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9f835460 s1 UPDATE c SET k = k WHERE id = 9 AND n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 10323537 s1 UPDATE c SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d3587809 s1 UPDATE c SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f72ebd75 s1 UPDATE ce SET k = k WHERE n IN ('2x', '2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 566fe46c s1 UPDATE ce SET k = k WHERE n IN (?, ?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> e51cb621 s1 UPDATE ce SET k = k WHERE n IN ('2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 94fac73f s1 UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> adc33a01 s1 UPDATE ce SET k = k WHERE n IN (1, '2x') ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7719b75f s1 UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 0fa87e8a s1 UPDATE ce SET k = k WHERE n IN ('2x', '2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 177c2e7c s1 UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> ba9ccd76 s1 UPDATE ce SET k = k WHERE n IN ('2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 0c9d2e23 s1 UPDATE ce SET k = k WHERE n IN (?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> ac33add0 s1 UPDATE ce SET k = k WHERE n NOT IN ('2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 7c850f6a s1 UPDATE ce SET k = k WHERE n NOT IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> e5ccf619 s1 UPDATE ce SET k = k WHERE v IN ('', 0, 0.5) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 78f8edae s1 UPDATE ce SET k = k WHERE v IN (?, ?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3469ef33 s1 UPDATE ce SET k = k WHERE v IN (0, 0.5) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c7489d61 s1 UPDATE ce SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ea92809a s1 UPDATE ce SET k = k WHERE v IN ('x', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cf6e229c s1 UPDATE ce SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39abe391 s1 UPDATE ce SET k = k WHERE v NOT IN ('', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79c21e57 s1 UPDATE ce SET k = k WHERE v NOT IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f2ecc313 s1 UPDATE ce SET k = k WHERE id = 9 AND n IN ('2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 431f03fd s1 UPDATE ce SET k = k WHERE id = 9 AND n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> cec0af02 s1 UPDATE ce SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c058a8d0 s1 UPDATE ce SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39c2a2fe s1 DELETE FROM t WHERE k NOT BETWEEN ? AND ? AND d BETWEEN ? AND ? ORDER BY id
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 3c8c1a09 s1 DROP TABLE t, e, c, ce
   ok 0
