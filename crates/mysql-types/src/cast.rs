@@ -348,6 +348,11 @@ fn local(v: &Value, env: &Env) -> DateTime {
     }
 }
 
+/// A fraction of a second that rounds up to the year 10000.
+fn past_9999(env: &mut Env) -> Result<()> {
+    env.strict(1441, "Datetime function: datetime field overflow")
+}
+
 /// Whether `sql_mode` lets a date be: zero parts, and days a month hasn't got.
 fn allowed(d: &DateTime, env: &Env) -> bool {
     if d.is_zero_date() {
@@ -700,7 +705,13 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             None => Value::Null,
         },
         Kind::DateTime => match to_datetime(v, from, env)? {
-            Some(d) => d.round(to.scale, env.mode.time_truncate_fractional).map_or(Value::Null, Value::DateTime),
+            Some(d) => match d.round(to.scale, env.mode.time_truncate_fractional) {
+                Some(d) => Value::DateTime(d),
+                None => {
+                    past_9999(env)?;
+                    Value::Null
+                }
+            },
             None => Value::Null,
         },
         Kind::Timestamp => match (v, to_datetime(v, from, env)?) {
@@ -1058,7 +1069,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             }
             if to.kind == Kind::Date {
                 // 23:59:59.9 is the next day.
-                let whole = d.round(0, env.mode.time_truncate_fractional).unwrap_or(d);
+                let whole = d.round(0, env.mode.time_truncate_fractional);
+                if whole.is_none() && from.is_temporal() {
+                    past_9999(env)?;
+                }
+                let whole = whole.unwrap_or(d);
                 if whole.time_part() != 0 && !matches!(v, Value::Time(_)) {
                     if strict {
                         let text = if from.is_temporal() { whole.text(0) } else { shown(&to_text(v, from, env), from) };
@@ -1071,7 +1086,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 return Ok(Value::DateTime(whole.date_part()));
             }
             let Some(d) = d.round(to.scale, env.mode.time_truncate_fractional) else {
-                bad(env)?;
+                if from.is_temporal() { past_9999(env)? } else { bad(env)? }
                 return Ok(zero(to));
             };
             if to.kind == Kind::DateTime {

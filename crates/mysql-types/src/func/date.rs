@@ -50,7 +50,11 @@ pub(super) static DEFS: &[Def] = &[
     def("last_day", 1, 1, date_type, last_day),
     def("to_days", 1, 1, small_int::<8>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_number())),
     def("to_seconds", 1, 1, small_int::<21>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.linear() / MICROS)),
-    def("from_days", 1, 1, date_type, |c, a, e| { let n = int(c, a, 0, e)?; Ok(Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO))) }),
+    def("from_days", 1, 1, date_type, |c, a, e| match int(c, a, 0, e)? {
+        // (Of the days after 9999 only these are too many. Others are no days.)
+        3_652_425..=3_652_499 => overflowed(e, "from_days"),
+        n => Ok(Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO))),
+    }),
     def("datediff", 2, 2, small_int::<9>, datediff),
     def("timediff", 2, 2, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0).max(fsp(c, 1))); Ok(()) }, timediff),
     def("time_to_sec", 1, 1, small_int::<10>, |c, a, e| Ok(cast::to_time(&a[0], c.arg(0), e)?.map_or(Value::Null, |t| Value::Int(t.0 / MICROS)))),
@@ -685,7 +689,7 @@ fn timestamp(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Null);
     }
     let Some(t) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
-    Ok(DateTime::from_linear(d.linear() + t.0).map_or(Value::Null, Value::DateTime))
+    DateTime::from_linear(d.linear() + t.0).map_or_else(|| overflowed(env, "add_time"), |d| Ok(Value::DateTime(d)))
 }
 
 fn addtime_type(c: &mut Call, env: &Env) -> Result<()> {
@@ -706,7 +710,7 @@ fn addtime(c: &Call, a: &[Value], env: &mut Env, sign: i64) -> Result<Value> {
     let Some(by) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
     if c.arg(0).has_date() || dated(&a[0], c.arg(0)) {
         let Some(d) = day_of(c, a, 0, env, Zeros::Refused)? else { return Ok(Value::Null) };
-        let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else { return overflowed(env, "datetime") };
+        let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else { return overflowed(env, "add_time") };
         return Ok(if c.ty.is_string() { made(c, &r.text(if r.micros == 0 { 0 } else { 6 })) } else { Value::DateTime(r) });
     }
     let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
@@ -902,7 +906,7 @@ fn str_to_date(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             Kind::Time => "time",
             _ => "datetime",
         };
-        env.warn(1292, format!("Truncated incorrect {what} value: '{s}'"));
+        env.strict(1292, format!("Truncated incorrect {what} value: '{s}'"))?;
     }
     Ok(match c.ty.kind {
         Kind::Date => Value::DateTime(d),
