@@ -91,7 +91,7 @@ export function MoveActions({ repo, state, onChange }: { repo: string; state: Re
               </span>
               <span className="flex min-w-0 items-center gap-1.5 font-mono text-[12px]">
                 <span className="truncate text-subtle">{m.from}</span>
-                <ArrowRight className="size-3 shrink-0 text-subtle" strokeWidth={1.5} aria-label="becomes" />
+                <ArrowRight className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} aria-label="becomes" />
                 <span className="text-fg">{m.to}</span>
               </span>
               <span className="w-28 text-right max-sm:hidden">
