@@ -27,13 +27,16 @@ pub struct WorkOptions {
     pub statement_memory: usize,
     /// The most a statement gets for what can't go to disk.
     pub statement_most: usize,
+    /// The longest a statement may work at being bound and planned, whatever it is: `max_execution_time` is for SELECT
+    /// alone, and is nothing by default.
+    pub binding: Duration,
     pub statement_disk: u64,
 }
 
 impl WorkOptions {
     pub fn new(dir: impl Into<PathBuf>) -> WorkOptions {
         let disk = Share { node: 64 << 30, owner: 24 << 30, database: 24 << 30 };
-        WorkOptions { dir: dir.into(), disk, statement_memory: 32 << 20, statement_most: 256 << 20, statement_disk: 16 << 30 }
+        WorkOptions { dir: dir.into(), disk, statement_memory: 32 << 20, statement_most: 256 << 20, binding: Duration::from_secs(300), statement_disk: 16 << 30 }
     }
 }
 
@@ -54,9 +57,8 @@ impl Work {
         Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::of_node() }))
     }
 
-    /// The most a statement gets.
-    pub fn statement_most(&self) -> usize {
-        self.options.statement_most
+    pub fn options(&self) -> &WorkOptions {
+        &self.options
     }
 
     /// The node's, of long calls.

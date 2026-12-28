@@ -106,6 +106,8 @@ for c in "${CRATES[@]}"; do
 done
 rust_tests "$product" "${targets[@]}"
 if [[ $product == mysql ]]; then
+  # That a measure can't go to another thread is an example that must not compile.
+  cargo test -p thread-heap --doc
   # A stack that ends ends rolld. Once more what nests, where every look at what is left of the stack gives half of
   # what it asks for: a way that takes more ends here every time, not only on a thread of just the wrong size.
   # (Never give the tests larger stacks, RUST_MIN_STACK: that hides it.)

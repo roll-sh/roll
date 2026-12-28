@@ -24,7 +24,7 @@ pub(crate) use query::{counts, unbound};
 
 /// What [`Settings::executes`] is while a statement is only described: its parameters have no values yet.
 pub(crate) const PREPARE: &str = "PREPARE";
-pub use grown::Grown;
+pub use grown::{Grown, Planned};
 
 use crate::access::account::Known;
 use crate::access::named::canonical;

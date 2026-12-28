@@ -198,7 +198,7 @@ fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
         ExprKind::And(l) => l.iter().for_each(|e| rejects(e, out)),
         ExprKind::Or(l) => {
             let mut all: Option<BTreeSet<usize>> = None;
-            for e in l {
+            for e in l.iter() {
                 let mut its = BTreeSet::new();
                 rejects(e, &mut its);
                 all = Some(match all {
@@ -1279,7 +1279,7 @@ impl Ask<'_> {
             return None;
         }
         let mut out: Vec<Expr> = Vec::with_capacity(list.len());
-        for (e, by) in list {
+        for (e, by) in list.iter() {
             let same = matches!(by.0.by, As::Int | As::Decimal | As::Real | As::Str(_)) && same_order(by.0.by, &a.ty, e) == Some(true);
             match &e.kind {
                 ExprKind::Const(Value::Null) => continue,
