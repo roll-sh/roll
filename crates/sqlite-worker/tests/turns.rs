@@ -187,6 +187,51 @@ async fn nobody_stays_stopped() {
     drop(worked);
 }
 
+/// Whoever looks after a worker fails, while that has the only place: its place is free again, its statement ends in time, and its next
+/// ones take turns as before. (From rv-worker.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_in_what_looks_after_a_worker_stops_nobody() {
+    let _turn = TURN.lock().await;
+    let pool = pool(1);
+    let (fails, a_worked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let (now, sum) = (fails.clone(), a_worked.clone());
+    let meter = move |u: Used| {
+        sum.fetch_add(u.work_us, Relaxed);
+        // (While a statement runs, only that task calls it.)
+        assert!(u.work_us == 0 || !now.swap(false, Relaxed), "on purpose");
+    };
+    let a = Db::open_of(&pool, Who::new("a", "a"), common::database().await, meter).unwrap();
+    let (b, b_worked) = open(&pool, "b", "b").await;
+    let both = async |ms: u64| {
+        let (x, y) = (a.clone(), b.clone());
+        [tokio::spawn(async move { run(&x, ENDLESS, ms).await.is_err() }), tokio::spawn(async move { run(&y, ENDLESS, ms).await.is_err() })]
+    };
+    for _ in 0..2 {
+        let running = both(1500).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        fails.store(true, Relaxed);
+        for r in running {
+            assert!(tokio::time::timeout(Duration::from_secs(10), r).await.expect("it ends").unwrap());
+        }
+        assert!(!fails.load(Relaxed), "it didn't fail");
+        let began = Instant::now();
+        run(&a, "SELECT 1", 30_000).await.unwrap();
+        run(&b, "SELECT 1", 30_000).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        let running = both(3000).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = [&a_worked, &b_worked].map(|w| w.load(Relaxed) as f64);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let [x, y] = [&a_worked, &b_worked].map(|w| w.load(Relaxed) as f64);
+        let (x, y) = (x - before[0], y - before[1]);
+        println!("after a failure: a {:.0} ms, b {:.0} ms of work", x / 1e3, y / 1e3);
+        assert!((0.25..0.75).contains(&(x / (x + y))), "{x} {y}");
+        for r in running {
+            assert!(r.await.unwrap());
+        }
+    }
+}
+
 /// What a statement waits for its turn is no work, and isn't taken off its time either. It ends when that is over all the same, and
 /// so does one whose client or whose database is gone while it stands still.
 #[tokio::test(flavor = "multi_thread")]

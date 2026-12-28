@@ -236,12 +236,15 @@ async fn a_database_that_moved_is_claimed_by_its_new_node() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_database_whose_worker_stands_still_moves_as_any_other() {
-    // How many of the processes that were started with this argument are stopped now. (Other tests have theirs.)
-    let stopped = |mark: &str| {
-        let read = |pid: u32, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+    let read = |pid: u32, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+    // The workers that come from a process which was started with this argument, and which of them are stopped. (Other tests have theirs.)
+    let workers = |mark: &str| {
+        let marked = |pid: u32| read(pid, "cmdline").split('\0').any(|a| a == mark);
+        let parent = |pid: u32| read(pid, "stat").rsplit(')').next().and_then(|s| s.split_whitespace().nth(1)?.parse::<u32>().ok());
         let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
-        all.filter(|pid| read(*pid, "cmdline").split('\0').any(|a| a == mark) && read(*pid, "stat").contains(") T ")).count()
+        all.filter(|pid| marked(*pid) && parent(*pid).is_some_and(marked)).collect::<Vec<_>>()
     };
+    let stopped = |pid: u32| read(pid, "stat").contains(") T ");
     let endless = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s";
     // (With as many places as nobody needs, none ever stands still.)
     for places in [1000, 1] {
@@ -272,14 +275,19 @@ async fn a_database_whose_worker_stands_still_moves_as_any_other() {
         }
         let (key, token) = mine.unwrap();
         assert_eq!(a.data(&token, "CREATE TABLE t (a)").await.0, StatusCode::OK);
+        let [worker] = workers(&mark)[..] else { panic!("one was asked so far") };
         let a = Arc::new(a);
         let busy: Vec<_> = others.iter().chain([&token]).cloned().map(|t| {
             let a = a.clone();
             tokio::spawn(async move { a.data(&t, endless).await })
         }).collect();
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        println!("{places} places: {} of 6 workers stand still", stopped(&mark));
-        assert!(if places == 1 { (4..=6).contains(&stopped(&mark)) } else { stopped(&mark) == 0 });
+        let still = workers(&mark).into_iter().filter(|w| stopped(*w)).count();
+        assert!(if places == 1 { (3..=6).contains(&still) } else { still == 0 }, "{still}");
+        // (It's its own that stands still at this moment.)
+        while places == 1 && !stopped(worker) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let began = std::time::Instant::now();
         cluster_a.handoff(&key);
         let moves = async {

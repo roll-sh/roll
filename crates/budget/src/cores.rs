@@ -10,6 +10,11 @@
 //! core lately ([`HEAVY`]): or many short statements would get around it. While nobody else asks for anything ([`ALONE`])
 //! they may.
 //!
+//! **Nobody stops for a place while having one** that it doesn't compute with: as many of those as there are places, and nobody
+//! would go on. A command has one place at most. If it wants one for another thread ([`Runs::beside`]) it gives back its own
+//! first, and asks for no other until it has taken that one. Whoever has a place gives it back wherever it waits for anything
+//! ([`Timed`], [`Runs::waits`]). Who asks for more places than one, as roll sqlite does for a worker, goes on with what it has.
+//!
 //! **Rounds.** What is ready to run stands in the runtime's own queue, where nobody passes anybody. So those who need a
 //! place leave that at once and wait here, and a place that was in use for [`ROUND`] stays empty until its thread has run
 //! whatever else was ready and has looked at the sockets ([`Cores::pass`]). A small query waits for a slice, not for a
@@ -378,6 +383,8 @@ struct Now {
     /// It has a place: when the runtime had its turn before that.
     place: Option<Instant>,
     ask: Option<Arc<Ask>>,
+    /// It asks for so many beside.
+    beside: usize,
     /// The runtime had its turn after that: what the command came in was found on a socket.
     rested: Option<Instant>,
     /// It is to end: it needs no place for that.
@@ -487,6 +494,12 @@ impl Runs {
         }
     }
 
+    /// The one way to a place.
+    fn enter(&self, now: &Now, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Instant, Arc<Ask>> {
+        debug_assert!(now.place.is_none() && now.ask.is_none(), "who has a place, or waits for one, asks for no other");
+        self.cores.enter(&self.who, rested, waker)
+    }
+
     /// Whether it may compute now. If not, it hears when.
     fn may(&self, waker: impl FnOnce() -> Waker) -> bool {
         let mut now = self.now.lock();
@@ -516,11 +529,15 @@ impl Runs {
             }
             return true;
         }
+        // It does nothing but wait for a place beside, or take the one that it was given.
+        if now.beside > 0 {
+            return true;
+        }
         // (It has just got the thread, if it's a command's: that saves a look at the clock.)
         if now.used < FREE && !self.is_heavy_at(now.since.unwrap_or_else(Instant::now)) {
             return true;
         }
-        match self.cores.enter(&self.who, now.rested, waker) {
+        match self.enter(&now, now.rested, waker) {
             Ok(turn) => now.place = Some(turn),
             Err(ask) => now.ask = Some(ask),
         }
@@ -579,7 +596,7 @@ impl Runs {
         database != self.who.database && had + slice < self.lately[1].get(now)
     }
 
-    /// A place for work on another thread, which is counted until it's dropped.
+    /// A place for work on another thread, which is counted until it's dropped. A command that asks gives back its own.
     pub async fn beside(self: &Arc<Self>) -> Beside {
         struct Asks<'a>(&'a Arc<Runs>, Option<Arc<Ask>>);
         impl Drop for Asks<'_> {
@@ -587,10 +604,20 @@ impl Runs {
                 if let Some(ask) = self.1.take() {
                     self.0.cores.forget(&self.0.who, &ask);
                 }
+                // (Not with the place, which may outlive the statement that asked.)
+                self.0.now.lock().beside -= 1;
             }
         }
         self.asks();
+        let own = {
+            let mut now = self.now.lock();
+            now.beside += 1;
+            now.place.take()
+        };
         let mut asks = Asks(self, None);
+        if let Some(turn) = own {
+            self.cores.leave(turn, Instant::now());
+        }
         let turn = std::future::poll_fn(|cx| {
             if let Some(ask) = &asks.1 {
                 let mut asked = ask.0.lock();
@@ -607,7 +634,8 @@ impl Runs {
                     Asked::Gone => unreachable!("only who asks goes"),
                 };
             }
-            match self.cores.enter(&self.who, None, || cx.waker().clone()) {
+            let entered = self.enter(&self.now.lock(), None, || cx.waker().clone());
+            match entered {
                 Ok(turn) => Poll::Ready(turn),
                 Err(ask) => {
                     asks.1 = Some(ask);
@@ -880,6 +908,37 @@ mod tests {
         assert!(!cores.wanted());
         assert!(cores.state.lock().asking.is_empty());
         assert_eq!(cores.state.lock().free.len(), 1);
+    }
+
+    /// Commands that sort, more of them than there are places: whoever has a place for its sort isn't asked to wait for another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_sorts_at_once_all_end() {
+        for places in [1, 2] {
+            let cores = Cores::new(places);
+            let all: Vec<_> = (0..12).map(|n| {
+                let runs = cores.runs(&who(&format!("o{}", n % 3), "d"));
+                tokio::spawn(async move {
+                    let work = std::pin::pin!(async {
+                        for _ in 0..3 {
+                            // (Its first milliseconds are over.)
+                            compute(6);
+                            tokio::task::yield_now().await;
+                            let place = runs.beside().await;
+                            tokio::task::spawn_blocking(move || {
+                                let _place = place;
+                                compute(2);
+                            }).await.unwrap();
+                        }
+                    });
+                    Timed::new(&runs, None, Gate::new(&runs, work)).await
+                })
+            }).collect();
+            for t in all {
+                tokio::time::timeout(Duration::from_secs(20), t).await.expect("nobody goes on").unwrap();
+            }
+            assert!(!cores.wanted());
+            assert_eq!(cores.state.lock().free.len(), places);
+        }
     }
 
     /// Two calls without a pause take turns on one place, and one that is to end does so while it waits.
