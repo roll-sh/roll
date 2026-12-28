@@ -478,6 +478,17 @@ impl Node {
         }
     }
 
+    /// Each table gives one row at most, found by a whole unique key.
+    pub fn is_one_row(&self) -> bool {
+        match &self.op {
+            Op::One | Op::Nothing => true,
+            Op::Scan(s) => matches!(&s.access, Access::Points(keys) if keys.len() == 1),
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.is_one_row(),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| left.is_one_row() && right.is_one_row()),
+            _ => false,
+        }
+    }
+
     /// A table is among those whose rows are joined here.
     pub fn reads(&self, table: u32) -> bool {
         match &self.op {

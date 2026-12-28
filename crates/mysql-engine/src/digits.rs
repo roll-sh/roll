@@ -8,7 +8,7 @@
 //!   binder says so (inside a subquery of a change; NO_MERGE). A condition of WHERE on it alone goes into it ([`move_in`]), and
 //!   there compares all digits.
 //! - the rows of a DISTINCT, of a UNION (whose column is a DECIMAL), of windows, and of INSERT … SELECT out of the table itself
-//!   ([`Query::goes_into_columns`]).
+//!   ([`Query::goes_into_columns`]); but not one row that is found by a whole key.
 //! - the groups of GROUP BY where no index has their order ([`in_order`]); but without an aggregate, of a whole key of the only
 //!   table and whatever else, each row is a group and stands in none.
 //! - what rows are sorted by, and what window functions take: where these are written down (`exec`).
@@ -245,6 +245,7 @@ impl Query {
         };
         let kept = kept || matches!(input.op, Op::Window { .. });
         let averages = averages(input);
+        let one = input.is_one_row();
         // (What it reads of a table that is a part of it is calculated in there.)
         if let Op::Derived { query, shown: false, .. } = &mut Arc::make_mut(input).op {
             let query = Arc::make_mut(query);
@@ -255,7 +256,7 @@ impl Query {
         let constants = exprs.iter().take(n).all(constant);
         for (e, c) in exprs.iter_mut().zip(&mut self.columns).take(n) {
             let shown = match distinct {
-                true => !constants && !matches!(e.kind, ExprKind::Slot(s) if averages.contains(&s)),
+                true => !constants && !one && !matches!(e.kind, ExprKind::Slot(s) if averages.contains(&s)),
                 false => kept && !constant(e),
             };
             if !shown {
