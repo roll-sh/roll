@@ -617,8 +617,8 @@ Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
-**A zero date is copied** from one table to another in strict mode (`INSERT … SELECT`, `CREATE TABLE … SELECT`, an UPDATE of several
-tables), where MySQL ends that with 1292 for NO_ZERO_DATE. The value stays what it was.
+**A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
+table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 
 **A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
 where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole

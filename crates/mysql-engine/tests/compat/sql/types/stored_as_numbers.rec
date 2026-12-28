@@ -504,25 +504,25 @@
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 073a9048 s1 INSERT INTO c7 SELECT 224, j FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> d4b951a8 s1 CREATE TABLE c8 (id INT PRIMARY KEY, v YEAR)
+>>> f473e381 s1 CREATE TABLE c8 (id INT PRIMARY KEY, v VARCHAR(40))
   ok 0
 >>> 65f1263b s1 INSERT INTO c8 SELECT 225, j FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 6a85d111 s1 INSERT INTO c8 SELECT 226, j FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 41144067 s1 INSERT INTO c8 SELECT 227, j FROM x WHERE id = 3
-  error 1264 22003 Out of range value for column 'v' at row 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 5fca0f09 s1 INSERT INTO c8 SELECT 228, j FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> b754f8a3 s1 INSERT INTO c8 SELECT 229, j FROM x WHERE id = 5
-  error 1264 22003 Out of range value for column 'v' at row 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 00fbd484 s1 INSERT INTO c8 SELECT 230, j FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 37254c16 s1 INSERT INTO c8 SELECT 231, j FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 8a019f44 s1 INSERT INTO c8 SELECT 232, j FROM x WHERE id = 8
-  error 1264 22003 Out of range value for column 'v' at row 1
->>> 72dc7952 s1 CREATE TABLE c9 (id INT PRIMARY KEY, v VARCHAR(40))
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4a21d26b s1 CREATE TABLE c9 (id INT PRIMARY KEY, v TEXT)
   ok 0
 >>> 11b0beed s1 INSERT INTO c9 SELECT 233, j FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
@@ -540,365 +540,349 @@
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> af7a3284 s1 INSERT INTO c9 SELECT 240, j FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 877e4a9b s1 CREATE TABLE c10 (id INT PRIMARY KEY, v TEXT)
+>>> 72f8f871 s1 INSERT INTO c0 SELECT 241, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c6fb089f s1 INSERT INTO c0 SELECT 242, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c25a5b95 s1 INSERT INTO c0 SELECT 243, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 160ed1ff s1 INSERT INTO c0 SELECT 244, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f1c90489 s1 INSERT INTO c0 SELECT 245, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7c36a36f s1 INSERT INTO c0 SELECT 246, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 977586c5 s1 INSERT INTO c0 SELECT 247, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 85fc718f s1 INSERT INTO c0 SELECT 248, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0dae1b7a s1 INSERT INTO c1 SELECT 249, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f5f40361 s1 INSERT INTO c1 SELECT 250, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b491be57 s1 INSERT INTO c1 SELECT 251, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5dfc579d s1 INSERT INTO c1 SELECT 252, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e97a4aa7 s1 INSERT INTO c1 SELECT 253, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63837ce1 s1 INSERT INTO c1 SELECT 254, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b725f41f s1 INSERT INTO c1 SELECT 255, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0491d0e5 s1 INSERT INTO c1 SELECT 256, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 58d31642 s1 INSERT INTO c2 SELECT 257, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0b2a00f4 s1 INSERT INTO c2 SELECT 258, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 457a19be s1 INSERT INTO c2 SELECT 259, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1ebc625b s1 INSERT INTO c2 SELECT 260, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 06f7a485 s1 INSERT INTO c2 SELECT 261, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bd2fe5bb s1 INSERT INTO c2 SELECT 262, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3a9586d1 s1 INSERT INTO c2 SELECT 263, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 935afe13 s1 INSERT INTO c2 SELECT 264, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dfd423de s1 INSERT INTO c3 SELECT 265, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 98b59824 s1 INSERT INTO c3 SELECT 266, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 341b986e s1 INSERT INTO c3 SELECT 267, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d9cf33b0 s1 INSERT INTO c3 SELECT 268, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5bd07c06 s1 INSERT INTO c3 SELECT 269, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7e8d95f5 s1 INSERT INTO c3 SELECT 270, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1fe9cb13 s1 INSERT INTO c3 SELECT 271, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 528367c1 s1 INSERT INTO c3 SELECT 272, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f8f8328a s1 INSERT INTO c4 SELECT 273, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d467ad74 s1 INSERT INTO c4 SELECT 274, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0eb7c63e s1 INSERT INTO c4 SELECT 275, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9f310a84 s1 INSERT INTO c4 SELECT 276, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a81ac81a s1 INSERT INTO c4 SELECT 277, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4ff4f114 s1 INSERT INTO c4 SELECT 278, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3d88df36 s1 INSERT INTO c4 SELECT 279, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 17524cf7 s1 INSERT INTO c4 SELECT 280, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3adfeefa s1 INSERT INTO c5 SELECT 281, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 311dd440 s1 INSERT INTO c5 SELECT 282, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f622d43a s1 INSERT INTO c5 SELECT 283, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0be33ab4 s1 INSERT INTO c5 SELECT 284, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cf3b430a s1 INSERT INTO c5 SELECT 285, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 918680b8 s1 INSERT INTO c5 SELECT 286, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 24221b5a s1 INSERT INTO c5 SELECT 287, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 406cb6b4 s1 INSERT INTO c5 SELECT 288, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d998fe63 s1 INSERT INTO c6 SELECT 289, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 52dadd1c s1 INSERT INTO c6 SELECT 290, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bb524466 s1 INSERT INTO c6 SELECT 291, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c43caa6c s1 INSERT INTO c6 SELECT 292, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dd859162 s1 INSERT INTO c6 SELECT 293, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> eb866bc4 s1 INSERT INTO c6 SELECT 294, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e1823f66 s1 INSERT INTO c6 SELECT 295, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 142fb9f4 s1 INSERT INTO c6 SELECT 296, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> aed66fd5 s1 INSERT INTO c7 SELECT 297, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d6beb217 s1 INSERT INTO c7 SELECT 298, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e948446d s1 INSERT INTO c7 SELECT 299, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d4f9a783 s1 INSERT INTO c7 SELECT 300, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e2270bed s1 INSERT INTO c7 SELECT 301, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 19b6c243 s1 INSERT INTO c7 SELECT 302, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1b1cf1b9 s1 INSERT INTO c7 SELECT 303, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> aa8588ab s1 INSERT INTO c7 SELECT 304, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3aa2d8d1 s1 CREATE TABLE c10 (id INT PRIMARY KEY, v YEAR)
   ok 0
->>> b3b71354 s1 INSERT INTO c10 SELECT 241, j FROM x WHERE id = 1
+>>> 4a9afc89 s1 INSERT INTO c10 SELECT 305, b FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f7788b6a s1 INSERT INTO c10 SELECT 242, j FROM x WHERE id = 2
+>>> fdd9c317 s1 INSERT INTO c10 SELECT 306, b FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> fd6c7624 s1 INSERT INTO c10 SELECT 243, j FROM x WHERE id = 3
+>>> 1063556d s1 INSERT INTO c10 SELECT 307, b FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 9237a81e s1 INSERT INTO c10 SELECT 244, j FROM x WHERE id = 4
+>>> 94499e5f s1 INSERT INTO c10 SELECT 308, b FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 89058a74 s1 INSERT INTO c10 SELECT 245, j FROM x WHERE id = 5
+>>> 9a564ee9 s1 INSERT INTO c10 SELECT 309, b FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> a273ea6a s1 INSERT INTO c10 SELECT 246, j FROM x WHERE id = 6
+>>> 9c1f5606 s1 INSERT INTO c10 SELECT 310, b FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> e62df6a4 s1 INSERT INTO c10 SELECT 247, j FROM x WHERE id = 7
+>>> 63f33170 s1 INSERT INTO c10 SELECT 311, b FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 0f1596f6 s1 INSERT INTO c10 SELECT 248, j FROM x WHERE id = 8
+>>> 0ade79d6 s1 INSERT INTO c10 SELECT 312, b FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> c76db2a9 s1 INSERT INTO c0 SELECT 249, b FROM x WHERE id = 1
+>>> 95b240e4 s1 INSERT INTO c0 SELECT 313, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b2945136 s1 INSERT INTO c0 SELECT 250, b FROM x WHERE id = 2
+>>> ee168da2 s1 INSERT INTO c0 SELECT 314, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 7907a800 s1 INSERT INTO c0 SELECT 251, b FROM x WHERE id = 3
+>>> 83d3fb4c s1 INSERT INTO c0 SELECT 315, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 466f95e6 s1 INSERT INTO c0 SELECT 252, b FROM x WHERE id = 4
+>>> 9c4479ae s1 INSERT INTO c0 SELECT 316, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 239e7b1c s1 INSERT INTO c0 SELECT 253, b FROM x WHERE id = 5
+>>> 477fba8c s1 INSERT INTO c0 SELECT 317, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 2bada3a6 s1 INSERT INTO c0 SELECT 254, b FROM x WHERE id = 6
+>>> ee5a17fa s1 INSERT INTO c0 SELECT 318, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f2148390 s1 INSERT INTO c0 SELECT 255, b FROM x WHERE id = 7
+>>> aaefd164 s1 INSERT INTO c0 SELECT 319, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ffe969f6 s1 INSERT INTO c0 SELECT 256, b FROM x WHERE id = 8
+>>> 8e899061 s1 INSERT INTO c0 SELECT 320, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> bdad3f17 s1 INSERT INTO c1 SELECT 257, b FROM x WHERE id = 1
+>>> 43334500 s1 INSERT INTO c1 SELECT 321, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 4a2cab09 s1 INSERT INTO c1 SELECT 258, b FROM x WHERE id = 2
+>>> e19bfb82 s1 INSERT INTO c1 SELECT 322, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> e2be7a7f s1 INSERT INTO c1 SELECT 259, b FROM x WHERE id = 3
+>>> 2f0453ac s1 INSERT INTO c1 SELECT 323, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 1f71b582 s1 INSERT INTO c1 SELECT 260, b FROM x WHERE id = 4
+>>> e806b04a s1 INSERT INTO c1 SELECT 324, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f26f44f8 s1 INSERT INTO c1 SELECT 261, b FROM x WHERE id = 5
+>>> 01821958 s1 INSERT INTO c1 SELECT 325, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f267bf6e s1 INSERT INTO c1 SELECT 262, b FROM x WHERE id = 6
+>>> b589fe82 s1 INSERT INTO c1 SELECT 326, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 60a1cdb8 s1 INSERT INTO c1 SELECT 263, b FROM x WHERE id = 7
+>>> 30b9e80c s1 INSERT INTO c1 SELECT 327, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 0a40c1e2 s1 INSERT INTO c1 SELECT 264, b FROM x WHERE id = 8
+>>> 146c81aa s1 INSERT INTO c1 SELECT 328, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b64fbbbd s1 INSERT INTO c2 SELECT 265, b FROM x WHERE id = 1
+>>> 73901745 s1 INSERT INTO c2 SELECT 329, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b7840f6b s1 INSERT INTO c2 SELECT 266, b FROM x WHERE id = 2
+>>> 904d272a s1 INSERT INTO c2 SELECT 330, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> a6e9b421 s1 INSERT INTO c2 SELECT 267, b FROM x WHERE id = 3
+>>> 0f5c0474 s1 INSERT INTO c2 SELECT 331, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f0d4f623 s1 INSERT INTO c2 SELECT 268, b FROM x WHERE id = 4
+>>> daf2c4d6 s1 INSERT INTO c2 SELECT 332, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> bdd6cf8d s1 INSERT INTO c2 SELECT 269, b FROM x WHERE id = 5
+>>> 6dbce734 s1 INSERT INTO c2 SELECT 333, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b1afd3aa s1 INSERT INTO c2 SELECT 270, b FROM x WHERE id = 6
+>>> 001866ca s1 INSERT INTO c2 SELECT 334, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b96d7394 s1 INSERT INTO c2 SELECT 271, b FROM x WHERE id = 7
+>>> bf40e734 s1 INSERT INTO c2 SELECT 335, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 7bb8b142 s1 INSERT INTO c2 SELECT 272, b FROM x WHERE id = 8
+>>> fe2a7bde s1 INSERT INTO c2 SELECT 336, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 095e1423 s1 INSERT INTO c3 SELECT 273, b FROM x WHERE id = 1
+>>> 2c95af23 s1 INSERT INTO c3 SELECT 337, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> eb3b35d5 s1 INSERT INTO c3 SELECT 274, b FROM x WHERE id = 2
+>>> 777c7241 s1 INSERT INTO c3 SELECT 338, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 211a887b s1 INSERT INTO c3 SELECT 275, b FROM x WHERE id = 3
+>>> 44a1af6f s1 INSERT INTO c3 SELECT 339, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 751c98a9 s1 INSERT INTO c3 SELECT 276, b FROM x WHERE id = 4
+>>> 770e9d4e s1 INSERT INTO c3 SELECT 340, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 33a38533 s1 INSERT INTO c3 SELECT 277, b FROM x WHERE id = 5
+>>> 057a96ac s1 INSERT INTO c3 SELECT 341, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 2a54ee4d s1 INSERT INTO c3 SELECT 278, b FROM x WHERE id = 6
+>>> d6e8d916 s1 INSERT INTO c3 SELECT 342, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f1bd0eeb s1 INSERT INTO c3 SELECT 279, b FROM x WHERE id = 7
+>>> 61480180 s1 INSERT INTO c3 SELECT 343, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 4de131ca s1 INSERT INTO c3 SELECT 280, b FROM x WHERE id = 8
+>>> b1d28586 s1 INSERT INTO c3 SELECT 344, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 047f7f01 s1 INSERT INTO c4 SELECT 281, b FROM x WHERE id = 1
+>>> d68f5465 s1 INSERT INTO c4 SELECT 345, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 32a6feef s1 INSERT INTO c4 SELECT 282, b FROM x WHERE id = 2
+>>> b99ff3f7 s1 INSERT INTO c4 SELECT 346, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b4abc8a5 s1 INSERT INTO c4 SELECT 283, b FROM x WHERE id = 3
+>>> eb99018d s1 INSERT INTO c4 SELECT 347, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 9be861cf s1 INSERT INTO c4 SELECT 284, b FROM x WHERE id = 4
+>>> bc75771b s1 INSERT INTO c4 SELECT 348, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 44e7f919 s1 INSERT INTO c4 SELECT 285, b FROM x WHERE id = 5
+>>> 09d3c2cd s1 INSERT INTO c4 SELECT 349, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 47a0ed3f s1 INSERT INTO c4 SELECT 286, b FROM x WHERE id = 6
+>>> 704d41d2 s1 INSERT INTO c4 SELECT 350, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 3fe34d55 s1 INSERT INTO c4 SELECT 287, b FROM x WHERE id = 7
+>>> 1f2d019c s1 INSERT INTO c4 SELECT 351, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> e6f9a7df s1 INSERT INTO c4 SELECT 288, b FROM x WHERE id = 8
+>>> 6497c116 s1 INSERT INTO c4 SELECT 352, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> cbd63572 s1 INSERT INTO c5 SELECT 289, b FROM x WHERE id = 1
+>>> 6a09c32b s1 INSERT INTO c5 SELECT 353, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 775e7e89 s1 INSERT INTO c5 SELECT 290, b FROM x WHERE id = 2
+>>> ef8807c1 s1 INSERT INTO c5 SELECT 354, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 0ff04dff s1 INSERT INTO c5 SELECT 291, b FROM x WHERE id = 3
+>>> bcad44ef s1 INSERT INTO c5 SELECT 355, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 9a5dece5 s1 INSERT INTO c5 SELECT 292, b FROM x WHERE id = 4
+>>> 9fbde481 s1 INSERT INTO c5 SELECT 356, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> fa0267cf s1 INSERT INTO c5 SELECT 293, b FROM x WHERE id = 5
+>>> 961bc02b s1 INSERT INTO c5 SELECT 357, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 640b54e9 s1 INSERT INTO c5 SELECT 294, b FROM x WHERE id = 6
+>>> 5f6b0491 s1 INSERT INTO c5 SELECT 358, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 912041e7 s1 INSERT INTO c5 SELECT 295, b FROM x WHERE id = 7
+>>> eff1b357 s1 INSERT INTO c5 SELECT 359, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 0decea1d s1 INSERT INTO c5 SELECT 296, b FROM x WHERE id = 8
+>>> cfc96212 s1 INSERT INTO c5 SELECT 360, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 22715ab2 s1 INSERT INTO c6 SELECT 297, b FROM x WHERE id = 1
+>>> bbcbb175 s1 INSERT INTO c6 SELECT 361, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f4652564 s1 INSERT INTO c6 SELECT 298, b FROM x WHERE id = 2
+>>> 1206bb87 s1 INSERT INTO c6 SELECT 362, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 31052aae s1 INSERT INTO c6 SELECT 299, b FROM x WHERE id = 3
+>>> a6e6165d s1 INSERT INTO c6 SELECT 363, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 45db788c s1 INSERT INTO c6 SELECT 300, b FROM x WHERE id = 4
+>>> 6db53d13 s1 INSERT INTO c6 SELECT 364, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> a4f21682 s1 INSERT INTO c6 SELECT 301, b FROM x WHERE id = 5
+>>> 9f0e9505 s1 INSERT INTO c6 SELECT 365, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 5e0af050 s1 INSERT INTO c6 SELECT 302, b FROM x WHERE id = 6
+>>> 46d33ba7 s1 INSERT INTO c6 SELECT 366, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 6392f172 s1 INSERT INTO c6 SELECT 303, b FROM x WHERE id = 7
+>>> 1892161d s1 INSERT INTO c6 SELECT 367, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ae4c0114 s1 INSERT INTO c6 SELECT 304, b FROM x WHERE id = 8
+>>> 2461685b s1 INSERT INTO c6 SELECT 368, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> a28ebc85 s1 INSERT INTO c7 SELECT 305, b FROM x WHERE id = 1
+>>> 24b5f1aa s1 INSERT INTO c7 SELECT 369, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ae121653 s1 INSERT INTO c7 SELECT 306, b FROM x WHERE id = 2
+>>> 3c8742e1 s1 INSERT INTO c7 SELECT 370, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> a6547669 s1 INSERT INTO c7 SELECT 307, b FROM x WHERE id = 3
+>>> 2ce6380f s1 INSERT INTO c7 SELECT 371, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 76d4ccbb s1 INSERT INTO c7 SELECT 308, b FROM x WHERE id = 4
+>>> 78db83a1 s1 INSERT INTO c7 SELECT 372, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ea1586e5 s1 INSERT INTO c7 SELECT 309, b FROM x WHERE id = 5
+>>> 28217e4b s1 INSERT INTO c7 SELECT 373, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 6d19d672 s1 INSERT INTO c7 SELECT 310, b FROM x WHERE id = 6
+>>> 6ab996d9 s1 INSERT INTO c7 SELECT 374, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 4547863c s1 INSERT INTO c7 SELECT 311, b FROM x WHERE id = 7
+>>> 49c49f1f s1 INSERT INTO c7 SELECT 375, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ee8744fa s1 INSERT INTO c7 SELECT 312, b FROM x WHERE id = 8
+>>> 22bfbe39 s1 INSERT INTO c7 SELECT 376, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> d3816735 s1 INSERT INTO c8 SELECT 313, b FROM x WHERE id = 1
+>>> 57c55237 s1 INSERT INTO c10 SELECT 377, y FROM x WHERE id = 1
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 042b5fdf s1 INSERT INTO c8 SELECT 314, b FROM x WHERE id = 2
+>>> ef4f805d s1 INSERT INTO c10 SELECT 378, y FROM x WHERE id = 2
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 690c48d5 s1 INSERT INTO c8 SELECT 315, b FROM x WHERE id = 3
+>>> 9516d10b s1 INSERT INTO c10 SELECT 379, y FROM x WHERE id = 3
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 85ae83b3 s1 INSERT INTO c8 SELECT 316, b FROM x WHERE id = 4
+>>> d12be1d2 s1 INSERT INTO c10 SELECT 380, y FROM x WHERE id = 4
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 63de625d s1 INSERT INTO c8 SELECT 317, b FROM x WHERE id = 5
+>>> 74ed2e60 s1 INSERT INTO c10 SELECT 381, y FROM x WHERE id = 5
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 42133b27 s1 INSERT INTO c8 SELECT 318, b FROM x WHERE id = 6
+>>> 952056aa s1 INSERT INTO c10 SELECT 382, y FROM x WHERE id = 6
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 748be09d s1 INSERT INTO c8 SELECT 319, b FROM x WHERE id = 7
+>>> 60c1a594 s1 INSERT INTO c10 SELECT 383, y FROM x WHERE id = 7
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> bbdf64f8 s1 INSERT INTO c8 SELECT 320, b FROM x WHERE id = 8
+>>> 46060dba s1 INSERT INTO c10 SELECT 384, y FROM x WHERE id = 8
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> bad78e03 s1 INSERT INTO c0 SELECT 321, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 8a9c2d9d s1 INSERT INTO c0 SELECT 322, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 204f7f4b s1 INSERT INTO c0 SELECT 323, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 2e4d8259 s1 INSERT INTO c0 SELECT 324, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> deff17a3 s1 INSERT INTO c0 SELECT 325, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 94a425c5 s1 INSERT INTO c0 SELECT 326, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> c849f59b s1 INSERT INTO c0 SELECT 327, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 7cd673f9 s1 INSERT INTO c0 SELECT 328, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 2ae24198 s1 INSERT INTO c1 SELECT 329, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> fb0c1663 s1 INSERT INTO c1 SELECT 330, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 8c5daeb9 s1 INSERT INTO c1 SELECT 331, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> e4ed7d7b s1 INSERT INTO c1 SELECT 332, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> acd237ad s1 INSERT INTO c1 SELECT 333, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 44393aa3 s1 INSERT INTO c1 SELECT 334, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b0853859 s1 INSERT INTO c1 SELECT 335, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 97bf442b s1 INSERT INTO c1 SELECT 336, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 01a680ec s1 INSERT INTO c2 SELECT 337, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 2e69b0f2 s1 INSERT INTO c2 SELECT 338, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 9b96b55c s1 INSERT INTO c2 SELECT 339, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 08edbd25 s1 INSERT INTO c2 SELECT 340, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 4a95514f s1 INSERT INTO c2 SELECT 341, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> c9260e91 s1 INSERT INTO c2 SELECT 342, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 59acbd57 s1 INSERT INTO c2 SELECT 343, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> d8c7e3ad s1 INSERT INTO c2 SELECT 344, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> e9712a04 s1 INSERT INTO c3 SELECT 345, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 74736c16 s1 INSERT INTO c3 SELECT 346, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 02846660 s1 INSERT INTO c3 SELECT 347, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 0c2ab4e6 s1 INSERT INTO c3 SELECT 348, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b29a7c44 s1 INSERT INTO c3 SELECT 349, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 55c31ecf s1 INSERT INTO c3 SELECT 350, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 992d6565 s1 INSERT INTO c3 SELECT 351, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 6b6fd75f s1 INSERT INTO c3 SELECT 352, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 21a99dd4 s1 INSERT INTO c4 SELECT 353, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> fea14212 s1 INSERT INTO c4 SELECT 354, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 6a5fb7fc s1 INSERT INTO c4 SELECT 355, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> f929121e s1 INSERT INTO c4 SELECT 356, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 15c05f7c s1 INSERT INTO c4 SELECT 357, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 8e71d46a s1 INSERT INTO c4 SELECT 358, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 542afe54 s1 INSERT INTO c4 SELECT 359, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> e3ec5c91 s1 INSERT INTO c4 SELECT 360, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 7eabef70 s1 INSERT INTO c5 SELECT 361, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> c4aea6f2 s1 INSERT INTO c5 SELECT 362, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 31dbab5c s1 INSERT INTO c5 SELECT 363, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 0dfd6dfa s1 INSERT INTO c5 SELECT 364, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 4662a388 s1 INSERT INTO c5 SELECT 365, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b74ec532 s1 INSERT INTO c5 SELECT 366, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 9c4b3dfc s1 INSERT INTO c5 SELECT 367, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 24a7215a s1 INSERT INTO c5 SELECT 368, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ab916ead s1 INSERT INTO c6 SELECT 369, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 95a61d22 s1 INSERT INTO c6 SELECT 370, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 2b638acc s1 INSERT INTO c6 SELECT 371, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 43d4092e s1 INSERT INTO c6 SELECT 372, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ef0f4a0c s1 INSERT INTO c6 SELECT 373, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 3f0c4322 s1 INSERT INTO c6 SELECT 374, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> fd748cac s1 INSERT INTO c6 SELECT 375, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 697cd5e6 s1 INSERT INTO c6 SELECT 376, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> d187a44b s1 INSERT INTO c7 SELECT 377, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 3c174099 s1 INSERT INTO c7 SELECT 378, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 7b5f65c7 s1 INSERT INTO c7 SELECT 379, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 7730e9ce s1 INSERT INTO c7 SELECT 380, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 059ce32c s1 INSERT INTO c7 SELECT 381, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> d70b2596 s1 INSERT INTO c7 SELECT 382, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 616a4e00 s1 INSERT INTO c7 SELECT 383, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b1f4d206 s1 INSERT INTO c7 SELECT 384, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> d56762e5 s1 INSERT INTO c8 SELECT 385, y FROM x WHERE id = 1
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> b8780277 s1 INSERT INTO c8 SELECT 386, y FROM x WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> ea71100d s1 INSERT INTO c8 SELECT 387, y FROM x WHERE id = 3
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> bb4d859b s1 INSERT INTO c8 SELECT 388, y FROM x WHERE id = 4
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 08abd14d s1 INSERT INTO c8 SELECT 389, y FROM x WHERE id = 5
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 6f255052 s1 INSERT INTO c8 SELECT 390, y FROM x WHERE id = 6
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 1e05101c s1 INSERT INTO c8 SELECT 391, y FROM x WHERE id = 7
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 636fcf96 s1 INSERT INTO c8 SELECT 392, y FROM x WHERE id = 8
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 661b16b8 s1 INSERT INTO c0 VALUES (393, TIME'23:59:59.999999')
+>>> c7ce9a3f s1 INSERT INTO c0 VALUES (385, TIME'23:59:59.999999')
   ok 1
->>> 858039da s1 INSERT INTO c1 VALUES (394, TIME'23:59:59.999999')
+>>> 3b4a18b1 s1 INSERT INTO c1 VALUES (386, TIME'23:59:59.999999')
   ok 1
->>> 4ccf4f1f s1 INSERT INTO c3 VALUES (395, TIME'23:59:59.999999')
+>>> 2577d6fc s1 INSERT INTO c3 VALUES (387, TIME'23:59:59.999999')
   ok 1
   note 1265 Data truncated for column 'v' at row 1
->>> 4c75d6a8 s1 INSERT INTO c9 VALUES (396, TIME'23:59:59.999999')
+>>> 1b50cb4c s1 INSERT INTO c8 VALUES (388, TIME'23:59:59.999999')
   ok 1
->>> 03ad8095 s1 INSERT INTO c0 VALUES (397, TIMESTAMP'2024-02-28 23:59:59.999999')
+>>> 52908d5e s1 INSERT INTO c0 VALUES (389, TIMESTAMP'2024-02-28 23:59:59.999999')
   error 1264 22003 Out of range value for column 'v' at row 1
->>> f78d944b s1 INSERT INTO c1 VALUES (398, TIMESTAMP'2024-02-28 23:59:59.999999')
+>>> ff870733 s1 INSERT INTO c1 VALUES (390, TIMESTAMP'2024-02-28 23:59:59.999999')
   ok 1
->>> 77564d7e s1 INSERT INTO c3 VALUES (399, TIMESTAMP'2024-02-28 23:59:59.999999')
+>>> 3a3cf7b6 s1 INSERT INTO c3 VALUES (391, TIMESTAMP'2024-02-28 23:59:59.999999')
   ok 1
   note 1265 Data truncated for column 'v' at row 1
->>> 923cee4f s1 INSERT INTO c9 VALUES (400, TIMESTAMP'2024-02-28 23:59:59.999999')
+>>> 2157e122 s1 INSERT INTO c8 VALUES (392, TIMESTAMP'2024-02-28 23:59:59.999999')
   ok 1
->>> db268764 s1 INSERT INTO c0 VALUES (401, TIMESTAMP'2024-02-28 23:59:59.5')
+>>> e123b8aa s1 INSERT INTO c0 VALUES (393, TIMESTAMP'2024-02-28 23:59:59.5')
   error 1264 22003 Out of range value for column 'v' at row 1
->>> 86d551c2 s1 INSERT INTO c1 VALUES (402, TIMESTAMP'2024-02-28 23:59:59.5')
+>>> 1901c1cc s1 INSERT INTO c1 VALUES (394, TIMESTAMP'2024-02-28 23:59:59.5')
   ok 1
->>> cfd00451 s1 INSERT INTO c3 VALUES (403, TIMESTAMP'2024-02-28 23:59:59.5')
-  ok 1
-  note 1265 Data truncated for column 'v' at row 1
->>> 29f13a50 s1 INSERT INTO c9 VALUES (404, TIMESTAMP'2024-02-28 23:59:59.5')
-  ok 1
->>> 84a6dcb3 s1 INSERT INTO c0 VALUES (405, CAST('2.5' AS JSON))
-  ok 1
->>> 518b31b9 s1 INSERT INTO c1 VALUES (406, CAST('2.5' AS JSON))
-  ok 1
->>> 8d20adfc s1 INSERT INTO c3 VALUES (407, CAST('2.5' AS JSON))
+>>> ca3f1e13 s1 INSERT INTO c3 VALUES (395, TIMESTAMP'2024-02-28 23:59:59.5')
   ok 1
   note 1265 Data truncated for column 'v' at row 1
->>> b345575f s1 INSERT INTO c9 VALUES (408, CAST('2.5' AS JSON))
+>>> 1245b787 s1 INSERT INTO c8 VALUES (396, TIMESTAMP'2024-02-28 23:59:59.5')
   ok 1
->>> 01989246 s1 INSERT INTO c0 VALUES (409, CAST('3.5' AS JSON))
+>>> 7e7aa1e1 s1 INSERT INTO c0 VALUES (397, CAST('2.5' AS JSON))
   ok 1
->>> 3e4d9ae3 s1 INSERT INTO c1 VALUES (410, CAST('3.5' AS JSON))
+>>> 651e3123 s1 INSERT INTO c1 VALUES (398, CAST('2.5' AS JSON))
   ok 1
->>> 09e65efe s1 INSERT INTO c3 VALUES (411, CAST('3.5' AS JSON))
-  ok 1
-  note 1265 Data truncated for column 'v' at row 1
->>> 53cb79ed s1 INSERT INTO c9 VALUES (412, CAST('3.5' AS JSON))
-  ok 1
->>> 86b8fc76 s1 INSERT INTO c0 VALUES (413, CAST(2.5 AS JSON))
-  ok 1
->>> 31c2038c s1 INSERT INTO c1 VALUES (414, CAST(2.5 AS JSON))
-  ok 1
->>> 4c244fe5 s1 INSERT INTO c3 VALUES (415, CAST(2.5 AS JSON))
+>>> a376f2b6 s1 INSERT INTO c3 VALUES (399, CAST('2.5' AS JSON))
   ok 1
   note 1265 Data truncated for column 'v' at row 1
->>> e8d6e866 s1 INSERT INTO c9 VALUES (416, CAST(2.5 AS JSON))
+>>> 05c416e4 s1 INSERT INTO c8 VALUES (400, CAST('2.5' AS JSON))
+  ok 1
+>>> 163eb7ce s1 INSERT INTO c0 VALUES (401, CAST('3.5' AS JSON))
+  ok 1
+>>> a30e1cdc s1 INSERT INTO c1 VALUES (402, CAST('3.5' AS JSON))
+  ok 1
+>>> ea1c98f9 s1 INSERT INTO c3 VALUES (403, CAST('3.5' AS JSON))
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 083c9881 s1 INSERT INTO c8 VALUES (404, CAST('3.5' AS JSON))
+  ok 1
+>>> eb63f5b5 s1 INSERT INTO c0 VALUES (405, CAST(2.5 AS JSON))
+  ok 1
+>>> f4442c63 s1 INSERT INTO c1 VALUES (406, CAST(2.5 AS JSON))
+  ok 1
+>>> cbc6b56a s1 INSERT INTO c3 VALUES (407, CAST(2.5 AS JSON))
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 5b1c8d7a s1 INSERT INTO c8 VALUES (408, CAST(2.5 AS JSON))
   ok 1
 >>> 2a1fb7c4 s1 SELECT id, CAST(t AS SIGNED) FROM x WHERE id < 5 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
@@ -3932,26 +3916,26 @@
   166 | 25
   167 | 1
   168 | -4
-  249 | 9
-  250 | 10
-  251 | 11
-  252 | 12
-  253 | 13
-  254 | 14
-  255 | 15
-  256 | 16
-  321 | 2001
-  322 | 2002
-  323 | 2003
-  324 | 2004
-  325 | 2005
-  326 | 2006
-  327 | 2007
-  328 | 2008
-  393 | 240000
-  405 | 2
-  409 | 4
-  413 | 3
+  241 | 9
+  242 | 10
+  243 | 11
+  244 | 12
+  245 | 13
+  246 | 14
+  247 | 15
+  248 | 16
+  313 | 2001
+  314 | 2002
+  315 | 2003
+  316 | 2004
+  317 | 2005
+  318 | 2006
+  319 | 2007
+  320 | 2008
+  385 | 240000
+  397 | 2
+  401 | 4
+  405 | 3
   rows 36
 >>> 5412fe6c s1 SELECT * FROM c1 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c1
@@ -3981,28 +3965,28 @@
   174 | 25
   175 | 1
   176 | -4
-  257 | 9
-  258 | 10
-  259 | 11
-  260 | 12
-  261 | 13
-  262 | 14
-  263 | 15
-  264 | 16
-  329 | 2001
-  330 | 2002
-  331 | 2003
-  332 | 2004
-  333 | 2005
-  334 | 2006
-  335 | 2007
-  336 | 2008
-  394 | 240000
-  398 | 20240229000000
-  402 | 20240229000000
-  406 | 2
-  410 | 4
-  414 | 3
+  249 | 9
+  250 | 10
+  251 | 11
+  252 | 12
+  253 | 13
+  254 | 14
+  255 | 15
+  256 | 16
+  321 | 2001
+  322 | 2002
+  323 | 2003
+  324 | 2004
+  325 | 2005
+  326 | 2006
+  327 | 2007
+  328 | 2008
+  386 | 240000
+  390 | 20240229000000
+  394 | 20240229000000
+  398 | 2
+  402 | 4
+  406 | 3
   rows 46
 >>> b1b1eab1 s1 SELECT * FROM c2 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c2
@@ -4029,22 +4013,22 @@
   181 | 1000
   182 | 25
   183 | 1
-  265 | 9
-  266 | 10
-  267 | 11
-  268 | 12
-  269 | 13
-  270 | 14
-  271 | 15
-  272 | 16
-  337 | 2001
-  338 | 2002
-  339 | 2003
-  340 | 2004
-  341 | 2005
-  342 | 2006
-  343 | 2007
-  344 | 2008
+  257 | 9
+  258 | 10
+  259 | 11
+  260 | 12
+  261 | 13
+  262 | 14
+  263 | 15
+  264 | 16
+  329 | 2001
+  330 | 2002
+  331 | 2003
+  332 | 2004
+  333 | 2005
+  334 | 2006
+  335 | 2007
+  336 | 2008
   rows 37
 >>> 342b5aee s1 SELECT * FROM c3 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c3
@@ -4082,28 +4066,28 @@
   190 | 25
   191 | 1
   192 | -4
-  273 | 9
-  274 | 10
-  275 | 11
-  276 | 12
-  277 | 13
-  278 | 14
-  279 | 15
-  280 | 16
-  345 | 2001
-  346 | 2002
-  347 | 2003
-  348 | 2004
-  349 | 2005
-  350 | 2006
-  351 | 2007
-  352 | 2008
-  395 | 235960
-  399 | 20240228235960
-  403 | 20240228235960
+  265 | 9
+  266 | 10
+  267 | 11
+  268 | 12
+  269 | 13
+  270 | 14
+  271 | 15
+  272 | 16
+  337 | 2001
+  338 | 2002
+  339 | 2003
+  340 | 2004
+  341 | 2005
+  342 | 2006
+  343 | 2007
+  344 | 2008
+  387 | 235960
+  391 | 20240228235960
+  395 | 20240228235960
+  399 | 3
+  403 | 4
   407 | 3
-  411 | 4
-  415 | 3
   rows 54
 >>> 9833eb43 s1 SELECT * FROM c4 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c4
@@ -4141,22 +4125,22 @@
   198 | 25.000
   199 | 1.000
   200 | -3.500
-  281 | 9.000
-  282 | 10.000
-  283 | 11.000
-  284 | 12.000
-  285 | 13.000
-  286 | 14.000
-  287 | 15.000
-  288 | 16.000
-  353 | 2001.000
-  354 | 2002.000
-  355 | 2003.000
-  356 | 2004.000
-  357 | 2005.000
-  358 | 2006.000
-  359 | 2007.000
-  360 | 2008.000
+  273 | 9.000
+  274 | 10.000
+  275 | 11.000
+  276 | 12.000
+  277 | 13.000
+  278 | 14.000
+  279 | 15.000
+  280 | 16.000
+  345 | 2001.000
+  346 | 2002.000
+  347 | 2003.000
+  348 | 2004.000
+  349 | 2005.000
+  350 | 2006.000
+  351 | 2007.000
+  352 | 2008.000
   rows 48
 >>> 79bdf1b0 s1 SELECT * FROM c5 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c5
@@ -4194,22 +4178,22 @@
   206 | 25
   207 | 1
   208 | -3.5
-  289 | 9
-  290 | 10
-  291 | 11
-  292 | 12
-  293 | 13
-  294 | 14
-  295 | 15
-  296 | 16
-  361 | 2001
-  362 | 2002
-  363 | 2003
-  364 | 2004
-  365 | 2005
-  366 | 2006
-  367 | 2007
-  368 | 2008
+  281 | 9
+  282 | 10
+  283 | 11
+  284 | 12
+  285 | 13
+  286 | 14
+  287 | 15
+  288 | 16
+  353 | 2001
+  354 | 2002
+  355 | 2003
+  356 | 2004
+  357 | 2005
+  358 | 2006
+  359 | 2007
+  360 | 2008
   rows 48
 >>> 4806bec5 s1 SELECT * FROM c6 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c6
@@ -4247,22 +4231,22 @@
   214 | 25
   215 | 1
   216 | -3.5
-  297 | 9
-  298 | 10
-  299 | 11
-  300 | 12
-  301 | 13
-  302 | 14
-  303 | 15
-  304 | 16
-  369 | 2001
-  370 | 2002
-  371 | 2003
-  372 | 2004
-  373 | 2005
-  374 | 2006
-  375 | 2007
-  376 | 2008
+  289 | 9
+  290 | 10
+  291 | 11
+  292 | 12
+  293 | 13
+  294 | 14
+  295 | 15
+  296 | 16
+  361 | 2001
+  362 | 2002
+  363 | 2003
+  364 | 2004
+  365 | 2005
+  366 | 2006
+  367 | 2007
+  368 | 2008
   rows 48
 >>> ada51482 s1 SELECT * FROM c7 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c7
@@ -4292,52 +4276,45 @@
   222 | 0x0000000022323522
   223 | 0x0000000074727565
   224 | 0x000000002d332e35
-  305 | 0x0000000000000009
-  306 | 0x000000000000000a
-  307 | 0x000000000000000b
-  308 | 0x000000000000000c
-  309 | 0x000000000000000d
-  310 | 0x000000000000000e
-  311 | 0x000000000000000f
-  312 | 0x0000000000000010
-  377 | 0x00000000000007d1
-  378 | 0x00000000000007d2
-  379 | 0x00000000000007d3
-  380 | 0x00000000000007d4
-  381 | 0x00000000000007d5
-  382 | 0x00000000000007d6
-  383 | 0x00000000000007d7
-  384 | 0x00000000000007d8
+  297 | 0x0000000000000009
+  298 | 0x000000000000000a
+  299 | 0x000000000000000b
+  300 | 0x000000000000000c
+  301 | 0x000000000000000d
+  302 | 0x000000000000000e
+  303 | 0x000000000000000f
+  304 | 0x0000000000000010
+  369 | 0x00000000000007d1
+  370 | 0x00000000000007d2
+  371 | 0x00000000000007d3
+  372 | 0x00000000000007d4
+  373 | 0x00000000000007d5
+  374 | 0x00000000000007d6
+  375 | 0x00000000000007d7
+  376 | 0x00000000000007d8
   rows 40
 >>> 02a64037 s1 SELECT * FROM c8 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c8
-# v year(4) charset 63 unsigned zerofill from stored_as_numbers.c8
+# v var_string(160) charset 255 from stored_as_numbers.c8
   = id | v
-  225 | 2002
-  226 | 2004
-  228 | 2002
-  230 | 2025
-  231 | 2001
-  313 | 2009
-  314 | 2010
-  315 | 2011
-  316 | 2012
-  317 | 2013
-  318 | 2014
-  319 | 2015
-  320 | 2016
-  385 | 2001
-  386 | 2002
-  387 | 2003
-  388 | 2004
-  389 | 2005
-  390 | 2006
-  391 | 2007
-  392 | 2008
-  rows 21
+  225 | 2.5
+  226 | 3.5
+  227 | -2.5
+  228 | 2.4
+  229 | 1000.0
+  230 | "25"
+  231 | true
+  232 | -3.5
+  388 | 23:59:59.999999
+  392 | 2024-02-28 23:59:59.999999
+  396 | 2024-02-28 23:59:59.5
+  400 | 2.5
+  404 | 3.5
+  408 | 2.5
+  rows 14
 >>> de270214 s1 SELECT * FROM c9 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c9
-# v var_string(160) charset 255 from stored_as_numbers.c9
+# v blob(262140) charset 255 blob from stored_as_numbers.c9
   = id | v
   233 | 2.5
   234 | 3.5
@@ -4347,23 +4324,25 @@
   238 | "25"
   239 | true
   240 | -3.5
-  396 | 23:59:59.999999
-  400 | 2024-02-28 23:59:59.999999
-  404 | 2024-02-28 23:59:59.5
-  408 | 2.5
-  412 | 3.5
-  416 | 2.5
-  rows 14
+  rows 8
 >>> 0eefe8b0 s1 SELECT * FROM c10 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c10
-# v blob(262140) charset 255 blob from stored_as_numbers.c10
+# v year(4) charset 63 unsigned zerofill from stored_as_numbers.c10
   = id | v
-  241 | 2.5
-  242 | 3.5
-  243 | -2.5
-  244 | 2.4
-  245 | 1000.0
-  246 | "25"
-  247 | true
-  248 | -3.5
-  rows 8
+  305 | 2009
+  306 | 2010
+  307 | 2011
+  308 | 2012
+  309 | 2013
+  310 | 2014
+  311 | 2015
+  312 | 2016
+  377 | 2001
+  378 | 2002
+  379 | 2003
+  380 | 2004
+  381 | 2005
+  382 | 2006
+  383 | 2007
+  384 | 2008
+  rows 16
