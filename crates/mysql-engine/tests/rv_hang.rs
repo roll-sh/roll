@@ -51,9 +51,13 @@ async fn h1_a_client_hangs_up() {
     for q in ["SET cte_max_recursion_depth = 1000000", "CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 7500) SELECT n, n % 1000, CONCAT('some text of row ', n) FROM q",
         "INSERT INTO t SELECT id + 7500, n, s FROM t", "INSERT INTO t SELECT id + 15000, n, s FROM t", "INSERT INTO t SELECT id + 30000, n, s FROM t", "CREATE TABLE k (id INT PRIMARY KEY, n INT)", "INSERT INTO k VALUES (1, 0), (2, 0)", "CREATE TABLE into_it (id INT PRIMARY KEY, n INT)",
         // (For what goes through a whole table: seconds of it.)
-        "CREATE TABLE large (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO large SELECT b.id * 60000 + a.id, a.n, a.s FROM t a JOIN t b ON b.id <= 12",
+        "CREATE TABLE large (id INT PRIMARY KEY, n INT, s VARCHAR(100))",
         "CREATE PROCEDURE ever() BEGIN LOOP SET @a = 1; END LOOP; END", "CREATE PROCEDURE ever_caught() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @b = 1; LOOP SET @a = (SELECT MAX(id) FROM k); END LOOP; END", "CREATE FUNCTION takes_long(x INT) RETURNS INT NO SQL BEGIN DO SLEEP(0.01); RETURN x; END"] {
         c.query_drop(q).await.unwrap();
+    }
+    // (A transaction may change 8 MB here.)
+    for n in 0..24 {
+        c.query_drop(format!("INSERT INTO large SELECT {n} * 60000 + id, n, s FROM t WHERE id <= 30000")).await.unwrap();
     }
     let mut blocks = plain(&server.url).await;
     let mut wrong = Vec::new();
