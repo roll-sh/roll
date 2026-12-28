@@ -10032,6 +10032,7 @@ impl Ddl<'_, '_> {
         derived.sort_unstable();
         let mut map: Vec<(u32, u32)> = Vec::new();
         let new = if !enforced {
+            // (It has no triggers, nor oids for them: `alter_constraint` when it is enforced again.)
             self.cat.alloc_oid()
         } else if ri_check != 0 || !derived.is_empty() {
             self.cat.alloc_oids(3)
@@ -10047,23 +10048,14 @@ impl Ddl<'_, '_> {
         } else {
             0
         };
-        let old_check = if ri_check != 0 { ri_check } else { con + 2 };
         let look = |m: &[(u32, u32)], o: u32| m.iter().find(|x| x.0 == o).map(|x| x.1);
         for c in tables[ti].constraints.iter_mut() {
             let Some(n) = look(&map, c.oid) else {
                 continue;
             };
             let o = c.oid;
-            for e in &mut c.ri_enabled {
-                if e.0 > o && e.0 - o < 3 {
-                    e.0 = n + (e.0 - o);
-                } else if o == con && e.0 > old_check && e.0 - old_check < 3 {
-                    e.0 = match new_check {
-                        0 => n + 2 + (e.0 - old_check),
-                        b => b + (e.0 - old_check),
-                    };
-                }
-            }
+            // (Its triggers are made anew: enabled ones.)
+            c.ri_enabled.clear();
             c.oid = n;
             if o == con {
                 c.ri_check = new_check;
@@ -10088,11 +10080,8 @@ impl Ddl<'_, '_> {
             };
             let o = c.oid;
             let n = self.cat.alloc_oids(if enforced { 3 } else { 1 });
-            for e in &mut c.ri_enabled {
-                if e.0 > o && e.0 - o < 3 {
-                    e.0 = n + (e.0 - o);
-                }
-            }
+            c.ri_enabled.clear();
+            c.ri_check = 0;
             c.oid = n;
             c.parent = pnew;
             remap.push((o, n));
@@ -12132,6 +12121,10 @@ impl Ddl<'_, '_> {
                 (*d, *i) = (ac.deferrable, ac.initdeferred);
             }
             if ac.alter_enforceability {
+                // (Its triggers go, or are made: enabled ones.)
+                if c.enforced != ac.is_enforced {
+                    c.ri_enabled.clear();
+                }
                 c.enforced = ac.is_enforced;
                 c.validated = ac.is_enforced;
             }
@@ -12181,7 +12174,41 @@ impl Ddl<'_, '_> {
         {
             set(c);
         }
+        if ac.alter_enforceability && ac.is_enforced && !c.enforced && self.fk_trigger_oids_taken(t, &family) {
+            let mut tables = vec![t.clone()];
+            let mut remap = Vec::new();
+            self.rebuild_fk(&mut tables, &None, 0, root, &mut remap);
+            for (old, new) in remap {
+                self.cat.move_comments(old, new);
+            }
+            for tb in tables {
+                match tb.oid == t.oid {
+                    true => *t = tb,
+                    false => self.cat.put_table(tb),
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the oids that `trigger::ri_triggers` makes up for the triggers of foreign key `family` (`t`'s own first, then
+    /// what comes from it), which is enforced again, are another trigger's too, or two of its own have the same. ALTER TYPE
+    /// made it anew meanwhile, with no more oids than the constraints' own.
+    fn fk_trigger_oids_taken(&self, t: &Table, family: &[u32]) -> bool {
+        let others = self.cat.tables.values().filter(|x| x.oid != t.oid).flat_map(|x| &x.constraints);
+        let mut oids: Vec<u32> = Vec::new();
+        for c in t.constraints.iter().chain(others).filter(|c| family.contains(&c.oid)) {
+            oids.extend(c.oid + 1..=c.oid + if c.oid == family[0] && c.ri_check == 0 { 4 } else { 2 });
+            if c.ri_check != 0 {
+                oids.extend(c.ri_check + 1..=c.ri_check + 2);
+            }
+        }
+        oids.sort_unstable();
+        let anothers = |o: &u32| {
+            self.cat.triggers.contains_key(o)
+                || crate::exec::trigger::ri_trigger(&self.cat, *o).is_some_and(|r| !family.contains(&r.constraint))
+        };
+        oids.windows(2).any(|w| w[0] == w[1]) || oids.iter().any(anothers)
     }
 }
 

@@ -1202,10 +1202,21 @@ impl<T: Clone> DeferredMark<T> {
     }
 }
 
+/// Which trigger an event waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedTrigger {
+    /// One made by CREATE CONSTRAINT TRIGGER, by its oid.
+    Made(u32),
+    /// A foreign key's (`DeferredTrigger::constraint`), by the function it runs. Its oid is made up from the constraint's and
+    /// changes as DETACH and ATTACH PARTITION do what the key acts for: a check that waited was then not found, and
+    /// COMMIT let the row through.
+    Key(u32),
+}
+
 /// A deferred constraint trigger event, fired at COMMIT or SET CONSTRAINTS ... IMMEDIATE.
 #[derive(Clone, Debug)]
 pub struct DeferredTrigger {
-    pub trigger: u32,
+    pub trigger: QueuedTrigger,
     /// The table it fires on, and the constraint SET CONSTRAINTS names it by (a constraint
     /// trigger's own oid, or a foreign key's).
     pub table: u32,
