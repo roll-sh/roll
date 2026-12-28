@@ -1452,6 +1452,7 @@ session/unreached e8a1080b answer
 session/unreached f31d1596 answer
 session/user_locks 12bfa4dc answer
 session/user_locks 603a06fe answer
+session/variables_weigh df623eac columns
 txn/implicit 1b6b3f39 answer
 txn/implicit 87e84dc7 answer
 txn/implicit 9525baf1 answer
