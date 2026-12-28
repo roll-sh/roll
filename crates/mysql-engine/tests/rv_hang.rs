@@ -4,17 +4,41 @@
 //!
 //! `cargo test --profile fleet -p mysql-engine --test rv_hang -- --nocapture`
 
-#[path = "compat/ours.rs"]
-mod ours;
-#[allow(dead_code)]
-#[path = "compat/target.rs"]
-mod target;
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+
+/// The server, with a directory for transactions that are larger than memory, as rolld gives it one.
+struct Server { url: String, task: tokio::task::JoinHandle<()>, _dir: tempfile::TempDir }
+
+impl Server {
+    async fn start() -> Server {
+        use mysql_server::{Config, LocalUsers, Mysql, Node};
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = pg_storage::Objects::over(std::sync::Arc::new(object_store::memory::InMemory::new()), "memory");
+        let log = tenant_log::Log::start("hang", bucket, Default::default()).await.unwrap();
+        let store = kv_store::Store::new(log, kv_store::StoreOptions { spill_dir: Some(dir.path().join("changes")), ..Default::default() }).unwrap();
+        store.create("mysql/one", Duration::from_secs(3600)).await.unwrap();
+        let users = LocalUsers::new([("root", "root", false)]);
+        let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(dir.path())).unwrap();
+        let config = Config { default_database: Some("one".into()), ..Config::default() };
+        let node = Node::new(config, users.clone(), Mysql { store, work, directory: Box::new(move |db| users.directory(db)) });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("mysql://root:root@{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { let _ = node.serve_listener(listener, None).await; });
+        Conn::new(Opts::from_url(&url).unwrap()).await.unwrap().query_drop("CREATE DATABASE test").await.unwrap();
+        Server { url, task, _dir: dir }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// One connection's way to the server, that breaks off when it's told to.
 async fn relay(to: String, reset: bool) -> (u16, oneshot::Sender<()>) {
@@ -45,7 +69,7 @@ async fn plain(url: &str) -> Conn {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h1_a_client_hangs_up() {
-    let server = ours::Server::start().await;
+    let server = Server::start().await;
     let address = server.url.rsplit('@').next().unwrap().to_string();
     let mut c = plain(&server.url).await;
     for q in ["SET cte_max_recursion_depth = 1000000", "CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 7500) SELECT n, n % 1000, CONCAT('some text of row ', n) FROM q",
@@ -147,3 +171,7 @@ async fn h1_a_client_hangs_up() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// As in rolld: an engine opens only where the allocator counts.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

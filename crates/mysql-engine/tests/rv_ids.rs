@@ -60,3 +60,7 @@ async fn i1_ids_as_doubles() {
     println!("{} questions, {} differ", ours.len(), wrong.len());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// As in rolld: an engine opens only where the allocator counts.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
