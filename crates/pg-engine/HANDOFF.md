@@ -50800,3 +50800,9 @@ coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_
 
 - The advice about stored generated columns says what SET EXPRESSION does: every row again, those old on purpose too, and every inheriting table's column.
 - An EXCLUDE constraint or a key WITHOUT OVERLAPS added to a partitioned table before a371-23 is checked in none of the partitions it had then, and stays so after an upgrade: `warn_of_unchecked` names it. Dropping and adding it again checks the rows.
+
+## A column equated under two collations (agent 371, cand/a371-57, 2026-12-28)
+
+**Wrong rows**: `FROM a, b, c WHERE a.z = b.x AND c.x = b.x`, `a.z` under a nondeterministic collation, joined c by `a.z = c.x`. `ec_const_order` (binder/optimize.rs) put a join clause between each side's first member of its class, and built its classes by the
+members' types alone: `b.x` was one member of one class. Its members are now an expression and the collation its clause compares under. `oj_class_clauses` (a WHERE's equalities above a left join) leaves such clauses as written. Golden a371_collated_class_members;
+random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
