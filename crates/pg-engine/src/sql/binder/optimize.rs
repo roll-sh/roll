@@ -1900,11 +1900,13 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
         },
         Plan::Sort { input, .. }
         | Plan::Filter { input, .. }
-        | Plan::Distinct { input, .. }
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
         | Plan::Barrier { input, .. }
         | Plan::Context { input, .. } => output_collation(input, c),
+        // (The nondeterministic collation it compares the column by, whatever expression gives it: its rows are sorted by that.)
+        Plan::Distinct { nondet, .. } | Plan::SetOp { nondet, .. } if let Some(Some(n)) = nondet.get(c) => Some(n.clone()),
+        Plan::Distinct { input, .. } => output_collation(input, c),
         Plan::With { body, .. } => output_collation(body, c),
         Plan::Agg { input, groups, .. } => match groups.get(c)? {
             Expr::Col(j, _) => output_collation(input, *j),

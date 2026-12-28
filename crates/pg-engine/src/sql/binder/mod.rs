@@ -11,7 +11,7 @@ mod dml;
 mod expr;
 pub(crate) use expr::{domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -726,6 +726,9 @@ pub(crate) struct Level {
     pub barrier: bool,
     /// A SQL function body: its arguments (name, type), read as this level's params.
     pub fn_args: Option<Vec<(Option<String>, DataType)>>,
+    /// A SQL function body bound over its call's arguments: the collation they derive together, which every string
+    /// parameter has in it (sql_fn_make_param); their types' own when they derive none.
+    pub input_coll: Option<String>,
     /// PL/pgSQL variables' collations and declared domains, by argument index.
     pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
@@ -835,6 +838,7 @@ impl Level {
             fn_aliases: Vec::new(),
             var_conflict: None,
             inline_args: false,
+            input_coll: None,
             rt_len: 0,
             pullups: Vec::new(),
             sublinks: Vec::new(),
@@ -3623,6 +3627,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         let col = match e {
             Expr::Collate(_, c, IMPLICIT_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
+            // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
+            Expr::CoerceToDomain(x, _) if let Some((c, l)) = collate_under_casts(x) => return Ok(Coll::Explicit(c.to_string(), l)),
             // A domain declared with a collation gives its values that collation
             // (information_schema's text domains "C": `system::domain_collation`).
             Expr::CoerceToDomain(_, d)
@@ -3698,6 +3704,15 @@ impl<'b, 'a> Binder<'b, 'a> {
                         .and_then(|(coll, _)| coll.clone()) =>
             {
                 return Ok(Coll::Implicit(c));
+            }
+            Expr::Outer(1, _, ty)
+                if ty.collatable()
+                    && let Some(c) = depth.checked_sub(1).and_then(|l| self.levels.get(l)).and_then(|l| l.input_coll.as_ref()) =>
+            {
+                return Ok(Coll::Implicit(match c.as_str() {
+                    "default" => ty.default_collation().unwrap_or_default().to_string(),
+                    c => c.to_string(),
+                }));
             }
             Expr::Outer(1, i, _)
                 if let Some(p) = depth
@@ -3776,7 +3791,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             let k = kid(c)?;
             merged = merged.merge(k)?;
         }
-        if matches!(e, Expr::Cast(_, from, to, _) if array_to_names(from, to)) {
+        // (A CASE without an ELSE has a NULL of its type there, a name's under C.)
+        if matches!(e, Expr::Cast(_, from, to, _) if array_to_names(from, to)) || matches!(e, Expr::Case { else_: None, ty: DataType::Name, .. }) {
             merged = merged.merge(Coll::Implicit("C".to_string()))?;
         }
         if !ty.collatable() {
@@ -4374,6 +4390,16 @@ fn reg_class_of(t: &DataType) -> Option<u32> {
 /// The location of a COLLATE the binder adds to carry a collation of implicit strength (a
 /// virtual generated column's own).
 pub(crate) const IMPLICIT_COLLATE: i32 = -2;
+
+/// The COLLATE clause `e` is once the casts over it are put under it.
+fn collate_under_casts(e: &Expr) -> Option<(&str, i32)> {
+    match e {
+        Expr::Collate(_, c, l) if *l != IMPLICIT_COLLATE => Some((c, *l)),
+        Expr::Cast(x, _, t, _) | Expr::Relabel(x, t) if t.collatable() => collate_under_casts(x),
+        Expr::CoerceToDomain(x, _) => collate_under_casts(x),
+        _ => None,
+    }
+}
 
 /// The address of a constant's text or array, by which `const_colls` knows it.
 fn const_key(v: &Value) -> Option<usize> {

@@ -1396,6 +1396,19 @@ impl Binder<'_, '_> {
             }
             locs
         };
+        // (The left query's: at the last column it names, which brings the second collation in as a rule.)
+        let llocs: Vec<i32> = match s.larg.as_deref() {
+            Some(l) if l.target_list.len() == types.len() => l
+                .target_list
+                .iter()
+                .map(|t| {
+                    t.node.as_ref().map_or(-1, |n| {
+                        n.nodes().into_iter().filter_map(|(n, ..)| if let pg_query::NodeRef::ColumnRef(c) = n { Some(c.location) } else { None }).max().unwrap_or(-1)
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut colls = Vec::with_capacity(types.len());
         for (i, ((l, r), t)) in lcols.iter().zip(&rcols).zip(&types).enumerate() {
             if !t.collatable() {
@@ -1421,7 +1434,18 @@ impl Binder<'_, '_> {
                     }
                     super::Coll::None
                 }
-                _ => lc.merge(rc)?,
+                // (A side's own expressions may conflict too: `SELECT coalesce(a, b) .. UNION ..`.)
+                _ => match lc.clone().merge(rc)? {
+                    super::Coll::Conflict(a, b) if !none_ok => {
+                        let own = matches!(lc, super::Coll::Conflict(..)).then(|| llocs.get(i).copied()).flatten();
+                        return Err(with_pos(
+                            Error::new(code::COLLATION_MISMATCH, format!("collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(&a), crate::types::collation::label(&b)))
+                                .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."),
+                            own.unwrap_or(rlocs[i]),
+                        ));
+                    }
+                    c => c,
+                },
             };
             colls.push(Some(merged.implicit()));
         }
@@ -2151,6 +2175,7 @@ impl Binder<'_, '_> {
                 })?;
                 once(&mut e);
                 require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
+                self.check_key_collation(&e, d, &s.target_list)?;
                 distinct_on.push(e);
             }
         }

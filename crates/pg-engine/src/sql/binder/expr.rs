@@ -3076,7 +3076,7 @@ impl Binder<'_, '_> {
             return e.clone();
         }
         match self.collation_of(e) {
-            Ok(super::Coll::Implicit(c))
+            Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _))
                 if crate::types::collation::by_name(&self.cat, &c)
                     .is_some_and(|k| !k.deterministic) =>
             {
@@ -3107,7 +3107,7 @@ impl Binder<'_, '_> {
             return e.clone();
         }
         match self.collation_of(e) {
-            Ok(super::Coll::Implicit(c))
+            Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _))
                 if crate::types::collation::by_name(&self.cat, &c)
                     .is_some_and(|k| !k.bytewise()) =>
             {
@@ -4777,6 +4777,8 @@ impl Binder<'_, '_> {
                         let i = self.cast_explicit(i, &h)?;
                         match elem_domain {
                             Some(d) if !multidims => self.domain_check(i, d),
+                            // (A domain's value cast to its base type is of that type: `ARRAY[d]::text[]` is text[].)
+                            None if !self.deparse && !matches!(i, Expr::Const(..) | Expr::Relabel(..)) && self.declared_domain(&i).is_some() => Ok(Expr::Relabel(Box::new(i), h.clone())),
                             _ => Ok(i),
                         }
                     })
@@ -7009,6 +7011,7 @@ impl Binder<'_, '_> {
         };
         if f.agg_distinct && !ordered_set {
             for (a, n) in a2.iter().zip(&f.args) {
+                self.check_key_collation(a, n, &[])?;
                 let ty = a.ty();
                 super::select::require_equality(&ty, super::ast::location(n)).map_err(|e| self.type_error(e, a))?;
                 // (transformDistinctClause for an aggregate: its input is sorted. An anonymous
@@ -9039,6 +9042,10 @@ impl Binder<'_, '_> {
         lvl.fn_name = fdef.name.clone();
         lvl.params = args.to_vec();
         lvl.inline_args = std::mem::take(&mut self.fold_args);
+        lvl.input_coll = Some(match self.call_collation(args) {
+            Ok(Some(c)) => c,
+            _ => "default".to_string(),
+        });
         lvl.fn_args = Some(
             fdef.args
                 .iter()
@@ -10997,7 +11004,13 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
+    let arrays = args.len() == 2 && args.iter().all(|a| matches!(a.ty(), DataType::Array(_)));
     Some(match def.name {
+        "=" if arrays => indeterminate::<8>,
+        "<>" if arrays => indeterminate::<9>,
+        "&&" if arrays => indeterminate::<10>,
+        "@>" if arrays => indeterminate::<11>,
+        "<@" if arrays => indeterminate::<12>,
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
         | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bttextcmp"
         | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
@@ -11013,10 +11026,42 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     })
 }
 
+/// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`) says of two arrays before it compares two
+/// elements, as array_eq and array_contain_compare do; None: it comes to that.
+fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array::ArrayValue) -> Option<bool> {
+    let some = |x: &crate::types::array::ArrayValue| x.items.iter().any(|v| !v.is_null());
+    let inside = |x: &crate::types::array::ArrayValue, of: &crate::types::array::ArrayValue| match x.items.first() {
+        None => Some(true),
+        Some(v) => (v.is_null() || !some(of)).then_some(false),
+    };
+    match k {
+        10 => (!some(a) || !some(b)).then_some(false),
+        11 => inside(b, a),
+        12 => inside(a, b),
+        _ => {
+            let equal = match a.dims == b.dims {
+                false => Some(false),
+                true => match a.items.iter().zip(&b.items).find(|(x, y)| !(x.is_null() && y.is_null())) {
+                    None => Some(true),
+                    Some((x, y)) => (x.is_null() || y.is_null()).then_some(false),
+                },
+            };
+            equal.map(|e| e == (k == 8))
+        }
+    }
+}
+
 /// A call whose inputs derive no collation, where it needs one.
-fn indeterminate<const K: u8>(_: &[Value], _: &func::FnCtx) -> Result<Value> {
+fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> {
+    // (Arrays: their elements are compared, which arrays of another shape or without any never come to.)
+    if K >= 8
+        && let [Value::Array(a), Value::Array(b)] = args
+        && let Some(r) = undecided(K, a, b)
+    {
+        return Ok(Value::Bool(r));
+    }
     let what = match K {
-        0 => "string comparison",
+        0 | 8.. => "string comparison",
         1 => "upper() function",
         2 => "lower() function",
         3 => "initcap() function",
@@ -11113,7 +11158,7 @@ pub(crate) fn hash_key(eq: &Expr, key: Expr) -> Expr {
         };
         return Expr::Call(Arc::new(d), vec![key], ty);
     }
-    if !std::ptr::fn_addr_eq(def.imp, indeterminate::<0> as func::FnImpl) {
+    if !no_collation(def) {
         return key;
     }
     let ty = key.ty();
@@ -11145,6 +11190,11 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
         ..(*eq.def).clone()
     };
     Expr::Call(Arc::new(def), vec![key], ty)
+}
+
+/// Whether a comparison is one that fails for want of a collation, comparing or hashing (`sublink_comparisons`).
+pub(crate) fn no_collation(def: &func::FuncDef) -> bool {
+    [indeterminate::<0> as func::FnImpl, indeterminate::<7>, indeterminate::<8>].iter().any(|f| std::ptr::fn_addr_eq(def.imp, *f))
 }
 
 /// Whether a sort key's comparison is one that fails for want of a collation.
