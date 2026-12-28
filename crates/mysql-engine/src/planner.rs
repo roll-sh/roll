@@ -198,7 +198,7 @@ fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
         ExprKind::And(l) => l.iter().for_each(|e| rejects(e, out)),
         ExprKind::Or(l) => {
             let mut all: Option<BTreeSet<usize>> = None;
-            for e in l {
+            for e in l.iter() {
                 let mut its = BTreeSet::new();
                 rejects(e, &mut its);
                 all = Some(match all {
@@ -503,9 +503,10 @@ struct Piece {
 /// The plan of a tree whose rows meet `conditions`. `known` are the slots of rows to the left of
 /// it, which it may read.
 fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
+    crate::bounds::step();
     let (mut items, mut reads) = (Vec::new(), BTreeSet::new());
     let nested = matches!(&tree, Tree::Join { left, right, .. } if [left, right].into_iter().any(|t| matches!(**t, Tree::Join { .. })));
-    if !nested || !order.is_empty() {
+    if !nested || !order.is_empty() || crate::bounds::doubles() {
         return crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order));
     }
     items_and_reads(&tree, &mut items, &mut reads);
@@ -640,6 +641,8 @@ fn join_order(f: &From, pieces: &[Piece], conditions: &[Expr], known: &BTreeSet<
         let (mut rows, mut cost) = alone[first];
         slots.extend(&pieces[first].slots);
         while order.len() < pieces.len() {
+            // (Sixty tables that are looked at from each other are many.)
+            crate::bounds::long_step();
             let mut next: Option<(usize, f64, f64)> = None;
             for n in 0..pieces.len() {
                 if order.contains(&n) || !ready(&pieces[n], &slots) {
@@ -1279,7 +1282,7 @@ impl Ask<'_> {
             return None;
         }
         let mut out: Vec<Expr> = Vec::with_capacity(list.len());
-        for (e, by) in list {
+        for (e, by) in list.iter() {
             let same = matches!(by.0.by, As::Int | As::Decimal | As::Real | As::Str(_)) && same_order(by.0.by, &a.ty, e) == Some(true);
             match &e.kind {
                 ExprKind::Const(Value::Null) => continue,

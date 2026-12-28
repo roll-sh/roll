@@ -1314,6 +1314,8 @@ pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str
         "mcp_upstream" => "mcp",
         "sqlite" => "sqlite",
         "mysql" => "mysql",
+        // Its card is only a way to it: whoever opens it is asked by roll code.
+        "ci" => "workspace",
         // An unknown kind: the workspace refuses it anyway; check it as the workspace's own.
         _ => "workspace",
     };
@@ -4063,6 +4065,8 @@ static ROWS: &[Row] = &[
     // Its repositories on GitHub, and moving one's jobs, which turns that on.
     row("GET", "/v1/code/owners/{owner}/ci/actions/repos", "code", R, Tgt::Product),
     row("POST", "/v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}", "code", ADMIN, Tgt::Product),
+    // The GitHub repositories whose jobs ran here, of every owner the caller works in (roll code picks them).
+    row("GET", "/v1/code/ci/repos", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]).needs_too(mints_credential),

@@ -6,18 +6,22 @@
 //! (the default) when the server offers it, `require`, `verify-ca` and `verify-full` always.
 //! Certificates are always verified, against the system roots plus the CA bundle given to
 //! [`PgMeta::connect_with`] (RDS needs its own bundle) and the URL's `sslrootcert`. A lost
-//! connection (a Postgres restart, a Multi-AZ failover) is re-established on the next call.
+//! connection (a Postgres restart, a Multi-AZ failover) is re-established on the next call, and one
+//! that doesn't answer any more is given up.
 //!
 //! Every write notifies `mq_meta_changed` in its transaction, and the connection listens on it, so
 //! followers read the change log when something changed ([`MetaStore::changed`]) rather than
 //! polling the version row: ten reads a second per node were most of an idle system database's
 //! work.
 
+use anyhow::Context;
 use async_trait::async_trait;
 use mq_core::meta::{Change, MetaStore};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard, watch};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -25,6 +29,8 @@ use tracing::{info, warn};
 
 pub struct PgMeta {
     client: Mutex<Client>,
+    /// It didn't answer in time.
+    hangs: AtomicBool,
     /// Bumped on every `mq_meta_changed` notification and whenever the connection is re-opened
     /// (notifications sent while it was down are lost).
     changed: watch::Sender<u64>,
@@ -37,6 +43,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mq.mq_meta (kind TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, version BIGINT NOT NULL, PRIMARY KEY (kind, key));
 CREATE INDEX IF NOT EXISTS mq_meta_vhost ON mq.mq_meta (kind, split_part(key, E'\\x1f', 1));
 CREATE TABLE IF NOT EXISTS mq.mq_meta_log (version BIGINT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, value JSONB);
+CREATE INDEX IF NOT EXISTS mq_meta_log_key ON mq.mq_meta_log (kind, key);
 CREATE TABLE IF NOT EXISTS mq.mq_meta_version (id INT PRIMARY KEY CHECK (id = 1), version BIGINT NOT NULL);
 INSERT INTO mq.mq_meta_version (id, version) VALUES (1, 0) ON CONFLICT DO NOTHING;
 DELETE FROM mq.mq_meta WHERE kind IN ('mq_node', 'mq_owner')
@@ -71,26 +78,76 @@ impl PgMeta {
         let created = create_schema(&client).await;
         client.batch_execute(&format!("SELECT pg_advisory_unlock({SCHEMA_LOCK})")).await?;
         created?;
-        Ok(Arc::new(PgMeta { client: Mutex::new(client), changed, config, tls, url: redact(url) }))
+        Ok(Arc::new(PgMeta { client: Mutex::new(client), hangs: AtomicBool::new(false), changed, config, tls, url: redact(url) }))
     }
 
     /// The connection, re-established if it was lost.
     async fn client(&self) -> anyhow::Result<MutexGuard<'_, Client>> {
         let mut c = self.client.lock().await;
-        if c.is_closed() {
-            *c = open(&self.config, self.tls.as_ref(), &self.changed).await?;
+        if c.is_closed() || self.hangs.load(Ordering::Acquire) {
+            *c = tokio::time::timeout(ANSWERS_WITHIN, open(&self.config, self.tls.as_ref(), &self.changed)).await.context("connecting to the metadata store took too long")??;
+            self.hangs.store(false, Ordering::Release);
             self.changed.send_modify(|n| *n = n.wrapping_add(1));
             info!(url = %self.url, "metadata connection re-established");
         }
         Ok(c)
     }
 
-    /// Write `value` (or delete) inside a transaction that takes the next version.
+    /// What was asked, while the caller holds the connection. No answer in time: the connection may
+    /// have died without a word, and the next one to ask opens another.
+    async fn answer<T, E: Into<anyhow::Error>>(&self, within: Duration, asked: impl Future<Output = Result<T, E>>) -> anyhow::Result<T> {
+        match tokio::time::timeout(within, asked).await {
+            Ok(r) => r.map_err(Into::into),
+            Err(_) => {
+                self.hangs.store(true, Ordering::Release);
+                anyhow::bail!("the metadata store didn't answer within {} s", within.as_secs())
+            }
+        }
+    }
+
     async fn write(&self, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
         let mut c = self.client().await?;
+        self.answer(WORKS_WITHIN, Self::write_on(&mut c, kind, key, value, expected)).await
+    }
+
+    async fn delete_queue_on(c: &mut Client, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {
+        let row = mq_core::meta::key(&[vhost, name]);
         let tx = c.transaction().await?;
+        let v: i64 = tx.query_one("UPDATE mq.mq_meta_version SET version = version + 1 WHERE id = 1 RETURNING version", &[]).await?.get(0);
+        let cur: Option<i64> = tx.query_opt("SELECT version FROM mq.mq_meta WHERE kind = 'queue' AND key = $1", &[&row]).await?.map(|r| r.get(0));
+        if cur != Some(version) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        // Each row's deletion is a change of its own, from version `v` on.
+        let last: i64 = tx
+            .query_one(
+                "WITH gone AS (
+                   DELETE FROM mq.mq_meta WHERE (kind = 'queue' AND key = $1)
+                     OR (kind = 'binding' AND split_part(key, E'\\x1f', 1) = $2 AND split_part(key, E'\\x1f', 3) = 'q' AND split_part(key, E'\\x1f', 4) = $3)
+                   RETURNING kind, key),
+                 log AS (
+                   INSERT INTO mq.mq_meta_log (version, kind, key, value)
+                   SELECT $4::bigint - 1 + row_number() OVER (ORDER BY kind, key), kind, key, NULL FROM gone RETURNING version)
+                 SELECT max(version) FROM log",
+                &[&row, &vhost, &name, &v],
+            )
+            .await?
+            .get(0);
+        tx.execute("UPDATE mq.mq_meta_version SET version = $1 WHERE id = 1", &[&last]).await?;
+        tx.batch_execute(&format!("NOTIFY {CHANNEL}")).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Write `value` (or delete) inside a transaction that takes the next version.
+    async fn write_on(c: &mut Client, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
+        let tx = c.transaction().await?;
+        // Writes take turns from here on, so what they find is still so when they write. (A row that
+        // isn't there yet can't be locked.)
+        let v: i64 = tx.query_one("UPDATE mq.mq_meta_version SET version = version + 1 WHERE id = 1 RETURNING version", &[]).await?.get(0);
         if let Some(exp) = expected {
-            let cur: Option<i64> = tx.query_opt("SELECT version FROM mq.mq_meta WHERE kind = $1 AND key = $2 FOR UPDATE", &[&kind, &key]).await?.map(|r| r.get(0));
+            let cur: Option<i64> = tx.query_opt("SELECT version FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key]).await?.map(|r| r.get(0));
             if cur != exp {
                 tx.rollback().await?;
                 return Ok(None);
@@ -102,7 +159,6 @@ impl PgMeta {
                 return Ok(None);
             }
         }
-        let v: i64 = tx.query_one("UPDATE mq.mq_meta_version SET version = version + 1 WHERE id = 1 RETURNING version", &[]).await?.get(0);
         match value {
             Some(val) => {
                 tx.execute(
@@ -126,6 +182,11 @@ impl PgMeta {
         Ok(Some(v))
     }
 }
+
+/// How long the store may take for a row, or to connect.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+/// How long it may take for many rows, and for a write: writes wait for each other.
+const WORKS_WITHIN: Duration = Duration::from_secs(30);
 
 /// What every write notifies and every connection listens on.
 const CHANNEL: &str = "mq_meta_changed";
@@ -195,7 +256,7 @@ fn redact(url: &str) -> String {
 impl MetaStore for PgMeta {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         let c = self.client().await?;
-        Ok(c.query_opt("SELECT value FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key]).await?.map(|r| r.get(0)))
+        Ok(self.answer(ANSWERS_WITHIN, c.query_opt("SELECT value FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key])).await?.map(|r| r.get(0)))
     }
 
     async fn put(&self, kind: &str, key: &str, value: &Value) -> anyhow::Result<i64> {
@@ -209,13 +270,13 @@ impl MetaStore for PgMeta {
 
     async fn list(&self, kind: &str) -> anyhow::Result<Vec<(String, Value)>> {
         let c = self.client().await?;
-        Ok(c.query("SELECT key, value FROM mq.mq_meta WHERE kind = $1 ORDER BY key", &[&kind]).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        Ok(self.answer(WORKS_WITHIN, c.query("SELECT key, value FROM mq.mq_meta WHERE kind = $1 ORDER BY key", &[&kind])).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     async fn list_vhost(&self, kind: &str, vhost: &str) -> anyhow::Result<Vec<(String, Value)>> {
         // Matches the `mq_meta_vhost` index; unlike a key range it doesn't depend on collation.
         let c = self.client().await?;
-        let rows = c.query("SELECT key, value FROM mq.mq_meta WHERE kind = $1 AND split_part(key, E'\\x1f', 1) = $2 ORDER BY key", &[&kind, &vhost]).await?;
+        let rows = self.answer(WORKS_WITHIN, c.query("SELECT key, value FROM mq.mq_meta WHERE kind = $1 AND split_part(key, E'\\x1f', 1) = $2 ORDER BY key", &[&kind, &vhost])).await?;
         Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
@@ -225,19 +286,34 @@ impl MetaStore for PgMeta {
 
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         let c = self.client().await?;
-        Ok(c.query_opt("SELECT value, version FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key]).await?.map(|r| (r.get(0), r.get(1))))
+        Ok(self.answer(ANSWERS_WITHIN, c.query_opt("SELECT value, version FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key])).await?.map(|r| (r.get(0), r.get(1))))
     }
 
     async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<Change>, i64)> {
         let c = self.client().await?;
-        let latest: i64 = c.query_one("SELECT version FROM mq.mq_meta_version WHERE id = 1", &[]).await?.get(0);
+        let latest: i64 = self.answer(ANSWERS_WITHIN, c.query_one("SELECT version FROM mq.mq_meta_version WHERE id = 1", &[])).await?.get(0);
         if version >= latest {
             return Ok((vec![], latest));
         }
-        let rows = c.query("SELECT version, kind, key, value FROM mq.mq_meta_log WHERE version > $1 ORDER BY version LIMIT 10000", &[&version]).await?;
+        let rows = self.answer(WORKS_WITHIN, c.query("SELECT version, kind, key, value FROM mq.mq_meta_log WHERE version > $1 ORDER BY version LIMIT 10000", &[&version])).await?;
         let changes: Vec<Change> = rows.into_iter().map(|r| Change { version: r.get(0), kind: r.get(1), key: r.get(2), value: r.get(3) }).collect();
         let upto = changes.last().map(|c| c.version).unwrap_or(latest);
         Ok((changes, upto))
+    }
+
+    async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
+        Ok(self.write(kind, key, None, Some(Some(version))).await?.is_some())
+    }
+
+    async fn delete_queue(&self, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {
+        let mut c = self.client().await?;
+        self.answer(WORKS_WITHIN, Self::delete_queue_on(&mut c, vhost, name, version)).await
+    }
+
+    async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<Value>>> {
+        let c = self.client().await?;
+        let rows = self.answer(ANSWERS_WITHIN, c.query("SELECT value FROM mq.mq_meta_log WHERE kind = $1 AND key = $2 ORDER BY version", &[&kind, &key])).await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 
     fn changed(&self) -> Option<watch::Receiver<u64>> {
@@ -311,6 +387,47 @@ mod tests {
 
     fn sent_user(startup: &[u8]) -> bool {
         startup.windows(14).any(|w| w == b"user\0rollmeta\0")
+    }
+
+    /// A connection that died without a word is given up, and the next call opens another.
+    #[tokio::test]
+    async fn a_store_that_does_not_answer_is_asked_over_another_connection() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config: tokio_postgres::Config = format!("postgres://u@{}/meta?sslmode=disable", l.local_addr().unwrap()).parse().unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = connections.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                n.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    // Lets everybody in, takes LISTEN, and answers nothing else.
+                    let len = s.read_u32().await.unwrap() as usize;
+                    s.read_exact(&mut vec![0; len - 4]).await.unwrap();
+                    s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+                    while let Ok(what) = s.read_u8().await {
+                        let len = s.read_u32().await.unwrap() as usize;
+                        s.read_exact(&mut vec![0; len - 4]).await.unwrap();
+                        if what == b'Q' {
+                            s.write_all(b"C\0\0\0\x0bLISTEN\0Z\0\0\0\x05I").await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let (changed, _) = watch::channel(0);
+        let client = open(&config, None, &changed).await.unwrap();
+        let meta = PgMeta { client: Mutex::new(client), hangs: AtomicBool::new(false), changed, config, tls: None, url: "test".into() };
+        for connection in 1..=2 {
+            // Asked in real time, so that the connection is there; only the waiting is skipped.
+            let mut asked = Box::pin(meta.get("queue", "jobs"));
+            let _ = tokio::time::timeout(Duration::from_millis(300), &mut asked).await;
+            assert_eq!(connections.load(Ordering::SeqCst), connection);
+            tokio::time::pause();
+            let e = asked.await.unwrap_err();
+            tokio::time::resume();
+            assert!(e.to_string().contains("didn't answer within 10 s"), "{e:#}");
+        }
     }
 
     #[tokio::test]

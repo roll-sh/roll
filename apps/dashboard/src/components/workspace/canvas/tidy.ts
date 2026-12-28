@@ -3,7 +3,7 @@ import { linesOf } from "./lines";
 
 /** What of the canvas the cards may take, at 100%. */
 export type Room = { width: number; height: number };
-const isApp = (kind: string) => kind === "service" || kind === "repo";
+const isApp = (kind: string) => kind === "service" || kind === "repo" || kind === "ci";
 
 /** Whether two straight lines cross. */
 function cross(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number) {

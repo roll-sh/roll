@@ -1,7 +1,7 @@
 # GitHub Actions on roll
 
-Keep your workflows, and your repositories on GitHub. Open **CI** in roll's dashboard and press **Move to roll**
-beside a repository: roll finds the jobs it can run, changes one line of each, and opens that as a pull request
+Keep your workflows, and your repositories on GitHub. Open **Set up CI** on roll's Home, or add **CI** to a
+project's canvas, and press **Move to roll** beside a repository: roll finds the jobs it can run, changes one line of each, and opens that as a pull request
 on GitHub.
 
 ```yaml
@@ -30,7 +30,7 @@ longest ago goes, as does what nobody used for 14 days.
 
 ## Turning it on
 
-1. **Connect GitHub** on the dashboard's CI page ([github-app.md](github-app.md)). Nothing is imported: roll reads the
+1. **Connect GitHub** in the popup ([github-app.md](github-app.md)). Nothing is imported: roll reads the
    workflows on GitHub.
 2. **Pick a repository.** Each lists its jobs, what its `runs-on` says now and would say, and what a minute costs.
    Jobs that stay where they are say why. **Move to roll** opens the pull request. The first one also turns roll on
@@ -38,8 +38,12 @@ longest ago goes, as does what nobody used for 14 days.
 3. **Merge it.** Jobs that run on pull requests run at roll on this one, so you see them work first. To go back,
    revert it.
 
+Home then shows the month's minutes against the plan's free ones, a bar a day, and what each repository used. On a
+project's canvas a repository's CI is a card, joined to the app that's built from it: what runs now, its minutes,
+and its jobs. The card only shows it. Taking it off changes no workflow.
+
 In a terminal it's `roll ci actions acme/web`, then the same with `--open`. Or write `runs-on: roll` yourself, and
-turn it on under **Machines and prices** on the CI page or with `roll ci actions acme on`.
+turn it on under **Machines and prices** in the popup or with `roll ci actions acme on`.
 
 **What moves.** Each job gets a machine of the size it had:
 
@@ -58,7 +62,7 @@ workflow with nothing but those values changed. Otherwise it says which line to 
 - **An organisation.** GitHub shares runners between the repositories of an organisation. A personal account
   can't have shared ones: move the repositories to an organisation (free at GitHub).
 - **Two permissions.** roll's GitHub App needs "Self-hosted runners" on the organisation and "Workflows" on
-  its repositories, both read and write. While one is missing, the CI page links to where an owner of the
+  its repositories, both read and write. While one is missing, the popup links to where an owner of the
   organisation approves it.
 - **A private repository.** GitHub runs public ones for free, and leaves them out of the default runner group, where
   roll's runners are, unless an admin lets them in. An admin who does can write the line by hand.

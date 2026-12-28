@@ -6,7 +6,6 @@ import { useModal } from "../use-modal";
 import { SkeletonLines } from "../loading";
 import { useMarkBusy } from "../mark-state";
 
-// Same control styles as databases.tsx.
 export const btn =
   "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:opacity-40";
 export const primary =

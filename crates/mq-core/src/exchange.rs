@@ -161,6 +161,10 @@ impl Exchange {
         self.index.read().all.clone()
     }
 
+    pub fn has_binding(&self, dest: &Dest, key: &str, args: &FieldTable) -> bool {
+        self.index.read().all.iter().any(|b| b.same(dest, key, args))
+    }
+
     pub fn binding_count(&self) -> usize {
         self.index.read().all.len()
     }

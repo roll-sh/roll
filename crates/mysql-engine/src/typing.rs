@@ -188,6 +188,8 @@ impl Typing<'_> {
                 _ => {}
             }
         }
+        // (Two that were collected have room for four, and a long sum is made of such pairs.)
+        args.shrink_to_fit();
         Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
     }
 
@@ -340,7 +342,7 @@ impl Typing<'_> {
             }
         }
         let upto = if below_it { Compare::Lt } else { Compare::Le };
-        if !x.is_light() {
+        if !x.is_light() && !crate::bounds::doubles() {
             let nullable = x.nullable || low.nullable || high.nullable;
             let mut both = vec![(Compare::Ge, low, By(above)), (upto, high, By(below))];
             if last_first {
@@ -668,9 +670,10 @@ impl Typing<'_> {
             return Ok(e);
         }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
-        let pairs = pairs.into_iter()
+        let mut pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        pairs.shrink_to_fit();
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
@@ -720,7 +723,7 @@ impl Typing<'_> {
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
-        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+        Ok(truth(ExprKind::In(Box::new(a), Arc::new(list), values), nullable))
     }
 
     /// The constants of a long list, when they are all compared alike.

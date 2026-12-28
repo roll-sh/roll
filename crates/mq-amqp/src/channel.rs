@@ -846,6 +846,7 @@ impl Channel {
                 exclusive_owner: Some(self.conn.info.id),
                 arguments: FieldTable::new(),
                 created_at: 0,
+                generation: String::new(),
             };
             let q = mq_core::queue::engine::spawn(meta, Default::default(), None, Arc::new(NoHost)).await.map_err(AmqpError::from)?;
             reply_to::register(&key, &q);

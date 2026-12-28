@@ -1,11 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { ServerlessList } from "@/components/serverless-list";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
-/** Every one of them, also those that can still be brought back: a canvas has only its project's. */
+/** roll's mails about an account's databases lead here. Home and ⌘K have the list. */
 export const Route = createFileRoute("/dashboard/mysql/")({
-  head: () => pageHead({ title: "MySQL databases" }),
-  loader: () => prefetch("/v1/info"),
-  component: () => <ServerlessList kind="mysql" />,
+  beforeLoad: () => {
+    throw redirect({ href: "/dashboard", replace: true });
+  },
 });

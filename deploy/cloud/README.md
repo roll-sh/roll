@@ -10,6 +10,22 @@
     api.roll.sh (a token with Cache Rules Edit and Cache Purge, or an AWS sign-in for the fleet's);
   - room in the system database for a swap plus one more node: `SystemDbConnections=6` (a stack
     update) or a larger `max_connections` at PlanetScale.
+- **The live stack's template is behind main's: don't update from main unknowingly** (read on
+  2026-12-28). The update of 2026-12-27 was made from the live template with Postgres added, so what
+  main's has had since the middle of December isn't live, and the first update from main's brings all
+  of it ("Stack updates" says how to see it, and how to leave it out):
+  - **on at once, by no parameter:** previews built once on the fleet (`ROLL_CODE_FARGATE_BUILDS`,
+    #2830), with up to 200 GB of kept builds in the bucket (`ROLL_PREVIEWS_IMAGES_MAX_GB`) and the
+    rule `code-builds-noncurrent-1-day` for them; the labels of the preview tasks' `fetch` container for
+    builds and caches; the sandbox task's two users (#3113), if there is a `SandboxImage`; and the
+    deploy role's right to read the builder's push key;
+  - **off until its parameter says so:** closed previews (`PreviewsClosedEgress`, below), the browser
+    task (`PreviewsBrowser`), watched checks (`ChecksWatched`) and roll sqlite (`Sqlite`).
+
+  Nothing that is live is missing from main's. Previews' part is to go live in an update of its own, on a
+  day of its own (decided 2026-12-28). roll sqlite's trial leaves it out
+  ([sqlite-on.md](../../docs/databases/sqlite-on.md), step 1). Take this entry out once an update was made
+  from main's template.
 - **The fleet builder was dead for six days** (2026-12-16 17:38 to 2026-12-22 UTC). Its VM failed
   to boot ("Cannot open disk path: I/O error"): a volume that errored once kept erroring on its
   host until machined restarts. `wake_builder` started only a `stopped` VM, never a `failed` one,
@@ -765,6 +781,18 @@ aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
   --parameter-overrides ImageTag=$(deploy/cloud/deploy.sh current) [Name=Value …]
 ```
 
+**First see what the update brings**: everything that main's template has and the live one hasn't,
+whoever wrote it and whenever ("Deploy status" lists what is known to wait). This only reads:
+
+```sh
+aws cloudformation get-template --region us-east-1 --stack-name roll-cloud --template-stage Original \
+  --query TemplateBody --output text > live.yaml
+diff live.yaml deploy/cloud/aws/roll-cloud.yaml
+```
+
+To bring one change alone, add it to `live.yaml` and pass that as `--template-file`. Say so in
+"Deploy status" then, for the rest goes on waiting.
+
 Parameters you don't name keep their values. A change to the task definition (environment,
 sizes) rolls the fleet one node at a time, like a deploy, but without a canary. The isolated-work
 templates take their `fetch` image from `ImageTag` too, so a stack update moves them to the
@@ -779,7 +807,9 @@ stack update's change reaches the nodes even if a deploy got in its way.
   scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`). Scale-in
   waits 10 minutes.
 - Instances follow the nodes: the ECS capacity provider adds and removes them. Keep
-  `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary.
+  `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary. An
+  update after which no node fits today's instances (a larger `NodeMemory`) needs `2 × MaxNodes`: empty
+  ones go only once no node waits for an instance.
 - Every instance is on-demand by default: `OnDemandInstances` (3, one per zone) and
   `OnDemandAbovePercent` (100) for deploy spares, the canary and scale-out. Spot can run out in a
   zone: on the first deploy it left one zone empty and a deploy's spare unlaunchable. Lower
@@ -794,8 +824,10 @@ stack update's change reaches the nodes even if a deploy got in its way.
 
   ```sh
   aws autoscaling start-instance-refresh --region us-east-1 --auto-scaling-group-name <group> \
-    --preferences '{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200}'
+    --preferences '{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200, "ScaleInProtectedInstances": "Refresh"}'
   ```
+
+  ECS protects every instance that has a node, and without the last preference the refresh waits an hour for that to end, and fails.
 
 ## Alarms
 
