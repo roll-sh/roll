@@ -50838,3 +50838,10 @@ comparison is the key's own type's, and tells different values apart or goes by 
 - **Rows twice**: IN and EXISTS became plain joins where a unique index's column was "fixed" by such a clause (`reduce_unique`, `inner_unique`), or wasn't made unique (`unique_rel`'s constant), and where the join itself compared text columns as bpchars. **Rows missing**: a LEFT JOIN removed by `t::bpchar = ..`.
 - DISTINCT ON and ORDER BY of an expression or a cast to a domain with a collation (`const_exprs`, `col_of`).
 Golden a371_one_value.
+
+### A partition key that is an expression has the collation it derives (a371-67)
+
+`PARTITION BY LIST ((z || ''))` over a column under a collation compared and hashed under the database's: rows went to other partitions than in 18.6 (its queries still found them: a clause prunes only under the key's own
+collation), a RANGE key refused `A` between 'a' and 'b', and two partitions for equal values were accepted. `PartKeyCol::collation` holds what the expression derives now (`KeyCollation`, `Binder::bind_key`), written when the table is
+made, as partcollation is. A table made before has None there and stays under the default collation its rows were placed by; one restored from its dump gets the derived one, as in 18.6.
+pg_get_partkeydef and pg_get_indexdef show COLLATE only where it differs from what the expression derives (`def_key_collation`). Golden a371_partition_key_collation.

@@ -2163,14 +2163,23 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
-    /// `bind_over_table` of an index's or a partition's key; `.1`: it is of a string type and derives no collation, as its
-    /// columns' conflict.
-    pub fn bind_key(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<(Expr, bool)> {
+    /// `bind_over_table` of an index's or a partition's key, and the collation it derives.
+    pub fn bind_key(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<(Expr, KeyCollation)> {
         let rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
+        self.bind_key_over(rel, n, clause)
+    }
+
+    /// `bind_key` over `rel`.
+    pub(crate) fn bind_key_over(&mut self, rel: ScopeRel, n: &pb::Node, clause: Clause) -> Result<(Expr, KeyCollation)> {
         self.apart(Scope { rels: vec![rel] }, |b| {
             let e = b.in_clause(clause, |b| b.bind_expr(n))?;
-            let none = e.ty().collatable() && matches!(b.collation_of(&e)?, Coll::None | Coll::Conflict(..));
-            Ok((e, none))
+            let coll = match b.collation_of(&e)? {
+                _ if !e.ty().collatable() => KeyCollation::Default,
+                Coll::None | Coll::Conflict(..) => KeyCollation::Conflict,
+                Coll::Implicit(c) | Coll::Explicit(c, _) if c == "default" => KeyCollation::Default,
+                Coll::Implicit(c) | Coll::Explicit(c, _) => KeyCollation::Of(c),
+            };
+            Ok((e, coll))
         })
     }
 
@@ -4415,6 +4424,17 @@ pub enum Coll {
     Conflict(String, String),
     /// From a COLLATE clause (and where it is).
     Explicit(String, i32),
+}
+
+/// The collation the expression of an index's or a partition's key derives (`Binder::bind_key`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyCollation {
+    /// The database's, or its type has none.
+    Default,
+    /// Of a string type whose columns' collations conflict: it has none.
+    Conflict,
+    /// Another one, by name.
+    Of(String),
 }
 
 impl Coll {
