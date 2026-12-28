@@ -85,8 +85,25 @@ pub struct Session {
     pub(crate) tally: Arc<Tally>,
     /// What it evaluates now is for a program's variable: strict as what a column is given.
     pub(crate) storing: bool,
+    pub(crate) anew: Anew,
     /// Its login's own password, when it gave itself another: [`Session::new_password`].
     pub(crate) new_password: Option<[u8; 32]>,
+}
+
+/// A statement that finds no room and can begin again goes back to its text: its tree is a part of what it holds, and
+/// nobody waits for memory while they hold some. Whoever parsed it waits and parses it once more.
+#[derive(Default)]
+pub(crate) struct Anew {
+    /// Said by whoever has the text, of the statement they run next.
+    pub has_text: bool,
+    /// The statement at work can go back to its text. (A program's can't: it has none.)
+    pub can: bool,
+    /// It has gone back, and wanted so much memory in all.
+    pub wanted: Option<usize>,
+    /// How often it began again.
+    pub tries: u32,
+    /// Its time goes on.
+    pub limit: Option<crate::api::TimeLimit>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -160,7 +177,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", described: BTreeMap::new(), said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, anew: Anew::default(), new_password: None,
         }
     }
 
@@ -178,6 +195,7 @@ impl Session {
             killer: self.killer.clone(),
             me: self.me.clone(),
             storing: false,
+            anew: Anew::default(),
             new_password: None,
             // What a trigger does, the statement that fired it did.
             tally: self.tally.clone(),
@@ -263,7 +281,7 @@ impl Session {
                 self.warnings = self.fresh_warnings();
                 self.note(e)
             })?;
-            let _planned = self.grown.planned(tree.plan());
+            let planned = self.grown.planned(tree.plan());
             let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
@@ -278,8 +296,13 @@ impl Session {
                 self.me.statement(&text);
             }
             let next = parsed.next;
+            self.anew.has_text = true;
             let run = async { let parsed = parsed; self.run(&parsed.statement, text, &[], next.is_some(), sink).await };
             let ran = owning(height, run).await;
+            drop(planned);
+            if self.goes_back(&mut tree).await? {
+                continue;
+            }
             self.settle();
             ran?;
             match next {
@@ -298,7 +321,10 @@ impl Session {
         for tries in 1.. {
             let out = parse(&mode, tree);
             if tries > 3 || !matches!(&out, Err(e) if e.code == 1041) || !self.waits_for_room(tree, tries).await? {
-                self.has_room_enough();
+                // (What is left of a place that was kept for it is for the statement itself.)
+                if out.is_err() {
+                    self.has_room_enough();
+                }
                 return Ok(out);
             }
         }
@@ -325,11 +351,32 @@ impl Session {
             return Ok(false);
         }
         self.killer.place().is_brief(self.keeps_locks());
+        // Nor does it wait with the smaller place that it had.
+        self.killer.place().end();
         self.larger_place(wanted, tries).await.map(|()| true)
     }
 
+    /// The statement that ran, whose tree is gone, is to begin again from its text: there is room for all of it now.
+    async fn goes_back(&mut self, tree: &mut Kept) -> Result<bool> {
+        let Some(wanted) = self.anew.wanted.take() else {
+            self.anew = Anew::default();
+            self.has_room_enough();
+            return Ok(false);
+        };
+        tree.is(0);
+        let ready = self.place_for(wanted, self.anew.tries).await;
+        if let Err(e) = &ready {
+            self.anew = Anew::default();
+            self.killer.place().over();
+            self.warnings = self.fresh_warnings();
+            self.note(e);
+            self.row_count = -1;
+        }
+        ready.map(|()| true)
+    }
+
     /// What of that isn't needed goes back.
-    fn has_room_enough(&self) {
+    pub(crate) fn has_room_enough(&self) {
         if self.programs.nested.is_none() {
             self.killer.place().end();
         }
@@ -431,22 +478,31 @@ impl Session {
         self.count_text(&mut copy, text.len()).await?;
         let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::of(&self.engine, &self.killer);
-        let parsed = self.parsed(text.len(), &mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
-        let _planned = self.grown.planned(tree.plan());
         let mut converted = Kept::of(&self.engine, &self.killer);
         let mut params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
-        if by != "EXECUTE" {
-            self.as_written(&mut params, &mut converted).await?;
-        }
+        let mut first = true;
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         let around = (self.executes, self.said);
-        // (Of a query. The names in others are looked at when they run.)
-        (self.executes, self.said) = (by, matches!(parsed.statement.kind, mysql_parser::ast::StatementKind::Query(_)));
-        // Its own part, as of any other text: positions are counted from where it begins.
-        let text = text.slice_ref(parsed.statement.span.of(&text));
-        let ran = owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await;
-        (self.executes, self.said) = around;
-        ran
+        loop {
+            let parsed = self.parsed(text.len(), &mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
+            if std::mem::take(&mut first) && by != "EXECUTE" {
+                self.as_written(&mut params, &mut converted).await?;
+            }
+            let planned = self.grown.planned(tree.plan());
+            // (Of a query. The names in others are looked at when they run.)
+            (self.executes, self.said) = (by, matches!(parsed.statement.kind, mysql_parser::ast::StatementKind::Query(_)));
+            // Its own part, as of any other text: positions are counted from where it begins.
+            let its = text.slice_ref(parsed.statement.span.of(&text));
+            self.anew.has_text = true;
+            let ran = owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, its, &params, false, sink).await }).await;
+            (self.executes, self.said) = around;
+            drop(planned);
+            match self.goes_back(&mut tree).await {
+                Ok(true) => {}
+                Ok(false) => break ran,
+                Err(e) => break Err(e),
+            }
+        }
     }
 
     /// A text the protocol brought is like one that is written in the statement: in the connection's character set, and
@@ -645,6 +701,9 @@ impl Session {
         }
         self.killer.begin();
         self.leave_programs();
+        // (One that was cut off as it waited to begin again is in its place still.)
+        self.anew = Anew::default();
+        self.killer.place().over();
         // One that was dropped as it ran left its own.
         self.text = Default::default();
         self.count("questions");

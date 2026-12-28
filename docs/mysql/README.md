@@ -415,12 +415,14 @@ counts for both, down to 32 MB, which any database has.
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
 - A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
-  sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
-  budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
-  database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
-  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. What the store keeps of its changes and locks is in that place too. One that can't begin again (it has
-  sent rows, given a variable a value, taken a named lock, called a stored function, or fires triggers) waits a
-  third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+  sent nothing and changed nothing that shows, it goes back to its text and gives back all it holds, the parsed text too:
+  who waits with a part keeps from the others what they wait for. It waits in the budget's queue for a larger place, and is
+  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, then for
+  all there is beside what sessions and transactions keep. It waits up to 30 s each time, or 2 s in a transaction that has
+  locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
+  locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
+  procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
+  stored function, or fires triggers) waits a third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
