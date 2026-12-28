@@ -299,6 +299,8 @@ struct Gen<'a> {
 fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(x, _) | Expr::Collate(x, _, _) => strip(x),
+        // (A domain without constraints: eval_const_expressions leaves a RelabelType.)
+        Expr::CoerceToDomain(x, d) if !d.not_null && !d.array && d.checks.is_empty() && d.base.is_none() && d.fields.is_empty() => strip(x),
         Expr::Cast(x, from, to, false) if from.is_string() && from.cast_keeps(to) => strip(x),
         // (int4 and oid are binary coercible: `(x::oid)::integer` is two RelabelTypes over
         // the int4 `x`.)
@@ -342,7 +344,8 @@ fn key_match(operand: &Expr, key: &Expr) -> bool {
     }
     match o {
         Expr::Cast(inner, from, to, _) => {
-            strip(inner).same_as(k) && family(from).is_some() && family(from) == family(to) && from.cast_keeps(to)
+            let kin = family(from).is_some() && family(from) == family(to) || from.oid() == to.oid() || matches!((from, to), (DataType::Cidr, DataType::Inet));
+            strip(inner).same_as(k) && kin && from.cast_keeps(to)
         }
         _ => false,
     }
@@ -684,6 +687,7 @@ impl Gen<'_> {
                         return Match::Unsupported;
                     }
                 } else if other_ty.without_typmod() != key_ty.without_typmod()
+                    && !matches!((&key_ty, &other_ty), (DataType::Cidr, DataType::Inet))
                     && other_ty != DataType::Unknown
                 {
                     return Match::Unmatched;
@@ -1511,6 +1515,10 @@ pub fn const_conflict(quals: &[Expr]) -> bool {
     for q in quals {
         let Expr::Call(def, args, _) = q else { continue };
         if def.name != "=" || args.len() != 2 || def.coll.as_ref().is_some_and(|c| !c.deterministic) {
+            continue;
+        }
+        // (No btree family's equality, no class: these compare areas, lengths or numbers of points.)
+        if matches!(args[0].ty(), DataType::GBox | DataType::Circle | DataType::Path | DataType::Lseg | DataType::Line | DataType::Polygon | DataType::Point) {
             continue;
         }
         let coll = named(&args[0]).or_else(|| named(&args[1]));
