@@ -42345,6 +42345,7 @@ Golden a365_with_fails.
 - **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
 - Open: in a select list these run to their end, in 18.6 row by row: the last of several statements, a function with a SET clause, one that calls itself in a UNION ALL; of a function that gives no set 18.6 reads the last statement's first row. `FROM f() WITH ORDINALITY LIMIT 0` runs a STABLE body.
   DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
+- **Its body gives every column it returns, read or not** (cand/a365-62): one that isn't inlined is a statement of its own (`child_needs` of a `Plan::Context`). The columns nothing read were made NULL, so an error in one was lost and an INSERT wrote its rows.
 Golden a365_set_functions.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
