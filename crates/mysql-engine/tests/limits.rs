@@ -368,6 +368,16 @@ async fn large_rows_at_once(n: &Node) {
     let (said, mb, _) = cost(&mut s, "SELECT CAST(SUM(LENGTH(b)) AS UNSIGNED) FROM (SELECT b FROM docs ORDER BY LEFT(b, 4) DESC, id LIMIT 9) x").await;
     assert_eq!(said, "188743689\n");
     assert!(mb < SHARE as isize >> 20, "{mb} MB");
+    // Whoever keeps a short text of each has the text, and not all of its row.
+    run(&mut s, "CREATE TABLE named (id INT PRIMARY KEY, name VARCHAR(50), KEY name (name), b LONGTEXT)").await;
+    for id in 0..40 {
+        assert_eq!(run(&mut s, &format!("INSERT INTO named VALUES ({id}, CONCAT('n', {id}), REPEAT('{some}', 5))")).await, "");
+    }
+    for sql in ["SELECT name FROM named IGNORE INDEX (name) ORDER BY RIGHT(name, 1), id", "SELECT name, COUNT(*) FROM named IGNORE INDEX (name) GROUP BY name ORDER BY name", "SELECT a.name FROM named a IGNORE INDEX (name) JOIN named b IGNORE INDEX (name) ON a.name = b.name"] {
+        let (said, mb, _) = cost(&mut s, sql).await;
+        assert_eq!(said.lines().count(), 40, "{said}");
+        assert!(mb < 40, "{mb} MB: {sql}");
+    }
 }
 
 /// Each fits by itself and all of them together don't: every one is answered, and a change is made once. What
