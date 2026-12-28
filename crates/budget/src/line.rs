@@ -141,7 +141,9 @@ impl InMiddle<'_> {
         };
         let wait: usize = others.iter().map(|o| o.0).sum();
         // (The budget is asked without the lock: whoever keeps what can go is asked for it in turn.)
-        let helped = room.could_have(statements.saturating_sub(wait + has)) >= lacks;
+        // (What of the spare is in use may be by those who wait, and stays as long as they do. It is little, but what one lacks is
+        // seldom much more than there is.)
+        let helped = room.could_have(statements.saturating_sub(wait + has)).saturating_sub(in_use) >= lacks;
         if !helped && !on_their_way && others.iter().any(|(has, lacks)| room.could_have(statements.saturating_sub(*has)) >= *lacks) {
             return false;
         }
