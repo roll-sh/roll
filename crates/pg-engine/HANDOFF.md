@@ -50651,3 +50651,9 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## A NOT EXISTS over a join checks all its conditions (agent 365, cand/a365-84, 2026-12-28)
+
+A NOT EXISTS pulled up as an anti join has its written equalities put back where its level had replaced them by comparisons with the outer value (`anti_written`, binder/sublink.rs), unless its FROM list still has them. What it still has was read from every join of it, a semi or anti join's own clauses included. Such a join gives its left side's columns only, so over the FROM list's row its right side's numbers are those of the item next to it: `x.k = y.k` of a view's EXISTS stood for `x.k = t.k`, and the condition between the view and `t` was checked nowhere. Only what holds for every row counts now: inner joins' clauses, and those below an outer, semi or anti join's kept side.
+- Open, older: such a NOT EXISTS stays a SubPlan where 18.6 joins it when the outer value has reached the view's own EXISTS (`Filter: (o.k = y.k)` on its right side; `sub_join` gives up there). The rows are right, the time isn't.
+Golden a365_not_exists_joins.

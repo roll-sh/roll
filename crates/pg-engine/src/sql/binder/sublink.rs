@@ -1404,7 +1404,7 @@ fn anti_written(corr: &[Expr], written: &[Expr], rhs: &Plan) -> Option<(Vec<Expr
     let mut have: Vec<(Expr, Expr)> = Vec::new();
     fn joins_eqs(p: &Plan, off: usize, out: &mut Vec<(Expr, Expr)>) {
         match p {
-            Plan::Join { left, right, cond, hash, nleft, .. } => {
+            Plan::Join { kind: JoinKind::Inner, left, right, cond, hash, nleft, .. } => {
                 let mut parts = Vec::new();
                 if let Some(c) = cond {
                     conjuncts(c.clone(), &mut parts);
@@ -1425,6 +1425,11 @@ fn anti_written(corr: &[Expr], written: &[Expr], rhs: &Plan) -> Option<(Vec<Expr
                 joins_eqs(left, off, out);
                 joins_eqs(right, off + nleft, out);
             }
+            // (Another join's own clauses don't hold for every row it gives. A semi or anti join
+            // gives its left side's columns only: its right side's numbers are, over this row,
+            // those of whatever is joined to it.)
+            Plan::Join { kind: JoinKind::Left | JoinKind::Semi | JoinKind::Anti, left, .. } => joins_eqs(left, off, out),
+            Plan::Join { kind: JoinKind::Right, right, nleft, .. } => joins_eqs(right, off + nleft, out),
             Plan::Filter { input, .. } => joins_eqs(input, off, out),
             _ => {}
         }
