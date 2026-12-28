@@ -432,6 +432,10 @@ counts for both, down to 32 MB, which any database has.
   - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
     keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
     waits for such a row, only the time ends it.
+  - **Who is starved:** when small statements whose triggers need much come again and again, they use up what comes free, and
+    a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
+    trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
+    to 40 s.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
