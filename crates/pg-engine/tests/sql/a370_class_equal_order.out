@@ -1,0 +1,142 @@
+> create function eo_c(json, json) returns int language sql immutable as $$ select btint4cmp(($1->>'a')::int % 10, ($2->>'a')::int % 10) $$
+-- CREATE FUNCTION
+
+> create function eo_l(json, json) returns bool language sql immutable as 'select eo_c($1, $2) < 0'
+-- CREATE FUNCTION
+
+> create function eo_e(json, json) returns bool language sql immutable as 'select eo_c($1, $2) = 0'
+-- CREATE FUNCTION
+
+> create operator <~ (leftarg = json, rightarg = json, function = eo_l)
+-- CREATE OPERATOR
+
+> create operator =~ (leftarg = json, rightarg = json, function = eo_e, commutator = =~)
+-- CREATE OPERATOR
+
+> create operator class eo_ops default for type json using btree as operator 1 <~, operator 3 =~, function 1 eo_c(json, json)
+-- CREATE OPERATOR CLASS
+
+> create type eo_t as (x int, j json)
+-- CREATE TYPE
+
+> create table eo (v json[], c eo_t, n int)
+-- CREATE TABLE
+
+> insert into eo select array[json_build_object('a', g % 50)], row(1, json_build_object('a', g % 50))::eo_t, g * 7919 % 2003 from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> create index on eo (v, n)
+-- CREATE INDEX
+
+> create index on eo (c, n)
+-- CREATE INDEX
+
+> analyze eo
+-- ANALYZE
+
+> select n from eo where v = array['{"a": 7}'::json] order by n limit 6
+n:int4
+58
+59
+60
+61
+62
+63
+-- SELECT 6
+
+> select n from eo where v = array['{"a": 7}'::json] order by n desc limit 6
+n:int4
+1995
+1994
+1993
+1992
+1991
+1990
+-- SELECT 6
+
+> select min(n), max(n) from eo where v = array['{"a": 7}'::json]
+min:int4 | max:int4
+58 | 1995
+-- SELECT 1
+
+> select n from eo where c = row(1, '{"a": 27}'::json)::eo_t order by n limit 6
+n:int4
+58
+59
+60
+61
+62
+63
+-- SELECT 6
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> select n from eo where v = array['{"a": 7}'::json] order by n limit 6
+n:int4
+58
+59
+60
+61
+62
+63
+-- SELECT 6
+
+> select n from eo where c = row(1, '{"a": 27}'::json)::eo_t order by n limit 6
+n:int4
+58
+59
+60
+61
+62
+63
+-- SELECT 6
+
+> select v[1]->>'a', n from eo where v = array['{"a": 7}'::json] and n < 60 order by n
+?column?:text | n:int4
+37 | 58
+7 | 59
+-- SELECT 2
+
+> select (select n from eo y where y.v = x.v order by n limit 1) from eo x order by x.n limit 5
+n:int4
+1
+1
+1
+1
+1
+-- SELECT 5
+
+> reset all
+-- RESET
+
+> drop table eo
+-- DROP TABLE
+
+> drop type eo_t
+-- DROP TYPE
+
+> drop operator family eo_ops using btree cascade
+-- DROP OPERATOR FAMILY
+
+> drop operator <~ (json, json)
+-- DROP OPERATOR
+
+> drop operator =~ (json, json)
+-- DROP OPERATOR
+
+> drop function eo_l(json, json)
+-- DROP FUNCTION
+
+> drop function eo_e(json, json)
+-- DROP FUNCTION
+
+> drop function eo_c(json, json)
+-- DROP FUNCTION
+
