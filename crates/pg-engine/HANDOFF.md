@@ -50536,3 +50536,10 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+### What an expression carried up reads is needed of its scan (a371-72)
+
+**Wrong rows, silently**: `t LEFT JOIN (SELECT coalesce(p.c, 5) .. FROM p WHERE EXISTS (..)) ON ..` with p partitioned gave 5 for every row. The expression is a PlaceHolderVar computed at p's scan; the ordered scans of a partitioned
+table's members (`merged_paths`, `order_members`) were told what is needed above the scan only, so an index without c was read alone, and c was NULL. `given_by` asks for both, for the foreign scans and a partition-wise sub-plan too.
+The check meant to refuse such a plan (`uncovered`) set an error that nobody read where the level is planned while the statement is analyzed (`Step::Planned`), which is every join under a sub-select or an aggregate: it is read there now.
+Found by the farm (area nested), whose checked build asserts it. Golden a371_carried_up_column.

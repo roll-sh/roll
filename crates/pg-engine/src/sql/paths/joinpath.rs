@@ -2443,6 +2443,13 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         any_phv(&|p| p.eval_at & !set != 0 && p.col != g)
     }
 
+    /// Column `g` is one the scan of `set`, an item, has to give: needed above it, or read by a PlaceHolderVar computed at it
+    /// (its target's: check_index_only, deparseTargetList).
+    fn given_by(&self, g: usize, set: u32) -> bool {
+        self.needed_above(g, set)
+            || self.phvs.iter().any(|p| p.eval_at & !set == 0 && p.col != g && p.expr.columns().contains(&g) && self.given_by(p.col, set))
+    }
+
     fn rel_index(&self, set: u32) -> Option<usize> {
         self.rel_map.get(&set).copied()
     }
@@ -2808,7 +2815,7 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
-        let needed: Vec<bool> = (0..leaf.ncols).map(|k| self.needed_above(leaf.off + k, set)).collect();
+        let needed: Vec<bool> = (0..leaf.ncols).map(|k| self.given_by(leaf.off + k, set)).collect();
         let mut out = Vec::new();
         for gk in cands {
             let keys: Vec<SortKey> = gk
@@ -4274,7 +4281,7 @@ impl Search<'_, '_, '_> {
                 // (The member's target list computes the leaf's values: a UNION ALL arm's
                 // expressions, per row (cost_index's pathtarget cost).)
                 let tl: f64 = (0..leaf.ncols)
-                    .filter(|&k| self.needed_above(leaf.off + k, set))
+                    .filter(|&k| self.given_by(leaf.off + k, set))
                     .filter_map(|k| m.exprs.get(k).cloned().flatten())
                     .filter(|e| !matches!(e, Expr::Col(..)))
                     .map(|e| costs::qual_cost(&e))
@@ -7720,8 +7727,7 @@ impl Search<'_, '_, '_> {
                     // The members each in the order, under the Sort EXPLAIN shows as their
                     // Merge Append.
                     let set = 1u32 << leaf;
-                    let needed: Vec<bool> =
-                        (0..l.ncols).map(|k| self.needed_above(l.off + k, set)).collect();
+                    let needed: Vec<bool> = (0..l.ncols).map(|k| self.given_by(l.off + k, set)).collect();
                     let mut input = plan;
                     self.pl.order_members(&mut input, &m.0, &needed, m.1, None);
                     plan = Plan::Sort {
