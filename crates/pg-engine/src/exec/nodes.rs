@@ -565,6 +565,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             scan,
             custom,
             definer,
+            folds,
         } => {
             // STRICT: over a NULL a function in FROM isn't called. (A select list's call has seen to
             // it.)
@@ -597,17 +598,17 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
                     let planned = match custom {
-                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?,
-                        None => None,
+                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds),
+                        None => Ok(None),
                     };
+                    let failed = |e| Ok(Box::new(FailedNode(e)) as Box<dyn Node>);
                     let (plan, own) = match planned {
-                        Some((plan, own)) => (plan, Some(Arc::new(own))),
-                        None => {
-                            if let Some(e) = crate::sql::binder::planning_error(input, ctx) {
-                                return Err(e);
-                            }
-                            (input.clone(), perms.clone())
-                        }
+                        Ok(Some((plan, own))) => (plan, Some(Arc::new(own))),
+                        Ok(None) => match crate::sql::binder::planning_error(input, folds.as_deref().map_or(&[], Vec::as_slice), ctx) {
+                            Some(e) => return failed(e),
+                            None => (input.clone(), perms.clone()),
+                        },
+                        Err(e) => return failed(e),
                     };
                     let plan = match own {
                         Some(own) => {
@@ -12064,6 +12065,16 @@ impl NestedExplain {
 /// in FROM also the function scan's above it.
 fn sql_fn_frame(scan: bool) -> usize {
     crate::stack::PG_SQL_FN_FRAME + if scan { crate::stack::PG_FUNCSCAN_FRAME } else { 0 }
+}
+
+/// A function's statement whose planning failed: the function's error once its first row is asked for, when it is called. (A
+/// join that never reads it, a LIMIT 0, has none.)
+struct FailedNode(crate::error::Error);
+
+impl Node for FailedNode {
+    fn next(&mut self, _: &ExecCtx) -> Result<Option<Row>> {
+        Err(self.0.clone())
+    }
 }
 
 impl Node for ContextNode {

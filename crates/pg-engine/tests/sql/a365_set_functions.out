@@ -1184,6 +1184,147 @@ count:int8
 ERROR 22012: division by zero
 CONTEXT: SQL function "zero" statement 1
 
+> CREATE FUNCTION im(k int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 'im %', k; RETURN 6 / (k - 2); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION il(k int) RETURNS int IMMUTABLE LANGUAGE sql AS $$SELECT 6 / (k - 2)$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT CASE WHEN i > 90 THEN im(2) ELSE i END FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_w() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$INSERT INTO o62 SELECT CASE WHEN i > 90 THEN im(2) ELSE i END FROM four RETURNING x$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_a(p int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT CASE WHEN i > 90 THEN im(p) ELSE i END FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_l() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT i FROM four WHERE i > 90 AND il(2) > 0 LIMIT 0$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arm_o() RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT i FROM four WHERE i > 0 OR im(2) > 0$$
+-- CREATE FUNCTION
+
+> TRUNCATE o62
+-- TRUNCATE TABLE
+
+> SELECT * FROM arm()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm" statement 1
+
+> SELECT * FROM arm_w()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_w" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm_w" statement 1
+
+> SELECT * FROM arm_a(2)
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_a" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm_a" statement 1
+
+> SELECT * FROM arm_l()
+ERROR 22012: division by zero
+CONTEXT: SQL function "il" statement 1
+CONTEXT: SQL function "arm_l" statement 1
+
+> SELECT count(*) FROM arm_o()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_o" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm_o" statement 1
+
+> INSERT INTO o62 SELECT * FROM arm()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm" statement 1
+
+> CREATE TABLE n62 AS SELECT * FROM arm()
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm" statement 1
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function im(integer) line 1 at RETURN
+CONTEXT: SQL function "arm" statement 1
+
+> SELECT count(*) FROM o62
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM arm_a(3)
+NOTICE 00000: im 3
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "arm_a" statement 1
+count:int8
+4
+-- SELECT 1
+
+> CREATE FUNCTION big() RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT coalesce(greatest(2, 0), 1 / 0) + coalesce((ARRAY[7, 8])[1], 1 / 0) FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION zero_a(p int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT 1 / (p - 2) FROM four$$
+-- CREATE FUNCTION
+
+> CREATE TABLE no62 (i int)
+-- CREATE TABLE
+
+> ANALYZE no62
+-- ANALYZE
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT DISTINCT * FROM big()
+big:int4
+9
+-- SELECT 1
+
+> SELECT count(*) FROM no62 LEFT JOIN zero() z ON z.a = i
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM no62 LEFT JOIN zero_a(2) z ON z = i
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM four LEFT JOIN zero_a(2) z ON z = i
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero_a" statement 1
+
+> SELECT * FROM zero() LIMIT 0
+a:int4 | b:int4
+-- SELECT 0
+
+> SELECT * FROM zero_a(2) LIMIT 0
+zero_a:int4
+-- SELECT 0
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
 > SELECT count(*) FROM sixth_s(2)
 count:int8
 4

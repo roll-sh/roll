@@ -1884,6 +1884,9 @@ pub enum Plan {
         custom: Option<Arc<SqlFnCustom>>,
         /// A SECURITY DEFINER function's owner: the session's user while it runs, for all it calls too.
         definer: Option<u32>,
+        /// The constants of `input` that failed to fold as it was bound, with their errors (`Binder::fold_err`): the first still
+        /// in it fails the call, as its planning (`binder::planning_error`).
+        folds: Option<Arc<Vec<(Expr, crate::error::Error)>>>,
     },
     Filter {
         input: Arc<Plan>,
