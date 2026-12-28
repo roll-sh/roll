@@ -196,11 +196,11 @@ async fn what_a_trigger_does_waits_for_room() {
         // Somebody has most of the memory, for a second and a half.
         let (mut other, long) = (n.session(Some("test")).await, format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", self::list(180_000)));
         let holds = tokio::spawn(async move { run(&mut other, &long).await });
-        while n.room.0.held() < SHARE / 4 * 3 {
+        // (As long as it is being bound it would be the one to give everything back and begin again.)
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("User sleep") {
+            assert!(!holds.is_finished());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!holds.is_finished());
         let began = Instant::now();
         assert_eq!(run(&mut s, sql).await, answer, "{sql} after {:?}", began.elapsed());
         println!("{:.1?}: {sql}", began.elapsed());
