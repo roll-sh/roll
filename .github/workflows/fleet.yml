@@ -1,8 +1,6 @@
 name: fleet
 
-# roll cloud end to end (scripts/test-fleet.sh): every product through a local fleet of rolld
-# containers behind HAProxy, under load, through a SIGKILL, a rolling restart and a scale-out.
-# Slow (~20 min with the image build); run on demand.
+# (A branch for measuring only, never to be merged: roll search's scripts, whose account's number is in another crate.)
 on:
   workflow_dispatch:
 
@@ -10,28 +8,21 @@ concurrency:
   group: fleet-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_TEST_DEBUG: line-tables-only
-  CARGO_INCREMENTAL: '0'
-
 jobs:
-  e2e:
-    # arm64, like the fleet (Graviton).
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+  scripts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
+        with: { path: m }
+      - uses: actions/checkout@v5
+        with: { path: a, ref: 72ec7fc4671445f5dd36bb5b6e36faffaa9ae700 }
+      - uses: actions/checkout@v5
+        with: { path: b, ref: 104f0d906a2ed71ac4579cfaa944cd1d76651ce6 }
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: scripts/test-fleet.sh
-        env:
-          ROLL_E2E_WORK: ${{ runner.temp }}/fleet
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fleet-logs
-          path: ${{ runner.temp }}/fleet/fleet.log
-          if-no-files-found: ignore
+      - run: sudo apt-get install -y -q valgrind > /dev/null
+      - run: bash m/scripts/bench-scripts.sh
