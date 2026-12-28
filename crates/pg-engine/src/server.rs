@@ -3502,11 +3502,14 @@ mod tests {
         setup.query("CREATE TABLE t(x xid8)").unwrap();
         let (mut writer, w) = connect();
         let (idle, i) = connect();
+        let (mut unread, u) = connect();
         let query = |writer: &mut TcpStream, q: &[u8]| {
             writer.write_all(b"Q").unwrap();
             writer.write_all(&(q.len() as u32 + 4).to_be_bytes()).unwrap();
             writer.write_all(q).unwrap();
         };
+        // (Its answer fills the socket: the session is in the middle of sending it when the sync fails.)
+        query(&mut unread, b"SELECT repeat('x', 1000) FROM generate_series(1, 100000)\0");
         query(&mut writer, b"BEGIN; INSERT INTO t VALUES(pg_current_xact_id())\0");
         response(&mut writer, b'Z');
         setup.state.db.store.fail_next_wal_sync();
@@ -3519,6 +3522,8 @@ mod tests {
         }
         w.join().unwrap();
         i.join().unwrap();
+        // (One whose client doesn't read ends too, or nobody could log in again.)
+        let _ = u.join();
         // The WAL write survived this failed sync. Recovery observes the
         // row and pg_xact_status must agree, even in this same process.
         let (pid, ..) = engine.register_backend(None, None, 4);

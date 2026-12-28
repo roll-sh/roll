@@ -47,8 +47,15 @@ impl Session {
         let info = match r {
             Ok(info) => info,
             Err(e) => {
-                if reserved {
-                    tp.remove(gid);
+                match self.txn.take_if(|_| reserved && e.uncertain_ts != 0) {
+                    // (In the WAL or not, only recovery knows. The store has stopped.)
+                    Some(t) => {
+                        let mut t = t.into_inner();
+                        t.detach_prepared();
+                        tp.unsure(gid, t);
+                    }
+                    None if reserved => tp.remove(gid),
+                    None => {}
                 }
                 let _ = self.finish_txn(false);
                 return Err(e);
@@ -151,7 +158,7 @@ impl Session {
                     return Err(self.still_prepared(&info, t, Some(kept), e));
                 }
                 // (In the WAL or not, only recovery knows. The store has stopped.)
-                tp.remove(gid);
+                tp.unsure(gid, t);
                 return Err(e);
             }
             if let (Ok(()), Some(o)) = (&r, origin) {
@@ -168,18 +175,19 @@ impl Session {
             if let Some((id, lsn)) = origin {
                 writes.push((crate::repl::origin::progress_key(id), Some(bytes::Bytes::copy_from_slice(&lsn.to_be_bytes()))));
             }
-            let r = crate::repl::log::rollback_prepared(&self.state.db, &t, writes);
-            if let Err(e) = &r
-                && e.uncertain_ts == 0
-            {
-                t.pgstat = stats;
-                return Err(self.still_prepared(&info, t, None, r.unwrap_err()));
+            if let Err(e) = crate::repl::log::rollback_prepared(&self.state.db, &t, writes) {
+                if e.uncertain_ts == 0 {
+                    t.pgstat = stats;
+                    return Err(self.still_prepared(&info, t, None, e));
+                }
+                tp.unsure(gid, t);
+                return Err(e);
             }
             t.rollback();
-            if let (Ok(_), Some(o)) = (&r, origin) {
+            if let Some(o) = origin {
                 crate::repl::origin::after_commit(&self.state, o);
             }
-            r.map(|_| ())
+            Ok(())
         };
         tp.remove(gid);
         crate::exec::pgstat::end_prepared(&self.state, stats, commit && r.is_ok(), &self.state.db.catalog());
