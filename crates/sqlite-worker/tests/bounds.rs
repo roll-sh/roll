@@ -252,6 +252,24 @@ async fn a_worker_cannot_have_threads_without_end() {
     assert!(n.parse::<usize>().unwrap() < 500, "{n} threads");
 }
 
+/// The order to stop a statement can be at its worker before the statement is: they come on two sockets. It's stopped all the same, or
+/// clients that leave at once would take all of their database's connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_at_once_leaves_nothing_running() {
+    let _turn = TURN.lock().await;
+    let db = open().await;
+    run(&mut db.connect().await.unwrap(), "SELECT 1").await.unwrap();
+    for n in 0..200 {
+        tokio::time::sleep(Duration::from_millis(1 + n % 2 * 10)).await;
+        let mut c = db.connect().await.unwrap();
+        let mut asks = Box::pin(run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s"));
+        assert!(futures::poll!(&mut asks).is_pending());
+        drop(asks);
+        drop(c);
+        tokio::time::timeout(Duration::from_secs(5), db.idle(Duration::ZERO)).await.unwrap_or_else(|_| panic!("the {n}th runs on"));
+    }
+}
+
 /// A statement whose client left ends when its time is over, at the latest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_that_was_left_ends() {
