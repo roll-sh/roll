@@ -6030,6 +6030,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32fast",
+ "mimalloc",
  "parking_lot",
  "rcgen",
  "regex",
