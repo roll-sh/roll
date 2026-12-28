@@ -113,7 +113,8 @@ if [[ $product == mysql ]]; then
   # (A stack for every row and value takes its time: without the tests that go over many of them, or measure time.)
   slow=(a_few_rows_in_order a_statement_that_needs_too_much an_index_has_its_languages_order functions_take_from_their_statement every_plan_gives
         like_reads_the_range ordinary_statements_need_little windows_over_more_rows small_memory_changes between_bounds_that_are_no_dates
-        a_query_ends_when_its_time_is_over definitions_change_under an_index_finds_numbers)
+        a_query_ends_when_its_time_is_over definitions_change_under an_index_finds_numbers
+        an_empty_queue_locks numbers_of_another_type)
   test_args() {
     [[ " ${CRATES[*]} " == *" $1 "* ]] || return 1
     [[ $2 == engine || $2 == programs ]] && ARGS=("${slow[@]/#/--skip=}")

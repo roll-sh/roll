@@ -219,11 +219,7 @@ async fn slowly(c: &mut Conn, length: usize, then: impl Future<Output = ()>) -> 
 /// An error of the server's, or the connection's end: nothing that couldn't be read.
 fn fair(e: &Option<mysql_async::Error>) -> bool {
     use mysql_async::{DriverError, Error};
-    match e {
-        Some(Error::Server(_) | Error::Io(_)) => true,
-        Some(Error::Driver(DriverError::ConnectionClosed)) => true,
-        _ => false,
-    }
+    matches!(e, Some(Error::Server(_) | Error::Io(_) | Error::Driver(DriverError::ConnectionClosed)))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
