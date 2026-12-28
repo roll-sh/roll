@@ -176,8 +176,9 @@ async fn an_account_past_its_bound_is_mailed_once_in_seven_days() {
     }
     use_it("SELECT 1").await;
     assert_eq!(hour().await, 0, "it couldn't be sent");
+    // (Nobody uses it in that hour.)
     down.store(0, Relaxed);
-    use_it("SELECT 1").await;
+    c.catalog.sql().execute("UPDATE notices SET sent_ms = sent_ms - 3600000", ()).unwrap();
     assert_eq!(hour().await, 1);
     let (to, mail) = sent.lock()[0].clone();
     assert!(to == "usr_a" && mail.subject.contains("close to their limit") && mail.text.contains("https://roll.example/dashboard/sqlite"), "{mail:?}");

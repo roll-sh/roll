@@ -48,7 +48,8 @@ const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_d
 
 /// `kept`: what a tenant's branches need of what it doesn't need itself any more, and on whose bill it is
 /// (docs/databases/README.md, "Who pays for what is stored"). Both are tenants, which a restore moves from one
-/// database to another. `stops`: [`Catalog::stops`]. `notices`: when an account was last mailed.
+/// database to another. `stops`: [`Catalog::stops`]. `notices`: when an account was last mailed, whether that is sure
+/// (`confirmed`), and how often it was tried.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS databases (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, region TEXT NOT NULL, tenant TEXT NOT NULL,
@@ -126,6 +127,7 @@ impl Catalog {
         db.add_column("usage_days", "account", "TEXT")?;
         Self::add_accounts(&db)?;
         Self::add_history(&db)?;
+        Self::add_notices(&db)?;
         Ok(Self { db, product })
     }
 

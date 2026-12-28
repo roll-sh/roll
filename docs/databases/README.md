@@ -503,6 +503,8 @@ asked without ever saying so (10 times) for as long again.
   repeats: up to 25 requests a second where they are refused at once, whatever its clients do. Beside that comes one opening at a
   time for each database that somebody asks for. With no client three nodes made one or two requests a second for what was
   still to be stored, and none otherwise.
+- **Not tried**: storage that fails for some requests or some nodes only, storage that is merely slow, and the catalog away at
+  the same time.
 
 ### What a write costs
 
@@ -626,6 +628,10 @@ roll's own accounts have no limit, and neither has a rolld without billing.
     person, or the org's owners and admins, within an hour, and once in seven days at most for as long as it is so. The mail says
     what stops at how many bytes, or from which day after a change to a smaller plan, and what helps. Where no mail is set up
     (`ROLL_ACCOUNTS_MAIL_FROM`) nobody is mailed. An account that nobody uses or looks at isn't found, and nothing happens to it either.
+    The seven days begin when the mail service confirmed the mail. One that failed, had no answer, or whose node ended meanwhile
+    is sent again an hour later, and after three such tries once a day: rather two mails than none. For an org it's enough that
+    one of its people was mailed; no further one is begun after 15 seconds, and the log names who was left out. Housekeeping
+    waits five minutes and a half at most for all mails of a product.
 - **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
   cut is gone for good, and it is somebody's way back, so it is switched on only when a review has read it again **and** a
   mail goes out on the first of the seven days, to the person or to the org's owners and admins. The mail above goes out
