@@ -62,6 +62,7 @@ pub struct Bucket {
     rng: Mutex<StdRng>,
     dead: tokio::sync::watch::Sender<bool>,
     hold: Arc<Hold>,
+    answers: Hold,
     /// Creates on their way, by key. S3 answers 409 to one that meets another (ConditionalRequestConflict).
     pub conflicts: std::sync::atomic::AtomicBool,
     /// So many writes get no answer, ever, and don't happen.
@@ -79,19 +80,25 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: Default::default() })
     }
 
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: self.late.clone() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: self.late.clone() })
     }
 
     /// Writes, lists and deletions of this connection whose key has `what` in it wait until it's `None`.
     pub fn hold(&self, what: Option<&str>) {
         *self.hold.what.lock() = what.map(String::from);
         self.hold.changed.notify_waiters();
+    }
+
+    /// Writes of this connection whose key has `what` in it are stored, and their answers wait until it's `None`.
+    pub fn hold_answers(&self, what: Option<&str>) {
+        *self.answers.what.lock() = what.map(String::from);
+        self.answers.changed.notify_waiters();
     }
 
     async fn held(&self, key: &Path) {
@@ -280,6 +287,7 @@ impl ObjectStore for Bucket {
         }
         let r = self.inner.put_opts(location, payload, opts).await;
         drop(on_its_way);
+        self.answers.pass(location.as_ref()).await;
         self.travel().await;
         if self.fails(f.unanswered) {
             return Err(lost());

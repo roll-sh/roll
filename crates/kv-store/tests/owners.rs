@@ -390,15 +390,15 @@ impl World {
         self.collect().await;
     }
 
-    /// The owner's machine is suspended for days while it stores what it has, and goes on before anybody else wants the
-    /// database.
+    /// The owner's machine is suspended for days once it has stored a table and before it stores the state that names it,
+    /// and goes on before anybody else wants the database.
     async fn suspended(&mut self) {
         if self.db.begin(TxOptions::default()).is_err() {
             self.take(self.at, None).await;
         }
         self.write().await;
         let bucket = self.all[self.at].bucket.clone();
-        bucket.hold(Some("manifest.json"));
+        bucket.hold_answers(Some("/o/"));
         let flush = tokio::spawn({
             let db = self.db.clone();
             async move { db.flush().await }
@@ -408,7 +408,7 @@ impl World {
             AHEAD.fetch_add(DAY.as_millis() as i64 + 60_000, SeqCst);
             self.collect().await;
         }
-        bucket.hold(None);
+        bucket.hold_answers(None);
         let r = flush.await.unwrap();
         tell!("suspended at n{}: {r:?}", self.at);
         self.did.suspended += 1;
