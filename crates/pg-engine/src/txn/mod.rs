@@ -288,6 +288,8 @@ pub struct Database {
     /// How many sessions of other databases hold this one while they wait here for a lock on a shared object
     /// (`sharedlocks`): they have no use for what is stored in it.
     pub waited_from: Mutex<usize>,
+    /// Others have been let in (`Engine::open_db`). A failed sync before is a failed opening's, whose caller tries again.
+    pub published: Arc<AtomicBool>,
     /// The temporary schemas (pg_temp_N) by proc array slot N. One that isn't here isn't known to be empty: none is as
     /// the database opens (`Session::own_schema_is_empty`).
     pub temp_slots: Mutex<std::collections::HashMap<i32, TempSchema>>,
@@ -496,6 +498,7 @@ impl Database {
             sessions: AtomicUsize::new(0),
             temp_cleanups: AtomicUsize::new(0),
             waited_from: Mutex::new(0),
+            published: Default::default(),
             temp_slots: Default::default(),
             last_active: AtomicU64::new(active_clock()),
             notify: Default::default(),
@@ -6032,6 +6035,10 @@ impl TxnState {
             return result;
         }
         self.finish_xid(result.is_ok());
+        // (One whose COMMIT PREPARED may be in the WAL keeps its locks until recovery knows: `TwoPhase::unsure`.)
+        if result.is_err() && self.prepared {
+            return result;
+        }
         // (Every session takes the committed DDL's relcache invalidations; this one alone those
         // of DDL that didn't commit.)
         for t in std::mem::take(&mut self.relcache) {
