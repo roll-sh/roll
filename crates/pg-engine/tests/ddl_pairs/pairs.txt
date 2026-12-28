@@ -825,3 +825,21 @@ ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA information_schema | ALTER TEXT SE
 ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH simple | ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH english_stem | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_config_map_index"
 ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH simple | ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR entity WITH simple | waits, ERR XX000 tuple concurrently deleted
 ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | DROP TEXT SEARCH CONFIGURATION tc | waits, ERR XX000 tuple concurrently deleted
+CREATE STATISTICS sr.zz ON x, y FROM k | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE STATISTICS sr.zz ON x, y FROM k | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE COLLATION sr.zz FROM "C" | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE COLLATION sr.zz FROM "C" | waits, ERR 42704 referenced schema was concurrently dropped
+ALTER COLLATION cl SET SCHEMA sr | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | ALTER COLLATION cl SET SCHEMA sr | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TEXT SEARCH DICTIONARY sr.zz (TEMPLATE = simple) | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE TEXT SEARCH DICTIONARY sr.zz (TEMPLATE = simple) | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TEXT SEARCH CONFIGURATION sr.zz (COPY = simple) | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE TEXT SEARCH CONFIGURATION sr.zz (COPY = simple) | waits, ERR 42704 referenced schema was concurrently dropped
+ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA sr | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA sr | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE PUBLICATION zz FOR TABLES IN SCHEMA sr | DROP SCHEMA sr | waits, ok
+ALTER PUBLICATION pb ADD TABLES IN SCHEMA sr | DROP SCHEMA sr | waits, ok
+CREATE TEXT SEARCH PARSER sr.zz (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype) | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE TEXT SEARCH PARSER sr.zz (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype) | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TEXT SEARCH TEMPLATE sr.zz (LEXIZE = dsimple_lexize) | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE TEXT SEARCH TEMPLATE sr.zz (LEXIZE = dsimple_lexize) | waits, ERR 42704 referenced schema was concurrently dropped

@@ -1044,6 +1044,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let ty = |t: &crate::types::DataType| crate::catalog::system::type_oid(&self.cat, t);
         // The schemas of relations made or moved.
         let mut relations: Vec<u32> = Vec::new();
+        // (Those a publication took.)
+        let mut published: Vec<u32> = Vec::new();
         relations.extend(before.tables.changes(&self.cat.tables).into_iter().filter_map(|(_, w, t)| t.filter(|t| w.is_none_or(|w| w.schema != t.schema))).map(|t| t.schema));
         relations.extend(before.views.changes(&self.cat.views).into_iter().filter_map(|(_, w, t)| t.filter(|t| w.is_none_or(|w| w.schema != t.schema))).map(|t| t.schema));
         relations.extend(before.sequences.changes(&self.cat.sequences).into_iter().filter_map(|(_, w, t)| t.filter(|t| w.is_none_or(|w| w.schema != t.schema))).map(|t| t.schema));
@@ -1134,6 +1136,23 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 add(NAMESPACE_CLASS, e.schema);
             }
         }
+        // The schemas of what has only a name there, and those that a publication takes.
+        macro_rules! moved {
+            ($($map:ident $schema:ident),*) => {$(
+                for (_, was, x) in made_or_changed(&before.$map, &self.cat.$map) {
+                    if was.is_none_or(|w| w.$schema != x.$schema) {
+                        add(NAMESPACE_CLASS, x.$schema);
+                    }
+                }
+            )*};
+        }
+        moved!(collations namespace, statistics schema, ts_configs namespace, ts_dicts namespace, ts_parsers namespace, ts_templates namespace);
+        for (_, was, p) in made_or_changed(&before.publications, &self.cat.publications) {
+            for s in p.schemas.iter().filter(|s| was.is_none_or(|w| !w.schemas.iter().any(|x| x.schema == s.schema))) {
+                published.push(s.schema);
+                add(NAMESPACE_CLASS, s.schema);
+            }
+        }
         for d in crate::catalog::rows::added(&before.default_acls, &self.cat.default_acls, |d| d.oid).into_iter().filter(|d| d.schema != 0) {
             add(NAMESPACE_CLASS, d.schema);
         }
@@ -1213,6 +1232,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 // (RangeVarGetAndCheckCreationNamespace looks a relation's schema up again, by its name.)
                 if let Some(s) = self.synced.schemas.get(&oid).filter(|_| class == NAMESPACE_CLASS && relations.contains(&oid)) {
                     return Err(Error::new(code::INVALID_SCHEMA_NAME, format!("schema \"{}\" does not exist", s.name)));
+                }
+                if class == NAMESPACE_CLASS && published.contains(&oid) {
+                    return Err(Error::new(code::INVALID_SCHEMA_NAME, format!("schema with OID {oid} does not exist")));
                 }
                 return Err(Error::new(
                     code::UNDEFINED_OBJECT,
