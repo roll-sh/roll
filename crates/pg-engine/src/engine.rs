@@ -1954,7 +1954,7 @@ impl Engine {
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
         // (Strings and bpchar values an expression makes changed with formats 2 to 4.)
-        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) {
+        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || Self::recollated(&cat, from) {
             return false;
         }
         let rekeyed = |ty: &T| crate::types::collation::rekeyed(&cat, ty) || matches!(ty, T::Record | T::Unknown);
@@ -2017,7 +2017,7 @@ impl Engine {
                 continue;
             }
             let computed = ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)));
-            if (from < 5 && computed) || Self::rekeyed(cat, &t, ix, from) {
+            if (from < 5 && computed) || (computed && Self::recollated(cat, from)) || Self::rekeyed(cat, &t, ix, from) {
                 out.push((
                     format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name)),
                     ix.oid,
@@ -2025,6 +2025,104 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Whether expressions kept their value under one collation before the upgrade from format `from` and have another now
+    /// (format 6: a simple CASE's comparisons, a SQL function's parameters), as far as the catalog says it: one that isn't
+    /// the bytes' own is in use somewhere, the database's default, a column's, a domain's, or named in a function.
+    fn recollated(cat: &Catalog, from: u32) -> bool {
+        let other = |c: &Option<String>| c.as_deref().is_some_and(|c| !matches!(c, "C" | "POSIX" | "ucs_basic" | "default"));
+        let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
+        from < 6
+            && (cat.db_locale.as_ref().is_some_and(|d| !d.collation.bytewise())
+                || !cat.collations.is_empty()
+                || cat.tables.values().any(|t| {
+                    t.columns.iter().any(|c| other(&c.collation) || c.generated.as_deref().is_some_and(named))
+                })
+                || cat.domains.values().any(|d| other(&d.collation))
+                || cat.composites.values().any(|c| !c.collations.is_empty())
+                || cat.functions.values().any(|f| named(&f.body))
+                || cat.indexes.values().any(|ix| {
+                    ix.predicate.as_deref().is_some_and(named)
+                        || ix.columns.iter().any(|c| matches!(&c.key, crate::catalog::IndexKey::Expr(e) if named(e)))
+                }))
+    }
+
+    /// The tables with a stored generated column, whose values `recollated` expressions gave.
+    fn generated_tables(cat: &Catalog, from: u32) -> Vec<u32> {
+        if !Self::recollated(cat, from) {
+            return Vec::new();
+        }
+        let holds = |t: &crate::catalog::Table| {
+            t.partkey.is_none()
+                && t.foreign.is_none()
+                && !cat.schema_name(t.schema).starts_with("pg_temp")
+                && t.columns.iter().any(|c| !c.dropped && c.generated.is_some() && !c.virtual_gen)
+        };
+        cat.tables.values().filter(|t| holds(t)).map(|t| t.oid).collect()
+    }
+
+    /// Stored generated columns whose expression gives another value than the one stored (`recollated`) get it: the table is
+    /// written anew by ALTER TABLE .. SET EXPRESSION, its indexes with it. Asked and done as the table's owner, whose
+    /// functions the expression may call. One that can't be is left as it is, with a warning that names it.
+    fn recompute_generated(&self, db: &Arc<Database>, from: u32) -> Result<()> {
+        use crate::catalog::quote_ident;
+        let text = |s: &mut Session, q: &str| -> Result<Option<String>> {
+            let r = s.query(q)?;
+            Ok(r.last().and_then(|r| r.rows.first()).and_then(|r| r.first()).and_then(|v| match v {
+                crate::types::Value::Text(t) => Some(t.to_string()),
+                _ => None,
+            }))
+        };
+        let cat = db.catalog();
+        for t in Self::generated_tables(&cat, from).into_iter().filter_map(|o| cat.table(o)) {
+            let name = format!("{}.{}", quote_ident(cat.schema_name(t.schema)), quote_ident(&t.name));
+            let Some(owner) = cat.roles.get(&t.owner).map(|r| r.name.clone()) else { continue };
+            let mut s = Session::new(SessionState::new(db.clone(), self.arc(), &owner, 0));
+            let mut run = || -> Result<Vec<String>> {
+                s.query(
+                    "SET statement_timeout = 0; SET lock_timeout = '10s'; SET transaction_timeout = 0; SET idle_in_transaction_session_timeout = 0; \
+                     SET default_transaction_read_only = off; SET default_transaction_isolation = 'read committed'; SET row_security = off",
+                )?;
+                let mut changed = Vec::new();
+                for c in t.columns.iter().filter(|c| !c.dropped && c.generated.is_some() && !c.virtual_gen) {
+                    let col = quote_ident(&c.name);
+                    // (Names in it are qualified under an empty path; its functions find theirs as they do for a write.)
+                    s.query("SET search_path = ''")?;
+                    let kept = text(&mut s, &format!(
+                        "SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+                         WHERE d.adrelid = {} AND a.attname = {}",
+                        t.oid,
+                        crate::sql::func::string::quote_literal_str(&c.name),
+                    ))?;
+                    let Some(expr) = kept else { continue };
+                    let ty = text(&mut s, &format!(
+                        "SELECT pg_catalog.format_type(atttypid, atttypmod) FROM pg_catalog.pg_attribute WHERE attrelid = {} AND attname = {}",
+                        t.oid,
+                        crate::sql::func::string::quote_literal_str(&c.name),
+                    ))?;
+                    s.query("RESET search_path")?;
+                    let differs = text(&mut s, &format!(
+                        "SELECT 1::text FROM ONLY {name} WHERE pg_catalog.record_image_ne(ROW({col}), ROW(({expr})::{})) LIMIT 1",
+                        ty.unwrap_or_default()
+                    ))?;
+                    if differs.is_some() {
+                        s.query(&format!("ALTER TABLE {name} ALTER COLUMN {col} SET EXPRESSION AS ({expr})"))?;
+                        changed.push(c.name.clone());
+                    }
+                }
+                Ok(changed)
+            };
+            match run() {
+                Ok(changed) if changed.is_empty() => {}
+                Ok(changed) => info!(database = %db.name, table = %name, columns = ?changed, "stored generated columns computed again: their expressions compare under other collations than in builds before"),
+                Err(e) if self.passing(&e) => return Err(e),
+                Err(e) => {
+                    warn!(database = %db.name, table = %name, error = %e.message, detail = ?e.detail, "stored generated columns could not be computed again, and may hold values their expressions no longer give (they compare under other collations than in builds before): mend what the error says, then ALTER TABLE .. ALTER COLUMN .. SET EXPRESSION");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The partitioned tables whose key index key format 5 changed the order of: it isn't as
@@ -2079,7 +2177,10 @@ impl Engine {
         }
         let cat = db.catalog();
         let from = cat.index_key_format;
-        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) {
+        match !Self::reencoded_indexes(&cat, from).is_empty()
+            || (from < 5 && !Self::reordered_partitions(&cat).is_empty())
+            || !Self::generated_tables(&cat, from).is_empty()
+        {
             true => all,
             false => db.twophase().gids(db.oid, true),
         }
@@ -2158,7 +2259,8 @@ impl Engine {
         let mut names = Self::reencoded_indexes(&cat, from);
         // (An upgrade that ended half way: what it made valid since its first commit, which made
         // all of them INVALID, has the new keys.)
-        if cat.catalog_format >= crate::catalog::persist::CATALOG_FORMAT {
+        // (Catalog format 6 is the upgrade to index key format 5's: a database that has that one hasn't begun this.)
+        if cat.catalog_format >= crate::catalog::persist::CATALOG_FORMAT || (cat.catalog_format == 6 && from < 5) {
             names.retain(|(_, oid)| cat.index(*oid).is_some_and(|ix| !ix.valid));
         }
         self.refuse_prepared(db)?;
@@ -2247,6 +2349,7 @@ impl Engine {
         if from < 5 {
             self.check_partition_order(db)?;
         }
+        self.recompute_generated(db, from)?;
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
     }
 
@@ -2450,7 +2553,11 @@ impl Engine {
     #[doc(hidden)]
     pub fn set_index_key_format_for_test(&self, dbname: &str, format: u32) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
-        Self::set_index_key_format(&self.open_db(&entry)?, format)
+        let db = self.open_db(&entry)?;
+        if format == 5 {
+            Self::change_catalog(&db, "the catalog format before", |c| c.catalog_format = 6)?;
+        }
+        Self::set_index_key_format(&db, format)
     }
 
     /// Testing: index `index` as the upgrade to format 4 left one over rows its new keys found equal:

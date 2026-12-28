@@ -32,8 +32,8 @@ use std::sync::Arc;
 /// that the indexes are, or are being, keyed in index key format 5 (`Catalog::
 /// index_key_format`), which a build before would read in the order before and answer
 /// wrongly from; it refuses the catalog instead. (Set by the first commit of that upgrade:
-/// a database it isn't begun in still opens in the build before.)
-pub const CATALOG_FORMAT: u32 = 6;
+/// a database it isn't begun in still opens in the build before.) Format 7 says the same of index key format 6.
+pub const CATALOG_FORMAT: u32 = 7;
 
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;

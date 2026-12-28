@@ -1018,11 +1018,11 @@ fn a_prepared_transaction_stops_only_its_databases_upgrade() {
         let mut s = engine.connect(2, "other", "postgres", "t").unwrap();
         check(&mut s);
     }
-    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("other").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
     engine.drop_prepared_for_test("postgres").unwrap();
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     check(&mut s);
-    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
     {
         let mut c = engine.connect(4, "clean", "postgres", "t").unwrap();
         assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(0)"]);
@@ -1264,4 +1264,67 @@ fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
         let scans = got(&format!("EXPLAIN (COSTS OFF) SELECT n FROM {t} WHERE k = '[7,9)'")).iter().filter(|l| l.contains("Seq Scan")).count();
         assert_eq!(scans, if t == "part" { 4 } else { 1 }, "{t}");
     }
+}
+
+/// Format 6: what an index's expression or predicate and a stored generated column's expression compare inside, they compare
+/// under other collations than before where one that isn't the bytes' own is in use. The functions here are replaced under
+/// the indexes and tables, which then hold what the build before would have written.
+#[test]
+fn expressions_that_compare_under_a_collation_are_computed_again() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let f = |c: &str| format!("CREATE OR REPLACE FUNCTION f(text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN CASE WHEN {c} = 'A' THEN 1 ELSE 0 END; END $$");
+    let make = "CREATE TABLE t (z text, i int, g int GENERATED ALWAYS AS (f(z)) STORED, h int GENERATED ALWAYS AS (i + 1) STORED); \
+                CREATE INDEX t_f ON t (f(z)); CREATE INDEX t_p ON t (i) WHERE f(z) = 1; CREATE INDEX t_g ON t (g); INSERT INTO t VALUES ('a', 1), ('A', 2), ('b', 3); \
+                CREATE TABLE p (z text, i int, g int GENERATED ALWAYS AS (f(z)) STORED) PARTITION BY LIST (i); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); \
+                CREATE TABLE p2 PARTITION OF p DEFAULT; INSERT INTO p VALUES ('a', 1), ('a', 2), ('b', 2)";
+    // (A table of another role's, whose function says who runs it; one whose new values its unique index refuses.)
+    let more = "CREATE ROLE own; GRANT CREATE, USAGE ON SCHEMA public TO own; SET ROLE own; CREATE FUNCTION who(text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN 'nobody'; END $$; \
+                CREATE TABLE o (z text, w text GENERATED ALWAYS AS (who(z)) STORED); INSERT INTO o VALUES ('x'); \
+                CREATE OR REPLACE FUNCTION who(text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN session_user || ' ' || current_user; END $$; RESET ROLE; \
+                CREATE TABLE bad (z text, g int GENERATED ALWAYS AS (nullif(f(z), 0)) STORED UNIQUE); INSERT INTO bad VALUES ('a'), ('A'); \
+                CREATE FUNCTION h(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 0'; CREATE TABLE u (z text, g int GENERATED ALWAYS AS (h(z)) STORED); INSERT INTO u VALUES ('a')";
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE plain").unwrap();
+    for db in ["postgres", "plain"] {
+        let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+        s.query(&f("$1")).unwrap();
+        s.query(make).unwrap();
+        if db == "postgres" {
+            s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+            s.query(more).unwrap();
+            s.query(&f("$1 COLLATE public.ci")).unwrap();
+            // (A function that finds what it uses on the path, as it did for the rows' writes.)
+            s.query("CREATE OR REPLACE FUNCTION h(text) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN CASE WHEN $1 COLLATE ci = 'A' THEN 1 ELSE 0 END; END $$").unwrap();
+        } else {
+            s.query(&f("upper($1)")).unwrap();
+        }
+        drop(s);
+        engine.set_index_key_format_for_test(db, 5).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut names = engine.reencoded_indexes_for_test("postgres", 5).unwrap();
+    names.sort();
+    assert_eq!(names, ["public.t_f", "public.t_p"]);
+    // (Nothing of a database without such a collation is touched.)
+    assert_eq!(engine.reencoded_indexes_for_test("plain", 5).unwrap(), [""; 0]);
+    let mut s = engine.connect(2, "plain", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT g FROM t ORDER BY i"), ["Int4(0)", "Int4(1)", "Int4(0)"]);
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    assert_eq!(rows(&mut s, "SELECT g FROM t ORDER BY i"), ["Int4(1)", "Int4(1)", "Int4(0)"]);
+    assert_eq!(rows(&mut s, "SELECT g FROM p ORDER BY i, z"), ["Int4(1)", "Int4(1)", "Int4(0)"]);
+    assert_eq!(rows(&mut s, "SELECT g FROM u"), ["Int4(1)"]);
+    assert_eq!(rows(&mut s, "SELECT w FROM o"), [r#"Text("own own")"#]);
+    s.query("SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off").unwrap();
+    for q in ["SELECT i FROM t WHERE f(z) = 1 ORDER BY f(z), i", "SELECT i FROM t WHERE f(z) = 1 AND i > 0 ORDER BY i", "SELECT i FROM t WHERE g = 1 ORDER BY i"] {
+        assert_eq!(rows(&mut s, q), ["Int4(1)", "Int4(2)"], "{q}");
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+    assert_eq!(rows(&mut s, "SELECT g FROM bad ORDER BY z COLLATE \"C\""), ["Int4(1)", "Null"]);
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("public.bad") && l.contains("could not be computed again")), "{text}");
+    assert!(text.lines().filter(|l| l.contains("computed again: ")).count() == 5, "{text}");
 }
