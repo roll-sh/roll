@@ -217,3 +217,30 @@ fn changed_rows() {
     drop(s);
     e.shutdown();
 }
+
+/// A partition whose columns are in another order than its partitioned table's: ON DELETE SET NULL (b) and SET DEFAULT (b) are of its
+/// column b, as a partition, detached, and attached again. **Not a golden: PostgreSQL 18.6 is wrong here**, it takes the column's
+/// number for the partition's, so that another column is set and pg_get_constraintdef shows that one. Don't follow it.
+#[test]
+fn set_null_of_a_column_is_that_column_in_a_partition_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), sync: false, password: None, ..Default::default() }).unwrap();
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    for (action, left) in [("NULL", i64::MIN), ("DEFAULT", 0)] {
+        s.query(&format!(
+            "DROP SCHEMA public CASCADE; CREATE SCHEMA public; CREATE TABLE pk (a int, b int, PRIMARY KEY (a, b)); INSERT INTO pk SELECT g, x FROM generate_series(1, 4) g, unnest(ARRAY[0, g]) x;
+             CREATE TABLE fk (x int, a int, b int DEFAULT 0, CONSTRAINT k FOREIGN KEY (a, b) REFERENCES pk ON DELETE SET {action} (b)) PARTITION BY LIST (x);
+             CREATE TABLE f (b int DEFAULT 0, gone int, a int, x int); ALTER TABLE f DROP gone"
+        ))
+        .unwrap();
+        for (n, ddl) in ["ATTACH PARTITION f FOR VALUES IN (1)", "DETACH PARTITION f", "ATTACH PARTITION f DEFAULT", "DETACH PARTITION f"].iter().enumerate() {
+            let n = n + 1;
+            s.query(&format!("ALTER TABLE fk {ddl}; INSERT INTO f (x, a, b) VALUES (1, {n}, {n}); DELETE FROM pk WHERE a = {n} AND b = {n}")).unwrap();
+            assert_eq!(ints(&mut s, &format!("SELECT a, b FROM f WHERE a = {n}")), [n as i64, left], "SET {action}, after {ddl}");
+            let shown = format!("SELECT count(*) FROM pg_constraint WHERE conrelid = 'f'::regclass AND contype = 'f' AND pg_get_constraintdef(oid) LIKE '%SET {action} (b)'");
+            assert_eq!(ints(&mut s, &shown), [1], "SET {action}, after {ddl}");
+        }
+    }
+    drop(s);
+    e.shutdown();
+}
