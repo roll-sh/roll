@@ -252,11 +252,12 @@ struct KillState {
 impl Killer {
     /// The running statement ends with 1317. Nothing happens when none runs.
     pub fn kill_query(&self) {
-        self.0.query.store(true, Ordering::Release);
-        self.0.wake.notify_waiters();
+        // (First, and not after: the statement may end in between, and the next one isn't to go without a place.)
         if let Some(runs) = self.runs() {
             runs.end();
         }
+        self.0.query.store(true, Ordering::Release);
+        self.0.wake.notify_waiters();
     }
 
     /// The running statement ends with 1927, as one sent later would, and the server is to close the

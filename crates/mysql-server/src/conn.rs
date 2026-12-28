@@ -569,7 +569,14 @@ impl<E: Engine> Conn<E> {
         let r = match Command::decode(&payload, self.capabilities) {
             Ok(command) => {
                 asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
-                self.answer(command, &payload).await
+                // These wait for a place on their own: who waits with a statement still listens.
+                let has_gate = matches!(command, Command::Query(_) | Command::Execute { .. } | Command::Prepare(_));
+                let runs = (!has_gate).then(|| self.runs());
+                let answer = std::pin::pin!(self.answer(command, &payload));
+                match runs {
+                    Some(runs) => Gate::new(&runs, answer).await,
+                    None => answer.await,
+                }
             }
             Err(_) => Err(Error::Malformed.into()),
         };
