@@ -50840,7 +50840,6 @@ the scan asks every condition of the rows again.
   A clause that compares exactly is never merged by a collation that takes other strings for equal.
 
 - A simple CASE compares under the collation its operand derives (`Binder::case_test_coll`; before, `CASE z WHEN 'A'` ignored a nondeterministic one), and that says nothing of the result's (`collation_node`). `width_bucket` over an array takes its
-  input collation too. Golden a371_case_collation: every form of comparison over such a column. An index on such a CASE, made before, must be rebuilt.
 
 ### Collations of aggregates, C functions, arrays and partition keys (a371-47 to -50)
 - A made aggregate's functions run under the collation the call's arguments derive (`user_agg`: its state and argument columns carry it), and so does an extension's C function called by its name (`native_call`). Goldens a371_aggregate_collation, tests/locale/a371_citext.
@@ -50852,3 +50851,8 @@ the scan asks every condition of the rows again.
   stayed apart); a cast to a domain goes under a COLLATE (`collate_under_casts`); a SQL function's string parameters all have the collation its arguments derive together (`Level::input_coll`), their types' own when those conflict; `IN (SELECT ..)`
   without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
   an index on an expression is keyed by the default collation when its columns have several (`dml::expr_collation`), a UNIQUE one too.
+
+  input collation too. Golden a371_case_collation: every form of comparison over such a column. Indexes and stored columns made before: index key format 6.
+- **Index key format 6** (`Engine::recollated`): these changes give expressions other values, so a database from before gets its indexes with an expression or a predicate rebuilt at its first login, where a collation that isn't the bytes' own is in use anywhere
+  in it. **Stored generated columns keep their values** (`warn_of_generated` names those whose expression has such a comparison): a value may be old on purpose, its function replaced or its setting changed since, and an earlier form of this that computed them
+  again wrote over such rows, over a child's own expression, and read a definition back under a search_path a stranger can write to. Not looked at: rows a CHECK would refuse now, and partition keys that are such expressions (a row may be in another partition).
