@@ -533,8 +533,8 @@ impl Binder<'_> {
         self.compare_in(op, a, b, false)
     }
 
-    /// `(a, b) IN ((c, d), …)` where a or b isn't a small thing, or not the same each time: bound once, and evaluated
-    /// once for a row.
+    /// `(a, b) IN ((c, d), …)`, all of it bound once: on either side may stand another one, which would be bound twice for
+    /// each level otherwise. Where a or b isn't a small thing, or not the same each time, it is evaluated once for a row.
     fn rows_once(&mut self, left: &[ast::Expr], list: &[ast::Expr]) -> Bound<Option<Expr>> {
         let rows: Vec<&Vec<ast::Expr>> = list.iter().filter_map(|r| if let ast::ExprKind::Row(r) = &r.kind { Some(r) } else { None }).filter(|r| r.len() == left.len()).collect();
         // (What isn't such a row is an error, which the usual way says.)
@@ -552,21 +552,23 @@ impl Binder<'_> {
             bound.push(its.next().expect("the left side"));
             columns.push(its);
         }
-        if left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light) {
-            return Ok(None);
-        }
+        let light = left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light);
         let mut made = Vec::with_capacity(rows.len());
         for r in rows {
             let mut its = Vec::with_capacity(r.len());
             for (((a, x), b), column) in left.iter().zip(&bound).zip(r).zip(&mut columns) {
                 let mut y = column.next().expect("one for each row");
                 // Only a constant becomes another one by what it stands beside. For anything else its type is enough.
-                let constant = matches!(x.kind, ExprKind::Const(_));
-                let mut beside = if constant { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
+                let own = light || matches!(x.kind, ExprKind::Const(_));
+                let mut beside = if own { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
                 self.literals((a, &mut beside), (b, &mut y), Beside::Several)?;
-                its.push((constant.then_some(beside), y));
+                its.push((own.then_some(beside), y));
             }
             made.push(its);
+        }
+        if light {
+            let one = |r: Vec<(Option<Expr>, Expr)>| self.types.compare_rows(Compare::Eq, r.into_iter().map(|(x, y)| (x.expect("its own"), y)).collect(), true);
+            return Ok(Some(logic(ExprKind::Or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
         }
         Ok(Some(self.types.in_rows(bound, made)?))
     }

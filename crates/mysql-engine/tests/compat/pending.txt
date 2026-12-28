@@ -553,7 +553,6 @@ ddl/routines 7b2d0256 columns
 ddl/routines a61a0e06 columns
 ddl/routines a9b960f3 columns
 ddl/routines c9288d81 columns
-ddl/routines d2d25656 answer
 ddl/routines f196d42b columns
 ddl/routines_prepared 393a96b3 columns
 ddl/routines_prepared e92a3134 columns
