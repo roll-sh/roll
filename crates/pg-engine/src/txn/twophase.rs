@@ -1409,23 +1409,48 @@ mod tests {
     }
 
     /// A cluster with databases `two` and `three`, a session on `two`, and one on `postgres` whose `finish` of 'p', which did
-    /// `change`, failed to sync: nobody knows whether 'p' is prepared.
-    fn uncertain(dir: &std::path::Path, finish: &str, change: &str) -> (Arc<Engine>, Session, Session) {
+    /// `change`, failed to sync: nobody knows whether 'p' is prepared. The files of `postgres` as they were before `finish`:
+    /// `write_back` once it has stopped, and what `finish` wrote never got to the disk.
+    fn uncertain(dir: &std::path::Path, finish: &str, change: &str) -> (Arc<Engine>, Session, Session, Files) {
         let e = open(dir);
         let mut s = connect(&e, 1);
-        for sql in [SETUP, "CREATE ROLE r2", "CREATE DATABASE two", "CREATE DATABASE three"] {
+        for sql in [SETUP, "CREATE TABLE tq (i int)", "CREATE ROLE r2", "CREATE DATABASE two", "CREATE DATABASE three"] {
             s.query(sql).unwrap();
         }
         let mut two = e.connect(2, "two", "postgres", "t").unwrap();
         two.query("SET lock_timeout = 30; CREATE TABLE u (i int)").unwrap();
-        s.query("BEGIN; INSERT INTO t VALUES (7, 'q'); ALTER ROLE r2 SET work_mem = '1MB'; PREPARE TRANSACTION 'q'").unwrap();
+        s.query("BEGIN; INSERT INTO tq VALUES (7); ALTER ROLE r2 SET work_mem = '1MB'; PREPARE TRANSACTION 'q'").unwrap();
         s.query(&format!("BEGIN; INSERT INTO t VALUES (2, 'b'); {change}")).unwrap();
         if finish != "PREPARE TRANSACTION" {
             s.query("PREPARE TRANSACTION 'p'").unwrap();
         }
+        s.query("SET lock_timeout = 30").unwrap();
+        let before = files(&dir.join("base").join(s.state.db.oid.to_string()));
         s.state.db.store.fail_next_wal_sync();
         assert!(s.query(&format!("{finish} 'p'")).is_err(), "{finish}, {change}");
-        (e, s, two)
+        (e, s, two, before)
+    }
+
+    type Files = Vec<(std::path::PathBuf, Vec<u8>)>;
+
+    fn files(dir: &std::path::Path) -> Files {
+        let of = |f: std::fs::DirEntry| if f.path().is_dir() { files(&f.path()) } else { vec![(f.path(), std::fs::read(f.path()).unwrap())] };
+        std::fs::read_dir(dir).unwrap().flat_map(|f| of(f.unwrap())).collect()
+    }
+
+    fn write_back(dir: &std::path::Path, before: &Files) {
+        let mut changed = 0;
+        for (path, now) in files(dir) {
+            match before.iter().find(|f| f.0 == path) {
+                Some((_, was)) if *was != now => {
+                    changed += 1;
+                    std::fs::write(&path, was).unwrap();
+                }
+                Some(_) => {}
+                None => panic!("{path:?} is new"),
+            }
+        }
+        assert_eq!(changed, 1, "the WAL alone");
     }
 
     fn prepared(s: &mut Session, gid: &str) -> bool {
@@ -1437,21 +1462,24 @@ mod tests {
     #[test]
     fn a_role_stays_while_what_refers_to_it_is_uncertain() {
         std::thread::scope(|threads| {
-            for finish in ["PREPARE TRANSACTION", "COMMIT PREPARED", "ROLLBACK PREPARED"] {
+            for (finish, lost) in FINISHES {
                 threads.spawn(move || {
                     for change in ["ALTER ROLE r SET work_mem = '1MB'", "ALTER TABLE t OWNER TO r", "GRANT SELECT ON t TO r"] {
-                        let at = format!("{finish}, {change}");
+                        let at = format!("{finish}, lost: {lost}, {change}");
                         let dir = tempfile::tempdir().unwrap();
-                        let (e, s, mut two) = uncertain(dir.path(), finish, change);
+                        let (e, s, mut two, before) = uncertain(dir.path(), finish, change);
                         assert_eq!(code_of(&mut two, "DROP ROLE r"), "55000", "{at}: its session there");
+                        let base = dir.path().join("base").join(s.state.db.oid.to_string());
                         drop(s);
-                        let refers = finish == "COMMIT PREPARED" && !change.starts_with("ALTER ROLE");
-                        let dropped = code_of(&mut two, "DROP ROLE r, r2");
+                        if lost {
+                            write_back(&base, &before);
+                        }
                         // (`q` is prepared either way, and holds the other.)
+                        assert_eq!(code_of(&mut two, "DROP ROLE r, r2"), "55P03", "{at}");
                         assert!(prepared(&mut two, "q"), "{at}");
-                        assert_eq!(dropped, "55P03", "{at}");
                         let p = prepared(&mut two, "p");
-                        assert_eq!(p, finish == "PREPARE TRANSACTION", "{at}");
+                        assert_eq!(p, (finish == "PREPARE TRANSACTION") != lost, "{at}");
+                        let refers = !p && finish == "COMMIT PREPARED" && !change.starts_with("ALTER ROLE");
                         assert_eq!(code_of(&mut two, "DROP ROLE r"), if p { "55P03" } else if refers { "2BP01" } else { "" }, "{at}");
                         let mut s = connect(&e, 4);
                         if p {
@@ -1460,8 +1488,8 @@ mod tests {
                             assert_eq!(get(&mut s, "SELECT count(*) FROM pg_roles WHERE rolname = 'r'"), "1", "{at}");
                         }
                         s.query("COMMIT PREPARED 'q'").unwrap();
-                        s.query("ALTER TABLE t OWNER TO postgres; DROP OWNED BY r2").unwrap();
                         if p || refers {
+                            s.query("ALTER TABLE t OWNER TO postgres").unwrap();
                             s.query("DROP OWNED BY r").unwrap();
                             two.query("DROP ROLE r").unwrap_or_else(|e| panic!("{at}: {}", e.message));
                         }
@@ -1474,25 +1502,40 @@ mod tests {
         });
     }
 
+    /// What finishes 'p', and whether its record never got to the disk.
+    const FINISHES: [(&str, bool); 6] = [
+        ("PREPARE TRANSACTION", false),
+        ("COMMIT PREPARED", false),
+        ("ROLLBACK PREPARED", false),
+        ("PREPARE TRANSACTION", true),
+        ("COMMIT PREPARED", true),
+        ("ROLLBACK PREPARED", true),
+    ];
+
     /// The other way about: the transaction nobody knows of drops the role, and others would refer to it.
     #[test]
     fn a_role_perhaps_dropped_is_not_referred_to() {
-        for finish in ["PREPARE TRANSACTION", "COMMIT PREPARED", "ROLLBACK PREPARED"] {
+        for (finish, lost) in FINISHES {
+            let at = format!("{finish}, lost: {lost}");
             let dir = tempfile::tempdir().unwrap();
-            let (e, s, mut two) = uncertain(dir.path(), finish, "DROP ROLE r");
-            assert_eq!(code_of(&mut two, "GRANT SELECT ON u TO r"), "55000", "{finish}: its session there");
+            let (e, s, mut two, before) = uncertain(dir.path(), finish, "DROP ROLE r");
+            assert_eq!(code_of(&mut two, "GRANT SELECT ON u TO r"), "55000", "{at}: its session there");
+            let base = dir.path().join("base").join(s.state.db.oid.to_string());
             drop(s);
+            if lost {
+                write_back(&base, &before);
+            }
             let got = code_of(&mut two, "GRANT SELECT ON u TO r");
             let p = prepared(&mut two, "p");
             let gone = get(&mut two, "SELECT count(*) FROM pg_roles WHERE rolname = 'r'") == "0";
-            assert_eq!((got, p, gone), match finish {
-                "PREPARE TRANSACTION" => ("55P03", true, false),
-                "COMMIT PREPARED" => ("42704", false, true),
+            assert_eq!((got, p, gone), match (finish, lost) {
+                ("PREPARE TRANSACTION", false) | ("COMMIT PREPARED" | "ROLLBACK PREPARED", true) => ("55P03", true, false),
+                ("COMMIT PREPARED", false) => ("42704", false, true),
                 _ => ("", false, false),
-            }, "{finish}");
+            }, "{at}");
             if p {
                 connect(&e, 4).query("COMMIT PREPARED 'p'").unwrap();
-                assert_eq!(code_of(&mut two, "GRANT SELECT ON u TO r"), "42704", "{finish}");
+                assert_eq!(code_of(&mut two, "GRANT SELECT ON u TO r"), "42704", "{at}");
             }
             drop(two);
             e.shutdown();
