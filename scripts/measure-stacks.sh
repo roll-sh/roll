@@ -7,7 +7,7 @@ cargo test $R --no-run -p mysql-parser -p mysql-types -p mysql-engine > $O/build
 b() { grep "tests/$1.rs" $O/build.txt | grep "$1-" | grep -o '(.*)' | tr -d '()' | head -1; }
 export DEEP=$W/$(b deep) O; cd crates/mysql-engine
 echo "== table, $1, $(uname -m)"
-(ROLL_STACK=table timeout 1500 $DEEP --skip nothing_doubles > $O/t-deep.txt 2>&1; echo "deep $?") & (cd ../mysql-parser; ROLL_STACK=table timeout 1200 $W/$(b hostile) depth_is height_counts damaged > $O/t-hostile.txt 2>&1; echo "hostile $?") & (ROLL_STACK=table timeout 1200 $W/$(b programs) > $O/t-programs.txt 2>&1; echo "programs $?"; ROLL_STACK=table timeout 900 $W/$(b engine) --skip many --skip memory > $O/t-engine.txt 2>&1; echo "engine $?") & wait
+(ROLL_STACK=table timeout 1500 $DEEP --skip nothing_doubles --nocapture > $O/t-deep.txt 2>&1; echo "deep $?") & (cd ../mysql-parser; ROLL_STACK=table timeout 1200 $W/$(b hostile) depth_is height_counts damaged --nocapture > $O/t-hostile.txt 2>&1; echo "hostile $?") & (ROLL_STACK=table timeout 1200 $W/$(b programs) --nocapture > $O/t-programs.txt 2>&1; echo "programs $?"; ROLL_STACK=table timeout 900 $W/$(b engine) --skip many --skip memory --nocapture > $O/t-engine.txt 2>&1; echo "engine $?") & wait
 grep -aho 'ST crates.*' $O/t-*.txt | awk '{k=$2" "$3; if ($4>m[k]) m[k]=$4} END {for (k in m) print "TABLE", k, m[k]}' | sort
 [ $1 = recount ] && { ROLL_STACK=tight timeout 900 $W/$(b programs) 2>&1 | grep -a 'test result\|overflow'; exit 0; }
 echo "== tight, each case alone"
