@@ -9953,14 +9953,53 @@ fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
     })
 }
 
-/// Whether the rows of `p` may come in the order a merge join below has its outer side in.
+/// Whether the rows of `p` may come in the order a merge join below has its outer side in. (Of every kind of node, each by name: one
+/// that hands on its input's rows and isn't followed here is taken for sorted by whoever asks, and loses rows.)
 fn over_merge(p: &Plan, ctx: &ExecCtx) -> bool {
+    over_merge_in(p, &mut Vec::new(), ctx)
+}
+
+/// `over_merge`, each CTE looked at once (`seen`: their ids; one may read another twice, that one a third twice).
+fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
+    let mut over = |p: &Plan| over_merge_in(p, seen, ctx);
     match p {
-        Plan::Join { left, meta, .. } => meta.method == Some(crate::sql::plan::JoinMethod::Merge) || over_merge(left, ctx),
-        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => over_merge(input, ctx),
-        Plan::Append { inputs, .. } => inputs.iter().any(|i| over_merge(i, ctx)),
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().is_some_and(|p| over_merge(p.plan(), ctx)),
-        _ => false,
+        Plan::Join { left, meta, .. } => meta.method == Some(crate::sql::plan::JoinMethod::Merge) || over(left),
+        Plan::Project { input, .. }
+        | Plan::ProjectSet { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Barrier { input, .. }
+        | Plan::Context { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Distinct { input, .. }
+        | Plan::Window { input, .. }
+        | Plan::Agg { input, .. } => over(input),
+        Plan::Append { inputs, .. } => inputs.iter().any(|i| over(i)),
+        Plan::SetOp { left, right, .. } => over(left) || over(right),
+        Plan::Recursive { base, recursive, .. } => over(base) || over(recursive),
+        Plan::With { ctes, body, .. } => over(body) || ctes.iter().any(|(_, p)| over(p)),
+        Plan::CteScan { id, .. } => {
+            if seen.contains(id) {
+                return false;
+            }
+            seen.push(*id);
+            ctx.cte_plans.borrow().get(id).cloned().is_some_and(|p| over_merge_in(p.plan(), seen, ctx))
+        }
+        // (What RETURNING gives comes as the rows were found.)
+        Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
+        // (In an order of its own, which `ordered_by_value` reads.)
+        Plan::Sort { .. } => false,
+        // (No join below.)
+        Plan::One
+        | Plan::Empty { .. }
+        | Plan::Values { .. }
+        | Plan::Scan(_)
+        | Plan::SysScan { .. }
+        | Plan::FunctionScan { .. }
+        | Plan::PlCall { .. }
+        | Plan::WorkScan { .. }
+        | Plan::EnrScan { .. }
+        | Plan::Foreign(_) => false,
     }
 }
 

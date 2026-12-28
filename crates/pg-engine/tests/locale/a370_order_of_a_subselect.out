@@ -789,6 +789,186 @@ count:int8 | count:int8
 60 | 60
 -- SELECT 1
 
+> select count(*) from (select distinct x.t from s x join s y on x.t = y.t and x.n = y.n intersect all (select t from s order by t, n limit 90)) q
+count:int8
+14
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select distinct x.t from s x join s y on x.t = y.t and x.n = y.n)) q
+count:int8
+76
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select distinct x.t from s x join s y on x.t = y.t and x.n = y.n union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from ((with z as materialized (select 0 a) select x.t from s x join s y on x.t = y.t and x.n = y.n where x.n <> (select a from z)) intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all ((with z as materialized (select 0 a) select x.t from s x join s y on x.t = y.t and x.n = y.n where x.n <> (select a from z)))) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from ((with z as materialized (select 0 a) select x.t from s x join s y on x.t = y.t and x.n = y.n where x.n <> (select a from z)) union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select t from (select x.t from s x join s y on x.t = y.t and x.n = y.n for share of x) l intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select t from (select x.t from s x join s y on x.t = y.t and x.n = y.n for share of x) l)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select t from (select x.t from s x join s y on x.t = y.t and x.n = y.n for share of x) l union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select t from (select x.t, count(*) over () c from s x join s y on x.t = y.t and x.n = y.n) w where c > 0 intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select t from (select x.t, count(*) over () c from s x join s y on x.t = y.t and x.n = y.n) w where c > 0)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select t from (select x.t, count(*) over () c from s x join s y on x.t = y.t and x.n = y.n) w where c > 0 union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select t from (select x.t, generate_series(1, 2) g from s x join s y on x.t = y.t and x.n = y.n) f intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select t from (select x.t, generate_series(1, 2) g from s x join s y on x.t = y.t and x.n = y.n) f)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select t from (select x.t, generate_series(1, 2) g from s x join s y on x.t = y.t and x.n = y.n) f union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from ((select x.t from s x join s y on x.t = y.t and x.n = y.n except select t from s where n < 0) intersect all (select t from s order by t, n limit 90)) q
+count:int8
+14
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all ((select x.t from s x join s y on x.t = y.t and x.n = y.n except select t from s where n < 0))) q
+count:int8
+76
+-- SELECT 1
+
+> select count(*), count(distinct t) from ((select x.t from s x join s y on x.t = y.t and x.n = y.n except select t from s where n < 0) union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select distinct x.m from s x join s y on x.m = y.m and x.n = y.n intersect all (select m from s order by m, n limit 90)) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select distinct x.m from s x join s y on x.m = y.m and x.n = y.n)) q
+count:int8
+86
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select distinct x.m from s x join s y on x.m = y.m and x.n = y.n union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from ((with z as materialized (select 0 a) select x.m from s x join s y on x.m = y.m and x.n = y.n where x.n <> (select a from z)) intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all ((with z as materialized (select 0 a) select x.m from s x join s y on x.m = y.m and x.n = y.n where x.n <> (select a from z)))) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from ((with z as materialized (select 0 a) select x.m from s x join s y on x.m = y.m and x.n = y.n where x.n <> (select a from z)) union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select m from (select x.m from s x join s y on x.m = y.m and x.n = y.n for share of x) l intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select m from (select x.m from s x join s y on x.m = y.m and x.n = y.n for share of x) l)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select m from (select x.m from s x join s y on x.m = y.m and x.n = y.n for share of x) l union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select m from (select x.m, count(*) over () c from s x join s y on x.m = y.m and x.n = y.n) w where c > 0 intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select m from (select x.m, count(*) over () c from s x join s y on x.m = y.m and x.n = y.n) w where c > 0)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select m from (select x.m, count(*) over () c from s x join s y on x.m = y.m and x.n = y.n) w where c > 0 union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select m from (select x.m, generate_series(1, 2) g from s x join s y on x.m = y.m and x.n = y.n) f intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select m from (select x.m, generate_series(1, 2) g from s x join s y on x.m = y.m and x.n = y.n) f)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select m from (select x.m, generate_series(1, 2) g from s x join s y on x.m = y.m and x.n = y.n) f union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from ((select x.m from s x join s y on x.m = y.m and x.n = y.n except select m from s where n < 0) intersect all (select m from s order by m, n limit 90)) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all ((select x.m from s x join s y on x.m = y.m and x.n = y.n except select m from s where n < 0))) q
+count:int8
+86
+-- SELECT 1
+
+> select count(*), count(distinct m) from ((select x.m from s x join s y on x.m = y.m and x.n = y.n except select m from s where n < 0) union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
 > reset all
 -- RESET
 
