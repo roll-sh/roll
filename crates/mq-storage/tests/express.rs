@@ -234,3 +234,28 @@ async fn grouped_truncation_survives_a_reopen() {
     let got: Vec<Bytes> = read_all(log.as_ref()).await.into_iter().filter(|(_, e)| !e.is_empty()).map(|(_, e)| e).collect();
     assert_eq!(got, entries("t", 6..10));
 }
+
+/// A log whose objects are still being deleted is opened again, for a queue of that name whose
+/// deletion failed: that waits, and what's written then is there.
+#[tokio::test(start_paused = true)]
+async fn a_log_opened_while_it_is_destroyed_starts_anew() {
+    let bucket = InMemory::new();
+    let slow = object_store::throttle::ThrottleConfig { wait_delete_per_call: std::time::Duration::from_millis(200), ..Default::default() };
+    let os: Arc<dyn ObjectStore> = Arc::new(object_store::throttle::ThrottledStore::new(bucket, slow));
+    let store = S3ExpressStore::new(grouped(os.clone()));
+    let log = store.open("q/%2F/a/1", 1).await.unwrap();
+    for i in 0..10 {
+        log.append(entries("old", i..i + 1)).await.unwrap();
+    }
+    let destroyed = tokio::spawn(async move { log.destroy().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!destroyed.is_finished());
+    let log = store.open("q/%2F/a/1", 1).await.unwrap();
+    log.append(entries("new", 0..3)).await.unwrap();
+    destroyed.await.unwrap();
+    log.append(entries("new", 3..5)).await.unwrap();
+    drop(log);
+    store.released("q/%2F/a/1").await;
+    let again = S3ExpressStore::new(grouped(os)).open("q/%2F/a/1", 2).await.unwrap();
+    assert_eq!(read_all(again.as_ref()).await.into_iter().map(|(_, e)| e).collect::<Vec<_>>(), entries("new", 0..5));
+}
