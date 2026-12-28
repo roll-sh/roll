@@ -2411,29 +2411,8 @@ impl Ddl<'_, '_> {
                         &compared,
                         if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     )?;
-                    // ALTER TABLE ONLY: the partitions' columns must be NOT NULL already
-                    // (nothing is added to them).
-                    if primary && existing && self.only && t.partkey.is_some() {
-                        for p in self.cat.inheritors(t.oid).into_iter().skip(1) {
-                            let Some(part) = self.cat.tables.get(&p).cloned() else {
-                                continue;
-                            };
-                            for &c in &cols {
-                                let name = &t.columns[c].name;
-                                if part
-                                    .column_index(name)
-                                    .is_some_and(|rc| !part.columns[rc].not_null)
-                                {
-                                    return Err(Error::new(
-                                        code::INTERNAL_ERROR,
-                                        format!(
-                                            "column \"{name}\" of table \"{}\" is not marked NOT NULL",
-                                            part.name
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
+                    if primary && existing {
+                        self.children_not_null(&t, &cols)?;
                     }
                     // A primary key's columns need inheritable, valid not-null constraints.
                     if primary && existing {
@@ -2772,6 +2751,22 @@ impl Ddl<'_, '_> {
             .detail("The exclusion operator must be related to the index operator class for the constraint."))
     }
 
+    /// ALTER TABLE ONLY adding a primary key over `cols` of `t`: the children's columns must be NOT NULL already, as nothing is
+    /// added to them (ATPrepAddPrimaryKey).
+    fn children_not_null(&self, t: &Table, cols: &[usize]) -> Result<()> {
+        if !self.only {
+            return Ok(());
+        }
+        for part in self.cat.children(t.oid).iter().filter_map(|p| self.cat.tables.get(p)) {
+            for name in cols.iter().map(|&c| &t.columns[c].name) {
+                if part.column_index(name).is_some_and(|rc| !part.columns[rc].not_null) {
+                    return Err(Error::new(code::INTERNAL_ERROR, format!("column \"{name}\" of table \"{}\" is not marked NOT NULL", part.name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// EXCLUDE [USING method] (key WITH op, ...): an index plus the constraint.
     fn exclusion_constraint(
         &mut self,
@@ -2868,6 +2863,9 @@ impl Ddl<'_, '_> {
                     _ => None,
                 })
                 .collect();
+            if existing {
+                self.children_not_null(t, &cols)?;
+            }
             for c in cols {
                 if existing && !self.not_null_holds(t, c) {
                     self.check_not_null(t, c)?;
