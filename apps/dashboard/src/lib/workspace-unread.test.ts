@@ -35,6 +35,14 @@ it("says that something is missing only when its product answered without it", a
   expect([missing({ kind: "redis", ref: "x", home: "here" }, inv).stateLabel, missing({ kind: "redis", ref: "x" }, inv, undefined, true).stateLabel]).toEqual(["Missing", "Missing"]);
 });
 
+it("offers what is only tried out to whom its own door lets in", async () => {
+  const kinds = async (door: number) => {
+    vi.stubGlobal("fetch", async (url: string) => (String(url).endsWith("/v1/info") ? Response.json({ products: ["redis"], trial: ["sqlite"] }) : String(url).endsWith("/v1/sqlite") ? Response.json({}, { status: door }) : Response.json([])));
+    return [...(await loadInventory().finally(() => vi.unstubAllGlobals())).kinds];
+  };
+  expect([await kinds(200), await kinds(404)]).toEqual([["redis", "sqlite"], ["redis"]]);
+});
+
 // The last one here: what's closed stays closed for whoever looks.
 it("asks once for a product that's only for roll's admins, and each time where somebody's access may change", async () => {
   await said(["queues", "redis"], 403, { error: "no", code: "operator_only" });

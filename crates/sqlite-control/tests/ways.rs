@@ -308,6 +308,28 @@ async fn a_silent_socket_is_sent_to_its_database() {
     assert!(matches!(said.last(), Some(Message::Close(Some(c))) if u16::from(c.code) == 1012), "{said:?}");
 }
 
+/// Notes when the lease of `key` went, by the node's own look at it (in a thread of its own: tests keep the others busy).
+fn ending(cluster: &Arc<Cluster>, key: &str) -> tokio::task::JoinHandle<Instant> {
+    let (cluster, key) = (cluster.clone(), key.to_string());
+    tokio::task::spawn_blocking(move || {
+        while cluster.owns(&key) {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        Instant::now()
+    })
+}
+
+/// What comes on `ws` until it ends, and when.
+fn listen(mut ws: impl futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin + Send + 'static) -> tokio::task::JoinHandle<Vec<(Instant, Message)>> {
+    tokio::spawn(async move {
+        let mut said = vec![];
+        while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(40), ws.next()).await {
+            said.push((Instant::now(), m));
+        }
+        said
+    })
+}
+
 /// The lease runs out while clients still read: nobody tells this node, it can't reach the others. Neither what a cursor still has
 /// to say, nor the next answer on a WebSocket, is told as if it were true.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,6 +338,10 @@ async fn nothing_is_told_once_the_lease_ran_out() {
     let (id, token) = make().await;
     let key = tenant_control::lease_key(sqlite_control::PRODUCT, &id);
     assert_eq!(a.node.data(&token, "CREATE TABLE t (a)").await.0, 200);
+    let counts = |to: u64| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {to}) SELECT count(*) FROM s");
+    let began = Instant::now();
+    assert_eq!(a.node.data(&token, &counts(1_000_000)).await.0, 200);
+    let n = (1_000_000.0 * 12.0 / began.elapsed().as_secs_f64()) as u64;
     let mut ws = socket(a.data, &token, "SELECT count(*) FROM t").await;
     // A cursor whose client has read a little of it. (Large rows: most of them are read after that.)
     let rows = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT zeroblob(1000000) FROM s";
@@ -325,28 +351,22 @@ async fn nothing_is_told_once_the_lease_ran_out() {
     cursor.write_all(body.as_bytes()).await.unwrap();
     let mut heard = vec![0; 100_000];
     cursor.read_exact(&mut heard).await.unwrap();
-    // A statement that is running then.
-    ws.send(statement(3, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30000000) SELECT count(*) FROM s")).await.unwrap();
+    // A statement that ends some seconds after the lease, which has 6 s at most, on a machine of whatever speed. (30 s, and it's stopped.)
+    ws.send(statement(3, &counts(n))).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let said = listen(ws);
 
     a.cluster.fault_db(true);
-    let gone = async {
-        while a.cluster.owns(&key) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), gone).await.unwrap();
+    let gone = tokio::time::timeout(Duration::from_secs(10), ending(&a.cluster, &key)).await.unwrap().unwrap();
 
     let _ = tokio::time::timeout(Duration::from_secs(20), cursor.read_to_end(&mut heard)).await.expect("the cursor ends");
     let heard = String::from_utf8_lossy(&heard);
     let end = &heard[heard.len().saturating_sub(400)..];
     println!("cursor: {} MB, then {end}", heard.len() >> 20);
     assert!(!heard.contains("step_end"), "{end}");
-    let mut said = vec![];
-    while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(40), ws.next()).await {
-        said.push(m);
-    }
-    println!("socket: {said:?}");
-    assert!(!said.iter().any(|m| m.to_text().is_ok_and(|t| t.contains("response_ok"))), "{said:?}");
-    assert!(said.iter().any(|m| matches!(m, Message::Close(Some(c)) if u16::from(c.code) == 1012)), "{said:?}");
+    let said = said.await.unwrap();
+    let said: Vec<_> = said.iter().map(|(at, m)| (at.saturating_duration_since(gone), m)).collect();
+    println!("socket, by when after the lease went: {said:?}");
+    assert!(!said.iter().any(|(_, m)| m.to_text().is_ok_and(|t| t.contains("response_ok"))), "{said:?}");
+    assert!(said.iter().any(|(_, m)| matches!(m, Message::Close(Some(c)) if u16::from(c.code) == 1012)), "{said:?}");
 }

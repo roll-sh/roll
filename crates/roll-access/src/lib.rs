@@ -349,6 +349,9 @@ pub struct Config {
     /// The products this node runs (rule names; the workspace and access always): the token
     /// builder offers only them. Empty: every product (tests, embedding).
     pub products: Vec<String>,
+    /// Products this node runs that only roll's admins have yet: to any other person, whatever of theirs asks (their session, a
+    /// token, a client they signed in, a bot), they're products that are off. They aren't among `products`.
+    pub trial: Vec<String>,
     /// When set, `X-Forwarded-For` counts only from these peers (the edge's addresses), and the
     /// client is the right-most address in it that isn't one of them: what a client wrote into the
     /// header itself is never taken (`ROLL_TRUSTED_PROXIES`).
@@ -389,6 +392,7 @@ impl Default for Config {
             audit_days: 90,
             trust_forwarded_for: false,
             products: Vec::new(),
+            trial: Vec::new(),
             trusted_proxies: Vec::new(),
             approval_wait: std::time::Duration::from_secs(55),
             refresh_grace: std::time::Duration::from_millis(store::REFRESH_GRACE_MS as u64),
@@ -1309,6 +1313,18 @@ impl Access {
         let (Some(ws), Ok(kind)) = (self.workspace.get(), roll_workspace::Kind::parse(workspace_kind)) else { return Ok(false) };
         let basis = memo.0.entry(project.to_string()).or_insert_with(|| ws.trust_basis(project).map_err(|e| e.to_string()));
         basis.as_ref().map_err(String::clone)?.as_ref().map_or(Ok(false), |b| ws.trusts_on_read(project, b, kind, r#ref).map_err(|e| e.to_string()))
+    }
+
+    /// Whether `product` is only tried out ([`Config::trial`]): to a person who isn't roll's admin it's off.
+    pub(crate) fn tried_out(&self, product: &str) -> bool {
+        self.config.trial.iter().any(|t| t == product)
+    }
+
+    /// Whether `product` is off to whom a grant acts for (`user`: `None`, the operator's): it's only tried out, and they aren't
+    /// roll's admin as they are now, or nobody can tell. Asked where a person sets up something new, never of what they set up
+    /// before: that goes on when a product goes back to being tried out. Blocking.
+    pub fn off_to(&self, product: &str, user: Option<&str>) -> bool {
+        self.tried_out(product) && user.is_some_and(|u| !self.people.get().and_then(|p| p.person_now(u).ok().flatten()).is_some_and(|p| p.admin))
     }
 
     /// Whether person `user`, as they are now, may `action` `product`'s resource `id`: they can still

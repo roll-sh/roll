@@ -1,6 +1,6 @@
 # The production bucket's rules for `dblog/`
 
-**A proposal: nothing here is applied.** roll sqlite and roll mysql keep everything under `dblog/` in the
+**A proposal: nothing here is applied.** (Point 3 is written in the template, for the stack's next update.) roll sqlite and roll mysql keep everything under `dblog/` in the
 fleet's `DataBucket` (`deploy/cloud/aws/roll-cloud.yaml`). The bucket is versioned, and its rule
 `noncurrent-35-days` keeps whatever was deleted or overwritten for 35 more days.
 
