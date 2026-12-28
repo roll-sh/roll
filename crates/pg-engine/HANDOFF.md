@@ -51012,3 +51012,9 @@ random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
 
 Every string parameter of a SQL function has the collation the call's arguments derive together (`Level::param_colls`), as sql_fn_make_param gives it: before, each had its own argument's, and one run statement by statement (`call_sql`) none. The parameters of a BEGIN ATOMIC or
 RETURN body have their types' own, a domain's: that body was parsed when the function was made (`param_collations`). Goldens a371_body_collation, a371_body_domains; the reviewer's ~/.cache/rv-a371-53/atom.py. Not covered: CALL passes no collation to the body.
+
+### A column equated with a constant under another collation (a371-63)
+
+**Rows were missing**: `SELECT DISTINCT p FROM t WHERE p = 'A' COLLATE ci` gave one of `A` and `a`, and `WHERE p::d = 'A' ORDER BY p` (d a domain declared with ci, or a SQL function's body that compares so) came unsorted: the column was taken for
+a constant wherever no COLLATE stood in the clause, in DISTINCT always. `fixes_order` asks the comparison's own collation: one that takes other strings for equal leaves one value only to an order under the same one (`fixed_columns`, `expr_fixed`, `distinct_keys_fixed`, mergeappend.rs).
+Golden a371_constant_collation.
