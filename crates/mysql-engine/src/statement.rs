@@ -832,6 +832,7 @@ impl Session {
         // may never be there again.
         let n = if n > wanted { n } else { wanted + ((all - wanted) / 2).min(LEAST) };
         let until = tokio::time::Instant::now() + place.patience();
+        eprintln!("H asks {} wanted {} tries {tries}", n >> 20, wanted >> 20);
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())

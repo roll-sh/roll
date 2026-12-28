@@ -202,7 +202,12 @@ async fn what_a_trigger_does_waits_for_room() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!holds.is_finished());
         let began = Instant::now();
-        assert_eq!(run(&mut s, sql).await, answer, "{sql} after {:?}", began.elapsed());
+        let (room, over) = (n.room.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let watch = tokio::spawn({ let over = over.clone(); async move { let mut last = 0; while !over.load(std::sync::atomic::Ordering::Relaxed) { let h = room.0.held() >> 20; if h != last { eprintln!("H {:.0?} {h} MB", began.elapsed()); last = h; } tokio::time::sleep(Duration::from_millis(4)).await; } } });
+        eprintln!("H begin {} MB, other over {}", n.room.0.held() >> 20, holds.is_finished());
+        let said = run(&mut s, sql).await; over.store(true, std::sync::atomic::Ordering::Relaxed); watch.await.unwrap();
+        eprintln!("H {said:?} after {:.0?}, other over {}", began.elapsed(), holds.is_finished());
+        assert_eq!(said, answer);
         println!("{:.1?}: {sql}", began.elapsed());
         assert!(began.elapsed() > Duration::from_millis(500), "it had room at once: {:?}", began.elapsed());
         assert_eq!(holds.await.unwrap(), "1\n");
