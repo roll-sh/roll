@@ -24,7 +24,12 @@ fn value_cols(e: &Expr, out: &mut Cols) {
         Expr::Call(d, args, _) if d.strict => args.iter().for_each(|a| value_cols(a, out)),
         // (A call in SQL syntax, `EXTRACT(dow FROM d)`, is its function's call.)
         Expr::Cast(x, ..) | Expr::Relabel(x, _) | Expr::Collate(x, ..) | Expr::SqlSyntax(x) => value_cols(x, out),
-        _ => {}
+        // (A user-defined function's call, or its body put in place of it.)
+        e => {
+            if let Some(call) = crate::sql::explain::planned_call(e) {
+                value_cols(&call, out)
+            }
+        }
     }
 }
 
@@ -99,7 +104,7 @@ fn nonnull_cols(e: &Expr, top: bool) -> Cols {
                 _ => Cols::new(),
             }
         }
-        _ => Cols::new(),
+        e => crate::sql::explain::planned_call(e).map(|call| nonnull_cols(&call, top)).unwrap_or_default(),
     }
 }
 
@@ -207,6 +212,98 @@ fn nonnull_reaches(p: &Plan, c: usize, top: bool) -> bool {
     }
 }
 
+/// The relations of `p` a non-null (TRUE, when `top`) column `c` has a row of (`nonnull_reaches`), by address.
+fn rels_reached(p: &Plan, c: usize, top: bool, out: &mut BTreeSet<usize>) {
+    match p {
+        Plan::Project { input, exprs } => match exprs.get(c) {
+            Some(Expr::Col(j, _)) => rels_reached(input, *j, top, out),
+            Some(e) => {
+                let truth = if top { truth_cols(e) } else { Cols::new() };
+                let mut cols = nonnull_cols(e, top);
+                if cols.is_empty() && var_like(p, c) {
+                    value_cols(e, &mut cols);
+                    // (Of no column: a value of the one relation below.)
+                    if cols.is_empty() {
+                        let mut one: &Plan = input;
+                        while let Plan::Project { input, .. } | Plan::Filter { input, .. } = one {
+                            one = input;
+                        }
+                        out.insert(one as *const Plan as usize);
+                    }
+                }
+                cols.into_iter().for_each(|j| rels_reached(input, j, truth.contains(&j), out));
+            }
+            None => {}
+        },
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::LockRows { input, .. } => rels_reached(input, c, top, out),
+        Plan::Join { left, right, nleft, .. } => match c < *nleft {
+            true => rels_reached(left, c, top, out),
+            false => rels_reached(right, c - nleft, top, out),
+        },
+        _ if nonnull_reaches(p, c, top) => {
+            out.insert(p as *const Plan as usize);
+        }
+        _ => {}
+    }
+}
+
+/// The relation of `p` its column `c` is a plain column of, by address: what `rels_reached` stops at. None: it is computed.
+fn plain_rel(p: &Plan, c: usize) -> Option<usize> {
+    match p {
+        Plan::Project { input, exprs } => match exprs.get(c)? {
+            Expr::Col(j, _) => plain_rel(input, *j),
+            _ => None,
+        },
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::LockRows { input, .. } => plain_rel(input, c),
+        Plan::Join { left, right, nleft, .. } => match c < *nleft {
+            true => plain_rel(left, c),
+            false => plain_rel(right, c - nleft),
+        },
+        _ => Some(p as *const Plan as usize),
+    }
+}
+
+/// find_nonnullable_rels: the relations of `p` that have a row wherever `e` is true (at the top level) or non-null, by address.
+/// Of an OR what its arms have in common: `u.a = 1 OR u.b = 2` needs a row of `u`, and neither column of it to be non-null.
+fn nonnull_rels(p: &Plan, e: &Expr, top: bool) -> BTreeSet<usize> {
+    let meet = |args: &[Expr], top: bool| {
+        let mut it = args.iter().map(|a| nonnull_rels(p, a, top));
+        let first = it.next().unwrap_or_default();
+        it.fold(first, |m, x| m.intersection(&x).copied().collect())
+    };
+    match e {
+        Expr::And(args) if top => args.iter().flat_map(|a| nonnull_rels(p, a, true)).collect(),
+        Expr::And(args) => meet(args, false),
+        Expr::Or(args) => meet(args, top),
+        Expr::Not(x) => nonnull_rels(p, x, false),
+        e => {
+            let truth = if top { truth_cols(e) } else { Cols::new() };
+            let mut out = BTreeSet::new();
+            nonnull_cols(e, top).into_iter().for_each(|c| rels_reached(p, c, truth.contains(&c), &mut out));
+            out
+        }
+    }
+}
+
+/// The relations of `p` the ORs in `parts`, conditions over its row, need a row of: each as one of `p`'s columns that is a plain
+/// column of it, its witness. That says nothing of the column, which may well be NULL: it only finds the relation again as the
+/// plan is gone down, through plain columns, and ends at a subquery that keeps a level of its own. (One without such a column
+/// is left out.)
+fn or_rels(p: &Plan, parts: &[Expr]) -> Cols {
+    let has_or = |e: &Expr| matches!(e, Expr::Or(_)) || matches!(e, Expr::Not(x) if matches!(**x, Expr::And(_) | Expr::Or(_)));
+    let rels: BTreeSet<usize> = parts.iter().filter(|e| has_or(e)).flat_map(|e| nonnull_rels(p, e, true)).collect();
+    if rels.is_empty() {
+        return Cols::new();
+    }
+    let mut left = rels;
+    // (A semi join's own clauses read both its sides.)
+    let ncols = match p {
+        Plan::Join { nleft, nright, .. } => nleft + nright,
+        p => crate::sql::binder::optimize::width(p),
+    };
+    (0..ncols).filter(|&c| plain_rel(p, c).is_some_and(|r| left.remove(&r))).collect()
+}
+
 fn is_row(t: &DataType) -> bool {
     matches!(t, DataType::Record | DataType::Row(_))
 }
@@ -251,24 +348,27 @@ struct Done {
 
 impl Planner<'_, '_> {
     pub(super) fn reduce_outer_joins(&self, p: &mut Plan) {
-        self.reduce(p, &Cols::new(), &Cols::new(), &Cols::new());
+        self.reduce(p, &Cols::new(), &Cols::new(), &Cols::new(), &Cols::new());
     }
 
     /// `nonnull`: the columns of `p`'s row the quals above need non-null; `truth`: those
     /// of them they need TRUE; `forced`: those an `IS NULL` above forces null.
-    fn reduce(&self, p: &mut Plan, nonnull: &Cols, forced: &Cols, truth: &Cols) -> Done {
+    /// `rels`: those standing for a relation the quals above need a row of (`or_rels`).
+    fn reduce(&self, p: &mut Plan, nonnull: &Cols, forced: &Cols, truth: &Cols, rels: &Cols) -> Done {
         let none = Cols::new();
         match p {
             Plan::Filter { input, pred } => {
                 let mut parts = Vec::new();
                 conjuncts(pred.clone(), &mut parts);
                 let mut nn = clause_nonnull(&parts);
+                let mut rl = or_rels(input, &parts);
+                rl.extend(rels);
                 nn.extend(nonnull);
                 let mut fnull = forced_null_cols(&parts);
                 fnull.extend(forced);
                 let mut tr: Cols = parts.iter().flat_map(truth_cols).collect();
                 tr.extend(truth);
-                let d = self.reduce(take(input), &nn, &fnull, &tr);
+                let d = self.reduce(take(input), &nn, &fnull, &tr, &rl);
                 if !d.changed {
                     return d;
                 }
@@ -300,7 +400,13 @@ impl Planner<'_, '_> {
                         _ => None,
                     })
                     .collect();
-                let d = self.reduce(take(input), &nn, &fnull, &tr);
+                let rl = (rels.iter())
+                    .filter_map(|c| match exprs.get(*c) {
+                        Some(Expr::Col(i, _)) => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                let d = self.reduce(take(input), &nn, &fnull, &tr, &rl);
                 let nulled = exprs
                     .iter()
                     .enumerate()
@@ -312,16 +418,16 @@ impl Planner<'_, '_> {
                     nulled,
                 }
             }
-            Plan::Sort { input, .. } | Plan::LockRows { input, .. } | Plan::Barrier { input, .. } | Plan::Context { input, .. } => {
-                self.reduce(take(input), nonnull, forced, truth)
-            }
-            Plan::Join { .. } => self.reduce_join(p, nonnull, forced, truth),
+            Plan::Sort { input, .. } | Plan::LockRows { input, .. } => self.reduce(take(input), nonnull, forced, truth, rels),
+            // (A relation of the level above: what stands for it stands for none in it.)
+            Plan::Barrier { input, .. } | Plan::Context { input, .. } => self.reduce(take(input), nonnull, forced, truth, &none),
+            Plan::Join { .. } => self.reduce_join(p, nonnull, forced, truth, rels),
             Plan::ProjectSet { input, .. }
             | Plan::Agg { input, .. }
             | Plan::Window { input, .. }
             | Plan::Limit { input, .. }
             | Plan::Distinct { input, .. } => {
-                let d = self.reduce(take(input), &none, &none, &none);
+                let d = self.reduce(take(input), &none, &none, &none, &none);
                 Done {
                     changed: d.changed,
                     nulled: Cols::new(),
@@ -329,53 +435,62 @@ impl Planner<'_, '_> {
             }
             Plan::With { ctes, body, .. } => {
                 for (_, c) in ctes.iter_mut() {
-                    self.reduce(take(c), &none, &none, &none);
+                    self.reduce(take(c), &none, &none, &none, &none);
                 }
-                let d = self.reduce(take(body), nonnull, forced, truth);
+                let d = self.reduce(take(body), nonnull, forced, truth, &none);
                 Done {
                     changed: d.changed,
                     nulled: Cols::new(),
                 }
             }
             Plan::SetOp { left, right, .. } => {
-                self.reduce(take(left), &none, &none, &none);
-                self.reduce(take(right), &none, &none, &none);
+                self.reduce(take(left), &none, &none, &none, &none);
+                self.reduce(take(right), &none, &none, &none, &none);
                 Done::default()
             }
             Plan::Append { inputs, .. } => {
                 for i in inputs.iter_mut() {
-                    self.reduce(take(i), &none, &none, &none);
+                    self.reduce(take(i), &none, &none, &none, &none);
                 }
                 Done::default()
             }
             Plan::Recursive {
                 base, recursive, ..
             } => {
-                self.reduce(take(base), &none, &none, &none);
-                self.reduce(take(recursive), &none, &none, &none);
+                self.reduce(take(base), &none, &none, &none, &none);
+                self.reduce(take(recursive), &none, &none, &none, &none);
                 Done::default()
             }
             Plan::Insert(i) => {
-                self.reduce(take(&mut i.source), &none, &none, &none);
+                self.reduce(take(&mut i.source), &none, &none, &none, &none);
                 Done::default()
             }
             Plan::Update(u) => {
-                self.reduce(take(&mut u.source), &none, &none, &none);
+                self.reduce(take(&mut u.source), &none, &none, &none, &none);
                 Done::default()
             }
             Plan::Delete(d) => {
-                self.reduce(take(&mut d.source), &none, &none, &none);
+                self.reduce(take(&mut d.source), &none, &none, &none, &none);
                 Done::default()
             }
             Plan::Merge(m) => {
-                self.reduce(take(&mut m.source), &none, &none, &none);
+                self.reduce(take(&mut m.source), &none, &none, &none, &none);
                 Done::default()
             }
             _ => Done::default(),
         }
     }
 
-    fn reduce_join(&self, p: &mut Plan, nonnull: &Cols, forced: &Cols, truth: &Cols) -> Done {
+    fn reduce_join(&self, p: &mut Plan, nonnull: &Cols, forced: &Cols, truth: &Cols, rels: &Cols) -> Done {
+        let ored = match p {
+            Plan::Join { cond: Some(c), meta, .. } => {
+                let mut parts = Vec::new();
+                conjuncts(c.clone(), &mut parts);
+                parts.retain(|q| !meta.lateral_quals.iter().any(|l| l.same_as(q)));
+                or_rels(p, &parts)
+            }
+            _ => Cols::new(),
+        };
         let Plan::Join {
             kind,
             left,
@@ -397,15 +512,20 @@ impl Planner<'_, '_> {
             s.iter()
                 .any(|c| (nl..nl + nr).contains(c) && nonnull_reaches(right, c - nl, truth.contains(c)))
         };
+        // (Of each side: whether the quals above need a row of it.)
+        let (lneeds, rneeds) = (
+            lcols(nonnull) || rels.iter().any(|c| *c < nl),
+            rcols(nonnull) || rels.iter().any(|c| (nl..nl + nr).contains(c)),
+        );
         let mut k = old;
         match old {
             // (A function in FROM that isn't SETOF gives a row, of NULLs where its body has none: a scan's, no join of 18.6's. A
             // condition above leaves it out only after the other relations have been read for it.)
             JoinKind::Left if meta.from_call.is_some() && matches!(**left, Plan::One) => {}
-            JoinKind::Left if rcols(nonnull) => k = JoinKind::Inner,
-            JoinKind::Right if lcols(nonnull) => k = JoinKind::Inner,
+            JoinKind::Left if rneeds => k = JoinKind::Inner,
+            JoinKind::Right if lneeds => k = JoinKind::Inner,
             JoinKind::Full => {
-                k = match (lcols(nonnull), rcols(nonnull)) {
+                k = match (lneeds, rneeds) {
                     (true, true) => JoinKind::Inner,
                     (true, false) => JoinKind::Left,
                     (false, true) => JoinKind::Right,
@@ -490,6 +610,14 @@ impl Planner<'_, '_> {
                 (Cols::new(), Cols::new(), Cols::new()),
             ),
         };
+        // (The same of relations.)
+        let both: Cols = ored.union(rels).copied().collect();
+        let (lrels, rrels) = match k {
+            JoinKind::Inner | JoinKind::Semi => (both.clone(), both),
+            JoinKind::Left | JoinKind::Anti => (rels.clone(), ored),
+            JoinKind::Right => (ored, rels.clone()),
+            _ => (Cols::new(), Cols::new()),
+        };
         let mut rpass = rpass;
         rpass.0.extend(clause_nonnull(&own));
         rpass.1.extend(forced_null_cols(&own));
@@ -499,12 +627,14 @@ impl Planner<'_, '_> {
             &range(&lpass.0, 0, nl),
             &range(&lpass.1, 0, nl),
             &range(&lpass.2, 0, nl),
+            &range(&lrels, 0, nl),
         );
         let dr = self.reduce(
             take(right),
             &range(&rpass.0, nl, nl + nr),
             &range(&rpass.1, nl, nl + nr),
             &range(&rpass.2, nl, nl + nr),
+            &range(&rrels, nl, nl + nr),
         );
         let mut nulled = dl.nulled;
         if !matches!(k, JoinKind::Semi | JoinKind::Anti) {

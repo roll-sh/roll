@@ -2914,10 +2914,9 @@ impl Binder<'_, '_> {
             }
             // (A routine's call that isn't inlined shows as the operator: an OpExpr.)
             let call = self.user_call(f, args, loc)?;
-            return Ok(match call {
-                Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|c| !c.inline && c.nargs == 2) => {
-                    let c = sq.call.as_ref().expect("checked");
-                    let shown = crate::sql::expr::FnShow {
+            let shown = |sq: &mut Subquery| {
+                if let Some(c) = sq.call.as_ref().filter(|c| !c.inline && c.nargs == 2) {
+                    sq.call = Some(Arc::new(crate::sql::expr::FnShow {
                         def: c.def.clone(),
                         nargs: c.nargs,
                         inline: c.inline,
@@ -2926,8 +2925,20 @@ impl Binder<'_, '_> {
                         est: Default::default(),
                         oper: Some(display),
                         gates: Default::default(),
-                    };
-                    Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
+                    }));
+                }
+            };
+            return Ok(match call {
+                Expr::Subquery(mut sq) => {
+                    shown(&mut sq);
+                    Expr::Subquery(sq)
+                }
+                // (A STRICT one's, in its NULL check.)
+                Expr::Case { operand, whens, else_: Some(mut el), ty } => {
+                    if let Expr::Subquery(sq) = &mut *el {
+                        shown(sq);
+                    }
+                    Expr::Case { operand, whens, else_: Some(el), ty }
                 }
                 e => e,
             });

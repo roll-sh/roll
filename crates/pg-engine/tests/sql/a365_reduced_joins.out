@@ -1,0 +1,556 @@
+> CREATE SCHEMA a365_ro
+-- CREATE SCHEMA
+
+> SET search_path = a365_ro
+-- SET
+
+> CREATE TABLE a(k int, v int, s text)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT g, g%5, g::text FROM generate_series(1,6) g
+-- INSERT 0 6
+
+> INSERT INTO a VALUES (7,NULL,NULL)
+-- INSERT 0 1
+
+> ANALYZE a
+-- ANALYZE
+
+> CREATE FUNCTION pls(i int) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN i < 100; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pln(i int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN coalesce(i, 1) < 100; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pli(i int, j int) RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN i + j; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sqn(i int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 < 100'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sqq(i int) RETURNS bool LANGUAGE sql STABLE STRICT AS 'SELECT $1 < (SELECT max(k)+100 FROM a)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION oplt(i int, j int) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN RETURN i < j; END $$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<# (LEFTARG = int, RIGHTARG = int, FUNCTION = oplt)
+-- CREATE OPERATOR
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pls(u.v)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: pls(v)
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pln(u.v)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = (u.k + 3))
+        Filter: pln(u.v)
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE sqn(u.v)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (y.k = (u.k + 3))
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+                    Filter: (v < 100)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE sqq(u.v)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: sqq(v)
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pli(u.v, y.v) = 3
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (y.k = (u.k + 3))
+        Join Filter: (pli(u.v, y.v) = 3)
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v <<# 100
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: (v <<# 100)
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE NOT pls(u.v)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: (NOT pls(v))
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pls(coalesce(u.v, 1))
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = (u.k + 3))
+        Filter: pls(COALESCE(u.v, 1))
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pls(u.v) IS NOT FALSE
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = (u.k + 3))
+        Filter: (pls(u.v) IS NOT FALSE)
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k AND pls(u.v) WHERE u.v IS NULL
+QUERY PLAN:text
+Aggregate
+  ->  Hash Right Anti Join
+        Hash Cond: (u.k = y.k)
+        ->  Seq Scan on a u
+              Filter: pls(v)
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k AND pln(u.v) WHERE u.v IS NULL
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = u.k)
+        Filter: (u.v IS NULL)
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+                    Filter: pln(v)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y FULL JOIN a u ON y.k=u.k+3 WHERE pls(u.v)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: pls(v)
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v < 100 OR u.k < 100
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: ((v < 100) OR (k < 100))
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v < 100 OR y.k < 100
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = (u.k + 3))
+        Filter: ((u.v < 100) OR (y.k < 100))
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE (u.v < 100 AND y.k = 1) OR (u.k = 2 AND y.k = 3)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        Join Filter: (((u.v < 100) AND (y.k = 1)) OR ((u.k = 2) AND (y.k = 3)))
+        ->  Seq Scan on a u
+              Filter: ((v < 100) OR (k = 2))
+        ->  Hash
+              ->  Seq Scan on a y
+                    Filter: ((k = 1) OR (k = 3))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE NOT (u.v < 1 AND u.k < 1)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: ((v >= 1) OR (k >= 1))
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v < 100 OR u.k IS NULL
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = (u.k + 3))
+        Filter: ((u.v < 100) OR (u.k IS NULL))
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v < 100 OR u.k IS NOT NULL
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((u.k + 3) = y.k)
+        ->  Seq Scan on a u
+              Filter: ((v < 100) OR (k IS NOT NULL))
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN (SELECT k + 3 AS k3, v * 2 AS w, s FROM a) u ON y.k=u.k3 WHERE u.w < 9 OR u.s = '1'
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (y.k = (a.k + 3))
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a
+                    Filter: (((v * 2) < 9) OR (s = '1'::text))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x JOIN (a y LEFT JOIN a u ON y.k=u.k+3) ON u.v = x.v OR u.k = x.k
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        Join Filter: ((u.v = x.v) OR (u.k = x.k))
+        ->  Hash Join
+              Hash Cond: (y.k = (u.k + 3))
+              ->  Seq Scan on a y
+              ->  Hash
+                    ->  Seq Scan on a u
+        ->  Materialize
+              ->  Seq Scan on a x
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN (a u JOIN a z ON u.k=z.k) ON y.k=u.k+3 WHERE u.v < 100 OR z.v < 100
+QUERY PLAN:text
+Aggregate
+  ->  Hash Right Join
+        Hash Cond: ((u.k + 3) = y.k)
+        Filter: ((u.v < 100) OR (z.v < 100))
+        ->  Hash Join
+              Hash Cond: (u.k = z.k)
+              ->  Seq Scan on a u
+              ->  Hash
+                    ->  Seq Scan on a z
+        ->  Hash
+              ->  Seq Scan on a y
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a y LEFT JOIN a u ON y.k=u.k AND (u.v < 3 OR u.k < 3) WHERE u.v IS NULL
+QUERY PLAN:text
+Aggregate
+  ->  Hash Left Join
+        Hash Cond: (y.k = u.k)
+        Filter: (u.v IS NULL)
+        ->  Seq Scan on a y
+        ->  Hash
+              ->  Seq Scan on a u
+                    Filter: ((v < 3) OR (k < 3))
+-- EXPLAIN
+
+> SELECT y.k, u.k, u.v FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pls(u.v) ORDER BY 1
+k:int4 | k:int4 | v:int4
+4 | 1 | 1
+5 | 2 | 2
+6 | 3 | 3
+7 | 4 | 4
+-- SELECT 4
+
+> SELECT y.k, u.k, u.v FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pln(u.v) ORDER BY 1
+k:int4 | k:int4 | v:int4
+1 | NULL | NULL
+2 | NULL | NULL
+3 | NULL | NULL
+4 | 1 | 1
+5 | 2 | 2
+6 | 3 | 3
+7 | 4 | 4
+-- SELECT 7
+
+> SELECT y.k, u.k, u.v FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v < 1 OR u.k < 3 ORDER BY 1
+k:int4 | k:int4 | v:int4
+4 | 1 | 1
+5 | 2 | 2
+-- SELECT 2
+
+> SELECT y.k, u.k, u.v FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE NOT (u.v < 3 AND u.k < 3) ORDER BY 1
+k:int4 | k:int4 | v:int4
+6 | 3 | 3
+7 | 4 | 4
+-- SELECT 2
+
+> SELECT y.k, u.k, u.v FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE u.v < 100 OR u.k IS NULL ORDER BY 1
+k:int4 | k:int4 | v:int4
+1 | NULL | NULL
+2 | NULL | NULL
+3 | NULL | NULL
+4 | 1 | 1
+5 | 2 | 2
+6 | 3 | 3
+7 | 4 | 4
+-- SELECT 7
+
+> SELECT y.k, u.k, u.v FROM a y LEFT JOIN a u ON y.k=u.k+3 WHERE pls(u.v) OR y.k = 2 ORDER BY 1
+k:int4 | k:int4 | v:int4
+2 | NULL | NULL
+4 | 1 | 1
+5 | 2 | 2
+6 | 3 | 3
+7 | 4 | 4
+-- SELECT 5
+
+> SELECT y.k FROM a y LEFT JOIN a u ON y.k=u.k AND (u.v < 3 OR u.k < 3) WHERE u.v IS NULL ORDER BY 1
+k:int4
+3
+4
+7
+-- SELECT 3
+
+> SELECT count(*) FROM a x JOIN (a y LEFT JOIN a u ON y.k=u.k+3) ON u.v = x.v OR u.k = x.k
+count:int8
+5
+-- SELECT 1
+
+> CREATE FUNCTION bad(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE COST 1 AS $$ BEGIN IF i = 5 THEN RAISE EXCEPTION 'bad %', i; END IF; RETURN i; END $$
+-- CREATE FUNCTION
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT count(*) FROM (SELECT k FROM a WHERE v = v + 1) y LEFT JOIN (SELECT k, 1 / (v + 1) AS v FROM a) u ON y.k = u.k WHERE u.k < (SELECT max(k) FROM a WHERE bad(k) > 0)
+ERROR P0001: bad 5
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> SELECT count(*) FROM (SELECT k, 1 / (v + 1) AS v FROM a) u RIGHT JOIN (SELECT k FROM a WHERE v = v + 1) y ON y.k = u.k WHERE u.k < (SELECT max(k) FROM a WHERE bad(k) > 0)
+ERROR P0001: bad 5
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> CREATE TABLE r0(k int)
+-- CREATE TABLE
+
+> INSERT INTO r0 SELECT generate_series(1, 6)
+-- INSERT 0 6
+
+> CREATE TABLE r1(k int, a int, c int)
+-- CREATE TABLE
+
+> INSERT INTO r1 SELECT g, g, 1 FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> CREATE TABLE r2(k int, b int)
+-- CREATE TABLE
+
+> INSERT INTO r2 VALUES (1, 0), (2, 5)
+-- INSERT 0 2
+
+> ANALYZE r0, r1, r2
+-- ANALYZE
+
+> CREATE VIEW vb WITH (security_barrier) AS SELECT r1.k, r1.c, r2.b FROM r1 LEFT JOIN r2 USING (k)
+-- CREATE VIEW
+
+> CREATE VIEW vn AS SELECT r1.k, r1.c, r1.a + r2.b AS x FROM r1 LEFT JOIN r2 USING (k)
+-- CREATE VIEW
+
+> SELECT r0.k, s.x, s.c FROM r0 LEFT JOIN (SELECT r1.k, r1.a + r2.b AS x, r1.c FROM r1 LEFT JOIN r2 USING (k)) s USING (k) WHERE s.x = 1 OR s.c = 1 ORDER BY 1
+k:int4 | x:int4 | c:int4
+1 | 1 | 1
+2 | 7 | 1
+3 | NULL | 1
+4 | NULL | 1
+-- SELECT 4
+
+> SELECT * FROM vb WHERE b = 5 OR c = 1 ORDER BY 1
+k:int4 | c:int4 | b:int4
+1 | 1 | 0
+2 | 1 | 5
+3 | 1 | NULL
+4 | 1 | NULL
+-- SELECT 4
+
+> SELECT * FROM vb WHERE pls(b) OR c = 1 ORDER BY 1
+k:int4 | c:int4 | b:int4
+1 | 1 | 0
+2 | 1 | 5
+3 | 1 | NULL
+4 | 1 | NULL
+-- SELECT 4
+
+> SELECT r0.k, vb.b, vb.c FROM r0 LEFT JOIN vb USING (k) WHERE vb.b = 5 OR vb.c = 1 ORDER BY 1
+k:int4 | b:int4 | c:int4
+1 | 0 | 1
+2 | 5 | 1
+3 | NULL | 1
+4 | NULL | 1
+-- SELECT 4
+
+> SELECT r0.k, vn.x, vn.c FROM r0 LEFT JOIN vn USING (k) WHERE vn.x = 1 OR vn.c = 1 ORDER BY 1
+k:int4 | x:int4 | c:int4
+1 | 1 | 1
+2 | 7 | 1
+3 | NULL | 1
+4 | NULL | 1
+-- SELECT 4
+
+> SELECT r0.k, s.b, s.c FROM r0 LEFT JOIN (WITH q AS MATERIALIZED (SELECT * FROM r2) SELECT r1.k, r1.c, q.b FROM r1 LEFT JOIN q USING (k)) s USING (k) WHERE s.b = 5 OR s.c = 1 ORDER BY 1
+k:int4 | b:int4 | c:int4
+1 | 0 | 1
+2 | 5 | 1
+3 | NULL | 1
+4 | NULL | 1
+-- SELECT 4
+
+> SELECT r0.k, s.x, s.c FROM r0 LEFT JOIN LATERAL (SELECT r1.a + r2.b AS x, r1.c FROM r1 LEFT JOIN r2 USING (k) WHERE r1.k = r0.k) s ON true WHERE s.x = 1 OR s.c = 1 ORDER BY 1
+k:int4 | x:int4 | c:int4
+1 | 1 | 1
+2 | 7 | 1
+3 | NULL | 1
+4 | NULL | 1
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT r0.k, s.x, s.c FROM r0 LEFT JOIN (SELECT r1.k, r1.a + r2.b AS x, r1.c FROM r1 LEFT JOIN r2 USING (k)) s USING (k) WHERE s.x = 1 OR s.c = 1
+QUERY PLAN:text
+Hash Left Join
+  Hash Cond: (r1.k = r2.k)
+  Filter: (((r1.a + r2.b) = 1) OR (r1.c = 1))
+  ->  Hash Join
+        Hash Cond: (r0.k = r1.k)
+        ->  Seq Scan on r0
+        ->  Hash
+              ->  Seq Scan on r1
+  ->  Hash
+        ->  Seq Scan on r2
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM vb WHERE b = 5 OR c = 1
+QUERY PLAN:text
+Hash Left Join
+  Hash Cond: (r1.k = r2.k)
+  Filter: ((r2.b = 5) OR (r1.c = 1))
+  ->  Seq Scan on r1
+  ->  Hash
+        ->  Seq Scan on r2
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM vb WHERE pls(b) OR c = 1
+QUERY PLAN:text
+Subquery Scan on vb
+  Filter: (pls(vb.b) OR (vb.c = 1))
+  ->  Hash Left Join
+        Hash Cond: (r1.k = r2.k)
+        ->  Seq Scan on r1
+        ->  Hash
+              ->  Seq Scan on r2
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT r0.k, vn.x, vn.c FROM r0 LEFT JOIN vn USING (k) WHERE vn.x = 1 OR vn.c = 1
+QUERY PLAN:text
+Hash Left Join
+  Hash Cond: (r1.k = r2.k)
+  Filter: (((r1.a + r2.b) = 1) OR (r1.c = 1))
+  ->  Hash Join
+        Hash Cond: (r0.k = r1.k)
+        ->  Seq Scan on r0
+        ->  Hash
+              ->  Seq Scan on r1
+  ->  Hash
+        ->  Seq Scan on r2
+-- EXPLAIN
+
+> SELECT r0.k, s.x FROM r0 JOIN (SELECT r1.k, r1.a + r2.b AS x, r1.c FROM r1 LEFT JOIN r2 USING (k)) s ON r0.k = s.k AND (s.x = 1 OR s.c = 1) ORDER BY 1
+k:int4 | x:int4
+1 | 1
+2 | 7
+3 | NULL
+4 | NULL
+-- SELECT 4
+
+> CREATE TABLE cart AS SELECT * FROM r0
+-- SELECT 6
+
+> DELETE FROM cart WHERE k NOT IN (SELECT r0.k FROM r0 LEFT JOIN vb USING (k) WHERE vb.b = 5 OR vb.c = 1)
+-- DELETE 2
+
+> SELECT * FROM cart ORDER BY 1
+k:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> CREATE OPERATOR <<~ (LEFTARG = int, RIGHTARG = int, FUNCTION = oplt, RESTRICT = scalarltsel)
+-- CREATE OPERATOR
+
+> CREATE TABLE th(i int)
+-- CREATE TABLE
+
+> INSERT INTO th SELECT generate_series(1, 1000)
+-- INSERT 0 1000
+
+> ANALYZE th
+-- ANALYZE
+
+> EXPLAIN SELECT * FROM th WHERE i <<# 4
+QUERY PLAN:text
+Seq Scan on th  (cost=0.00..265.00 rows=500 width=4)
+  Filter: (i <<# 4)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM th WHERE i OPERATOR(a365_ro.<<#) 4
+QUERY PLAN:text
+Seq Scan on th  (cost=0.00..265.00 rows=500 width=4)
+  Filter: (i <<# 4)
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_ro CASCADE
+-- DROP SCHEMA
+
