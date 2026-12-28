@@ -3651,6 +3651,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 None
             }
             Expr::Col(i, _) => depth.checked_sub(1).map(|l| (l, *i)),
+            Expr::CaseTest(_) if let Some(c) = expr::case_test_collation() => return Ok(Coll::Implicit(c)),
             // A composite's field: the collation it is declared with (FieldSelect's
             // resultcollid, the attcollation).
             Expr::Field(inner, k, ty) if ty.collatable() => {
@@ -3761,6 +3762,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                 k.extend([&**base, &**value]);
                 k
             }
+            // (A CASE's are its results': neither what it compares nor its conditions, assign_collations_walker.)
+            Expr::Case { whens, else_, .. } => whens.iter().map(|(_, r)| r).chain(else_.as_deref()).collect(),
             _ => e.children(),
         };
         for c in kids {
