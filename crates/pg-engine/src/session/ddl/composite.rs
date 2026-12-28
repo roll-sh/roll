@@ -88,6 +88,7 @@ impl Ddl<'_, '_> {
         use pb::AlterTableType as A;
         let rv = s.relation.as_ref().unwrap();
         let (comp, _) = self.composite_to_alter(rv)?;
+        self.not_others(comp.schema, "alter")?;
         let cmds: Vec<&pb::AlterTableCmd> = s
             .cmds
             .iter()
