@@ -101,7 +101,7 @@ fn take(b: &mut &[u8], whole: Option<&Bytes>) -> Option<Value> {
         return Some(match tag {
             4 => Value::Decimal(Decimal::parse(x)?.0),
             8 => match whole {
-                Some(w) if x.len() >= CHUNK => Value::Bytes(w.slice_ref(x)),
+                Some(w) if !crate::rows::is_a_little_of(x.len(), w.len()) => Value::Bytes(w.slice_ref(x)),
                 _ => Value::bytes(x.to_vec()),
             },
             _ => Value::Json(Arc::new(Json::decode(x)?.try_into().ok()?)),
