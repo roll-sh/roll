@@ -182,3 +182,112 @@ count:int8
 3200
 -- SELECT 1
 
+> CREATE TABLE ke (id int, v int, t text)
+-- CREATE TABLE
+
+> CREATE TABLE ku (id int, v int, w int, t text)
+-- CREATE TABLE
+
+> INSERT INTO ku SELECT g, g % 3, nullif(g % 4, 0), CASE WHEN g = 7 THEN 'x' ELSE g::text END FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> CREATE TABLE kf (id int, v int, t text)
+-- CREATE TABLE
+
+> INSERT INTO kf SELECT g, g % 5, g::text FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE TABLE kz (id int, v int)
+-- CREATE TABLE
+
+> INSERT INTO kz SELECT g, 1 FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> ANALYZE ke, ku, kf, kz
+-- ANALYZE
+
+> SELECT count(*) FROM ku WHERE EXISTS (SELECT 1 FROM ke WHERE ke.id = 1 / ku.v) OR ku.id = 3
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM ku WHERE ku.id < 0 OR NOT EXISTS (SELECT 1 FROM ke WHERE ke.id = ku.t::int)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.v > 90 AND kf.id = ku.t::int)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.id = ku.id AND kf.v = ku.t::int)
+ERROR 22P02: invalid input syntax for type integer: "x"
+
+> SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.id = ku.w AND kf.v = 1 / (ku.id % 4))
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM kz WHERE kz.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.v = nullif(kz.id % 4, 0) AND kf.id = 1 / (kz.id % 4))
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM kz WHERE kz.id < 0 OR EXISTS (SELECT 1 FROM ke WHERE ke.v = kz.id AND ke.id = 1 / (kz.id % 4))
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM kz WHERE kz.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.id = kz.id + 1 AND kf.v = 2)
+count:int8
+600
+-- SELECT 1
+
+> SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.v = mod(ku.id, ku.v) AND kf.id = ku.t::int)
+ERROR 22012: division by zero
+
+> CREATE TABLE k1 AS SELECT i id, i % 5 x, nullif(i % 4, 0) y, i::text t FROM generate_series(5, 5) i
+-- SELECT 1
+
+> CREATE TABLE ki AS SELECT i % 9 k, i o, i::text s FROM generate_series(1, 400) i
+-- SELECT 400
+
+> CREATE INDEX ON ki (k)
+-- CREATE INDEX
+
+> CREATE INDEX ON ki (o)
+-- CREATE INDEX
+
+> ANALYZE k1, ki
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND 10 / (u.id - 5) = c.k) FROM k1 u ORDER BY u.id LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Result
+        ->  Sort
+              Sort Key: u.id
+              ->  Seq Scan on k1 u
+        SubPlan 1
+          ->  Index Only Scan using ki_k_idx on ki c
+                Index Cond: ((k > 20) AND (k = (10 / (u.id - 5))))
+-- EXPLAIN
+
+> SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND 10 / (u.id - 5) = c.k) FROM k1 u ORDER BY u.id LIMIT 3
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND c.k = 10 / (u.id - 5) AND c.o = 10 / u.x) FROM k1 u
+QUERY PLAN:text
+Seq Scan on k1 u
+  SubPlan 1
+    ->  Index Scan using ki_k_idx on ki c
+          Index Cond: ((k > 20) AND (k = (10 / (u.id - 5))))
+          Filter: (o = (10 / u.x))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM kz u WHERE u.id < 0 OR EXISTS (SELECT 1 FROM ki c WHERE c.k = u.id + 1)
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on kz u
+        Filter: ((id < 0) OR (ANY ((id + 1) = (hashed SubPlan 2).col1)))
+        SubPlan 2
+          ->  Seq Scan on ki c
+-- EXPLAIN
+

@@ -48,3 +48,31 @@ SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM ix WHERE ix.k = z.x AND i
 SELECT id FROM b z WHERE x = 4 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x + 1 AND bad(c.o)) OR id = 3);
 SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM c WHERE c.k = z.x + 1 AND c.o > 195) OR id < 0;
 SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM c WHERE c.k = nullif(z.x, 2) + 1 AND c.o % 5 = z.id % 5 AND c.o > 150) OR id < 0;
+-- (rv-a368-4's) A key's own side over the outer row can raise: not over an empty table, past a NULL key, and where the rows are run for each row only if one is reached.
+CREATE TABLE ke (id int, v int, t text);
+CREATE TABLE ku (id int, v int, w int, t text);
+INSERT INTO ku SELECT g, g % 3, nullif(g % 4, 0), CASE WHEN g = 7 THEN 'x' ELSE g::text END FROM generate_series(1, 40) g;
+CREATE TABLE kf (id int, v int, t text);
+INSERT INTO kf SELECT g, g % 5, g::text FROM generate_series(1, 3000) g;
+CREATE TABLE kz (id int, v int);
+INSERT INTO kz SELECT g, 1 FROM generate_series(1, 20000) g;
+ANALYZE ke, ku, kf, kz;
+SELECT count(*) FROM ku WHERE EXISTS (SELECT 1 FROM ke WHERE ke.id = 1 / ku.v) OR ku.id = 3;
+SELECT count(*) FROM ku WHERE ku.id < 0 OR NOT EXISTS (SELECT 1 FROM ke WHERE ke.id = ku.t::int);
+SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.v > 90 AND kf.id = ku.t::int);
+SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.id = ku.id AND kf.v = ku.t::int);
+SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.id = ku.w AND kf.v = 1 / (ku.id % 4));
+SELECT count(*) FROM kz WHERE kz.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.v = nullif(kz.id % 4, 0) AND kf.id = 1 / (kz.id % 4));
+SELECT count(*) FROM kz WHERE kz.id < 0 OR EXISTS (SELECT 1 FROM ke WHERE ke.v = kz.id AND ke.id = 1 / (kz.id % 4));
+SELECT count(*) FROM kz WHERE kz.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.id = kz.id + 1 AND kf.v = 2);
+SELECT count(*) FROM ku WHERE ku.id < 0 OR EXISTS (SELECT 1 FROM kf WHERE kf.v = mod(ku.id, ku.v) AND kf.id = ku.t::int);
+-- Which of the two forms runs is decided with the cost of the key's own side.
+CREATE TABLE k1 AS SELECT i id, i % 5 x, nullif(i % 4, 0) y, i::text t FROM generate_series(5, 5) i;
+CREATE TABLE ki AS SELECT i % 9 k, i o, i::text s FROM generate_series(1, 400) i;
+CREATE INDEX ON ki (k);
+CREATE INDEX ON ki (o);
+ANALYZE k1, ki;
+EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND 10 / (u.id - 5) = c.k) FROM k1 u ORDER BY u.id LIMIT 3;
+SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND 10 / (u.id - 5) = c.k) FROM k1 u ORDER BY u.id LIMIT 3;
+EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND c.k = 10 / (u.id - 5) AND c.o = 10 / u.x) FROM k1 u;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM kz u WHERE u.id < 0 OR EXISTS (SELECT 1 FROM ki c WHERE c.k = u.id + 1);

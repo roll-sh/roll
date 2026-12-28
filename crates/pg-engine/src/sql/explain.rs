@@ -5978,7 +5978,6 @@ impl Builder<'_, '_> {
             let hnode = self.level(&hplan);
             self.pending = saved;
             let startup_h = hnode.total_cost + costs::CPU_OPERATOR_COST * hnode.rows;
-            let per_h = costs::CPU_OPERATOR_COST * keys.len() as f64;
             // (The hashed alternative's number is taken whichever runs.)
             let hashed_id = self.next_plan_id(None, self.events.len(), true);
             let left: Vec<Expr> = keys
@@ -5996,6 +5995,22 @@ impl Builder<'_, '_> {
                         .unwrap_or_else(|_| o.clone())
                 })
                 .collect();
+            // (cost_subplan: the test expression for each row, the outer row's side of each key with it.)
+            let cat = self.ctx.catalog();
+            let per_h = left
+                .iter()
+                .map(|e| {
+                    let mut user = 0.0;
+                    e.walk(&mut |x| {
+                        if let Expr::Call(d, ..) = x
+                            && let Some(f) = cat.functions.get(&d.oid).filter(|f| f.cost > 0.0)
+                        {
+                            user += f.cost as f64 - 1.0;
+                        }
+                    });
+                    costs::qual_cost(e) + (1.0 + user) * costs::CPU_OPERATOR_COST
+                })
+                .sum();
             let label = |id: usize, any: Option<(Vec<Expr>, Vec<Arc<crate::sql::func::FuncDef>>)>| SubplanLabel {
                 name: format!("SubPlan {id}"),
                 init: false,
@@ -22149,7 +22164,10 @@ pub(crate) fn mark_alternatives(ctx: &ExecCtx, plan: &mut Plan) {
                 if let Expr::Subquery(s) = x
                     && s.kind == SubqueryKind::Exists
                     && !s.params.is_empty()
-                    && exists_hashed_from(&s.plan, true).is_some_and(|(h, _)| can_raise(cat, &h))
+                    && exists_hashed_from(&s.plan, true).is_some_and(|(h, keys)| {
+                        let raises = |e: &Expr| super::binder::optimize::leaks(cat, e);
+                        can_raise(cat, &h) || keys.iter().any(|k| raises(&k.0)) || s.params.iter().any(raises)
+                    })
                 {
                     out.push(s.id);
                 }

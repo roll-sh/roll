@@ -882,6 +882,11 @@ pub struct ScalarHash {
 /// (convert_EXISTS_to_ANY): the subquery's parameters each key column compares with.
 pub struct ExistsHash {
     keys_of: Vec<crate::sql::expr::Expr>,
+    /// The sub-select had no row, not one with a NULL key either.
+    empty: bool,
+    /// It is run as 18.6 runs it (`ExistsForm::Hashed`): what a key raises is the statement's. Else running the sub-select for the
+    /// row decides, which may never reach the key.
+    hashed: bool,
     keys: std::collections::HashSet<Vec<Value>>,
 }
 
@@ -2443,17 +2448,25 @@ impl<'a> ExecCtx<'a> {
                     .flatten()
                 })
                 .collect();
+            // (A key's function of the user's may tell that it runs: not once more for a row it fails on.)
+            let told = |e: &crate::sql::expr::Expr| {
+                let mut user = false;
+                e.walk(&mut |x| user |= matches!(x, crate::sql::expr::Expr::Call(d, ..) if d.oid >= crate::catalog::FIRST_USER_OID) || matches!(x, crate::sql::expr::Expr::Subquery(_)));
+                user
+            };
+            let keys_of = keys_of.filter(|k| s.form == ExistsForm::Hashed || !k.iter().any(told));
             if let Some(keys_of) = keys_of.filter(|p| p.len() == keys.len())
                 && let Some(rows) = match s.form {
                     ExistsForm::Hashed => Some(collect(&Arc::new(plan), self, None)?),
                     ExistsForm::Free | ExistsForm::Plain => self.tried(plan)?,
                 }
             {
+                let empty = rows.is_empty();
                 let keys = rows
                     .into_iter()
                     .filter(|r| !r.iter().any(Value::is_null))
                     .collect();
-                made = Some(Rc::new(ExistsHash { keys_of, keys }));
+                made = Some(Rc::new(ExistsHash { keys_of, empty, hashed: s.form == ExistsForm::Hashed, keys }));
             }
         }
         self.exists_hash.borrow_mut().insert(s.id, made.clone());
@@ -2561,15 +2574,16 @@ impl<'a> ExecCtx<'a> {
                     && !self.instrumented()
                     && let Some(h) = self.exists_hashed(s)?
                 {
-                    let mut key = Vec::with_capacity(h.keys_of.len());
-                    for e in &h.keys_of {
-                        let v = eval(e, row, self)?;
-                        if v.is_null() {
-                            return Ok(Value::Bool(false));
-                        }
-                        key.push(v);
+                    // (ExecHashSubPlan: an empty table's answer needs no key; else all of them are computed, past a NULL one.)
+                    if h.hashed && h.empty {
+                        return Ok(Value::Bool(false));
                     }
-                    return Ok(Value::Bool(h.keys.contains(&key)));
+                    match h.keys_of.iter().map(|e| eval(e, row, self)).collect::<Result<Vec<Value>>>() {
+                        Ok(key) => return Ok(Value::Bool(!key.iter().any(Value::is_null) && h.keys.contains(&key))),
+                        Err(e) if h.hashed || !derive::computing_failed(&e, self) => return Err(e),
+                        // (Run for this row, below.)
+                        Err(_) => {}
+                    }
                 }
                 let rows = self.subquery_rows(s, row, Some(1))?;
                 Ok(Value::Bool(!rows.is_empty()))
