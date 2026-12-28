@@ -5625,6 +5625,10 @@ fn equal_apart(t: &crate::types::DataType) -> bool {
 #[inline(always)]
 fn order_insensitive(a: &AggCall) -> bool {
     use crate::types::DataType as D;
+    // (Which row a sub-select or a user's function in it is run for first shows: by what it writes, and by which one's error it is.)
+    if a.args.iter().chain(&a.filter).any(crate::sql::expr::Expr::has_query) {
+        return false;
+    }
     if a.user.is_some() || a.distinct || !a.order_by.is_empty() {
         return a.user.is_none() && (a.distinct || !a.order_by.is_empty());
     }

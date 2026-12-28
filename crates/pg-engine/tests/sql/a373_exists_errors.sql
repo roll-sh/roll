@@ -91,3 +91,5 @@ EXPLAIN (COSTS OFF) SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki 
 SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.o = 10 / u.v AND c.k = u.t::int AND c.s <> 'a')) FROM (SELECT * FROM ku ORDER BY id DESC OFFSET 0) u GROUP BY 1 ORDER BY 1;
 EXPLAIN (COSTS OFF) SELECT u.v, sum((SELECT count(*) FROM kf c WHERE c.id < u.id)) FROM ku u GROUP BY 1;
 EXPLAIN (COSTS OFF) SELECT u.v, count(*) FROM ku u GROUP BY 1;
+CREATE FUNCTION kb(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN IF $1 = 1 THEN RAISE EXCEPTION ''one''; END IF; RETURN $1; END';
+SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.o = mod(u.id, u.v) AND c.k = kb(u.v) AND c.s <> 'a')) FROM ku u GROUP BY 1 ORDER BY 1;
