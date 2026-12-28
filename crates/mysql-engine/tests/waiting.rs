@@ -226,6 +226,12 @@ async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
         assert!(answered > 0 && took < Duration::from_secs(most), "{answered} of {connections} after {took:?}");
         assert_eq!(run(&mut s, "SELECT COUNT(*), SUM(s) FROM fires; DELETE FROM fires").await, format!("{}\tDecimal({})\n", 2 * answered, 2 * answered));
     }
+    // Many small statements whose trigger needs much: one after the other, or each would get a part and none enough.
+    assert_eq!(run(&mut s, &format!("DROP TRIGGER fires_i; CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(60_000))).await, "");
+    let (said, took) = n.at_once(12, |i| format!("INSERT INTO fires VALUES ({i}, 1, 0)")).await;
+    println!("{} of 12 small ones that fire a large trigger, after {took:.1?}", said.iter().filter(|s| s.is_empty()).count());
+    assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
+    run(&mut s, "DELETE FROM fires").await;
     // Who could help both of them goes, and it turns out that they lack more than that was.
     assert_eq!(run(&mut s, &format!("DROP TRIGGER fires_i; CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(95_000))).await, "");
     let (own, helps) = (list(60_000), list(40_000));

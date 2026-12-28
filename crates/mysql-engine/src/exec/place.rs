@@ -11,6 +11,7 @@ use super::turns::{self, Placed, Turns};
 use crate::api::Killer;
 use budget::{Full, Hold};
 use mysql_types::Result;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -67,36 +68,78 @@ impl Drop for Kept {
 /// the last is refused, and gives back what it has. It is asked again and again, as what is lacking turns out to be more,
 /// and those who could help are over. (A lock isn't seen here: if who has the memory waits for a row that one of these has
 /// locked, only the time ends it.)
+///
+/// Those who have to do something once more for it, as binding, do that one after the other: all at once each would get a
+/// part, and none enough.
 #[derive(Default)]
-pub struct Stuck(Mutex<usize>);
+pub struct Stuck(Mutex<Line>);
 
-/// One of them, or not yet.
-pub struct Waits<'a>(&'a Stuck, usize);
+#[derive(Default)]
+struct Line {
+    holds: usize,
+    /// In the order they came: a number for each, and what it lacks as far as it knows.
+    line: VecDeque<(u64, usize)>,
+    came: u64,
+    /// Whose turn it is, and the place of its statement: that may wait for something else in the middle of its turn.
+    turn: Option<(u64, usize)>,
+}
+
+/// One of them, or not yet: what it holds of that, and its number in the line.
+pub struct Waits<'a>(&'a Stuck, usize, Option<u64>);
 
 impl Stuck {
     pub fn nobody(&self) -> Waits<'_> {
-        Waits(self, 0)
+        Waits(self, 0, None)
     }
 }
 
 impl Waits<'_> {
     /// Whether `place` may wait (on) for `lacks` bytes more, of which `free` are there, beside all `statements`.
     pub fn may(&mut self, place: &Place, lacks: usize, free: usize, statements: &All) -> bool {
-        let mut waiting = self.0.0.lock().unwrap();
-        *waiting -= std::mem::take(&mut self.1);
+        let mut all = self.0.0.lock().unwrap();
+        all.holds -= std::mem::take(&mut self.1);
         let has = place.has();
-        if statements.load(Relaxed).saturating_sub(*waiting + has) + free < lacks {
+        if statements.load(Relaxed).saturating_sub(all.holds + has) + free < lacks {
             return false;
         }
-        *waiting += has;
+        all.holds += has;
         self.1 = has;
         true
+    }
+
+    /// Whether it is its turn to try once more: nobody else does, and of those who came before nobody lacks as little as is
+    /// `free`. It has the turn until it asks again, as it was refused once more, or is dropped. Meanwhile it doesn't wait.
+    pub fn is_its_turn(&mut self, place: &Place, lacks: usize, free: usize) -> bool {
+        let mut all = self.0.0.lock().unwrap();
+        let me = *self.2.get_or_insert_with(|| {
+            all.came += 1;
+            let me = all.came;
+            all.line.push_back((me, lacks));
+            me
+        });
+        all.line.iter_mut().filter(|w| w.0 == me).for_each(|w| w.1 = lacks);
+        all.turn.take_if(|t| t.0 == me);
+        let its = std::ptr::from_ref(place).addr();
+        let mine = match all.turn {
+            Some((_, whose)) => whose == its && lacks <= free,
+            None => all.line.iter().find(|w| w.1 <= free).is_some_and(|w| w.0 == me),
+        };
+        if mine {
+            all.turn.get_or_insert((me, its));
+            all.holds -= std::mem::take(&mut self.1);
+        }
+        mine
     }
 }
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        *self.0.0.lock().unwrap() -= self.1;
+        let mut all = self.0.0.lock().unwrap();
+        all.holds -= self.1;
+        if let Some(me) = self.2 {
+            all.line.retain(|w| w.0 != me);
+            all.turn.take_if(|t| t.0 == me);
+        }
     }
 }
 
