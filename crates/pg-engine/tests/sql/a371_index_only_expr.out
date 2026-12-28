@@ -1,0 +1,242 @@
+> CREATE FUNCTION a371_id(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE EXTENSION btree_gist
+-- CREATE EXTENSION
+
+> CREATE TABLE a371_io (id int PRIMARY KEY, n int, v text)
+-- CREATE TABLE
+
+> INSERT INTO a371_io SELECT i, i % 7, 'v' || i % 3 FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> CREATE INDEX a371_iox ON a371_io (a371_id(id))
+-- CREATE INDEX
+
+> CREATE INDEX a371_iog ON a371_io USING gist (a371_id(n))
+-- CREATE INDEX
+
+> VACUUM ANALYZE a371_io
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a371_io WHERE id = 4
+QUERY PLAN:text
+Index Only Scan using a371_io_pkey on a371_io
+  Index Cond: (id = 4)
+-- EXPLAIN
+
+> SELECT id FROM a371_io WHERE id = 4
+id:int4
+4
+-- SELECT 1
+
+> ALTER TABLE a371_io DROP CONSTRAINT a371_io_pkey
+-- ALTER TABLE
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a371_io WHERE id = 4
+QUERY PLAN:text
+Index Scan using a371_iox on a371_io
+  Index Cond: (id = 4)
+-- EXPLAIN
+
+> SELECT id FROM a371_io WHERE id = 4
+id:int4
+4
+-- SELECT 1
+
+> SELECT id FROM a371_io WHERE a371_id(id) = 5
+id:int4
+5
+-- SELECT 1
+
+> SELECT id FROM a371_io ORDER BY id LIMIT 3
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> SELECT count(*), sum(n) FROM a371_io WHERE n = 3
+count:int8 | sum:int8
+57 | 171
+-- SELECT 1
+
+> CREATE INDEX a371_ioi ON a371_io (a371_id(id)) INCLUDE (n)
+-- CREATE INDEX
+
+> SELECT id, n FROM a371_io WHERE id = 6
+id:int4 | n:int4
+6 | 6
+-- SELECT 1
+
+> SELECT n FROM a371_io WHERE id < 4
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> RESET enable_seqscan
+-- RESET
+
+> CREATE TABLE a371_md (i int, d int, t text)
+-- CREATE TABLE
+
+> INSERT INTO a371_md SELECT g, g % 100, g::text FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE FUNCTION a371_fd(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a371_fr(a371_md) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1.d'
+-- CREATE FUNCTION
+
+> CREATE INDEX a371_mdx ON a371_md (a371_fd(d))
+-- CREATE INDEX
+
+> VACUUM ANALYZE a371_md
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT max(d) FROM a371_md
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan Backward using a371_mdx on a371_md
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> SELECT max(d) FROM a371_md
+max:int4
+99
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT min(d) FROM a371_md
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using a371_mdx on a371_md
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> SELECT min(d), max(d), max(a371_fd(d)), max(d) FILTER (WHERE i > 3) FROM a371_md
+min:int4 | max:int4 | max:int4 | max:int4
+0 | 99 | 99 | 99
+-- SELECT 1
+
+> SELECT max(d) FROM a371_md WHERE i > 100
+max:int4
+99
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT d FROM a371_md ORDER BY d LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Index Scan using a371_mdx on a371_md
+-- EXPLAIN
+
+> SELECT d FROM a371_md ORDER BY d LIMIT 3
+d:int4
+0
+0
+0
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT d FROM a371_md ORDER BY d DESC LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Index Scan Backward using a371_mdx on a371_md
+-- EXPLAIN
+
+> SELECT d FROM a371_md ORDER BY d DESC LIMIT 3
+d:int4
+99
+99
+99
+-- SELECT 3
+
+> DROP INDEX a371_mdx
+-- DROP INDEX
+
+> CREATE INDEX a371_mdx ON a371_md (a371_fr(a371_md))
+-- CREATE INDEX
+
+> VACUUM ANALYZE a371_md
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT max(d) FROM a371_md
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan Backward using a371_mdx on a371_md
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> SELECT max(d), min(d), max(a371_fr(a371_md)) FROM a371_md
+max:int4 | min:int4 | max:int4
+99 | 0 | 99
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT d FROM a371_md ORDER BY d DESC LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Index Scan Backward using a371_mdx on a371_md
+-- EXPLAIN
+
+> SELECT d FROM a371_md ORDER BY d DESC LIMIT 3
+d:int4
+99
+99
+99
+-- SELECT 3
+
+> DROP INDEX a371_mdx
+-- DROP INDEX
+
+> CREATE INDEX a371_mdx ON a371_md (a371_fd(d) DESC, i)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a371_md
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT max(d) FROM a371_md
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using a371_mdx on a371_md
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> SELECT max(d), min(d) FROM a371_md
+max:int4 | min:int4
+99 | 0
+-- SELECT 1
+
+> SELECT d, i FROM a371_md ORDER BY d DESC, i LIMIT 2
+d:int4 | i:int4
+99 | 99
+99 | 199
+-- SELECT 2
+
+> DROP TABLE a371_io
+-- DROP TABLE
+
+> DROP TABLE a371_md CASCADE
+NOTICE 00000: drop cascades to function a371_fr(a371_md)
+-- DROP TABLE
+
+> DROP FUNCTION a371_fd(int)
+-- DROP FUNCTION
+
+> DROP FUNCTION a371_id(int)
+-- DROP FUNCTION
+
+> DROP EXTENSION btree_gist
+-- DROP EXTENSION
+
