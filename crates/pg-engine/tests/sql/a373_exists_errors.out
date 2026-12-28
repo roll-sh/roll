@@ -291,3 +291,70 @@ Aggregate
           ->  Seq Scan on ki c
 -- EXPLAIN
 
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT u.id, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u GROUP BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: u.id
+  ->  Sort
+        Sort Key: u.id
+        ->  Seq Scan on kz u
+  SubPlan 2
+    ->  Seq Scan on kf c
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u GROUP BY 1
+QUERY PLAN:text
+GroupAggregate
+  Group Key: u.v
+  ->  Sort
+        Sort Key: u.v
+        ->  Seq Scan on kz u
+  SubPlan 2
+    ->  Seq Scan on kf c
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on kz u
+  SubPlan 2
+    ->  Seq Scan on kf c
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT u.id, sum(CASE WHEN EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1) THEN 1 END) FROM kz u GROUP BY 1 HAVING count(*) = 2
+QUERY PLAN:text
+GroupAggregate
+  Group Key: u.id
+  Filter: (count(*) = 2)
+  ->  Sort
+        Sort Key: u.id
+        ->  Seq Scan on kz u
+  SubPlan 2
+    ->  Seq Scan on kf c
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT u.id, u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u GROUP BY GROUPING SETS ((u.id), (u.v))
+QUERY PLAN:text
+GroupAggregate
+  Group Key: u.id
+  Sort Key: u.v
+    Group Key: u.v
+  ->  Sort
+        Sort Key: u.id
+        ->  Seq Scan on kz u
+  SubPlan 2
+    ->  Seq Scan on kf c
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT u.id, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.k = u.t::int AND c.o % 7 = 1 AND u.id / u.w = c.o)) FROM ku u GROUP BY 1 ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "x"
+
+> SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.k = u.t::int AND c.o % 7 = 1 AND u.id / u.w = c.o)) FROM ku u GROUP BY 1 ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "x"
+

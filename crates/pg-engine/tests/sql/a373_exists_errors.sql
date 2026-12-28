@@ -76,3 +76,13 @@ EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND 1
 SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND 10 / (u.id - 5) = c.k) FROM k1 u ORDER BY u.id LIMIT 3;
 EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT 1 FROM ki c WHERE c.k > 20 AND c.k = 10 / (u.id - 5) AND c.o = 10 / u.x) FROM k1 u;
 EXPLAIN (COSTS OFF) SELECT count(*) FROM kz u WHERE u.id < 0 OR EXISTS (SELECT 1 FROM ki c WHERE c.k = u.id + 1);
+-- What an aggregate reads is worked out for each group the node gives.
+SET enable_hashagg = off;
+EXPLAIN (COSTS OFF) SELECT u.id, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u GROUP BY 1;
+EXPLAIN (COSTS OFF) SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u GROUP BY 1;
+EXPLAIN (COSTS OFF) SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u;
+EXPLAIN (COSTS OFF) SELECT u.id, sum(CASE WHEN EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1) THEN 1 END) FROM kz u GROUP BY 1 HAVING count(*) = 2;
+EXPLAIN (COSTS OFF) SELECT u.id, u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM kf c WHERE c.id = u.id + 1)) FROM kz u GROUP BY GROUPING SETS ((u.id), (u.v));
+RESET enable_hashagg;
+SELECT u.id, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.k = u.t::int AND c.o % 7 = 1 AND u.id / u.w = c.o)) FROM ku u GROUP BY 1 ORDER BY 1;
+SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.k = u.t::int AND c.o % 7 = 1 AND u.id / u.w = c.o)) FROM ku u GROUP BY 1 ORDER BY 1;

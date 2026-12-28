@@ -15219,6 +15219,56 @@ impl Builder<'_, '_> {
         c
     }
 
+    /// The rows an aggregation puts out, before it is built: its groups that its HAVING keeps.
+    fn agg_rows(
+        &self,
+        input: &Plan,
+        groups: &[Expr],
+        sets: Option<&[Vec<usize>]>,
+        redundant: &[bool],
+        having: Option<&Expr>,
+        from: &ExNode,
+    ) -> f64 {
+        let rows = match sets {
+            Some(sets) => sets
+                .iter()
+                .map(|s| {
+                    let keys: Vec<Expr> = s.iter().filter_map(|&k| groups.get(k).cloned()).collect();
+                    self.group_num_groups(&keys, &from.cols, from.rows)
+                })
+                .sum(),
+            None if fixed_group_keys(input, groups).iter().all(|f| *f) => 1.0,
+            None => {
+                let keys: Vec<Expr> = groups
+                    .iter()
+                    .zip(redundant.iter().chain(std::iter::repeat(&false)))
+                    .filter(|(_, r)| !**r)
+                    .map(|(g, _)| g.clone())
+                    .collect();
+                self.group_num_groups(&keys, &from.cols, from.rows)
+            }
+        };
+        let Some(having) = having else { return rows };
+        let mut quals = Vec::new();
+        conjuncts(having, &mut quals);
+        let cat = self.ctx.catalog();
+        let vars = |i: usize| match groups.get(i) {
+            Some(Expr::Col(j, _)) => from.cols.get(*j).and_then(|c| c.var.clone()),
+            _ => None,
+        };
+        let est = costs::Est {
+            cat: &cat,
+            fmt: self.ctx.fmt(),
+            vars: &vars,
+            exprs: &[],
+            endpoint: None,
+            distinct: None,
+            user: None,
+            same_rel: false,
+        };
+        costs::clamp_rows(rows * est.clauses(&quals))
+    }
+
     fn agg(
         &mut self,
         input: &Arc<Plan>,
@@ -15636,6 +15686,26 @@ impl Builder<'_, '_> {
             c.node.output = out;
         }
         let casts = std::mem::take(&mut self.json_casts);
+        // Keys functionally dependent on other keys group nothing more
+        // (remove_useless_groupby_columns: a table's columns beyond those of its unique,
+        // not-null (or nulls-not-distinct), immediate, non-partial index of the fewest
+        // columns all grouped; with grouping sets, the columns grouped along for being
+        // selected). Then a key equal to an earlier one (processed_groupClause).
+        let redundant = self.redundant_keys(input, groups, sets, &c.node.cols);
+        // (What the aggregates read is worked out as often as the node puts out rows, as
+        // fix_upper_expr has it: NUM_EXEC_TLIST.)
+        let exists_read = aggs.iter().any(|a| {
+            let mut sq = Vec::new();
+            for e in a.args.iter().chain(&a.direct).chain(&a.filter).chain(a.order_by.iter().map(|k| &k.expr)) {
+                subqueries_in(e, &mut sq);
+            }
+            sq.iter().any(|s| s.kind == SubqueryKind::Exists)
+        });
+        let shown = exists_read.then(|| self.agg_rows(input, groups, sets, &redundant, having.as_ref(), &c.node));
+        let saved_num_exec = match shown {
+            Some(n) => std::mem::replace(&mut self.num_exec, Some(n)),
+            None => self.num_exec,
+        };
         // (The sub-selects the aggregates' arguments read: InitPlans of the level.)
         for a in aggs {
             for e in a.args.iter().chain(&a.direct).chain(&a.filter) {
@@ -15676,6 +15746,7 @@ impl Builder<'_, '_> {
                 }
             })
             .collect();
+        self.num_exec = saved_num_exec;
         let mut internal = gref.clone();
         internal.extend(anames.iter().cloned());
         let mut exported: Vec<Name> = groups
@@ -15696,12 +15767,6 @@ impl Builder<'_, '_> {
             partial_mode: Some("Simple"),
             ..ExNode::new("Aggregate")
         };
-        // Keys functionally dependent on other keys group nothing more
-        // (remove_useless_groupby_columns: a table's columns beyond those of its unique,
-        // not-null (or nulls-not-distinct), immediate, non-partial index of the fewest
-        // columns all grouped; with grouping sets, the columns grouped along for being
-        // selected). Then a key equal to an earlier one (processed_groupClause).
-        let redundant = self.redundant_keys(input, groups, sets, &c.node.cols);
         // (Every key fixed to a constant under ordered aggregates: the group pathkeys all
         // redundant, the input sorted for the aggregates only, one group.)
         let all_fixed = sets.is_none()
