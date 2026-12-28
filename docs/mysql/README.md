@@ -418,19 +418,20 @@ counts for both, down to 32 MB, which any database has.
 - A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
   sent nothing and changed nothing that shows, it goes back to its text and gives back all it holds, the parsed text too:
   who waits with a part keeps from the others what they wait for. It waits in the budget's queue for a larger place, and is
-  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, then for
-  all there is beside what sessions and transactions keep. It waits up to 30 s each time, or 2 s in a transaction that has
-  locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
-  locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
-  procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
-  stored function, or fires triggers) waits a third as long where it is, for its rows and for what its triggers bind, and
-  only as long as those who don't wait hold enough of what it lacks: who would close the circle is refused at once, and
-  the others get on. (A row lock isn't seen: if who has the memory waits for a row that one of these has locked, only the
-  time ends it.) `SHOW PROCESSLIST` says `Waiting for memory`.
+  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, and when
+  it wanted more than that, for what it wanted and a little more. It waits up to 30 s for all of these together, however often it is
+  parsed again, or 2 s in a transaction that has locks; `KILL` ends that, and `max_execution_time` for a query that had
+  begun. What the store keeps of its changes and locks is in that place too. What has no text of its own keeps its tree
+  meanwhile: SET, DO, SELECT INTO, and what a procedure runs. One that can't begin again (it has sent rows, given a
+  variable a value, taken a named lock, called a stored function, or fires triggers) waits a third as long where it is,
+  for its rows and for what its triggers bind, and only as long as those who don't wait hold enough of what it lacks: who
+  would close the circle is refused at once, and the others get on. That goes for its database, and for its account and
+  the whole node when they are what is full. (A row lock isn't seen: if who has the memory waits for a row that one of
+  these has locked, only the time ends it.) `SHOW PROCESSLIST` says `Waiting for memory`.
   **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
-  all answered, in 7 s, but of eight with 185,000 (about 89 MB each) two were, and the rest got 1041 after 30 to 60 s. What
-  waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never be free: that is
-  the likely reason, and not proven.
+  all answered, in 7 s, and five with 185,000 (about 89 MB each), but of eight of these four or five were, and the rest
+  got 1041. What waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never
+  be free: that is the likely reason, and not proven.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
