@@ -50536,3 +50536,7 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+### SELECT without FROM into a record (agent 374, cand/a374-15, 2026-12-28)
+
+`SELECT v.a INTO r` named every column without an alias `?column?` (`bind_simple`), so `r.a` was 42703, and `SELECT (v).* INTO r` was one column holding the row (RETURN QUERY of it: 42804). For a release note: to_json(r) and the like show the names now. Golden `plpgsql_into_names`.
