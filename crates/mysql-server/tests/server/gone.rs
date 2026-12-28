@@ -213,7 +213,8 @@ async fn who_waits_for_long_calls_or_sends_ahead_isnt_taken_for_gone() {
         let mut sent = mysql_proto::Writer::default();
         sent.packet(|o| o.extend_from_slice(&[b"\x03", ahead.as_bytes()].concat()));
         let (mut r, mut w) = tokio::io::split(c.io);
-        let sends = tokio::spawn(async move { w.write_all(&sent.out).await.unwrap(); w });
+        // (TLS keeps the end of it to itself until it is told to send.)
+        let sends = tokio::spawn(async move { w.write_all(&sent.out).await.unwrap(); w.flush().await.unwrap(); w });
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let (mut raw, mut seen) = (Vec::new(), 0);
         // Two results of a column's count, its definition, a row and the end.
