@@ -82,6 +82,7 @@ fn documents(i: &Item) -> Vec<usize> {
 
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
+        self.changes = Some(Privileges::INSERT);
         let more = if i.replace { Privileges::DELETE } else if !i.on_duplicate.is_empty() { Privileges::UPDATE } else { Privileges::NONE };
         let name = self.name(&i.table)?;
         self.settings.reader.rights.some_of(&name, Privileges::INSERT | more)?;
@@ -136,7 +137,8 @@ impl Binder<'_> {
                 if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }
-                q.goes_into_columns(columns.len());
+                let kept = matches!(&i.source, ast::InsertSource::Query(q) if matches!(&q.body, ast::QueryBody::Select(s) if s.options.buffer_result));
+                q.goes_into_columns(columns.len(), kept || q.root.reads(table.id));
                 Some(q)
             }
             ast::InsertSource::Values(_) | ast::InsertSource::Listed { .. } => None,
@@ -233,9 +235,10 @@ impl Binder<'_> {
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
+        (self.changes, self.keeps_found) = (Some(Privileges::UPDATE), false);
         self.rereads = true;
         if let Some(w) = &u.with {
-            self.common(w)?;
+            self.common(w, None)?;
         }
         let mut set = Vec::with_capacity(u.set.len());
         let (query, tables) = self.target(Privileges::UPDATE, &u.tables, &u.filter, &u.order_by, &u.limit, |b| {
@@ -281,9 +284,11 @@ impl Binder<'_> {
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
+        // (With tables named before FROM, an order or a limit it is found row by row.)
+        (self.changes, self.keeps_found) = (Some(Privileges::DELETE), d.targets.is_empty() && d.order_by.is_empty() && d.limit.is_none());
         self.rereads = true;
         if let Some(w) = &d.with {
-            self.common(w)?;
+            self.common(w, None)?;
         }
         let (query, tables) = self.target(Privileges::DELETE, &d.from, &d.filter, &d.order_by, &d.limit, |b| {
             let block = b.blocks.last().unwrap();
@@ -418,6 +423,7 @@ impl Binder<'_> {
             let asked: Vec<usize> = f.conditions().into_iter().chain(by.iter().map(|o| &o.expr)).flat_map(|e| e.slots()).collect();
             f.used.extend(asked);
             self.may_look(&mut f);
+            f.exact = true;
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();

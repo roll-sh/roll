@@ -1,0 +1,347 @@
+>>> 8c62db35 s1 CREATE TABLE k (id INT PRIMARY KEY, i INT)
+  ok 0
+>>> a89e642c s1 INSERT INTO k VALUES (1, 1), (2, 7), (3, 2), (4, 6)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> faa5bc5d s1 CREATE TABLE d (id INT, v VARCHAR(60), y DOUBLE)
+  ok 0
+>>> 146f6d1c s1 SELECT z FROM (SELECT i / 3 z FROM k UNION SELECT 5) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  0.3333
+  rows 1
+>>> 8b0c0df1 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT 5) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  0.3333
+  rows 1
+>>> 1836d59d s1 SELECT z FROM (SELECT i / 3 z FROM k UNION SELECT i FROM k) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  0.3333
+  rows 1
+>>> 84c392b6 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT i FROM k) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  0.3333
+  rows 1
+>>> a666a229 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION SELECT i / 3 FROM k) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  rows 0
+>>> 34b0b1b2 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT i / 3 FROM k) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  rows 0
+>>> 97a65f9c s1 SELECT z FROM (SELECT i / 3 z FROM k UNION SELECT 1 / 3) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  rows 0
+>>> ff340891 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT 1 / 3) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  rows 0
+>>> 24807f28 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION SELECT i / 7 FROM k WHERE id = 4) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  rows 0
+>>> d70a3a61 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT CAST(i AS DECIMAL(20,9)) FROM k) s WHERE z = 0
+# z newdecimal(22,9) charset 63
+  = z
+  rows 0
+>>> 5e3c5aaa s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT CAST(i AS DECIMAL(20,9)) FROM k) s WHERE z = 0
+# z newdecimal(22,9) charset 63
+  = z
+  0.333333333
+  rows 1
+>>> f77b3fa6 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT i + 0e0 FROM k) s WHERE z < 0.33331
+# z double(23,31) charset 63
+  = z
+  rows 0
+>>> 77d92a49 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT CAST(i AS DECIMAL(14,4)) FROM k) s WHERE z = 0
+# z newdecimal(16,4) charset 63
+  = z
+  rows 0
+>>> 1b4fbc31 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT i / 3 + 0 FROM k) s WHERE z = 0.3333
+# z newdecimal(17,4) charset 63
+  = z
+  rows 0
+>>> 31ea70d3 s1 SELECT z FROM (SELECT i / 3 z FROM k UNION ALL SELECT NULL) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  0.3333
+  rows 1
+>>> 792edcdd s1 SELECT z FROM (SELECT 5 z UNION ALL SELECT i / 3 FROM k) s WHERE z = 0.3333
+# z newdecimal(16,4) charset 63
+  = z
+  0.3333
+  rows 1
+>>> 9d1fb9c3 s1 SELECT id FROM (SELECT DISTINCT id, i / 3 x FROM k) s WHERE x IN (SELECT 0.3333)
+# id long(11) charset 63 not_null no_default_value from test.s (k.id)
+  = id
+  rows 0
+>>> 285f2211 s1 SELECT id FROM (SELECT DISTINCT id, i / 3 x FROM k) s WHERE x = (SELECT 0.3333)
+# id long(11) charset 63 not_null no_default_value from test.s (k.id)
+  = id
+  rows 0
+>>> 43b5fca5 s1 SELECT id FROM (SELECT DISTINCT id, i / 3 x FROM k) s WHERE x = (SELECT MIN(0.3333) FROM k)
+# id long(11) charset 63 not_null no_default_value from test.s (k.id)
+  = id
+  1
+  rows 1
+>>> b3c5efd4 s1 SELECT id FROM (SELECT id, i / 3 x FROM k GROUP BY id) s WHERE x IN (SELECT 0.3333)
+# id long(11) charset 63 not_null no_default_value from test.s (k.id)
+  = id
+  rows 0
+>>> ca32ba60 s1 SELECT id FROM (SELECT id, i / 3 x FROM k UNION ALL SELECT id, i / 3 FROM k) s WHERE x IN (SELECT 0.
+# id long(11) charset 63 not_null
+  = id
+  rows 0
+>>> 50c62d89 s1 INSERT INTO d (id, v) SELECT id, 'z' FROM k WHERE id = 1 UNION ALL SELECT id, i / 3 FROM k WHERE id 
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> e508adfd s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | z
+  2 | 2.333333333
+  3 | 0.666666666
+  4 | 2.000000000
+  rows 4
+>>> 5cfc79e1 s1 DELETE FROM d
+  ok 4
+>>> daa0ee13 s1 INSERT INTO d (id, v) SELECT id, i / 3 FROM k WHERE id = 1 UNION ALL SELECT id, 'z' FROM k WHERE id 
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> e408ac6a s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.333333333
+  2 | z
+  3 | z
+  4 | z
+  rows 4
+>>> 5bfc784e s1 DELETE FROM d
+  ok 4
+>>> cac17e9e s1 INSERT INTO d (id, v) SELECT id, i / 3 FROM k WHERE id = 1 UNION SELECT id, 'z' FROM k WHERE id > 1
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> e308aad7 s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.333333333
+  2 | z
+  3 | z
+  4 | z
+  rows 4
+>>> 5afc76bb s1 DELETE FROM d
+  ok 4
+>>> 60cbe2a9 s1 INSERT INTO d (id, v) SELECT id, i / 3 FROM k UNION ALL SELECT id, i / 3 FROM k
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> e208a944 s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.3333
+  1 | 0.3333
+  2 | 2.3333
+  2 | 2.3333
+  3 | 0.6667
+  3 | 0.6667
+  4 | 2.0000
+  4 | 2.0000
+  rows 8
+>>> 59fc7528 s1 DELETE FROM d
+  ok 8
+>>> 70134ed2 s1 INSERT INTO d (id, y) SELECT id, i / 3 FROM k UNION ALL SELECT id, i / 3 FROM k
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> ab65a78d s1 SELECT id, y FROM d ORDER BY id, y
+# id long(11) charset 63 from test.d
+# y double(22,31) charset 63 from test.d
+  = id | y
+  1 | 0.3333
+  1 | 0.3333
+  2 | 2.3333
+  2 | 2.3333
+  3 | 0.6667
+  3 | 0.6667
+  4 | 2
+  4 | 2
+  rows 8
+>>> 60fc802d s1 DELETE FROM d
+  ok 8
+>>> c1e289e2 s1 INSERT INTO d (id, v) SELECT id, i / 3 FROM k UNION ALL SELECT 9, 5
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> e108a7b1 s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.3333
+  2 | 2.3333
+  3 | 0.6667
+  4 | 2.0000
+  9 | 5.0000
+  rows 5
+>>> 5ffc7e9a s1 DELETE FROM d
+  ok 5
+>>> ec178bc1 s1 INSERT INTO d (id, y) SELECT id, i / 3 FROM k UNION ALL SELECT 9, 5
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> aa65a5fa s1 SELECT id, y FROM d ORDER BY id, y
+# id long(11) charset 63 from test.d
+# y double(22,31) charset 63 from test.d
+  = id | y
+  1 | 0.3333
+  2 | 2.3333
+  3 | 0.6667
+  4 | 2
+  9 | 5
+  rows 5
+>>> 5efc7d07 s1 DELETE FROM d
+  ok 5
+>>> f319756c s1 INSERT INTO d (id, v) SELECT id, x FROM (SELECT id, i / 3 x FROM k UNION ALL SELECT 9, 'z') s
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> e008a61e s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.333333333
+  2 | 2.333333333
+  3 | 0.666666666
+  4 | 2.000000000
+  9 | z
+  rows 5
+>>> 5dfc7b74 s1 DELETE FROM d
+  ok 5
+>>> a822b6b5 s1 INSERT INTO d (id, v) SELECT DISTINCT id, CONCAT(i / 3) FROM k
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> df08a48b s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.3333
+  2 | 2.3333
+  3 | 0.6667
+  4 | 2.0000
+  rows 4
+>>> 54fc6d49 s1 DELETE FROM d
+  ok 4
+>>> f7c47745 s1 INSERT INTO d (id, v) SELECT id, i / 3 FROM k UNION ALL SELECT 9, CAST(5 AS DECIMAL(20,9))
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> de08a2f8 s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.333333333
+  2 | 2.333333333
+  3 | 0.666666666
+  4 | 2.000000000
+  9 | 5.000000000
+  rows 5
+>>> 53fc6bb6 s1 DELETE FROM d
+  ok 5
+>>> f5847c68 s1 INSERT INTO d (id, y) SELECT id, i / 3 FROM k UNION ALL SELECT 9, CAST(5 AS DECIMAL(20,9))
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a965a467 s1 SELECT id, y FROM d ORDER BY id, y
+# id long(11) charset 63 from test.d
+# y double(22,31) charset 63 from test.d
+  = id | y
+  1 | 0.333333333
+  2 | 2.333333333
+  3 | 0.666666666
+  4 | 2
+  9 | 5
+  rows 5
+>>> 4c71ae5a s1 DELETE FROM d
+  ok 5
+>>> aa8f5797 s1 INSERT INTO d (id, v) SELECT id, i / 3 FROM k UNION ALL SELECT 9, 5e0
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> dd08a165 s1 SELECT id, v FROM d ORDER BY id, v
+# id long(11) charset 63 from test.d
+# v var_string(240) charset 255 from test.d
+  = id | v
+  1 | 0.333333333
+  2 | 2.333333333
+  3 | 0.666666666
+  4 | 2
+  9 | 5
+  rows 5
+>>> 4d71afed s1 DELETE FROM d
+  ok 5
+>>> 00ea112c s1 INSERT INTO d (id, y) SELECT id, i / 3 FROM k UNION ALL SELECT 9, 5e0
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a865a2d4 s1 SELECT id, y FROM d ORDER BY id, y
+# id long(11) charset 63 from test.d
+# y double(22,31) charset 63 from test.d
+  = id | y
+  1 | 0.333333333
+  2 | 2.333333333
+  3 | 0.666666666
+  4 | 2
+  9 | 5
+  rows 5
+>>> 4a71ab34 s1 DELETE FROM d
+  ok 5
+>>> 63a44d4c s1 DROP TABLE k, d
+  ok 0
+>>> 8b62d9a2 s1 CREATE TABLE k (id INT PRIMARY KEY, i INT)
+  ok 0
+>>> a99e65bf s1 INSERT INTO k VALUES (1, 1), (2, 7), (3, 2), (4, 6)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> d078cc12 s1 SELECT i / 3 FROM k UNION ALL SELECT 'z'
+# i / 3 var_string(64) charset 255
+  = i / 3
+  0.333333333
+  0.666666666
+  2.000000000
+  2.333333333
+  z
+  rows 5
+>>> c6830a29 s1 SELECT 'z' UNION SELECT i / 3 FROM k
+# z var_string(64) charset 255
+  = z
+  0.333333333
+  0.666666666
+  2.000000000
+  2.333333333
+  z
+  rows 5
+>>> 67e1406e s1 SELECT i / 3 FROM k UNION ALL SELECT 5e0
+# i / 3 double(23,31) charset 63
+  = i / 3
+  0.333333333
+  0.666666666
+  2
+  2.333333333
+  5
+  rows 5
+>>> 3dee2f12 s1 SELECT i / 3 FROM k UNION ALL SELECT CAST(5 AS DECIMAL(20,9))
+# i / 3 newdecimal(22,9) charset 63
+  = i / 3
+  0.333333333
+  0.666666666
+  2.000000000
+  2.333333333
+  5.000000000
+  rows 5
+>>> f3f6e96b s1 SELECT AVG(i) FROM k UNION ALL SELECT 'z'
+# AVG(i) var_string(64) charset 255
+  = AVG(i)
+  4.000000000
+  z
+  rows 2
+>>> 3b759899 s1 SELECT i * 0.10 FROM k UNION ALL SELECT 'z'
+# i * 0.10 var_string(60) charset 255
+  = i * 0.10
+  0.10
+  0.20
+  0.60
+  0.70
+  z
+  rows 5
+>>> 7b369622 s1 SELECT i / 3 FROM k WHERE id = 1 UNION ALL SELECT CAST('2024-01-01' AS DATE)
+# i / 3 var_string(64) charset 255
+  = i / 3
+  0.333333333
+  2024-01-01
+  rows 2
+>>> 43fb10cc s1 DROP TABLE k
+  ok 0
