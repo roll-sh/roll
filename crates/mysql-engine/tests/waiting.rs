@@ -8,6 +8,7 @@ use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, 
 use mysql_types::{Collation, Result, Type, Value};
 use pg_storage::{Objects, StorageConfig};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tenant_log::{Log, LogConfig};
 use tokio::sync::Barrier;
@@ -98,7 +99,9 @@ impl Node {
 
     async fn session(&self, database: Option<&str>) -> Session {
         let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
-        let login = Login { user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
+        // (Locks of names and the process list go by it.)
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let login = Login { connection_id: NEXT.fetch_add(1, Relaxed), user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
         self.engine.connect(login).await.unwrap()
     }
 
@@ -457,8 +460,7 @@ async fn who_wants_a_row_of_one_that_waits_gets_it_afterwards() {
         let mut others = Some(n.room.0.nothing(&Who::new("others", "others")));
         // (384 MB of the node are open to who holds little: 9 are left, for all but the trigger.)
         others.as_mut().unwrap().must_grow(375 << 20);
-        // (All sessions here have one number, and the list shows the last of them.)
-        let (mut b, mut a) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
         run(&mut a, before).await;
         let waits = tokio::spawn(async move {
             let said = run(&mut a, "UPDATE fires SET n = n + 1 WHERE id = 1").await;
@@ -487,4 +489,35 @@ async fn who_wants_a_row_of_one_that_waits_gets_it_afterwards() {
         assert!(waits.await.unwrap().starts_with(answer));
         drop(others);
     }
+}
+
+/// Somebody in the middle has its memory, and finds that a table its trigger reads is locked. That can take long: whoever stands
+/// in the queue meanwhile gets a place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_a_lock_holds_up_nobody_in_the_queue() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let made = format!("CREATE TABLE locked (id INT PRIMARY KEY); CREATE TABLE fires (id INT PRIMARY KEY, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.id IN ({})) + (SELECT COUNT(*) FROM locked)", list(60_000));
+    assert_eq!(run(&mut s, &made).await, "");
+    // Somebody has most of the database's memory, for a second and a half.
+    let (mut holds, mut a, mut c) = (n.session(Some("test")).await, n.session(Some("test")).await, n.session(Some("test")).await);
+    let long = format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", list(180_000));
+    let holds = tokio::spawn(async move { run(&mut holds, &long).await });
+    while n.room.0.held() < 85 << 20 {
+        assert!(!holds.is_finished());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waits = tokio::spawn(async move { run(&mut a, "INSERT INTO fires VALUES (1, 0)").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waits.is_finished());
+    assert_eq!(run(&mut s, "LOCK TABLES locked WRITE").await, "");
+    let began = Instant::now();
+    assert_eq!(run(&mut c, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(120_000))).await, "2\n");
+    println!("the one in the queue was answered after {:.1?}; the other one is through: {}", began.elapsed(), waits.is_finished());
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waits.is_finished(), "the table is locked");
+    assert_eq!(run(&mut s, "UNLOCK TABLES").await, "");
+    assert_eq!(waits.await.unwrap(), "");
+    assert_eq!(holds.await.unwrap(), "1\n");
 }

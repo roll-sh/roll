@@ -485,6 +485,10 @@ impl Session {
                 self.waits_where_it_is(&mut waits, *since.get_or_insert_with(std::time::Instant::now), e).await?;
                 continue;
             }
+            // (Somebody may have locked a name, for as long as they like.)
+            if !missing.is_empty() {
+                waits.leaves();
+            }
             for n in missing {
                 if crate::catalog::programs::is_function(&n.name) {
                     let found = self.load_routine(&n.name, ProgramKind::Function).await?;
@@ -843,7 +847,7 @@ impl Session {
         // (In the line until what it got is counted as its own.)
         let waits = line.queue(place.holds(), n);
         let got = async {
-            let mut got = std::pin::pin!(hold.wait_more(n, until));
+            let mut got = std::pin::pin!(hold.wait_for_place(n, until));
             loop {
                 match tokio::time::timeout(budget::line::NEXT, &mut got).await {
                     Ok(got) => return got,

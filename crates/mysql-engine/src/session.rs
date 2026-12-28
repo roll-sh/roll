@@ -382,11 +382,13 @@ impl Session {
         place.keeps_no_more();
         waits.was_refused(room.fits(lacks));
         loop {
-            if since.elapsed() > place.patience() / 3 || !waits.may(place.holds(), lacks, &room, self.engine.held.load(std::sync::atomic::Ordering::Relaxed)) {
+            let began = Instant::now();
+            if since.elapsed() > place.patience() / 3 || place.patience_midway().is_zero() || !waits.may(place.holds(), lacks, &room, self.engine.held.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(e);
             }
             // (First: whoever was refused with room there would try without a pause.)
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+            place.has_waited_midway(began.elapsed());
             if waits.is_its_turn(std::ptr::from_ref(place).addr(), lacks, |n| room.fits(n)) {
                 return Ok(());
             }

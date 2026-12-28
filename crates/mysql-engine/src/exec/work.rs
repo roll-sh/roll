@@ -157,7 +157,10 @@ impl Budget {
                                 alone = !waits.may(place.holds(), now - has, hold, statements.load(Relaxed));
                                 alone
                             };
-                            turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, got)? && !alone
+                            let began = Instant::now();
+                            let got = turns::until(turns, &self.work.turns, &self.killer, place.patience_midway(), got);
+                            place.has_waited_midway(began.elapsed());
+                            got? && !alone
                         }
                         None => false,
                     };
