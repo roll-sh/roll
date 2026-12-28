@@ -9275,8 +9275,9 @@ impl Node for NestLoopNode {
         }
         crate::sql::explain::param_equalities(&self.right_plan)
             .into_iter()
-            .filter_map(|(j, k)| match self.params.get(k) {
-                Some(Expr::Col(i, _)) if j < self.nright => Some((self.at(*i)?, self.at(self.nleft + j)?)),
+            // (Not where other strings are equal too, `x COLLATE ci = y`.)
+            .filter_map(|(j, k, under)| match self.params.get(k) {
+                Some(Expr::Col(i, _)) if j < self.nright && under.is_none() => Some((self.at(*i)?, self.at(self.nleft + j)?)),
                 _ => None,
             })
             .collect()
@@ -9607,7 +9608,7 @@ struct HashJoinNode {
     nbuckets: Option<u32>,
     merge: bool,
     /// A merge join's key directions (`JoinMeta::merge_dirs`).
-    merge_dirs: Vec<(bool, bool)>,
+    merge_dirs: Vec<(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)>,
     /// A merge right / full join's rows.
     merged: std::vec::IntoIter<Row>,
     /// A merge join's first outer row, read before the inner side runs.
@@ -9899,10 +9900,10 @@ fn in_merge_order(rows: Vec<Row>, keys: Vec<Vec<Value>>, cmp: &dyn Fn(&[Value], 
 
 /// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort (else
 /// ascending).
-fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool)]) -> Vec<SortKey> {
+fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)]) -> Vec<SortKey> {
     let key = |(i, k): (usize, &Expr)| {
         let found = match (right, dirs.get(i)) {
-            (_, Some(&(desc, nulls_first))) => Some(SortKey { expr: k.clone(), desc, nulls_first, using: None }),
+            (_, Some((desc, nulls_first, using))) => Some(SortKey { expr: k.clone(), desc: *desc, nulls_first: *nulls_first, using: using.clone() }),
             (Plan::Sort { keys, .. }, None) => keys.iter().find(|s| s.expr.same_as(k)).cloned(),
             _ => None,
         };

@@ -18884,7 +18884,8 @@ impl Builder<'_, '_> {
             // on x too, as a merge join's keys are. A grouping or DISTINCT on x reads it
             // presorted.)
             if method == JoinMethod::NestLoop && kind == JoinKind::Inner && !swapped && !params.is_empty() {
-                for (j, k) in param_equalities(right) {
+                for (j, k, under) in param_equalities(right) {
+                    let under = under.map(|c| format!(" COLLATE {}", quote_ident(&c)));
                     let Some(pe @ Expr::Col(..)) = params.get(k) else { continue };
                     if j >= r.exported.len() {
                         continue;
@@ -18911,6 +18912,7 @@ impl Builder<'_, '_> {
                     for (i, o) in n.order.iter().enumerate() {
                         if let Some(rest) = o.strip_prefix(a.as_str())
                             && (rest.is_empty() || rest.starts_with(' '))
+                            && under.as_ref().is_none_or(|u| rest == u || rest.starts_with(&format!("{u} ")))
                         {
                             if !n.order_eq[i].iter().any(|x| x.strip_suffix(rest) == Some(b.as_str())) {
                                 n.order_eq[i].push(format!("{b}{rest}"));
@@ -23510,8 +23512,9 @@ fn plan_estimate(n: &ExNode, width_of: usize) -> PlanEstimate {
 }
 
 /// A parameterized scan's equalities of one of its columns with a value of the outer side,
-/// `col = $k` either way round, of one type: (the column, the parameter).
-pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize)> {
+/// `col = $k` either way round, of one type: (the column, the parameter, the collation when it
+/// takes strings of other bytes for equal: the two then have one place in its order only).
+pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize, Option<String>)> {
     let Plan::Scan(s) = p else { return Vec::new() };
     let Some(f) = &s.filter else { return Vec::new() };
     let mut parts = Vec::new();
@@ -23527,7 +23530,7 @@ pub(crate) fn param_equalities(p: &Plan) -> Vec<(usize, usize)> {
                 (Expr::Col(j, t), Expr::Outer(1, k, u)) | (Expr::Outer(1, k, u), Expr::Col(j, t))
                     if t.without_typmod() == u.without_typmod() =>
                 {
-                    Some((*j, *k))
+                    Some((*j, *k, d.coll.as_ref().filter(|c| !c.deterministic).map(|c| c.name.clone())))
                 }
                 _ => None,
             }
