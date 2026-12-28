@@ -5486,7 +5486,9 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
     };
     let pw = |p: &Plan| crate::sql::binder::plan_width(p);
     match p {
-        Plan::Limit { .. } | Plan::Context { .. } | Plan::Barrier { .. } => vec![pass(&[])],
+        Plan::Limit { .. } | Plan::Barrier { .. } => vec![pass(&[])],
+        // (A function's statement is one of its own: it gives all it returns, read or not.)
+        Plan::Context { input, .. } => vec![vec![true; pw(input)]],
         Plan::LockRows { input, marks, .. } => {
             let mut n = pass(&[]);
             n.resize(pw(input), false);
