@@ -283,6 +283,9 @@ pub struct Database {
     /// Ended sessions still dropping their temporary objects; a new session's login waits
     /// for them, so its first statements don't race their catalog change.
     pub temp_cleanups: AtomicUsize,
+    /// How many sessions of other databases hold this one while they wait here for a lock on a shared object
+    /// (`sharedlocks`): they have no use for what is stored in it.
+    pub waited_from: Mutex<usize>,
     /// The temporary schemas (pg_temp_N) by proc array slot N. One that isn't here isn't known to be empty: none is as
     /// the database opens (`Session::own_schema_is_empty`).
     pub temp_slots: Mutex<std::collections::HashMap<i32, TempSchema>>,
@@ -486,6 +489,7 @@ impl Database {
             next_txn: crate::counter::Padded(AtomicU64::new(1)),
             sessions: AtomicUsize::new(0),
             temp_cleanups: AtomicUsize::new(0),
+            waited_from: Mutex::new(0),
             temp_slots: Default::default(),
             last_active: AtomicU64::new(active_clock()),
             notify: Default::default(),
@@ -706,7 +710,7 @@ impl Database {
             crate::repl::log::recovered(self, &mut txn, &info.gid, false)?;
             tp.recovered(info, txn);
         }
-        tp.opened(self.oid);
+        tp.opened(self);
         Ok(n)
     }
 
