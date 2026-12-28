@@ -727,7 +727,7 @@ two products only once there are prices.
   roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
   client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
   merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
-  aren't in it.
+  aren't in it. For roll mysql neither are rolling back what a connection leaves open when it ends, and compressing an answer.
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And rows of a request whose client left before its end are counted nowhere, only its working time: without a price
   for that, whoever reads a hundred million rows and leaves just before the answer pays nothing.
