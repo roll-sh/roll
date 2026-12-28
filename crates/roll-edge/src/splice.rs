@@ -83,7 +83,8 @@ fn keep_alive(tcp: &TcpStream) {
 pub struct Under(Arc<Mutex<Option<RawFd>>>);
 
 impl Under {
-    /// `None` once it is closed: its number may be another's then. It isn't closed while `ask` runs.
+    /// `None` once it is closed: its number may be another's then. It isn't closed while `ask` runs, so `ask` must neither
+    /// wait nor drop the stream: that takes the same lock, and would hang.
     pub fn with<T>(&self, ask: impl FnOnce(BorrowedFd<'_>) -> T) -> Option<T> {
         let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: it is open for as long as its number is there ([`Open`]), which is locked.
