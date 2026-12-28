@@ -35,7 +35,7 @@ impl Search<'_, '_, '_> {
         let off = leaf.off;
         let shift = |e: &Expr| e.clone().remap_cols(&|i| i + off);
         let set = 1u32 << l;
-        let reltarget: Vec<usize> = (0..leaf.ncols).map(|k| off + k).filter(|&g| self.needed_above(g, set)).collect();
+        let reltarget: Vec<usize> = (0..leaf.ncols).map(|k| off + k).filter(|&g| self.given_by(g, set)).collect();
         let local_sel = if spec.local.is_empty() { 1.0 } else { self.pl.sel(r, &spec.local) };
         let base = self.fdw_list.borrow().len();
         let mut info = pj::base_info(
@@ -59,7 +59,7 @@ impl Search<'_, '_, '_> {
         )?;
         // (use_remote_estimate: the remote EXPLAIN's estimates of the scan's query.)
         if info.opts.use_remote_estimate {
-            let need: Vec<bool> = (0..leaf.ncols).map(|k| self.needed_above(off + k, set)).collect();
+            let need: Vec<bool> = (0..leaf.ncols).map(|k| self.given_by(off + k, set)).collect();
             let q = crate::ext::postgres_fdw::scan::spec_with(s, Some(&need), &self.pl.cat, self.pl.ctx.fmt(), true);
             if let Some((rows, width, st, tot)) = pj::explain_estimate(self.pl.ctx, s, &format!("EXPLAIN {}", q.sql)) {
                 let (lst, lpt) = self.pl.rel_quals_cost(r, &spec.local);
@@ -325,7 +325,7 @@ impl Search<'_, '_, '_> {
             }
         }
         let opts = pj::opts(&cat, &s.table);
-        let need: Vec<bool> = (0..leaf.ncols).map(|k| self.needed_above(off + k, set)).collect();
+        let need: Vec<bool> = (0..leaf.ncols).map(|k| self.given_by(off + k, set)).collect();
         let mut out = Vec::new();
         for req in reqs {
             let Some((mut prel, params, enforced)) = self.lateral_param_rel(l, r, req) else { continue };
@@ -433,7 +433,7 @@ impl Search<'_, '_, '_> {
                 useful.push(vec![key]);
             }
         }
-        let need: Vec<bool> = (0..leaf.ncols).map(|k| self.needed_above(off + k, set)).collect();
+        let need: Vec<bool> = (0..leaf.ncols).map(|k| self.given_by(off + k, set)).collect();
         let mut out = Vec::new();
         for keys in useful {
             let (startup, total, rows) = if f.opts.use_remote_estimate {
@@ -536,7 +536,7 @@ impl Search<'_, '_, '_> {
         let mut out = Vec::new();
         for l in tl {
             let leaf = &self.leaves[l];
-            out.extend((leaf.off..leaf.off + leaf.ncols).filter(|&g| self.needed_above(g, set)));
+            out.extend((leaf.off..leaf.off + leaf.ncols).filter(|&g| self.given_by(g, set)));
         }
         out
     }

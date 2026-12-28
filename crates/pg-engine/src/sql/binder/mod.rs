@@ -356,7 +356,13 @@ impl Analyzed {
             }
             // (Planned level by level while it was analyzed: a join search that was ended leaves
             // a plan nobody may keep or show.)
-            Step::Planned => ctx.check_now()?,
+            Step::Planned => {
+                ctx.check_now()?;
+                // (What a level's planning found wrong: `Planner::fail_estimate`, the column an index-only scan hasn't.)
+                if let Some(e) = ctx.take_estimate_error() {
+                    return Err(e);
+                }
+            }
             Step::Select(t) => planned(&mut plan, t.lim, Some((t.pushed, t.own)))?,
             Step::Dml => {
                 planned(&mut plan, None, None)?;
