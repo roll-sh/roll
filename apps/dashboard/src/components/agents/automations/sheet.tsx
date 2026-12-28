@@ -9,7 +9,7 @@
 
 import { ArrowLeft, Maximize2, Minimize2, PanelRightClose, X } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { setAgentsView, type AutomationsView } from "@/lib/agents-surface";
+import { agentsSurface, closeAgentsView, setAgentsView, type AutomationsView } from "@/lib/agents-surface";
 import { backOf, isBuilder, levelKey, levelOf, step, type Trail } from "@/lib/automations-nav";
 import { Conversation, IconButton } from "../session";
 import { SlidePages } from "../slide-pages";
@@ -66,8 +66,8 @@ export function AutomationsSheet({
   const before = backOf(current.trail);
   const sheet = useMemo<Sheet>(
     () => ({
-      back: () => setAgentsView(before ?? { kind: "canvas" }),
-      close: () => setAgentsView({ kind: "canvas" }),
+      back: () => setAgentsView(before ?? agentsSurface.get().page),
+      close: closeAgentsView,
       backLabel: before ? labelOf(before) : null,
       phone,
       maximized: isBuilder(view) && !phone ? maximized : null,

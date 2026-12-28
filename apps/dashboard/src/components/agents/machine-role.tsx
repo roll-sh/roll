@@ -56,7 +56,7 @@ export function LifetimeLine({ machine }: { machine: Machine }) {
     }
   };
   return (
-    <div data-line data-lifetime className="flex items-center gap-1.5 text-[11.5px] text-subtle">
+    <div data-lifetime className="flex items-center gap-1.5 text-[11.5px] text-subtle">
       <Hourglass className="size-3 shrink-0" strokeWidth={1.5} aria-hidden />
       <span className={`min-w-0 flex-1 truncate ${t.waiting ? "text-muted" : ""}`} title={new Date(t.expires_at).toLocaleString()}>
         {error ?? `Temporary · ${countdown(t, now)}`}

@@ -3994,6 +3994,7 @@ is `-32602`.
 | Prompt | Arguments | What it does | Tools |
 | --- | --- | --- | --- |
 | `what_needs_me` | | Across roll, what's waiting on you now in three groups (act now, soon, worth knowing): pending approvals, environments' attention and recent events, exposed or leaked secrets, failed previews and forks waiting for `approve-run`, dead letters, risky tokens, broken-main items; each with the call that shows it. Offered to every connection; it uses the tools the connection has. Changes nothing. | the connection's own |
+| `use_sandboxes` | | A build, tests or anything heavy or untrusted on a roll sandbox instead of the user's computer, deleted when it's done. | the agents' sandbox tools that list, create, run, read and delete |
 | `what_can_i_do` | | What this connection may do, in words, and which rule would allow what's missing. | `access_whoami` |
 | `check_diff_for_secrets` | `project` | Before a commit: whether any added value is one of the project's stored secrets (by key and environment, never the value). | `secrets_scan` |
 | `respond_to_leaked_secret` | `project`, `key` (optional) | A secret that may have leaked: whether it's live (`secrets_credential_check`), who and what reaches it and who read it lately (`secrets_reach`), a plan to rotate it and redeploy what reads it, done only once you say, then a check that it's no longer exposed. Never a value. A managed key that roll already rotated after a reported leak (`secrets_list_rotations`) isn't rotated again. | `secrets_health`, `secrets_reach`, `secrets_rotate` (and `secrets_credential_check`, `secrets_set`, `apps_redeploy`, `secrets_list_rotations` where the connection has them) |
@@ -4039,7 +4040,8 @@ commands:
 - **What's served:** `using-roll` (the guide) and `set-up-ci` (a repository's CI signing in with
   its own identity: the one command the person runs, the workflow step the agent writes) for
   everyone, `use-sandboxes` (heavy or untrusted work on a sandbox, and none left behind) for a
-  connection that may run commands on one, plus one skill per workflow the connection's tools allow, its arguments written as
+  connection that may run commands on one (its instructions say so too, and the workflow
+  `use_sandboxes` has the steps for a client that loads no skills), plus one skill per workflow the connection's tools allow, its arguments written as
   `<project>`. The listing is per connection
   (`cacheScope: "private"`).
 - **Safety:** skills come only from roll's binary, never from tenant text. They name no

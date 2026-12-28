@@ -67,13 +67,14 @@ const KINDS = [
  * (the phone's "Waiting for you", which sends the zoom controls to the top) stacked over it. `ref` is the whole dock, for the canvas to keep
  * its cards clear of. An on-screen keyboard (iOS covers what's at the bottom) lifts the dock over it.
  */
-export function PromptBar({ ref, zoomBar, above }: { ref?: Ref<HTMLDivElement>; zoomBar?: HTMLElement | null; above?: ReactNode }) {
+export function PromptBar({ ref, zoomBar, above, on }: { /** What fills the canvas: goals go there. */ on?: { machine?: string; project?: string }; ref?: Ref<HTMLDivElement>; zoomBar?: HTMLElement | null; above?: ReactNode }) {
   const { client, owner } = useAgents();
   // Its own subscription: what it shows can't hang on whoever renders it.
   const data = useAgentsSnapshot(client)?.data ?? client.data;
   const prefs = usePrefs();
   const keyboard = useKeyboard();
-  const { target: fallback, targets } = useGoalTargets();
+  const { target: last, targets } = useGoalTargets();
+  const fallback = (on?.machine && (targets.find((t) => t.project.id === on.project) ?? targets.find((t) => t.machine.id === on.machine))) || last;
   const launch = useLaunchGoal();
   const [draft, setDraft] = useState<GoalDraft>(emptyGoalDraft);
   const [loaded, setLoaded] = useState(false);
@@ -272,7 +273,7 @@ export function PromptBar({ ref, zoomBar, above }: { ref?: Ref<HTMLDivElement>; 
                 area.current?.blur();
               }
             }}
-            placeholder={draft.kind === "orchestrate" ? "What should the agents get done?" : "What should a new agent do?"}
+            placeholder={`${draft.kind === "orchestrate" ? "What should the agents get done" : "What should a new agent do"}${on?.project && target ? ` in ${target.project.name}` : ""}?`}
             aria-label={draft.kind === "orchestrate" ? "A goal for agents" : "A prompt for a new agent"}
             className="min-w-0 flex-1 resize-none bg-transparent py-[11px] text-[13.5px] leading-5 text-fg outline-none placeholder-shown:text-ellipsis placeholder-shown:overflow-hidden placeholder:truncate placeholder:text-subtle"
           />

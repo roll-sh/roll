@@ -21,6 +21,7 @@
 
 use super::store::{self as machines, MachineRow};
 use crate::Code;
+use agent_proto::tunnel::UNKNOWN_TARGET;
 use agent_proto::{TunnelFrame, TunnelOpen, TunnelTarget, tunnel_limits};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -431,6 +432,12 @@ async fn splice(code: Arc<Code>, opener: MachineRow, stream: u32, target: Tunnel
 /// Gives `n` bytes of credit back to the waiting reader.
 struct Credit(tokio::sync::Semaphore);
 
+/// How long the host may take to open a stream of the relay's own: with a wake before it
+/// (`Code::wake_for_request`), less than the proxy in front of roll waits for an answer.
+const LOCAL_OPEN: Duration = Duration::from_secs(30);
+/// The same for a daemon that may be too old to know the target, which it then never answers.
+const OLD_OPEN: Duration = Duration::from_secs(15);
+
 /// A stream the relay opens itself ([`open_local`]).
 pub(crate) struct Local<'a> {
     pub target: TunnelTarget,
@@ -450,7 +457,7 @@ pub(crate) async fn open_local(code: &Arc<Code>, ask: &Local<'_>, host: &Machine
     let Local { target, owner_id, key, per_owner, per_key } = *ask;
     let what = target.label();
     if !code.agents.online(&host.id) && host.sandbox.is_some() {
-        code.wake_for_stream(host).await.map_err(OpenError::Unavailable)?;
+        code.wake_for_request(host).await.map_err(OpenError::Unavailable)?;
     }
     let Some(host_conn) = code.agents.link_conn(&host.id) else { return Err(OpenError::Unavailable(format!("{what}'s machine, {}, is offline", host.name))) };
     let t = &code.agents.tunnels;
@@ -487,7 +494,9 @@ pub(crate) async fn open_local(code: &Arc<Code>, ask: &Local<'_>, host: &Machine
         code.agents.touch(&host.id);
     }
     flush(code, vec![(peer.0.clone(), TunnelFrame::Open { stream: peer.1, open: TunnelOpen { target, from: None } })]);
-    let wait = Duration::from_secs(tunnel_limits::OPEN_WAIT_S);
+    // One that may be too old to know the target may leave it unanswered: what answers does at once.
+    let sure = matches!(target, TunnelTarget::Pool | TunnelTarget::Gateway) || host.info.as_ref().is_some_and(|i| i.has(agent_proto::feature::RUNS));
+    let wait = if sure { LOCAL_OPEN } else { OLD_OPEN.min(code.config.sandboxes.wake_timeout) };
     match tokio::time::timeout(wait, rx.recv()).await {
         Ok(Some(TunnelFrame::Opened { .. })) => {}
         Ok(Some(TunnelFrame::Close { reason, .. })) => return Err(OpenError::Unavailable(reason)),
@@ -497,6 +506,7 @@ pub(crate) async fn open_local(code: &Arc<Code>, ask: &Local<'_>, host: &Machine
             flush(code, out);
             t.forget_local(mine.1);
             return Err(OpenError::Unavailable(match other {
+                Err(_) if !sure => UNKNOWN_TARGET.into(),
                 Err(_) => format!("{what}'s machine didn't answer in time"),
                 _ => format!("{what}'s machine closed the stream"),
             }));
