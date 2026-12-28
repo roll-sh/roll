@@ -51,7 +51,11 @@ impl Working {
             worker.awaken.notify_one();
         }
         if !std::mem::replace(&mut w.looked_after, true) {
-            tokio::spawn(turns(Arc::downgrade(worker), worker.awaken.clone(), worker.seats.clone(), payer()));
+            // (Made here: a runtime that goes may never begin the task, but it drops what the task has.)
+            let looked_after = LookedAfter(Arc::downgrade(worker), true);
+            drop(w);
+            tokio::spawn(turns(looked_after, worker.awaken.clone(), worker.seats.clone(), payer()));
+            return Working(Arc::downgrade(worker), id);
         }
         drop(w);
         Working(Arc::downgrade(worker), id)
@@ -227,8 +231,8 @@ impl Drop for LookedAfter {
 }
 
 /// Look after a worker's turns for as long as it lives.
-async fn turns(worker: Weak<Worker>, awaken: Arc<Notify>, seats: Arc<Seats>, payer: Payer) {
-    let mut looked_after = LookedAfter(worker.clone(), true);
+async fn turns(mut looked_after: LookedAfter, awaken: Arc<Notify>, seats: Arc<Seats>, payer: Payer) {
+    let worker = looked_after.0.clone();
     let mut places: Option<Places> = None;
     // (Not the first who looks after it, if the one before failed: what was counted then is over.)
     let (mut before, mut began) = (worker.upgrade().map_or(0, |w| w.had()), Instant::now());
