@@ -918,6 +918,107 @@ async fn wrong_tables(seed: u64) -> Vec<&'static str> {
     wrong
 }
 
+/// What stores states, all at once and on slow storage: flushes, merges, large transactions, tables dropped as they are
+/// merged, and closes while a neighbour has the memory to write tables with. That each state names what it must, and
+/// nothing that is gone, the store looks at itself (`DbInner::agrees`), and ends the process if not.
+async fn states(seed: u64) -> Vec<&'static str> {
+    let (dir, mut rng, ms) = (tempfile::tempdir().unwrap(), StdRng::seed_from_u64(seed), Duration::from_millis);
+    let latency = rng.gen_range(5..150);
+    // (Slower than that, a manifest takes longer than the log waits for an answer.)
+    let bucket = Bucket::new(seed, Faults { latency: ms(latency), jitter: ms(latency / 2), speed: [40_000, 60_000, 100_000][rng.gen_range(0..3)], ..Default::default() });
+    // (One flush at a time, and one merge.)
+    let options = StoreOptions { cache_bytes: 0, memtable_bytes: [12 << 10, 64 << 10][rng.gen_range(0..2)], tx_memory: 5 << 10, table_bytes: 6 << 10, block_bytes: 600, inline_bytes: 300, large_value: 380, merges: 1, work_bytes: 64 << 10, spill_dir: Some(dir.path().into()), ..Default::default() };
+    let (_, store) = node(&bucket, options).await;
+    for id in ["mysql/a", "mysql/neighbour"] {
+        store.create(id, DAY).await.unwrap();
+    }
+    async fn load(db: Db, rows: Vec<(Bytes, Bytes)>) {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for (k, v) in rows {
+            tx.load(k, Some(v)).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    let some = |rng: &mut StdRng, table: u8, n: usize, size: usize| -> Vec<(Bytes, Bytes)> {
+        let from = rng.gen_range(0..60);
+        (0..n as u32).map(|i| (row(table, from + i), (0..size).map(|_| rng.r#gen()).collect::<Vec<u8>>().into())).collect()
+    };
+    let neighbour = store.open("mysql/neighbour").await.unwrap();
+    let busy = tokio::spawn({
+        let mut rng = StdRng::seed_from_u64(seed + 1_000_000);
+        async move {
+            loop {
+                // (Small ones: a large transaction's rows aren't in memory, and take none to be written out.)
+                let mut commits = tokio::task::JoinSet::new();
+                for t in 0..15 {
+                    commits.spawn(load(neighbour.clone(), some(&mut rng, t, 7, 370)));
+                }
+                while commits.join_next().await.is_some() {}
+                let _ = neighbour.flush().await;
+                sleep(ms(rng.gen_range(0..1000))).await;
+            }
+        }
+    });
+    let mut db = store.open("mysql/a").await.unwrap();
+    // A table's number isn't used again; each has a commit under way at most, so that a map says what is there.
+    let (mut want, mut dropped, mut tables) = (Map::new(), Vec::new(), [1u8, 2, 3]);
+    for _ in 0..rng.gen_range(2..5) {
+        for _ in 0..rng.gen_range(2..10) {
+            let mut commits = tokio::task::JoinSet::new();
+            for t in tables {
+                let (n, size) = match rng.gen_range(0..6) {
+                    0 | 1 => (rng.gen_range(1..6), 100),
+                    2 => (rng.gen_range(1..5), 900),
+                    3 => (rng.gen_range(12..40), 600),
+                    _ => continue,
+                };
+                let rows = some(&mut rng, t, n, size);
+                want.extend(rows.iter().cloned());
+                commits.spawn(load(db.clone(), rows));
+            }
+            while let Some(r) = commits.join_next().await {
+                r.unwrap();
+            }
+            if rng.gen_bool(0.3) {
+                let its = db.clone();
+                tokio::spawn(async move { its.flush().await });
+                sleep(ms(rng.gen_range(0..1500))).await;
+            }
+            if rng.gen_bool(0.2) {
+                let i = rng.gen_range(0..3);
+                let gone = Span::prefix(vec![tables[i]]);
+                let tx = db.begin(TxOptions::default()).unwrap();
+                tx.drop_range(&gone).unwrap();
+                tx.commit().await.unwrap();
+                want.retain(|k, _| *k < gone.start || *k >= gone.end);
+                dropped.push(gone);
+                tables[i] = tables.iter().max().unwrap() + 1;
+            }
+        }
+        // Just before it closes: what is in memory is on its way out, and two large commits come after it.
+        if rng.gen_bool(0.7) {
+            let small = rng.gen_range(0..10);
+            for (n, size) in std::iter::repeat_n((8, 370), small).chain([(10, 600), (3, 100), (10, 600)]) {
+                let rows = some(&mut rng, tables[0], n, size);
+                want.extend(rows.iter().cloned());
+                load(db.clone(), rows).await;
+            }
+            // The neighbour's uploads hang: it has that memory from its next turn on.
+            bucket.hold(Some("neighbour/o/"));
+            sleep(ms(rng.gen_range(0..2500))).await;
+        } else {
+            sleep(ms(rng.gen_range(0..5000))).await;
+        }
+        db.close().await.unwrap();
+        bucket.hold(None);
+        db = store.open("mysql/a").await.unwrap();
+    }
+    let mut wrong = Vec::new();
+    compare(&db, &want, &dropped, &mut wrong).await;
+    busy.abort();
+    wrong
+}
+
 fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + Sync) {
     let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
     let next = AtomicU64::new(from);
@@ -961,4 +1062,9 @@ fn jobs_on_the_same_tables_lose_and_bring_back_nothing() {
 #[test]
 fn a_dropped_table_comes_back_with_a_restore() {
     over_seeds(0, 60, wrong_tables);
+}
+
+#[test]
+fn every_state_names_what_it_must() {
+    over_seeds(0, 50, states);
 }

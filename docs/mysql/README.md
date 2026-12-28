@@ -521,8 +521,13 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
-in both. A change that compares a text column with a date (`DELETE … WHERE v = ?` with a date) goes through here; MySQL
-refuses it with 1292 when any row it reads has a text that is no date. The rows found are the same.
+in both.
+
+**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with:
+a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
+stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
+BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
+doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00. That isn't copied.
 
 ### What a function may take
 

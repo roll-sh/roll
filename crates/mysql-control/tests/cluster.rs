@@ -7,7 +7,9 @@ use common::{Node, Shared};
 use mysql_async::Conn;
 use mysql_async::prelude::Queryable;
 use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+use roll_crypto::sha2::{Digest, Sha256};
 use roll_edge::splice::{Handlers, Signer, router};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,4 +179,126 @@ async fn the_node_that_takes_over_writes_and_the_one_before_doesnt() {
     assert!(wrote.await.is_err(), "the old node wrote");
     b.console(&id, "INSERT INTO t VALUES (3)").await;
     assert_eq!(b.console(&id, "SELECT a FROM t ORDER BY a").await, serde_json::json!([[1], [3]]));
+}
+
+// Clients that are slow to take a large answer through a node that doesn't serve the database: the statement is stopped,
+// or the database goes elsewhere in the middle. What comes is rows, each once, and then an error or the end.
+
+/// A million rows: a number, and a text that begins with its hash. (Compressed, short ones stay large enough: with a great
+/// many packets of a hundred bytes on its way gVisor forgets to tell the sender that there is room again.)
+fn sql(length: usize) -> String {
+    format!("WITH RECURSIVE s AS (SELECT 0 n UNION ALL SELECT n + 1 FROM s WHERE n < 99) \
+        SELECT n, CONCAT(SHA2(n, 256), REPEAT(CHAR(97 + n MOD 26 USING utf8mb4), {length} + n MOD 7)) FROM (SELECT a.n * 10000 + b.n * 100 + c.n AS n FROM s a JOIN s b JOIN s c) x")
+}
+
+/// Takes ten rows, waits for `then`, and takes the others: how many came, and what ended them.
+async fn slowly(c: &mut Conn, length: usize, then: impl Future<Output = ()>) -> (usize, Option<mysql_async::Error>) {
+    let mut seen = HashSet::new();
+    let mut then = Some(then);
+    let mut rows = match c.query_iter(sql(length)).await {
+        Ok(r) => r,
+        Err(e) => return (0, Some(e)),
+    };
+    loop {
+        match rows.next().await {
+            Ok(None) => return (seen.len(), None),
+            Ok(Some(r)) => {
+                let (i, s): (usize, String) = mysql_async::from_row(r);
+                let hash = hex::encode(Sha256::digest(i.to_string()));
+                assert!(s == hash + &char::from(b'a' + (i % 26) as u8).to_string().repeat(length + i % 7), "row {i}");
+                assert!(seen.insert(i), "row {i} came twice");
+            }
+            Err(e) => return (seen.len(), Some(e)),
+        }
+        if seen.len() == 10 {
+            then.take().unwrap().await;
+        }
+    }
+}
+
+/// An error of the server's, or the connection's end: nothing that couldn't be read.
+fn fair(e: &Option<mysql_async::Error>) -> bool {
+    use mysql_async::{DriverError, Error};
+    match e {
+        Some(Error::Server(_) | Error::Io(_)) => true,
+        Some(Error::Driver(DriverError::ConnectionClosed)) => true,
+        _ => false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_client_of_another_node_gets_whole_rows_and_then_the_error() {
+    let (shared, store) = (Shared::new("rv6_slow"), MemoryStore::new());
+    let (a, _ca) = join(&shared, &store, "node-a").await;
+    let (b, _cb) = join(&shared, &store, "node-b").await;
+    // (A node that has just joined takes its share of the databases, and statements that run there are cut off.)
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (db, url) = a.create("d").await;
+    for (at, node) in [("a", &a), ("b", &b)] {
+        for more in ["", "?compression=fast"] {
+            for length in [600, 70_000] {
+                let mut c = node.connect(&format!("{url}{more}")).await.unwrap();
+                let mut other = a.connect(&url).await.unwrap();
+                let id: u64 = c.query_first("SELECT CONNECTION_ID()").await.unwrap().unwrap();
+                let began = (a.engine.node.is_loaded(&db), b.engine.node.is_loaded(&db));
+                let (rows, e) = slowly(&mut c, length, async {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    let there: Vec<(u64, String, String)> = other.query("SELECT ID, COMMAND, COALESCE(LEFT(INFO, 30), '') FROM information_schema.PROCESSLIST").await.unwrap();
+                    other.query_drop(format!("KILL QUERY {id}")).await.unwrap_or_else(|e| panic!("{e}: {there:?}; open on a and b when it began {began:?}, now {:?}", (a.engine.node.is_loaded(&db), b.engine.node.is_loaded(&db))));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }).await;
+                println!("by {at}{more}, rows of {length}: {rows}, then {e:?}");
+                assert!(matches!(&e, Some(mysql_async::Error::Server(e)) if e.code == 1317), "{e:?}");
+                assert_eq!(c.query_first::<String, _>("SELECT 'fine'").await.unwrap().unwrap(), "fine");
+            }
+        }
+    }
+}
+
+/// The owner loses its lease without a word, or leaves: in the middle of a row, most likely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_read() {
+    for loses in [true, false] {
+        let (shared, store) = (Shared::new(if loses { "rv6_lost" } else { "rv6_left" }), MemoryStore::new());
+        let (a, ca) = join(&shared, &store, "node-a").await;
+        let (b, cb) = join(&shared, &store, "node-b").await;
+        let (id, url) = a.create("d").await;
+        a.connect(&url).await.unwrap().query_drop("SELECT 1 FROM DUAL WHERE 2 = 2").await.unwrap();
+        // Where it stays: a node that has just joined takes its share of the databases.
+        let home = |c: &Cluster| c.owns(&format!("mysql:db:{id}")) && c.preferred(&format!("mysql:db:{id}")).is_some_and(|n| n.id == c.node_id());
+        let settled = async {
+            while !home(&ca) && !home(&cb) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), settled).await.expect("some node has it");
+        let (owner, cluster) = if home(&ca) { (&a, &ca) } else { (&b, &cb) };
+        let mut held = a.connect(&url).await.unwrap();
+        held.query_drop("BEGIN").await.unwrap();
+        held.query_drop("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+        let (mut all, elsewhere) = (vec![], tokio_util::sync::CancellationToken::new());
+        for (n, node) in [&a, &b, &a, &b].into_iter().enumerate() {
+            let (more, length) = if n > 1 { ("?compression=fast", 100) } else { ("", 70_000) };
+            let mut c = node.connect(&format!("{url}{more}")).await.unwrap();
+            let elsewhere = elsewhere.clone();
+            all.push(tokio::spawn(async move {
+                let r = slowly(&mut c, length, elsewhere.cancelled()).await;
+                (n, r)
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if loses {
+            cluster.fault_freeze(true);
+            let lost = async { while owner.engine.node.is_loaded(&id) { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(30), lost).await.expect("it lets the database go");
+        } else {
+            owner.front.shutdown().await;
+        }
+        elsewhere.cancel();
+        for t in all {
+            let (n, (rows, e)) = tokio::time::timeout(Duration::from_secs(60), t).await.expect("it still gets rows").unwrap();
+            println!("loses its lease: {loses}, client {n}: {rows} rows, then {e:?}");
+            assert!(fair(&e), "{e:?}");
+        }
+    }
 }

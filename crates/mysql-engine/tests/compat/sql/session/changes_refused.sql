@@ -1,0 +1,425 @@
+-- What a strict change refuses because a value is no date, time, year or number, wherever it's compared; and what it takes.
+CREATE TABLE t (id INT PRIMARY KEY, n INT, d DATE, ti TIME, s SET('x','1','b'), y YEAR, v VARCHAR(9), de DECIMAL(6,2), db DOUBLE, k INT); INSERT INTO t VALUES (1,1,'2024-01-01','00:00:01','x',2001,'1',1,1,0),(2,5,'2024-02-29','10:00:00','1,b',2024,'x',2,2,0);
+CREATE TABLE e LIKE t;
+UPDATE t SET k=k WHERE n BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE n BETWEEN 'x' AND 90;
+UPDATE e SET k=k WHERE n BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE 1=0 AND n BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE id=9 AND n BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE de BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE db BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE s BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE v BETWEEN 90 AND 'x';
+UPDATE e SET k=k WHERE v BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE y BETWEEN 90 AND 'x';
+UPDATE t SET k=k WHERE y BETWEEN 90 AND '';
+UPDATE e SET k=k WHERE d <> 1;
+UPDATE e SET k=k WHERE d = 1;
+UPDATE t SET k=k WHERE d IN (1, '2024-01-01');
+UPDATE t SET k=k WHERE d IN (1, 2);
+UPDATE t SET k=k WHERE d IN (1);
+UPDATE t SET k=k WHERE d NOT IN (1, DATE'2024-01-01');
+UPDATE t SET k=k WHERE d <> 0;
+UPDATE t SET k=k WHERE d < 20240230;
+UPDATE t SET k=k WHERE d <> 20240230;
+UPDATE t SET k=k WHERE d+0 <> 1;
+UPDATE t SET k=k WHERE d <> 1+1;
+UPDATE t SET k=k WHERE d <> n;
+UPDATE t SET k=k WHERE d <> y;
+UPDATE t SET k=k WHERE ti <> n;
+UPDATE t SET k=k WHERE ti IN (90, '10:00:00');
+UPDATE t SET k=k WHERE ti IN (90);
+UPDATE t SET k=k WHERE ti IN (v, '10:00:00');
+UPDATE t SET k=k WHERE ti IN (v, v);
+UPDATE t SET k=k WHERE ti BETWEEN v AND v;
+UPDATE t SET k=k WHERE ti BETWEEN '1' AND v;
+UPDATE t SET k=k WHERE ti = v;
+UPDATE t SET k=k WHERE ti <> v;
+UPDATE t SET k=k WHERE d <> v;
+UPDATE t SET k=k WHERE d <> CONCAT(v);
+UPDATE t SET k=k WHERE CAST(v AS DATE) <> d;
+UPDATE t SET k=k WHERE d <> (SELECT 'x');
+UPDATE t SET k=k WHERE d <> ANY (SELECT v FROM (SELECT v FROM t) q);
+UPDATE t SET k=k WHERE d IN (SELECT v FROM (SELECT v FROM t) q);
+UPDATE t SET k=k WHERE CASE d WHEN v THEN 1 END;
+UPDATE t SET k=k WHERE NULLIF(d, v) IS NULL;
+UPDATE t SET k=k WHERE GREATEST(d, v) > 1;
+SET @x='x', @n=90;
+UPDATE t SET k=k WHERE d <> @x;
+UPDATE t SET k=k WHERE d <> @n;
+UPDATE t SET k=k WHERE ti <> @x;
+UPDATE t SET k=k WHERE n <> @x;
+UPDATE t SET k=k WHERE (d, n) = ('x', 1);
+UPDATE t SET k=k WHERE (d, n) IN (('x', 1), ('2024-01-01', 1));
+UPDATE t SET k=k WHERE d IS NOT NULL ORDER BY d = 'x' LIMIT 1;
+UPDATE t SET k = d <> 'x';
+UPDATE t SET k = d <> v;
+UPDATE t SET k = d <> 90;
+UPDATE t SET k=k WHERE IF(d <> v, 1, 0);
+ALTER TABLE t ADD b BIT(8), ADD KEY (d), ADD KEY (ti), ADD KEY (y);
+UPDATE t SET b = id;
+-- with: 'x'
+UPDATE t SET k = k WHERE d = ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE d <> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE d > ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: 'x'
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: 'x'
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: ''
+UPDATE t SET k = k WHERE d = ?;
+-- with: ''
+UPDATE t SET k = k WHERE d <> ?;
+-- with: ''
+UPDATE t SET k = k WHERE d > ?;
+-- with: ''
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: ''
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: ''
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: ''
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: 1
+UPDATE t SET k = k WHERE d = ?;
+-- with: 1
+UPDATE t SET k = k WHERE d <> ?;
+-- with: 1
+UPDATE t SET k = k WHERE d > ?;
+-- with: 1
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: 1
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: 1
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: 1
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: 90
+UPDATE t SET k = k WHERE d = ?;
+-- with: 90
+UPDATE t SET k = k WHERE d <> ?;
+-- with: 90
+UPDATE t SET k = k WHERE d > ?;
+-- with: 90
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: 90
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: 90
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: 90
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: 2.5
+UPDATE t SET k = k WHERE d = ?;
+-- with: 2.5
+UPDATE t SET k = k WHERE d <> ?;
+-- with: 2.5
+UPDATE t SET k = k WHERE d > ?;
+-- with: 2.5
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: 2.5
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: 2.5
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: 2.5
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: '2024-02-30'
+UPDATE t SET k = k WHERE d = ?;
+-- with: '2024-02-30'
+UPDATE t SET k = k WHERE d <> ?;
+-- with: '2024-02-30'
+UPDATE t SET k = k WHERE d > ?;
+-- with: '2024-02-30'
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: '2024-02-30'
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: '2024-02-30'
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: '2024-02-30'
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: 20240102
+UPDATE t SET k = k WHERE d = ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE d <> ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE d > ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE NOT d <=> ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01');
+-- with: 20240102
+UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01';
+-- with: 20240102
+DELETE FROM t WHERE d <> ? AND id > 100;
+-- with: 'x'
+UPDATE t SET k = k WHERE ti = ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE ti <> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE ti > ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE NOT ti <=> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00');
+-- with: 'x'
+UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00';
+-- with: 'x'
+DELETE FROM t WHERE ti <> ? AND id > 100;
+-- with: ''
+UPDATE t SET k = k WHERE ti = ?;
+-- with: ''
+UPDATE t SET k = k WHERE ti <> ?;
+-- with: ''
+UPDATE t SET k = k WHERE ti > ?;
+-- with: ''
+UPDATE t SET k = k WHERE NOT ti <=> ?;
+-- with: ''
+UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00');
+-- with: ''
+UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00';
+-- with: ''
+DELETE FROM t WHERE ti <> ? AND id > 100;
+-- with: 90
+UPDATE t SET k = k WHERE ti = ?;
+-- with: 90
+UPDATE t SET k = k WHERE ti <> ?;
+-- with: 90
+UPDATE t SET k = k WHERE ti > ?;
+-- with: 90
+UPDATE t SET k = k WHERE NOT ti <=> ?;
+-- with: 90
+UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00');
+-- with: 90
+UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00';
+-- with: 90
+DELETE FROM t WHERE ti <> ? AND id > 100;
+-- with: 20240102
+UPDATE t SET k = k WHERE ti = ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE ti <> ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE ti > ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE NOT ti <=> ?;
+-- with: 20240102
+UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00');
+-- with: 20240102
+UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00';
+-- with: 20240102
+DELETE FROM t WHERE ti <> ? AND id > 100;
+-- with: '2024-01-02'
+UPDATE t SET k = k WHERE ti = ?;
+-- with: '2024-01-02'
+UPDATE t SET k = k WHERE ti <> ?;
+-- with: '2024-01-02'
+UPDATE t SET k = k WHERE ti > ?;
+-- with: '2024-01-02'
+UPDATE t SET k = k WHERE NOT ti <=> ?;
+-- with: '2024-01-02'
+UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00');
+-- with: '2024-01-02'
+UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00';
+-- with: '2024-01-02'
+DELETE FROM t WHERE ti <> ? AND id > 100;
+-- with: 2
+UPDATE t SET k = k WHERE ti = ?;
+-- with: 2
+UPDATE t SET k = k WHERE ti <> ?;
+-- with: 2
+UPDATE t SET k = k WHERE ti > ?;
+-- with: 2
+UPDATE t SET k = k WHERE NOT ti <=> ?;
+-- with: 2
+UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00');
+-- with: 2
+UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00';
+-- with: 2
+DELETE FROM t WHERE ti <> ? AND id > 100;
+-- with: 'x'
+UPDATE t SET k = k WHERE y = ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE y <> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE y > ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: 'x'
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: 'x'
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: ''
+UPDATE t SET k = k WHERE y = ?;
+-- with: ''
+UPDATE t SET k = k WHERE y <> ?;
+-- with: ''
+UPDATE t SET k = k WHERE y > ?;
+-- with: ''
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: ''
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: ''
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: ''
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: '2.5'
+UPDATE t SET k = k WHERE y = ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE y <> ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE y > ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: '2.5'
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: '2.5'
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: '2024-01-01'
+UPDATE t SET k = k WHERE y = ?;
+-- with: '2024-01-01'
+UPDATE t SET k = k WHERE y <> ?;
+-- with: '2024-01-01'
+UPDATE t SET k = k WHERE y > ?;
+-- with: '2024-01-01'
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: '2024-01-01'
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: '2024-01-01'
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: '2024-01-01'
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: 1
+UPDATE t SET k = k WHERE y = ?;
+-- with: 1
+UPDATE t SET k = k WHERE y <> ?;
+-- with: 1
+UPDATE t SET k = k WHERE y > ?;
+-- with: 1
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: 1
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: 1
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: 1
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: '1'
+UPDATE t SET k = k WHERE y = ?;
+-- with: '1'
+UPDATE t SET k = k WHERE y <> ?;
+-- with: '1'
+UPDATE t SET k = k WHERE y > ?;
+-- with: '1'
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: '1'
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: '1'
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: '1'
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: 2001
+UPDATE t SET k = k WHERE y = ?;
+-- with: 2001
+UPDATE t SET k = k WHERE y <> ?;
+-- with: 2001
+UPDATE t SET k = k WHERE y > ?;
+-- with: 2001
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: 2001
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: 2001
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: 2001
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: 99999
+UPDATE t SET k = k WHERE y = ?;
+-- with: 99999
+UPDATE t SET k = k WHERE y <> ?;
+-- with: 99999
+UPDATE t SET k = k WHERE y > ?;
+-- with: 99999
+UPDATE t SET k = k WHERE NOT y <=> ?;
+-- with: 99999
+UPDATE t SET k = k WHERE y NOT IN (?, 2024);
+-- with: 99999
+UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024;
+-- with: 99999
+DELETE FROM t WHERE y <> ? AND id > 100;
+-- with: 'x'
+UPDATE t SET k = k WHERE b = ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE b <> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE b > ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE NOT b <=> ?;
+-- with: 'x'
+UPDATE t SET k = k WHERE b NOT IN (?, 1);
+-- with: 'x'
+UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1;
+-- with: 'x'
+DELETE FROM t WHERE b <> ? AND id > 100;
+-- with: ''
+UPDATE t SET k = k WHERE b = ?;
+-- with: ''
+UPDATE t SET k = k WHERE b <> ?;
+-- with: ''
+UPDATE t SET k = k WHERE b > ?;
+-- with: ''
+UPDATE t SET k = k WHERE NOT b <=> ?;
+-- with: ''
+UPDATE t SET k = k WHERE b NOT IN (?, 1);
+-- with: ''
+UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1;
+-- with: ''
+DELETE FROM t WHERE b <> ? AND id > 100;
+-- with: '2.5'
+UPDATE t SET k = k WHERE b = ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE b <> ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE b > ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE NOT b <=> ?;
+-- with: '2.5'
+UPDATE t SET k = k WHERE b NOT IN (?, 1);
+-- with: '2.5'
+UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1;
+-- with: '2.5'
+DELETE FROM t WHERE b <> ? AND id > 100;
+-- with: 5
+UPDATE t SET k = k WHERE b = ?;
+-- with: 5
+UPDATE t SET k = k WHERE b <> ?;
+-- with: 5
+UPDATE t SET k = k WHERE b > ?;
+-- with: 5
+UPDATE t SET k = k WHERE NOT b <=> ?;
+-- with: 5
+UPDATE t SET k = k WHERE b NOT IN (?, 1);
+-- with: 5
+UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1;
+-- with: 5
+DELETE FROM t WHERE b <> ? AND id > 100;
+-- with: '5'
+UPDATE t SET k = k WHERE b = ?;
+-- with: '5'
+UPDATE t SET k = k WHERE b <> ?;
+-- with: '5'
+UPDATE t SET k = k WHERE b > ?;
+-- with: '5'
+UPDATE t SET k = k WHERE NOT b <=> ?;
+-- with: '5'
+UPDATE t SET k = k WHERE b NOT IN (?, 1);
+-- with: '5'
+UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1;
+-- with: '5'
+DELETE FROM t WHERE b <> ? AND id > 100;
+DROP TABLE t, e;
