@@ -10,13 +10,13 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 26 | 79 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 28 | 88 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 12 | 29 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 15 | 93 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 17 | 99 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -96,17 +96,17 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 8 | 160 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
-| 0 | 5 | 26 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
-| 0 | 4 | 22 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
-| 0 | 4 | 8 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
+| 0 | 9 | 162 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
+| 0 | 6 | 28 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 5 | 23 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
+| 0 | 5 | 15 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
+| 0 | 3 | 12 | 1292 22007 Incorrect date value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> y` |
+| 0 | 3 | 11 | 1292 22007 Incorrect datetime value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> v` |
 | 0 | 3 | 6 | column definitions: extra binary, extra part_key, extra pri_key | query/enum_in_expressions: `SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id` |
 | 0 | 2 | 16 | 1292 22007 Truncated incorrect DOUBLE value: '' | session/changes_refused: `UPDATE t SET k=k WHERE y BETWEEN 90 AND ''` |
 | 0 | 2 | 15 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
-| 0 | 2 | 10 | 1292 22007 Incorrect datetime value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> v` |
 | 0 | 2 | 9 | 1292 22007 Truncated incorrect time value: '…' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
-| 0 | 2 | 8 | 1292 22007 Incorrect date value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> y` |
 | 0 | 2 | 8 | answer: no warning 1585 | ddl/routines: `SELECT abs(-5), test.abs(-5)` |
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 5 | 1292 22007 Incorrect time value: ' ' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9` |
@@ -118,6 +118,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 3 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
 | 0 | 2 | 3 | no error where MySQL has 1365 | review/refused: `DELETE FROM e WHERE e.da <=> CAST(1/0 AS CHAR)` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'CREATE TABLE ... IGNORE or REPLACE SELECT' | basic/writes: `CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a` |
+| 0 | 2 | 2 | 1292 22007 Truncated incorrect INTEGER value: '…' | types/year_and_texts: `UPDATE a SET z = z + 1 WHERE y BETWEEN '1999-01-01' AND '2024-01-01'` |
 | 0 | 2 | 2 | 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
 | 0 | 2 | 2 | answer: no warning 1052 | query/made_once: `SELECT (SELECT 5) AS n, COUNT(*) FROM t GROUP BY n ORDER BY n` |
 | 0 | 2 | 2 | column definitions: extra binary, length of var_string, no num | query/any_value: `SELECT a.n, ANY_VALUE(b.v) x, SUM(a.id) s FROM t a JOIN t b ON a.id = b.id GROUP BY a.n ORDER BY a.n` |
@@ -153,7 +154,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'spatial types' | basic/defaults: `CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL, g CHAR, h` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
 | 0 | 1 | 1 | 1292 22007 Truncated incorrect INTEGER value: '' | session/times_refused: `UPDATE t SET k = k WHERE ti BETWEEN '' AND TIME '10:00:00'` |
-| 0 | 1 | 1 | 1292 22007 Truncated incorrect INTEGER value: '…' | types/year_beside: `UPDATE t SET k = k WHERE y NOT BETWEEN da AND @d` |
 | 0 | 1 | 1 | 1292 22007 Truncated incorrect time value: '' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
 | 0 | 1 | 1 | 1356 HY000 View '…' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them | session/function_names: `SELECT * FROM w` |
 | 0 | 1 | 1 | 1539 HY000 Unknown event '…' | ddl/programs: `DROP EVENT e` |
@@ -204,7 +204,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 6819 of 7312 answers right (342 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 6829 of 7355 answers right (342 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -213,7 +213,8 @@ What applications meet first comes first (`before_on.txt`).
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
 | 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
-| 1 | 23 | a hexadecimal or bit literal beside a whole-number column (id = 0x32) is read as its text: wrong rows, also in UPDATE and DELETE | types/hex_beside |
+| 21 | 27 | a YEAR beside a text or a date column in a change is refused where MySQL does it (y = '2024-01-01', y = d); a constant YEAR beside a date finds wrong rows | types/year_and_texts |
+| 12 | 16 | GREATEST and LEAST of a date and a constant that is no date, or a number: wrong values and rows, also in UPDATE | types/greatest_of_dates |
 
 ### What the applications' wrong answers are
 
@@ -435,9 +436,11 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/compare | 20 | 25 | 3 |
 | types/dates | 114 | 114 | 0 |
 | types/functions | 19 | 22 | 3 |
+| types/greatest_of_dates | 4 | 16 | 0 |
 | types/hex_beside | 22 | 23 | 0 |
 | types/json | 21 | 29 | 13 |
 | types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
 | types/strict | 47 | 49 | 0 |
+| types/year_and_texts | 6 | 27 | 0 |
 | types/year_beside | 167 | 197 | 14 |

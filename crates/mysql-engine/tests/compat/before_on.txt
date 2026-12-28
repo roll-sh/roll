@@ -2,4 +2,5 @@
 # `script, script | what`: STATUS.md counts what is still wrong in these scripts. An entry goes when it's right and
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
 types/json | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so
-types/hex_beside | a hexadecimal or bit literal beside a whole-number column (id = 0x32) is read as its text: wrong rows, also in UPDATE and DELETE
+types/year_and_texts | a YEAR beside a text or a date column in a change is refused where MySQL does it (y = '2024-01-01', y = d); a constant YEAR beside a date finds wrong rows
+types/greatest_of_dates | GREATEST and LEAST of a date and a constant that is no date, or a number: wrong values and rows, also in UPDATE
