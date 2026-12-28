@@ -603,7 +603,7 @@ impl Session {
                     // (PrepareQuery's fixed_result: a later analysis with other result
                     // columns, names included, fails.)
                     if !is_select_into {
-                        p.plans.lock().fixed_result = Some(super::result_row(&b.cols));
+                        p.plans.lock().fixed_result = Some(super::ResultRow::of(&self.visible_catalog(), &b.cols));
                     }
                     // (And the domains it gave parameters it typed: `VALUES ($1)` into a
                     // domain column.)
@@ -622,7 +622,7 @@ impl Session {
                         p.plans.lock().cols = Some(super::result_types(&cols));
                     }
                     if !is_select_into {
-                        p.plans.lock().fixed_result = Some(super::result_row(&cols));
+                        p.plans.lock().fixed_result = Some(super::ResultRow::of(&self.visible_catalog(), &cols));
                     }
                     params
                 }

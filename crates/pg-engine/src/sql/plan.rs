@@ -41,6 +41,19 @@ impl OutCol {
         }
     }
 
+    /// Its collation's oid (0: a type without one, or none derived).
+    pub fn collation_oid(&self, cat: &crate::catalog::Catalog) -> u32 {
+        use crate::sql::binder::Coll;
+        let types = crate::catalog::system::type_collation(&self.ty);
+        let named = match &self.collation {
+            _ if types == 0 => return 0,
+            Some(Coll::Implicit(c) | Coll::Explicit(c, _)) => Some(c.clone()),
+            Some(Coll::None | Coll::Conflict(..)) => return 0,
+            None => crate::sql::binder::declared_collation(cat, self.table, self.attnum),
+        };
+        named.map_or(types, |n| crate::catalog::system::collation_oid_in(cat, &n).unwrap_or(types))
+    }
+
     /// The type oid clients see.
     pub fn type_oid(&self) -> u32 {
         self.domain_array.unwrap_or_else(|| self.ty.oid())
