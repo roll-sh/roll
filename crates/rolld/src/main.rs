@@ -1810,8 +1810,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     last_flush::end_process_after(limit);
     if let Err(e) = &ended {
         tracing::error!(error = format!("{e:#}"), "stopping: serving failed");
-        // Clients mustn't go on writing to a product that has stored its rest.
+        // Clients mustn't go on writing to a product that has stored its rest, nor other nodes for theirs.
         edge::close();
+        let _ = close.send(true);
     }
     type Flushes = Vec<(&'static str, futures::future::BoxFuture<'static, anyhow::Result<()>>)>;
     // The two that confirm writes before they're stored come first, and again as the last step.
