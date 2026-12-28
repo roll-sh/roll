@@ -175,7 +175,8 @@ impl Binder<'_> {
         Ok(typing::constant(made, made_ty))
     }
 
-    /// A parameter that is compared with a year or bits: a whole number, and beside a year itself, 1 and not 2001.
+    /// A parameter that is compared with a year or bits: a whole number, and beside a year itself in a change, 1 and not
+    /// 2001. (A query of 8.4.13 finds 2001 for it by an index, and nothing without one. Here it finds that.)
     fn counted(&mut self, at: ast::Span, sent: Expr, want: &Type) -> Bound<Expr> {
         let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
         if v.is_null() || sent.ty.is_temporal() || sent.ty.literal_bits || sent.ty.is_string() && sent.ty.is_binary() {
@@ -194,7 +195,7 @@ impl Binder<'_> {
             }
             self.note(at, 1292, message);
         }
-        if want.kind == Kind::Bit {
+        if want.kind == Kind::Bit || !self.types.env.writing {
             return Ok(sent);
         }
         let n = cast::to_f64(v, &sent.ty, &mut env)?;

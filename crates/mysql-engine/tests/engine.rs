@@ -771,6 +771,8 @@ async fn a_constant_beside_a_column_of_years_is_a_year() {
     // One that was computed is a number.
     assert_eq!(c.run("SELECT MAX(y) = 2001, MAX(y) = 1 FROM t WHERE y < 2002; SELECT y FROM t GROUP BY y HAVING MAX(y) = 1; SELECT y FROM t GROUP BY y HAVING y = 1").await, "1|0\n2001");
     assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
+    // A change takes one that is sent as the number it is.
+    assert_eq!(c.run("PREPARE p FROM 'DELETE FROM t WHERE y = ?'; EXECUTE p USING @a").await.lines().last(), Some("ok 0"));
 }
 
 /// What is computed with a quotient has the digits it doesn't show; a row that is kept hasn't.

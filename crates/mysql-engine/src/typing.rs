@@ -303,7 +303,11 @@ impl Typing<'_> {
             let no_number = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1);
             last_first = no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
             if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e)) {
-                return Err(Error::new(1292, "Truncated incorrect INTEGER value: ''"));
+                let bad = [&low, &high].into_iter().find(|e| no_number(e)).map(|e| match &e.kind {
+                    ExprKind::Const(v) => String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned(),
+                    _ => String::new(),
+                });
+                return Err(Error::new(1292, format!("Truncated incorrect INTEGER value: '{}'", bad.unwrap_or_default())));
             }
         }
         let one = |op, x: Expr, e: Expr, by| {
@@ -398,7 +402,9 @@ impl Typing<'_> {
             Kind::Time => ("time", cast::to_time(v, &e.ty, &mut env)?.is_some()),
             _ => return Ok(()),
         };
-        if made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
+        // (0 is the zero date.)
+        let zero = cast::to_f64(v, &e.ty, &mut env.clone())? == 0.0;
+        if zero || made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
