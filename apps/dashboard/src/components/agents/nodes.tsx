@@ -1,5 +1,6 @@
 import { ArrowUpRight, CircleAlert, CornerDownRight, FolderGit2, FolderPlus, GitBranch, GitFork, GitPullRequest, LogIn, MoreHorizontal, Plus, RefreshCw, Settings2, SquareTerminal } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
+import { saidFrom } from "@/lib/here";
 import { useToolsArmed } from "./card-tools";
 import { cloneLabel, coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Terminal, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
@@ -35,7 +36,7 @@ import { onThreadContextMenu, openThreadMenuAt, ThreadMenuButton } from "./threa
 import { useLongPress } from "./thread-list";
 import type { MenuItem as MenuEntry } from "./menu";
 import { Tip } from "./ui/tooltip";
-import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips, ViaMarks } from "./access";
+import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips } from "./access";
 import { useTiled } from "./fleet-context";
 import { MachineUsage } from "./machine-usage";
 import { CommandsRow } from "./commands";
@@ -228,6 +229,8 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
   // A sign-in started from a chip (another provider on a machine that can already run agents).
   const signIns = useSignIns().filter((s) => s.machine === machine.id);
   const bare = true;
+  const { enter, entered } = useCanvasFolds();
+  const open = enter && entered !== machine.id ? () => enter(machine.id) : undefined;
   const openTerminal = () =>
     run("term", async () => {
       const r = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", cols: 100, rows: 26 }, "created");
@@ -239,14 +242,14 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
       <span data-title title={machine.name} className={cn("min-w-0 flex-auto truncate", botHome ? "text-[12.5px] font-medium" : "text-[13.5px] font-semibold tracking-[-0.015em]")}>{machine.name}</span>
       {/* Its role gives way before its name does. */}
       {!tiled && <RoleChip machine={machine} className="shrink-[4]" />}
-      {tiled && <ViaMarks machine={machine} />}
-      <span data-line className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
+      <span className={`flex shrink-0 items-center gap-1.5 text-[11px] ${state === "offline" ? "text-muted" : "text-subtle"}`}>
         <StatusDot status={machine.online ? "online" : "offline"} />
         <span className={coming(state) ? "shimmer" : ""}>{state}</span>
       </span>
     </>
   );
   return (
+    <div onClick={open && ((e) => onCardClick(e, open))} title={open ? `Only ${machine.name} and what's on it` : undefined} className={open ? "cursor-pointer" : undefined}>
     <Card width={272} tone={state === "offline" ? "offline" : undefined} tint={machineTint(machine)} label={`Machine ${machine.name}`}>
       <MachinePort machine={machine} />
       {botHome ? bots.map((row) => <SandboxBot key={row.bot.id} row={row} asleep={state === "asleep"} />) : <TintedHeader>{identity}</TintedHeader>}
@@ -279,12 +282,12 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
       <div data-body className={tiled ? "space-y-2 px-3 pt-2 pb-2.5" : "space-y-2.5 px-3 pt-2.5 pb-3"}>
         {botHome && <div className="flex items-center gap-2">{identity}</div>}
         {!botHome && os && (
-          <p data-detail data-spare={bare} data-line className="truncate font-mono text-[11px] text-subtle">
+          <p data-detail data-spare={bare} className="truncate font-mono text-[11px] text-subtle">
             {os}
           </p>
         )}
         {!machine.online && !sandbox && (
-          <p data-line className="text-[11.5px] text-muted">
+          <p className="text-[11.5px] text-muted">
             {machine.last_seen ? `Last seen ${ago(machine.last_seen)}.` : "Not connected yet."} <span className="whitespace-nowrap">Start it with <code className="font-mono text-fg">roll agent up</code>.</span>
           </p>
         )}
@@ -298,7 +301,7 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
         ) : (
           listed.length > 0 && (!botHome || projects > 0 || listed.some((p) => p.auth === "missing" || p.checking)) && (
             // Wrapping, the "+3" went alone onto a line of its own: one line, names give way first.
-            <ul data-chips data-spare={bare} className={cn("flex gap-1", more.length > 0 ? "flex-nowrap" : "flex-wrap")} aria-label="Providers">
+            <ul data-spare={bare} className={cn("flex gap-1", more.length > 0 ? "flex-nowrap" : "flex-wrap")} aria-label="Providers">
               {chips.map((p) => (
                 <li key={p.id} className="flex min-w-0">
                   {p.checking ? (
@@ -346,9 +349,7 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
             </ul>
           )
         )}
-        <div data-spare={bare} className="empty:hidden">
-          <ViaChips machine={machine} />
-        </div>
+        <ViaChips machine={machine} />
         {/* A sandbox always has the row (agents run commands on it all day): its card doesn't grow with the first. */}
         {commands && (commands.terminals.length > 0 || (sandbox && !botHome)) && <CommandsRow machine={machine} terminals={commands.terminals} onPin={commands.onPin} />}
         {!setup && <CardAccountNeeded machine={machine} />}
@@ -359,13 +360,23 @@ export function MachineNode({ machine, bots = [], commands }: { machine: Machine
           </button>
         )}
         {error && (
-          <p data-line className="text-[12px] text-danger">
+          <p className="text-[12px] text-danger">
             {error}
           </p>
         )}
       </div>
     </Card>
+    </div>
   );
+}
+
+/** A click on a card itself (not on what's in it) goes into it. */
+function onCardClick(e: MouseEvent<HTMLElement>, enter: () => void) {
+  if ((e.target as HTMLElement).closest("button, a, input, [role=menu], [role=menuitem], [data-nodrag]")) return;
+  // The tap focused the card: on a touch screen its tools would stay over the next view.
+  const slot = e.currentTarget.closest("[data-card]");
+  if (slot?.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+  enter();
 }
 
 // ── project ──
@@ -382,17 +393,23 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   const home = rollProjectOf(useRollProjects(), project.repo);
   // The same actions everywhere a project shows (its settled and archived conversations among them).
   const actions = useProjectActions(project, { remove: () => void run("remove", () => client.run(machine!.id, { type: "project.remove", project: project.id })) });
-  // Before the first thread the card does what the project row did: launch here, or
-  // open settings if it can't run. Once there's work, a click drills into it as F does.
-  const { drill, drilled } = useCanvasFolds();
+  // A click goes into it, as F does. There, before its first thread: launch here, or open
+  // settings if it can't run.
+  const { drill, drilled, loose } = useCanvasFolds();
   const start = startNew && runnable && !project.clone_status ? () => startNew(project.id) : undefined;
   const open = !stats.threads ? start ?? (() => setAgentsView({ kind: "settings", target: `p:${project.id}` })) : undefined;
-  const enter = open ?? (drill && drilled !== project.id ? () => drill(project.id) : undefined);
+  const enter = drill && drilled !== project.id ? () => drill(project.id) : open;
   // Ready and with nothing in it: one row (what it is, where, and starting there), so the projects
   // with work keep the canvas.
   const bare = !!start && !stats.threads && !error;
   const tiled = useTiled(`p:${project.id}`);
-  const title = open ? (start ? `Start an agent in ${project.name}` : `${project.name} settings`) : `Open ${project.name}: its threads by status (F)`;
+  const title = enter !== open ? `Only ${project.name} and what's in it (F)` : start ? `Start an agent in ${project.name}` : `${project.name} settings`;
+  const on = loose && machine && (
+    <span className={cn("flex items-center gap-1 font-sans text-[11.5px] text-muted", bare ? "min-w-0" : "max-w-1/2 shrink-0")} title={`On ${machine.name}`}>
+      <MachineIcon machine={machine} className="size-3.5 shrink-0" />
+      <span className="truncate">{machine.name}</span>
+    </span>
+  );
   const tools = (
     <HoverActions>
       {startNew && !project.clone_status && (
@@ -412,16 +429,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
   );
   return (
     <div
-      onClick={
-        enter &&
-        ((e) => {
-          if ((e.target as HTMLElement).closest("button, a, input, [role=menu], [role=menuitem], [data-nodrag]")) return;
-          // The tap focused the card: on a touch screen its tools would stay over the next view.
-          const slot = e.currentTarget.closest("[data-card]");
-          if (slot?.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
-          enter();
-        })
-      }
+      onClick={enter && ((e) => onCardClick(e, enter))}
       title={enter ? title : undefined}
       className={enter ? "cursor-pointer" : undefined}
     >
@@ -432,10 +440,10 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           <ProjectIcon project={project} className="size-4" />
           <span data-title className="min-w-0 truncate text-[12.5px] font-medium tracking-[-0.01em]">{project.name}</span>
           {project.clone_status ? (
-            <span data-line className={`ml-auto min-w-0 truncate text-[11px] ${project.clone_status.status === "failed" ? "text-danger" : "text-accent"}`}>{cloneLabel(project.clone_status)}</span>
+            <span className={`ml-auto min-w-0 truncate text-[11px] ${project.clone_status.status === "failed" ? "text-danger" : "text-accent"}`}>{cloneLabel(project.clone_status)}</span>
           ) : (
             project.git?.branch && (
-              <span data-line className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[10.5px] text-subtle" title={project.git.dirty ? `${project.git.branch}, with uncommitted changes` : project.git.branch}>
+              <span className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[10.5px] text-subtle" title={project.git.dirty ? `${project.git.branch}, with uncommitted changes` : project.git.branch}>
                 <GitBranch className="size-3 shrink-0" />
                 <span className="truncate">{project.git.branch}</span>
                 {project.git.dirty && <span className="size-1 shrink-0 rounded-full bg-muted" role="img" aria-label="dirty" />}
@@ -449,16 +457,17 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
           )}
           {tools}
         </div>
-        {error && <p data-line className="pb-1.5 text-[11.5px] text-danger">{error}</p>}
+        {error && <p className="pb-1.5 text-[11.5px] text-danger">{error}</p>}
       </div>
     ) : (
     <Card width={272} tint={projectColor(project)} label={`Project ${project.name}`}>
       <TintedHeader>
         <ProjectIcon project={project} className="size-6" />
         <span data-title className={`min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.015em] ${bare ? "" : "flex-1"}`}>{project.name}</span>
-        {bare && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-subtle" title={project.path}>
-            <span data-line>{project.repo ? `${project.repo.owner}/${project.repo.repo}` : shortPath(project.path, machine?.info?.home)}</span>
+        {bare && on && <span className="flex min-w-0 flex-1 shrink-[99] justify-end">{on}</span>}
+        {bare && !on && (
+          <span className="min-w-0 flex-1 shrink-[99] truncate font-mono text-[11px] text-subtle" title={project.path}>
+            <span>{project.repo ? `${project.repo.owner}/${project.repo.repo}` : shortPath(project.path, machine?.info?.home)}</span>
           </span>
         )}
         {bare && (
@@ -471,14 +480,14 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
       </TintedHeader>
       {!bare && <div className="flex items-center gap-2 px-3 pt-2.5 pb-3 font-mono text-[11px] text-subtle">
         {project.git?.branch && (
-          <span data-line className="flex shrink-0 items-center gap-1" title={project.git.dirty ? "Uncommitted changes" : undefined}>
+          <span className="flex shrink-0 items-center gap-1" title={project.git.dirty ? "Uncommitted changes" : undefined}>
             <GitBranch className="size-3" />
             {project.git.branch}
             {project.git.dirty && <span className="size-1 rounded-full bg-muted" role="img" aria-label="dirty" />}
           </span>
         )}
         <span className="min-w-0 flex-1 truncate" title={project.path}>
-          <span data-line>{project.repo ? `${project.repo.owner}/${project.repo.repo}` : shortPath(project.path, machine?.info?.home)}</span>
+          <span>{project.repo ? `${project.repo.owner}/${project.repo.repo}` : shortPath(project.path, machine?.info?.home)}</span>
         </span>
         {project.repo && !demo && (
           <a data-nodrag href={`/${project.repo.owner}/${project.repo.repo}`} className="shrink-0 hover:text-fg" aria-label="Open the repo" title="Open the repo">
@@ -491,6 +500,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
             <span className="truncate">{home.name}</span>
           </Link>
         )}
+        {on}
       </div>}
       {stats.threads > 0 && <StatsRows stats={stats} providers={providersFor(client.data, machine?.id)} />}
       {!bare && project.settings.auto_pull && project.pull && <PullLine pull={project.pull} className="mx-3 mb-3 -mt-1" />}
@@ -501,7 +511,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
       )}
       {!project.clone_status && !stats.threads && startNew && online && !start && (
         // The machine can't run one yet: its card has the steps; this says where.
-        <p data-line className="px-3 pb-3 text-[11.5px] text-subtle">
+        <p className="px-3 pb-3 text-[11.5px] text-subtle">
           {notReadyReason(machine)}.{" "}
           <button type="button" data-nodrag onClick={() => openMachineSettings(machine!.id, "Providers")} className="text-muted underline-offset-2 hover:text-fg hover:underline">
             Set one up
@@ -510,7 +520,7 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
       )}
       {error && (
         <p className="px-3 pb-3 text-[12px] text-danger">
-          <span data-line>{error}</span>
+          <span>{error}</span>
         </p>
       )}
     </Card>
@@ -527,7 +537,7 @@ function StatsRows({ stats, providers }: { stats: ProjectStats; providers: reado
     <div data-detail className="mx-3 mb-3 space-y-1 border-t border-line pt-2.5 text-[11px] text-subtle">
       <StatusStrip stats={stats} />
       <p className="flex items-center gap-1.5">
-        <span data-line className="min-w-0 truncate">
+        <span className="min-w-0 truncate">
           {plural(stats.threads, "thread", "threads")}
           {stats.waiting > 0 && <span className="text-accent"> · {stats.waiting} need you</span>}
           {stats.running > 0 && <span className="text-fg"> · {stats.running} running</span>}
@@ -535,14 +545,14 @@ function StatsRows({ stats, providers }: { stats: ProjectStats; providers: reado
           {stats.done > 0 && <span className="text-ok"> · {stats.done} done</span>}
         </span>
         {stats.changes.length > 0 && (
-          <span data-line className="ml-auto flex shrink-0 items-center gap-1" title={stats.changes.map((c) => `#${c.number} ${changeStatusLabel[c.status]}`).join(" · ")}>
+          <span className="ml-auto flex shrink-0 items-center gap-1" title={stats.changes.map((c) => `#${c.number} ${changeStatusLabel[c.status]}`).join(" · ")}>
             <GitPullRequest className="size-3" />
             {plural(stats.changes.length, "PR", "PRs")}
             {landed > 0 && <span className="text-ok">· {landed} landed</span>}
           </span>
         )}
       </p>
-      <p data-line className="truncate text-muted" aria-label="Agents in this project" title={stats.agents.map((a) => `${providerName(providers, a.provider)}: ${plural(a.threads, "thread", "threads")}`).join(", ")}>
+      <p className="truncate text-muted" aria-label="Agents in this project" title={stats.agents.map((a) => `${providerName(providers, a.provider)}: ${plural(a.threads, "thread", "threads")}`).join(", ")}>
         {fitWords([...stats.agents.map((a) => `${providerName(providers, a.provider)}${a.threads > 1 ? ` ×${a.threads}` : ""}`), ...(stats.cost_usd != null ? [`$${stats.cost_usd.toFixed(2)}`] : [])].join(" · "), 246, 11, /( · )/)}
       </p>
     </div>
@@ -565,7 +575,7 @@ function StatusStrip({ stats }: { stats: ProjectStats }) {
     [quiet, "bg-fg/12"],
   ];
   return (
-    <div aria-hidden data-keep className="mb-1.5 flex h-1 gap-px overflow-hidden rounded-full">
+    <div aria-hidden className="mb-1.5 flex h-1 gap-px overflow-hidden rounded-full">
       {parts.map(([n, tone], i) => n > 0 && <span key={i} className={tone} style={{ flexGrow: n, flexBasis: 0, minWidth: 3 }} />)}
     </div>
   );
@@ -712,12 +722,12 @@ export const ThreadCard = memo(function ThreadCard({
   const asks = pending[0] ? requestAsks(pending[0]) : null;
   const error = thread.error && !GENERIC_FAILURE.test(thread.error.trim()) ? thread.error : null;
   const delivered = !!lastRun?.delivers?.length && thread.status !== "waiting" && !thread.error;
-  const line = error ? null : asks ? asks : running ? (thread.activity ?? threadStatusLabel[thread.status]) : thread.status === "waiting" ? (thread.activity ?? null) : delivered ? null : lastRun ? lastRun.prompt : null;
+  const line = error ? null : asks ? asks : running ? (thread.activity ?? threadStatusLabel[thread.status]) : thread.status === "waiting" ? (thread.activity ?? null) : delivered ? null : lastRun ? saidFrom(lastRun.prompt).text : null;
   // Idle with nothing to say but the last prompt: no line when that's the title again.
   const said = !!(error || delivered || (line && !(!asks && !running && line.trim().toLowerCase() === thread.title.trim().toLowerCase())) || (!lastRun && thread.status === "idle" && !thread.error));
   const lineW = tiled ? 246 : LINE_W;
   const says = said && (
-        <p data-line className={`${tiled ? "mt-0.5 text-[11.5px]" : "mt-1 text-[12px]"} truncate ${error ? "text-danger" : running || pending.length ? "" : "text-muted"}`}>
+        <p className={`${tiled ? "mt-0.5 text-[11.5px]" : "mt-1 text-[12px]"} truncate ${error ? "text-danger" : running || pending.length ? "" : "text-muted"}`}>
           {error ? (
             <span className="flex items-center gap-1">
               <CircleAlert className="size-3 shrink-0" /> <span className="truncate">{fitWords(error, lineW - 16)}</span>
@@ -752,9 +762,9 @@ export const ThreadCard = memo(function ThreadCard({
     </span>
   );
   const when = pill ? (
-    <StatusPill pill={pill} line />
+    <StatusPill pill={pill} />
   ) : (
-    <span data-line className="text-[11px] text-subtle tabular-nums" title="Last activity">
+    <span className="text-[11px] text-subtle tabular-nums" title="Last activity">
       {ago(lastActive(thread, lastRun))}
     </span>
   );
@@ -784,7 +794,7 @@ export const ThreadCard = memo(function ThreadCard({
             {actions}
           </div>
           {says || (
-            <p data-line className="mt-0.5 truncate text-[11.5px] text-subtle">
+            <p className="mt-0.5 truncate text-[11.5px] text-subtle">
               {providerName(providers, thread.provider)}
               {model && ` · ${model}`}
             </p>
@@ -803,12 +813,12 @@ export const ThreadCard = memo(function ThreadCard({
       <div className="flex h-full flex-col px-3.5 pt-2.5 pb-2.5">
         <div className="flex h-4 min-w-0 items-center gap-1.5 text-[11px] text-subtle">
           {forkOf ? (
-            <span data-line className="flex min-w-0 items-center gap-1 text-muted" title={`Fork of ${forkOf}`}>
+            <span className="flex min-w-0 items-center gap-1 text-muted" title={`Fork of ${forkOf}`}>
               <GitFork className="size-3 shrink-0" aria-hidden />
               <span className="truncate">Fork of {forkOf}</span>
             </span>
           ) : (
-            <span data-line className="min-w-0 truncate" title={machine ? `On ${machine.name}` : undefined}>
+            <span className="min-w-0 truncate" title={machine ? `On ${machine.name}` : undefined}>
               {providerName(providers, thread.provider)}
               {model && ` · ${model}`}
               {thread.interaction_mode === "plan" && " · plan"}
@@ -822,7 +832,7 @@ export const ThreadCard = memo(function ThreadCard({
         <div className="mt-1.5 flex items-start gap-2">
           {/* With nothing more to say, the title has the room (no empty body under one line). */}
           <p data-title className={`${said ? "line-clamp-2" : "line-clamp-3"} min-w-0 flex-1 text-[13.5px] leading-snug font-medium tracking-[-0.01em]`}>
-            <span data-bar>{unbroken(thread.title).map((w, i) => (typeof w === "string" ? w : <span key={i} className="whitespace-nowrap">{w.nowrap}</span>))}</span>
+            <span>{unbroken(thread.title).map((w, i) => (typeof w === "string" ? w : <span key={i} className="whitespace-nowrap">{w.nowrap}</span>))}</span>
           </p>
           {/* One toolbar: the place's own (pins), Fork, then everything else in ⋯ (T3's thread menu). */}
           {actions}
@@ -834,7 +844,7 @@ export const ThreadCard = memo(function ThreadCard({
             losing its meaning. The empty first item keeps the first line from being empty, so even
             one chip wider than the row goes there (a line's first item stays however wide it is). */}
         <div data-detail className="mt-auto flex min-w-0 items-end gap-2 pt-1.5 text-[11px] text-subtle">
-          <div data-chips className="flex h-[19px] min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-2 overflow-hidden before:-mr-1.5 before:h-[19px] before:content-[''] [&>*]:max-w-none [&>*]:shrink-0">
+          <div className="flex h-[19px] min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-2 overflow-hidden before:-mr-1.5 before:h-[19px] before:content-[''] [&>*]:max-w-none [&>*]:shrink-0">
             {inside?.length ? <InsideChip rows={inside} onOpen={openThread} /> : null}
             {orchestrated && <OrchestratorChip {...orchestrated} onOpen={openThread} />}
             {thread.change && <ChangeChip change={thread.change} />}
@@ -853,7 +863,7 @@ export const ThreadCard = memo(function ThreadCard({
               </span>
             )}
           </div>
-          <span data-line className="flex h-[19px] shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
+          <span className="flex h-[19px] shrink-0 items-center gap-1.5 font-mono text-[10.5px]">
             {usage}
             <ThreadChanges thread={thread} last={lastRun} />
             {thread.context && <ContextMeter context={thread.context} size={12} label />}

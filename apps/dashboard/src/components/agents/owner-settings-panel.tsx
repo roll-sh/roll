@@ -161,7 +161,7 @@ export function OwnerSettingsPanel({ onClose, elsewhere }: { onClose: () => void
   const disabled = !prefs?.loaded;
 
   return (
-    <SettingsPage icon={<SlidersHorizontal className="size-4 text-muted" />} title="Agents settings" subtitle={`${owner} · on every device`} onClose={onClose} items={items} elsewhere={elsewhere}>
+    <SettingsPage icon={<SlidersHorizontal className="size-4 text-muted" />} title="Settings" subtitle={`${owner} · on every device`} onClose={onClose} items={items} elsewhere={elsewhere}>
       <SaveState saving={saving} error={error ?? prefs?.error ?? null} offline={!prefs ? "Sign in to keep settings." : null} />
       <SettingsSection title="General" ids={[S.notify.id, S.confirmDelete.id]}>
         <SettingRow

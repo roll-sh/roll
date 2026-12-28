@@ -170,9 +170,9 @@ const toneText: Record<PillTone, string> = { accent: "text-accent", ok: "text-mu
 const toneDot: Record<PillTone, string> = { accent: "bg-accent", ok: "bg-ok", danger: "bg-danger", muted: "bg-subtle" };
 
 /** T3's `ThreadStatusLabel`: a dot and the label, in the pill's tone. */
-export function StatusPill({ pill, className = "", line = false }: { pill: ThreadPill; className?: string; line?: boolean }) {
+export function StatusPill({ pill, className = "" }: { pill: ThreadPill; className?: string }) {
   return (
-    <span role="img" aria-label={pill.label} title={pill.label} data-line={line || undefined} className={`inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium ${toneText[pill.tone]} ${className}`}>
+    <span role="img" aria-label={pill.label} title={pill.label} className={`inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium ${toneText[pill.tone]} ${className}`}>
       <span aria-hidden className={`size-1.5 rounded-full ${toneDot[pill.tone]} ${pill.pulse ? "pulse-dot" : ""}`} />
       <span aria-hidden>{pill.label}</span>
     </span>
