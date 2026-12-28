@@ -64,15 +64,19 @@ struct Node {
 
 impl Node {
     async fn start() -> Node {
+        Node::with(SHARE).await
+    }
+
+    async fn with(share: usize) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
-        let work = Work::new(WorkOptions { statement_most: SHARE, ..WorkOptions::new(spill.clone()) }).unwrap();
+        let work = Work::new(WorkOptions { statement_most: share, ..WorkOptions::new(spill.clone()) }).unwrap();
         let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
         let store = Store::new(log, StoreOptions { spill_dir: Some(spill), ..StoreOptions::default() }).unwrap();
         store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
-        let room = Arc::new(Of(Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: SHARE })));
+        let room = Arc::new(Of(Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: share })));
         let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
         let n = Node { engine, room, _dir: dir };
         let made = "CREATE DATABASE test; CREATE TABLE test.t (id INT PRIMARY KEY, n INT); INSERT INTO test.t VALUES (1, 1), (2, 2); CREATE TABLE test.u (id INT PRIMARY KEY, n INT)";
@@ -292,4 +296,19 @@ async fn one_that_needs_nearly_all_isnt_left_waiting_for_nobody() {
     assert_eq!(said, "2\n", "after {:?}", began.elapsed());
     assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
     assert_eq!(holds.await.unwrap(), "2\n");
+}
+
+/// Twenty small statements whose trigger needs much more than they do, in a sixth of the memory: what is kept for one beside
+/// what it has taken is for the others when it waits, or all of it would be kept and nobody get on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_that_fire_a_large_trigger_are_all_answered() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(10_000))] {
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    let own = list(800);
+    let (said, took) = n.at_once(20, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND id = 1", i * 10)).await;
+    println!("{} of 20 that fire a large trigger, after {took:.1?}", said.iter().filter(|s| s.is_empty()).count());
+    assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
 }

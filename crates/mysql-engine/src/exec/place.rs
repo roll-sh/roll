@@ -177,6 +177,12 @@ impl Place {
         self.again.store(false, Relaxed);
     }
 
+    /// It waits where it is, with what it has taken: what is kept for it beside that is for others. (It was given twice what it
+    /// had wanted, and many who wait would keep all of the memory from each other.)
+    pub fn keeps_no_more(&self) {
+        *self.kept.lock().unwrap() = None;
+    }
+
     /// Everything that it has goes back.
     pub fn end(&self) {
         self.no_way_back();
