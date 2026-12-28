@@ -50455,3 +50455,8 @@ Locale test `a370_order_of_a_subselect`; ~/.cache/a370/r7/all44.sh asks an engin
 **Wrong rows**: `FROM a, b, c WHERE a.z = b.x AND c.x = b.x`, `a.z` under a nondeterministic collation, joined c by `a.z = c.x`. `ec_const_order` (binder/optimize.rs) put a join clause between each side's first member of its class, and built its classes by the
 members' types alone: `b.x` was one member of one class. Its members are now an expression and the collation its clause compares under. `oj_class_clauses` (a WHERE's equalities above a left join) leaves such clauses as written. Golden a371_collated_class_members;
 random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
+
+## The collation a SQL function's body runs under (agent 371, cand/a371-58, 2026-12-28)
+
+Every string parameter of a SQL function has the collation the call's arguments derive together (`Level::input_coll`), as sql_fn_make_param gives it: before, each had its own argument's, and one run statement by statement (`call_sql`) none. The parameters of a BEGIN ATOMIC or
+RETURN body have their types' own: that body was parsed when the function was made. Golden a371_body_collation; the reviewer's ~/.cache/rv-a371-53/atom.py.

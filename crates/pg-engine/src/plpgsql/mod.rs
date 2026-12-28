@@ -770,7 +770,7 @@ fn call_function_in(
         if f.language == "sql" {
             // Its statements run in the caller's context: their rows aren't the caller's.
             let processed = ctx.processed.get();
-            let r = call_sql(ctx, f, args);
+            let r = call_sql(ctx, f, args, coll);
             ctx.processed.set(processed);
             return r;
         }
@@ -1067,7 +1067,8 @@ fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<Ou
 
 /// Run a SQL function's statements in order over `args`; the last one's rows are the result,
 /// shaped like `call_function`'s.
-fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+/// `coll`: the call's input collation.
+fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -> Result<Vec<Row>> {
     use crate::sql::binder::sql_fn_frame;
     let _d = DefinerGuard::enter(ctx, f);
     let stmts = crate::sql::parse::parse_body(f);
@@ -1075,11 +1076,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
         ctx.notice(w);
     }
     let stmts = stmts?;
-    let consts: Vec<Expr> = args
-        .iter()
-        .zip(&f.args)
-        .map(|(v, (_, t))| Expr::Const(v.clone(), t.clone()))
-        .collect();
+    let consts = crate::sql::binder::argument_values(&args, f.args.iter().map(|a| &a.1), coll);
     let mut last: (Vec<Row>, Vec<OutCol>) = (Vec::new(), Vec::new());
     let mut result = None;
     let caller = ctx;
@@ -1557,7 +1554,7 @@ fn call_procedure_in(
         } else {
             f.ret.clone()
         };
-        let rows = call_sql(ctx, &fx, inputs)?;
+        let rows = call_sql(ctx, &fx, inputs, None)?;
         return Ok((!f.out_cols.is_empty()).then(|| match rows.into_iter().next() {
             Some(r) if !r.is_empty() => r,
             _ => vec![Value::Null; f.out_cols.len()],

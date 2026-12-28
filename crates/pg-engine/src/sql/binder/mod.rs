@@ -9,7 +9,7 @@ pub mod ast;
 pub(crate) mod custom;
 mod dml;
 mod expr;
-pub(crate) use expr::{domain_tag, numeric_const};
+pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
@@ -694,6 +694,10 @@ pub(crate) struct Level {
     pub barrier: bool,
     /// A SQL function body: its arguments (name, type), read as this level's params.
     pub fn_args: Option<Vec<(Option<String>, DataType)>>,
+    /// A SQL function body: the collation every string parameter has in it, by name (sql_fn_make_param): what the call's
+    /// arguments derive together. "default": the parameters' types' own, where they derive none, and in a BEGIN ATOMIC or
+    /// RETURN body, which was parsed when the function was made.
+    pub input_coll: Option<String>,
     /// PL/pgSQL variables' collations and declared domains, by argument index.
     pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
@@ -797,6 +801,7 @@ impl Level {
             clause: Clause::Other,
             barrier: false,
             fn_args: None,
+            input_coll: None,
             pl_vars: Vec::new(),
             fn_name: String::new(),
             fn_quals: Vec::new(),
@@ -2951,6 +2956,15 @@ impl<'b, 'a> Binder<'b, 'a> {
                         .and_then(|(coll, _)| coll.clone()) =>
             {
                 return Ok(Coll::Implicit(c));
+            }
+            Expr::Outer(1, _, ty)
+                if ty.collatable()
+                    && let Some(c) = depth.checked_sub(1).and_then(|l| self.levels.get(l)).and_then(|l| l.input_coll.as_ref()) =>
+            {
+                return Ok(Coll::Implicit(match c.as_str() {
+                    "default" => ty.default_collation().unwrap_or_default().to_string(),
+                    c => c.to_string(),
+                }));
             }
             Expr::Outer(1, i, _)
                 if let Some(p) = depth
