@@ -2275,7 +2275,8 @@ fn output_copy(e: &Expr) -> Expr {
 fn same_collation_dropped(e: Expr, cols: &[crate::catalog::Column]) -> Expr {
     let mut any = false;
     e.walk(&mut |x| any |= matches!(x, Expr::Collate(..)));
-    if !any {
+    // (Beside an outer query's value it says whose collation wins: `t.y COLLATE c = $1` may become a join's clause.)
+    if !any || e.has_outer_refs() {
         return e;
     }
     e.transform(&mut |x| {

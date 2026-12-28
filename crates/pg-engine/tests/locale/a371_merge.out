@@ -1,0 +1,126 @@
+> create database locale_a371 template template0 locale_provider icu icu_locale 'en-US' locale 'C'
+-- CREATE DATABASE
+
+> \c locale_a371
+
+> create collation up (provider = icu, locale = 'und-u-kf-upper')
+-- CREATE COLLATION
+
+> create table a(x text, u text collate up, w text collate "C")
+-- CREATE TABLE
+
+> insert into a select v, v, v from (values ('a'), ('A'), ('b'), ('B'), ('_a'), ('é'), ('z'), ('Z'), ('aB'), ('Ab')) q(v)
+-- INSERT 0 10
+
+> create table b as select * from a
+-- SELECT 10
+
+> analyze a
+-- ANALYZE
+
+> analyze b
+-- ANALYZE
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select count(*) from a, b where a.u = b.u collate "default"
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from a, b where a.x = (b.u || '')
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from a, b where (a.u || '') = b.x
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from a, b where a.w = b.x collate "default"
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from a, b where a.x = b.x collate "C"
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from a, b where a.x = b.x
+count:int8
+10
+-- SELECT 1
+
+> select a.x from a join b on a.x = b.x order by a.x
+x:text
+_a
+a
+A
+aB
+Ab
+b
+B
+é
+z
+Z
+-- SELECT 10
+
+> select a.x from a join b on a.x = b.x order by a.x desc, b.w limit 4
+x:text
+Z
+z
+é
+B
+-- SELECT 4
+
+> select b.u from a join b on a.u = b.u order by b.u
+u:text
+_a
+A
+a
+Ab
+aB
+B
+b
+é
+Z
+z
+-- SELECT 10
+
+> select a.x from a left join b on a.x = b.x and b.x > 'a' order by a.x, b.x
+x:text
+_a
+a
+A
+aB
+Ab
+b
+B
+é
+z
+Z
+-- SELECT 10
+
+> explain (costs off) select a.x from a join b on a.x = b.x order by a.x
+QUERY PLAN:text
+Merge Join
+  Merge Cond: (a.x = b.x)
+  ->  Sort
+        Sort Key: a.x
+        ->  Seq Scan on a
+  ->  Sort
+        Sort Key: b.x
+        ->  Seq Scan on b
+-- EXPLAIN
+
+> \c postgres
+
+> drop database locale_a371
+-- DROP DATABASE
+
