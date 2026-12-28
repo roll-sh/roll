@@ -11,7 +11,7 @@ use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
 use mysql_types::{Kind, Result, Type, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex};
 
@@ -85,6 +85,27 @@ pub struct From {
     pub local: bool,
     /// Where to ask how much there is, for a read that locks.
     pub looks: Option<(Arc<Looks>, mysql_types::Env)>,
+    pub joined: Joined,
+}
+
+/// Plans of the joins inside a join, by their tables. A side is planned twice, once to be looked up for each row and
+/// once to be read whole: without these that would double with each join that stands in another's side.
+#[derive(Default)]
+pub struct Joined(Mutex<HashMap<Vec<usize>, Vec<PlannedJoin>>>);
+
+struct PlannedJoin {
+    led: bool,
+    /// What of the slots known before it its conditions read.
+    known: BTreeSet<usize>,
+    conditions: Vec<Expr>,
+    node: Node,
+}
+
+/// (Another FROM may have other tables of the same numbers.)
+impl Clone for Joined {
+    fn clone(&self) -> Joined {
+        Joined::default()
+    }
 }
 
 /// What a name in FROM is.
@@ -164,13 +185,13 @@ fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
             strict(a, out);
             strict(b, out);
         }
-        ExprKind::In(a, ..) => strict(a, out),
+        ExprKind::In(a, ..) | ExprKind::Holds(a, ..) => strict(a, out),
         ExprKind::Quantified { op, all: false, left, .. } if *op != Compare::NullSafeEq && left.len() == 1 => strict(&left[0].0, out),
         ExprKind::IsTrue(a) => rejects(a, out),
         ExprKind::Not(a) => match &a.kind {
             ExprKind::IsNull(a) => strict(a, out),
             // NOT of a NULL is NULL.
-            ExprKind::Compare(..) | ExprKind::In(..) => rejects(a, out),
+            ExprKind::Compare(..) | ExprKind::In(..) | ExprKind::Holds(..) => rejects(a, out),
             _ => {}
         },
         ExprKind::Call { function, args } if function.0.name() == "like" => strict(&args[0], out),
@@ -482,7 +503,34 @@ struct Piece {
 /// The plan of a tree whose rows meet `conditions`. `known` are the slots of rows to the left of
 /// it, which it may read.
 fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
-    crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order))
+    let (mut items, mut reads) = (Vec::new(), BTreeSet::new());
+    let nested = matches!(&tree, Tree::Join { left, right, .. } if [left, right].into_iter().any(|t| matches!(**t, Tree::Join { .. })));
+    if !nested || !order.is_empty() {
+        return crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order));
+    }
+    items_and_reads(&tree, &mut items, &mut reads);
+    lateral_reads(f, &tree, &mut reads);
+    reads.extend(conditions.iter().flat_map(|c| c.slots()));
+    let known_here: BTreeSet<usize> = known.intersection(&reads).copied().collect();
+    let same = |p: &&PlannedJoin| p.led == f.led && p.known == known_here && p.conditions == conditions;
+    if let Some(p) = f.joined.0.lock().unwrap().get(&items).and_then(|all| all.iter().find(same)) {
+        return p.node.clone();
+    }
+    let node = crate::walk::deeper(|| tree_node_here(f, tree, conditions.clone(), known, order));
+    f.joined.0.lock().unwrap().entry(items).or_default().push(PlannedJoin { led: f.led, known: known_here, conditions, node: node.clone() });
+    node
+}
+
+/// The tables of a tree, and all that its conditions read.
+fn items_and_reads(t: &Tree, items: &mut Vec<usize>, reads: &mut BTreeSet<usize>) {
+    match t {
+        Tree::Item(i) => items.push(*i),
+        Tree::Join { left, right, on, .. } => {
+            reads.extend(on.iter().flat_map(|c| c.slots()));
+            crate::walk::deeper(|| items_and_reads(left, items, reads));
+            crate::walk::deeper(|| items_and_reads(right, items, reads));
+        }
+    }
 }
 
 fn tree_node_here(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
@@ -1006,7 +1054,7 @@ impl Ask<'_> {
         self.conditions.iter().enumerate().filter(|(n, _)| !answered.contains(n)).map(|(n, c)| share(n).unwrap_or(match &c.kind {
             ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, ..) => 0.1,
             ExprKind::Compare(Compare::Ne, ..) => 0.9,
-            ExprKind::In(..) => 0.2,
+            ExprKind::In(..) | ExprKind::InRows(..) => 0.2,
             _ => 0.33,
         })).product::<f64>().max(1e-6)
     }

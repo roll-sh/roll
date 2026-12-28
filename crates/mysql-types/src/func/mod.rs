@@ -255,7 +255,8 @@ impl Call {
         if self.def.null_in && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
-        env.work.step(1)?;
+        // A long text is gone through in one piece: whether the statement is to end is asked before each.
+        env.work.before(args.iter().map(|a| if let Value::Bytes(b) = a { b.len() } else { 0 }).sum())?;
         match (self.def.eval)(self, args, env) {
             // Only what chooses hands a number on as it is, `1` of a DECIMAL(3, 2).
             Ok(Value::Decimal(d)) if !matches!(self.def.name, "if" | "case" | "nullif") => Ok(Value::Decimal(d.padded(self.ty.scale))),

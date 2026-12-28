@@ -292,12 +292,17 @@ impl Typing<'_> {
         let (low, high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
         let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        let upto = if below_it { Compare::Lt } else { Compare::Le };
+        if !x.is_light() {
+            let nullable = x.nullable || low.nullable || high.nullable;
+            return Ok(truth(ExprKind::Holds(Box::new(x), vec![(Compare::Ge, low, By(above)), (upto, high, By(below))]), nullable));
+        }
         let one = |op, x: Expr, e: Expr, by| {
             let nullable = x.nullable || e.nullable;
             truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
         let nullable = x.nullable || low.nullable || high.nullable;
-        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)]), nullable))
+        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(upto, x, high, below)]), nullable))
     }
 
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
@@ -544,6 +549,17 @@ impl Typing<'_> {
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
+    /// `(a, b) IN ((c, d), …)`.
+    pub fn in_rows(self, left: Vec<Expr>, rows: Vec<Vec<(Option<Expr>, Expr)>>) -> Result<Expr> {
+        let nullable = left.iter().any(|e| e.nullable) || rows.iter().flatten().any(|(_, e)| e.nullable);
+        let pair = |a: &Expr, (own, right): (Option<Expr>, Expr)| {
+            let by = self.by(own.as_ref().unwrap_or(a), &right, Compare::Eq.sql())?;
+            Ok(crate::plan::RowPair { left: own, right, by })
+        };
+        let rows = rows.into_iter().map(|r| left.iter().zip(r).map(|(a, b)| pair(a, b)).collect()).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::InRows(left, rows), nullable))
+    }
+
     pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
         // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
         let known = |e: &&Expr| !matches!(e.kind, ExprKind::Const(Value::Null));
@@ -662,8 +678,11 @@ impl Typing<'_> {
         if let ExprKind::Const(v) = &e.kind && !matches!(e.ty.kind, Kind::Time | Kind::Timestamp) {
             let mut env = self.env.clone();
             env.warnings.clear();
+            // (The text of a document that is too long is NULL, with a warning, when it's evaluated.)
+            let most = env.max_allowed_packet;
+            let short = |made: &Value| !matches!((v, made), (Value::Json(_), Value::Bytes(b)) if b.len() > most);
             match cast::cast(v, &e.ty, &ty, &mut env) {
-                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
+                Ok(v) if env.warnings.count == 0 && short(&v) => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
                 Err(e) if e.is_interrupt() => return Err(e),
                 _ => {}
             }
