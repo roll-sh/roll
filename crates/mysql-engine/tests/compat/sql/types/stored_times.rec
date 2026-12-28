@@ -1,0 +1,426 @@
+>>> b8155361 s1 CREATE DATABASE stored_times
+  ok 1
+>>> 6260941b s1 USE stored_times
+  ok 0
+>>> 158156cc s1 SELECT SEC_TO_TIME(3020399)
+# SEC_TO_TIME(3020399) time(10) charset 63 binary
+  = SEC_TO_TIME(3020399)
+  838:59:59
+  rows 1
+>>> 7a6af480 s1 CREATE TABLE c0 (id INT PRIMARY KEY, v TIME)
+  ok 0
+>>> 1d412b98 s1 INSERT INTO c0 VALUES (1, SEC_TO_TIME(3020399))
+  ok 1
+>>> 9503118a s1 CREATE TABLE c1 (id INT PRIMARY KEY, v VARCHAR(40))
+  ok 0
+>>> 44ff680e s1 INSERT INTO c1 VALUES (2, SEC_TO_TIME(3020399))
+  ok 1
+>>> 6cba9a41 s1 SELECT SEC_TO_TIME(3020400)
+# SEC_TO_TIME(3020400) time(10) charset 63 binary
+  = SEC_TO_TIME(3020400)
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '3020400'
+>>> 6c799815 s1 INSERT INTO c0 VALUES (3, SEC_TO_TIME(3020400))
+  error 1292 22007 Truncated incorrect time value: '3020400'
+>>> f2dfdab7 s1 INSERT INTO c1 VALUES (4, SEC_TO_TIME(3020400))
+  error 1292 22007 Truncated incorrect time value: '3020400'
+>>> 699ceb3c s1 SELECT SEC_TO_TIME(-3020400)
+# SEC_TO_TIME(-3020400) time(10) charset 63 binary
+  = SEC_TO_TIME(-3020400)
+  -838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '-3020400'
+>>> d9466b3e s1 INSERT INTO c0 VALUES (5, SEC_TO_TIME(-3020400))
+  error 1292 22007 Truncated incorrect time value: '-3020400'
+>>> e3913a0c s1 INSERT INTO c1 VALUES (6, SEC_TO_TIME(-3020400))
+  error 1292 22007 Truncated incorrect time value: '-3020400'
+>>> 39b50766 s1 SELECT SEC_TO_TIME(1e20)
+# SEC_TO_TIME(1e20) time(17,6) charset 63 binary
+  = SEC_TO_TIME(1e20)
+  838:59:59.000000
+  rows 1
+  warning 1292 Truncated incorrect time value: '100000000000000000000'
+>>> 9bdfe386 s1 INSERT INTO c0 VALUES (7, SEC_TO_TIME(1e20))
+  error 1292 22007 Truncated incorrect time value: '100000000000000000000'
+>>> 9fec8a20 s1 INSERT INTO c1 VALUES (8, SEC_TO_TIME(1e20))
+  error 1292 22007 Truncated incorrect time value: '100000000000000000000'
+>>> abdbb8ef s1 SELECT SEC_TO_TIME(3020399.5)
+# SEC_TO_TIME(3020399.5) time(12,1) charset 63 binary
+  = SEC_TO_TIME(3020399.5)
+  838:59:59.0
+  rows 1
+  warning 1292 Truncated incorrect time value: '3020399.5'
+>>> 7f59c495 s1 INSERT INTO c0 VALUES (9, SEC_TO_TIME(3020399.5))
+  error 1292 22007 Truncated incorrect time value: '3020399.5'
+>>> 271677f8 s1 INSERT INTO c1 VALUES (10, SEC_TO_TIME(3020399.5))
+  error 1292 22007 Truncated incorrect time value: '3020399.5'
+>>> 3831242f s1 SELECT SEC_TO_TIME('3020400')
+# SEC_TO_TIME('3020400') time(17,6) charset 63 binary
+  = SEC_TO_TIME('3020400')
+  838:59:59.000000
+  rows 1
+  warning 1292 Truncated incorrect time value: '3020400'
+>>> 62ec90e6 s1 INSERT INTO c0 VALUES (11, SEC_TO_TIME('3020400'))
+  error 1292 22007 Truncated incorrect time value: '3020400'
+>>> 217b0542 s1 INSERT INTO c1 VALUES (12, SEC_TO_TIME('3020400'))
+  error 1292 22007 Truncated incorrect time value: '3020400'
+>>> f2b89c13 s1 SELECT MAKETIME(838, 59, 59)
+# MAKETIME(838, 59, 59) time(10) charset 63 binary
+  = MAKETIME(838, 59, 59)
+  838:59:59
+  rows 1
+>>> 4b407dc8 s1 INSERT INTO c0 VALUES (13, MAKETIME(838, 59, 59))
+  ok 1
+>>> bc04e148 s1 INSERT INTO c1 VALUES (14, MAKETIME(838, 59, 59))
+  ok 1
+>>> b46c3e4a s1 SELECT MAKETIME(839, 0, 0)
+# MAKETIME(839, 0, 0) time(10) charset 63 binary
+  = MAKETIME(839, 0, 0)
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '839:00:00'
+>>> 4b218fa9 s1 INSERT INTO c0 VALUES (15, MAKETIME(839, 0, 0))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> 44f30575 s1 INSERT INTO c1 VALUES (16, MAKETIME(839, 0, 0))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> ef6c4e63 s1 SELECT MAKETIME(-839, 0, 0)
+# MAKETIME(-839, 0, 0) time(10) charset 63 binary
+  = MAKETIME(-839, 0, 0)
+  -838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '-839:00:00'
+>>> c019d9b8 s1 INSERT INTO c0 VALUES (17, MAKETIME(-839, 0, 0))
+  error 1292 22007 Truncated incorrect time value: '-839:00:00'
+>>> f86cfb70 s1 INSERT INTO c1 VALUES (18, MAKETIME(-839, 0, 0))
+  error 1292 22007 Truncated incorrect time value: '-839:00:00'
+>>> 1dc1343c s1 SELECT MAKETIME(838, 59, 59.5)
+# MAKETIME(838, 59, 59.5) time(12,1) charset 63 binary
+  = MAKETIME(838, 59, 59.5)
+  838:59:59.0
+  rows 1
+  warning 1292 Truncated incorrect time value: '838:59:59.5'
+>>> 6ee6fd63 s1 INSERT INTO c0 VALUES (19, MAKETIME(838, 59, 59.5))
+  error 1292 22007 Truncated incorrect time value: '838:59:59.5'
+>>> 8c789a7a s1 INSERT INTO c1 VALUES (20, MAKETIME(838, 59, 59.5))
+  error 1292 22007 Truncated incorrect time value: '838:59:59.5'
+>>> 46d5a725 s1 SELECT MAKETIME(1, 60, 0)
+# MAKETIME(1, 60, 0) time(10) charset 63 binary
+  = MAKETIME(1, 60, 0)
+  \N
+  rows 1
+>>> f32d76b1 s1 INSERT INTO c0 VALUES (21, MAKETIME(1, 60, 0))
+  ok 1
+>>> 98027e51 s1 INSERT INTO c1 VALUES (22, MAKETIME(1, 60, 0))
+  ok 1
+>>> dac6f8d9 s1 SELECT MAKETIME(1, 0, 60)
+# MAKETIME(1, 0, 60) time(10) charset 63 binary
+  = MAKETIME(1, 0, 60)
+  \N
+  rows 1
+>>> 8f4c02c3 s1 INSERT INTO c0 VALUES (23, MAKETIME(1, 0, 60))
+  ok 1
+>>> f2ce7b57 s1 INSERT INTO c1 VALUES (24, MAKETIME(1, 0, 60))
+  ok 1
+>>> e3710f79 s1 SELECT MAKETIME(1e10, 0, 0)
+# MAKETIME(1e10, 0, 0) time(10) charset 63 binary
+  = MAKETIME(1e10, 0, 0)
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '10000000000:00:00'
+>>> a8da00b9 s1 INSERT INTO c0 VALUES (25, MAKETIME(1e10, 0, 0))
+  error 1292 22007 Truncated incorrect time value: '10000000000:00:00'
+>>> 435fe259 s1 INSERT INTO c1 VALUES (26, MAKETIME(1e10, 0, 0))
+  error 1292 22007 Truncated incorrect time value: '10000000000:00:00'
+>>> c8d50313 s1 SELECT ADDTIME('838:59:59', '00:00:01')
+# ADDTIME('838:59:59', '00:00:01') string(116,31) charset 255
+  = ADDTIME('838:59:59', '00:00:01')
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '839:00:00'
+>>> 390da6a5 s1 INSERT INTO c0 VALUES (27, ADDTIME('838:59:59', '00:00:01'))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> 5b10dee9 s1 INSERT INTO c1 VALUES (28, ADDTIME('838:59:59', '00:00:01'))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> d19e5564 s1 SELECT ADDTIME('838:59:58', '00:00:01')
+# ADDTIME('838:59:58', '00:00:01') string(116,31) charset 255
+  = ADDTIME('838:59:58', '00:00:01')
+  838:59:59
+  rows 1
+>>> 659f1d72 s1 INSERT INTO c0 VALUES (29, ADDTIME('838:59:58', '00:00:01'))
+  ok 1
+>>> 99b56efb s1 INSERT INTO c1 VALUES (30, ADDTIME('838:59:58', '00:00:01'))
+  ok 1
+>>> b1f465fd s1 SELECT ADDTIME('-838:59:59', '-00:00:01')
+# ADDTIME('-838:59:59', '-00:00:01') string(116,31) charset 255
+  = ADDTIME('-838:59:59', '-00:00:01')
+  -838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '-839:00:00'
+>>> d4ca94c6 s1 INSERT INTO c0 VALUES (31, ADDTIME('-838:59:59', '-00:00:01'))
+  error 1292 22007 Truncated incorrect time value: '-839:00:00'
+>>> f6a9af46 s1 INSERT INTO c1 VALUES (32, ADDTIME('-838:59:59', '-00:00:01'))
+  error 1292 22007 Truncated incorrect time value: '-839:00:00'
+>>> 79e46826 s1 SELECT ADDTIME(CAST('800:00:00' AS TIME), CAST('100:00:00' AS TIME))
+# ADDTIME(CAST('800:00:00' AS TIME), CAST('100:00:00' AS TIME)) time(10) charset 63 binary
+  = ADDTIME(CAST('800:00:00' AS TIME), CAST('100:00:00' AS TIME))
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '900:00:00'
+>>> b841b5c9 s1 INSERT INTO c0 VALUES (33, ADDTIME(CAST('800:00:00' AS TIME), CAST('100:00:00' AS TIME)))
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> ffc44355 s1 INSERT INTO c1 VALUES (34, ADDTIME(CAST('800:00:00' AS TIME), CAST('100:00:00' AS TIME)))
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> cf227521 s1 SELECT SUBTIME('-838:59:59', '00:00:01')
+# SUBTIME('-838:59:59', '00:00:01') string(116,31) charset 255
+  = SUBTIME('-838:59:59', '00:00:01')
+  -838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '-839:00:00'
+>>> e674735a s1 INSERT INTO c0 VALUES (35, SUBTIME('-838:59:59', '00:00:01'))
+  error 1292 22007 Truncated incorrect time value: '-839:00:00'
+>>> 51937eda s1 INSERT INTO c1 VALUES (36, SUBTIME('-838:59:59', '00:00:01'))
+  error 1292 22007 Truncated incorrect time value: '-839:00:00'
+>>> 4d267738 s1 SELECT SUBTIME(CAST('-800:00:00' AS TIME), CAST('100:00:00' AS TIME))
+# SUBTIME(CAST('-800:00:00' AS TIME), CAST('100:00:00' AS TIME)) time(10) charset 63 binary
+  = SUBTIME(CAST('-800:00:00' AS TIME), CAST('100:00:00' AS TIME))
+  -838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '-900:00:00'
+>>> f66cfe3b s1 INSERT INTO c0 VALUES (37, SUBTIME(CAST('-800:00:00' AS TIME), CAST('100:00:00' AS TIME)))
+  error 1292 22007 Truncated incorrect time value: '-900:00:00'
+>>> ea3b56af s1 INSERT INTO c1 VALUES (38, SUBTIME(CAST('-800:00:00' AS TIME), CAST('100:00:00' AS TIME)))
+  error 1292 22007 Truncated incorrect time value: '-900:00:00'
+>>> 2f9394aa s1 SELECT TIMEDIFF('2024-12-31 00:00:00', '2024-01-01 00:00:00')
+# TIMEDIFF('2024-12-31 00:00:00', '2024-01-01 00:00:00') time(10) charset 63 binary
+  = TIMEDIFF('2024-12-31 00:00:00', '2024-01-01 00:00:00')
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '8760:00:00'
+>>> 1559b25f s1 INSERT INTO c0 VALUES (39, TIMEDIFF('2024-12-31 00:00:00', '2024-01-01 00:00:00'))
+  error 1292 22007 Truncated incorrect time value: '8760:00:00'
+>>> aa3d8f5c s1 INSERT INTO c1 VALUES (40, TIMEDIFF('2024-12-31 00:00:00', '2024-01-01 00:00:00'))
+  error 1292 22007 Truncated incorrect time value: '8760:00:00'
+>>> 2eae0e84 s1 SELECT TIMEDIFF('2024-01-01 00:00:00', '2024-12-31 00:00:00')
+# TIMEDIFF('2024-01-01 00:00:00', '2024-12-31 00:00:00') time(10) charset 63 binary
+  = TIMEDIFF('2024-01-01 00:00:00', '2024-12-31 00:00:00')
+  -838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '-8760:00:00'
+>>> 7a0e5744 s1 INSERT INTO c0 VALUES (41, TIMEDIFF('2024-01-01 00:00:00', '2024-12-31 00:00:00'))
+  error 1292 22007 Truncated incorrect time value: '-8760:00:00'
+>>> 0fb3b038 s1 INSERT INTO c1 VALUES (42, TIMEDIFF('2024-01-01 00:00:00', '2024-12-31 00:00:00'))
+  error 1292 22007 Truncated incorrect time value: '-8760:00:00'
+>>> ea9a8aea s1 SELECT TIMEDIFF('800:00:00', '-800:00:00')
+# TIMEDIFF('800:00:00', '-800:00:00') time(10) charset 63 binary
+  = TIMEDIFF('800:00:00', '-800:00:00')
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '1600:00:00'
+>>> 800b4f7e s1 INSERT INTO c0 VALUES (43, TIMEDIFF('800:00:00', '-800:00:00'))
+  error 1292 22007 Truncated incorrect time value: '1600:00:00'
+>>> 2fb70d06 s1 INSERT INTO c1 VALUES (44, TIMEDIFF('800:00:00', '-800:00:00'))
+  error 1292 22007 Truncated incorrect time value: '1600:00:00'
+>>> 6492e714 s1 SELECT CAST('800:00:00' AS TIME) + INTERVAL 100 HOUR
+# CAST('800:00:00' AS TIME) + INTERVAL 100 HOUR time(10) charset 63 binary
+  = CAST('800:00:00' AS TIME) + INTERVAL 100 HOUR
+  \N
+  rows 1
+  warning 1441 Datetime function: time field overflow
+>>> 9f88e5e2 s1 INSERT INTO c0 VALUES (45, CAST('800:00:00' AS TIME) + INTERVAL 100 HOUR)
+  error 1441 22008 Datetime function: time field overflow
+>>> 69b2a206 s1 INSERT INTO c1 VALUES (46, CAST('800:00:00' AS TIME) + INTERVAL 100 HOUR)
+  error 1441 22008 Datetime function: time field overflow
+>>> e7ed0ec3 s1 SELECT CAST('-800:00:00' AS TIME) - INTERVAL 100 HOUR
+# CAST('-800:00:00' AS TIME) - INTERVAL 100 HOUR time(10) charset 63 binary
+  = CAST('-800:00:00' AS TIME) - INTERVAL 100 HOUR
+  \N
+  rows 1
+  warning 1441 Datetime function: time field overflow
+>>> 993eaa5b s1 INSERT INTO c0 VALUES (47, CAST('-800:00:00' AS TIME) - INTERVAL 100 HOUR)
+  error 1441 22008 Datetime function: time field overflow
+>>> 99d6dffb s1 INSERT INTO c1 VALUES (48, CAST('-800:00:00' AS TIME) - INTERVAL 100 HOUR)
+  error 1441 22008 Datetime function: time field overflow
+>>> b37ce55f s1 SELECT DATE_ADD(CAST('10:00:00' AS TIME), INTERVAL 1000 HOUR)
+# DATE_ADD(CAST('10:00:00' AS TIME), INTERVAL 1000 HOUR) time(10) charset 63 binary
+  = DATE_ADD(CAST('10:00:00' AS TIME), INTERVAL 1000 HOUR)
+  \N
+  rows 1
+  warning 1441 Datetime function: time field overflow
+>>> 5db843f5 s1 INSERT INTO c0 VALUES (49, DATE_ADD(CAST('10:00:00' AS TIME), INTERVAL 1000 HOUR))
+  error 1441 22008 Datetime function: time field overflow
+>>> a9e435fc s1 INSERT INTO c1 VALUES (50, DATE_ADD(CAST('10:00:00' AS TIME), INTERVAL 1000 HOUR))
+  error 1441 22008 Datetime function: time field overflow
+>>> 12836fe1 s1 SELECT CAST('839:00:00' AS TIME)
+# CAST('839:00:00' AS TIME) time(10) charset 63 binary
+  = CAST('839:00:00' AS TIME)
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '839:00:00'
+>>> 991a4130 s1 INSERT INTO c0 VALUES (51, CAST('839:00:00' AS TIME))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> 5fd810bc s1 INSERT INTO c1 VALUES (52, CAST('839:00:00' AS TIME))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> ad82d559 s1 SELECT CAST(8390000 AS TIME)
+# CAST(8390000 AS TIME) time(10) charset 63 binary
+  = CAST(8390000 AS TIME)
+  \N
+  rows 1
+  warning 1292 Truncated incorrect time value: '8390000'
+>>> 8dde8a9e s1 INSERT INTO c0 VALUES (53, CAST(8390000 AS TIME))
+  error 1292 22007 Truncated incorrect time value: '8390000'
+>>> f30f1966 s1 INSERT INTO c1 VALUES (54, CAST(8390000 AS TIME))
+  error 1292 22007 Truncated incorrect time value: '8390000'
+>>> d61b42ec s1 SELECT CAST(8385960 AS TIME)
+# CAST(8385960 AS TIME) time(10) charset 63 binary
+  = CAST(8385960 AS TIME)
+  \N
+  rows 1
+  warning 1292 Truncated incorrect time value: '8385960'
+>>> eb0de24b s1 INSERT INTO c0 VALUES (55, CAST(8385960 AS TIME))
+  error 1292 22007 Truncated incorrect time value: '8385960'
+>>> e57d90ef s1 INSERT INTO c1 VALUES (56, CAST(8385960 AS TIME))
+  error 1292 22007 Truncated incorrect time value: '8385960'
+>>> 5ade90b6 s1 SELECT ADDTIME('9999-12-31 23:59:59', '00:00:01')
+# ADDTIME('9999-12-31 23:59:59', '00:00:01') string(116,31) charset 255
+  = ADDTIME('9999-12-31 23:59:59', '00:00:01')
+  \N
+  rows 1
+  warning 1441 Datetime function: add_time field overflow
+>>> 23cc001b s1 INSERT INTO c0 VALUES (57, ADDTIME('9999-12-31 23:59:59', '00:00:01'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> d6e3ea9b s1 INSERT INTO c1 VALUES (58, ADDTIME('9999-12-31 23:59:59', '00:00:01'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> 8ad5f92f s1 SELECT ADDTIME(TIMESTAMP('9999-12-31 23:59:59'), '00:00:01')
+# ADDTIME(TIMESTAMP('9999-12-31 23:59:59'), '00:00:01') datetime(19) charset 63 binary
+  = ADDTIME(TIMESTAMP('9999-12-31 23:59:59'), '00:00:01')
+  \N
+  rows 1
+  warning 1441 Datetime function: add_time field overflow
+>>> 1f67d812 s1 INSERT INTO c0 VALUES (59, ADDTIME(TIMESTAMP('9999-12-31 23:59:59'), '00:00:01'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> 71e4ac5b s1 INSERT INTO c1 VALUES (60, ADDTIME(TIMESTAMP('9999-12-31 23:59:59'), '00:00:01'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> 3c4c50c2 s1 SELECT SUBTIME(TIMESTAMP('0001-01-01 00:00:00'), '24:00:00')
+# SUBTIME(TIMESTAMP('0001-01-01 00:00:00'), '24:00:00') datetime(19) charset 63 binary
+  = SUBTIME(TIMESTAMP('0001-01-01 00:00:00'), '24:00:00')
+  \N
+  rows 1
+>>> fa720fba s1 INSERT INTO c0 VALUES (61, SUBTIME(TIMESTAMP('0001-01-01 00:00:00'), '24:00:00'))
+  ok 1
+>>> 5efbec5a s1 INSERT INTO c1 VALUES (62, SUBTIME(TIMESTAMP('0001-01-01 00:00:00'), '24:00:00'))
+  ok 1
+>>> f0206e30 s1 SELECT TIME('839:00:00')
+# TIME('839:00:00') time(10) charset 63 binary
+  = TIME('839:00:00')
+  838:59:59
+  rows 1
+  warning 1292 Truncated incorrect time value: '839:00:00'
+>>> 2ae95b62 s1 INSERT INTO c0 VALUES (63, TIME('839:00:00'))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> 470c48ce s1 INSERT INTO c1 VALUES (64, TIME('839:00:00'))
+  error 1292 22007 Truncated incorrect time value: '839:00:00'
+>>> 34b58ae8 s1 CREATE TABLE x (id INT PRIMARY KEY, n INT, t TIME, u TIME)
+  ok 0
+>>> 4bf966ca s1 INSERT INTO x VALUES (1, 3020400, '800:00:00', '100:00:00'), (2, 60, '10:00:00', '01:00:00')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5677234f s1 SELECT id, SEC_TO_TIME(n) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.x
+# SEC_TO_TIME(n) time(10) charset 63 binary
+  = id | SEC_TO_TIME(n)
+  1 | 838:59:59
+  2 | 00:01:00
+  rows 2
+  warning 1292 Truncated incorrect time value: '3020400'
+>>> fd3baf07 s1 INSERT INTO c0 SELECT 65, SEC_TO_TIME(n) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect time value: '3020400'
+>>> 19a20e0f s1 INSERT INTO c0 SELECT 66, SEC_TO_TIME(n) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 067344ef s1 SELECT id, MAKETIME(n, 0, 0) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.x
+# MAKETIME(n, 0, 0) time(10) charset 63 binary
+  = id | MAKETIME(n, 0, 0)
+  1 | 838:59:59
+  2 | 60:00:00
+  rows 2
+  warning 1292 Truncated incorrect time value: '3020400:00:00'
+>>> fb8d1159 s1 INSERT INTO c0 SELECT 67, MAKETIME(n, 0, 0) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect time value: '3020400:00:00'
+>>> 092a316b s1 INSERT INTO c0 SELECT 68, MAKETIME(n, 0, 0) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4fbf85c3 s1 SELECT id, ADDTIME(t, u) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.x
+# ADDTIME(t, u) time(10) charset 63 binary
+  = id | ADDTIME(t, u)
+  1 | 838:59:59
+  2 | 11:00:00
+  rows 2
+  warning 1292 Truncated incorrect time value: '900:00:00'
+>>> 4a2d3807 s1 INSERT INTO c0 SELECT 69, ADDTIME(t, u) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 1c36d87c s1 INSERT INTO c0 SELECT 70, ADDTIME(t, u) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5f9c59b2 s1 SELECT id, SUBTIME(u, ADDTIME(t, u)) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.x
+# SUBTIME(u, ADDTIME(t, u)) time(10) charset 63 binary
+  = id | SUBTIME(u, ADDTIME(t, u))
+  1 | -738:59:59
+  2 | -10:00:00
+  rows 2
+  warning 1292 Truncated incorrect time value: '900:00:00'
+>>> 3c8eebb3 s1 INSERT INTO c0 SELECT 71, SUBTIME(u, ADDTIME(t, u)) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> b7543595 s1 INSERT INTO c0 SELECT 72, SUBTIME(u, ADDTIME(t, u)) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fed67fe9 s1 SELECT id, TIMEDIFF(t, SUBTIME(u, t)) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.x
+# TIMEDIFF(t, SUBTIME(u, t)) time(10) charset 63 binary
+  = id | TIMEDIFF(t, SUBTIME(u, t))
+  1 | 838:59:59
+  2 | 19:00:00
+  rows 2
+  warning 1292 Truncated incorrect time value: '1500:00:00'
+>>> 5e85eca2 s1 INSERT INTO c0 SELECT 73, TIMEDIFF(t, SUBTIME(u, t)) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect time value: '1500:00:00'
+>>> 5ffed0e2 s1 INSERT INTO c0 SELECT 74, TIMEDIFF(t, SUBTIME(u, t)) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 91d798e4 s1 UPDATE x SET t = SEC_TO_TIME(n) WHERE id = 1
+  error 1292 22007 Truncated incorrect time value: '3020400'
+>>> 75fda5a8 s1 UPDATE x SET n = 1 WHERE ADDTIME(t, u) > 0 AND id = 1
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 0826cb7c s1 SELECT * FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.x
+# n long(11) charset 63 from stored_times.x
+# t time(10) charset 63 binary from stored_times.x
+# u time(10) charset 63 binary from stored_times.x
+  = id | n | t | u
+  1 | 3020400 | 800:00:00 | 100:00:00
+  2 | 60 | 10:00:00 | 01:00:00
+  rows 2
+>>> 9fd264cf s1 SELECT * FROM c0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.c0
+# v time(10) charset 63 binary from stored_times.c0
+  = id | v
+  1 | 838:59:59
+  13 | 838:59:59
+  21 | \N
+  23 | \N
+  29 | 838:59:59
+  61 | \N
+  66 | 00:01:00
+  68 | 60:00:00
+  70 | 11:00:00
+  72 | -10:00:00
+  74 | 19:00:00
+  rows 11
+>>> 5412fe6c s1 SELECT * FROM c1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_times.c1
+# v var_string(160) charset 255 from stored_times.c1
+  = id | v
+  2 | 838:59:59
+  14 | 838:59:59
+  22 | \N
+  24 | \N
+  30 | 838:59:59
+  62 | \N
+  rows 6

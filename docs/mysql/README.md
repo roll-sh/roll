@@ -606,6 +606,11 @@ deletes the first of them here, and in MySQL from some hundred rows on or with a
 A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits.
 `optimizer_switch` changes none of this here.
 
+**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
+whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
+FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
+year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
+
 **A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
 Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
 
@@ -631,8 +636,8 @@ Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
-**A zero date is copied** from one table to another in strict mode (`INSERT … SELECT`, `CREATE TABLE … SELECT`, an UPDATE of several
-tables), where MySQL ends that with 1292 for NO_ZERO_DATE. The value stays what it was.
+**A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
+table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 
 **A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
 where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole

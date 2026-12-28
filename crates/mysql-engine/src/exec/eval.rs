@@ -486,7 +486,7 @@ impl Scope<'_> {
         if v.is_null() || e.ty == *ty {
             return Ok(v);
         }
-        let made = mysql_types::cast::cast(&v, &e.ty, ty, self.env)?;
+        let made = mysql_types::cast::cast_of_a_row(&v, &e.ty, ty, self.env)?;
         // A document may be long, but the text of one that a function made may not: a text in a document in a text …
         // doubles with each.
         let made_by = match &e.kind {
