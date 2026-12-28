@@ -1,0 +1,201 @@
+> create role a369c_u
+-- CREATE ROLE
+
+> create schema a369c_s
+-- CREATE SCHEMA
+
+> grant usage, create on schema a369c_s to a369c_u
+-- GRANT
+
+> set search_path = a369c_s
+-- SET
+
+> create function chk(int) returns bool language plpgsql immutable as 'begin return $1 < 10; end'
+-- CREATE FUNCTION
+
+> create function chc(int, int) returns bool language internal immutable strict as 'int4lt'
+-- CREATE FUNCTION
+
+> create domain d1 as int check (chk(value))
+-- CREATE DOMAIN
+
+> create domain d3 as int check (value < 10)
+-- CREATE DOMAIN
+
+> create domain d4 as int check (chc(value, 10))
+-- CREATE DOMAIN
+
+> create type c1 as (a int, b d1)
+-- CREATE TYPE
+
+> create type c3 as (a int, b d3)
+-- CREATE TYPE
+
+> create type c4 as (a int, b d4)
+-- CREATE TYPE
+
+> create type n1 as (k int, c c1)
+-- CREATE TYPE
+
+> create type l1 as (k int, c d1[])
+-- CREATE TYPE
+
+> create table t (i int, c c1)
+-- CREATE TABLE
+
+> create function taken(c1) returns text language sql security definer as 'select ''took '' || ($1).b'
+-- CREATE FUNCTION
+
+> create view v1 as select '(1,99)'::c1 as x
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 26)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create view v2 as select '(1,99)'::c3 as x
+ERROR 23514: value for domain d3 violates check constraint "d3_check" (at 26)
+OBJECTS: schema=a369c_s datatype=d3 constraint=d3_check
+
+> create view v3 as select '{"(1,99)"}'::c1[] as x
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 26)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create view v4 as select '(1,"(1,99)")'::n1 as x
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 26)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create view v5 as select '(1,{99})'::l1 as x
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 26)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create view v6 as select i from t where c = '(1,99)'
+ERROR 0A000: input of anonymous composite types is not implemented (at 45)
+
+> create view v7 as values ('(1,99)'::c1)
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 27)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create view v8 as select taken('(1,99)') as x
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 32)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create policy p1 on t using (c <> '(1,99)')
+ERROR 0A000: input of anonymous composite types is not implemented
+
+> create table t2 (i int, c c1 default '(1,99)')
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 38)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create table t3 (c c1 check (c <> '(1,99)'))
+ERROR 0A000: input of anonymous composite types is not implemented (at 35)
+
+> create index on t (i) where c <> '(1,99)'
+ERROR 0A000: input of anonymous composite types is not implemented (at 34)
+
+> create rule r1 as on insert to t do also select '(1,99)'::c1
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 49)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create materialized view m1 as select '(1,99)'::c1 as x
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 39)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> prepare q1 as select '(1,99)'::c1
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 22)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create function f2(c1 default '(1,99)') returns int language sql as 'select 1'
+ERROR 23514: value for domain d1 violates check constraint "d1_check" (at 31)
+OBJECTS: schema=a369c_s datatype=d1 constraint=d1_check
+
+> create view w1 as select '(1,1)'::c1 as x, '{"(1,2)"}'::c1[] as y, '(1,"(1,3)")'::n1 as z
+-- CREATE VIEW
+
+> select * from w1
+x:user | y:user | z:user
+(1,1) | {"(1,2)"} | (1,"(1,3)")
+-- SELECT 1
+
+> select taken(x) from w1
+taken:text
+took 1
+-- SELECT 1
+
+> create table t4 as select * from w1
+-- SELECT 1
+
+> select * from t4
+x:user | y:user | z:user
+(1,1) | {"(1,2)"} | (1,"(1,3)")
+-- SELECT 1
+
+> revoke execute on function chk(int), chc(int, int) from public
+-- REVOKE
+
+> set role a369c_u
+-- SET
+
+> create view z1 as select '(1,99)'::c1 as x
+ERROR 42501: permission denied for function chk (at 26)
+
+> create view z2 as select '(1,1)'::c1 as x
+ERROR 42501: permission denied for function chk (at 26)
+
+> create view z3 as select '(1,99)'::c4 as x
+ERROR 42501: permission denied for function chc (at 26)
+
+> create view z4 as select '{"(1,1)"}'::c1[] as x
+ERROR 42501: permission denied for function chk (at 26)
+
+> create view z5 as select '(1,"(1,1)")'::n1 as x
+ERROR 42501: permission denied for function chk (at 26)
+
+> create view z6 as select '(1,{1})'::l1 as x
+ERROR 42501: permission denied for function chk (at 26)
+
+> create view z7 as select taken('(1,1)') as x
+ERROR 42501: permission denied for function chk (at 32)
+
+> create table z8 (i int, c c1 default '(1,1)')
+ERROR 42501: permission denied for function chk (at 38)
+
+> create table z9 (i int)
+-- CREATE TABLE
+
+> create policy p2 on z9 using (i <> ('(1,1)'::c1).a)
+ERROR 42501: permission denied for function chk
+
+> create table za as select '(1,1)'::c1 as x
+ERROR 42501: permission denied for function chk (at 27)
+
+> prepare q2 as select '(1,1)'::c1
+ERROR 42501: permission denied for function chk (at 22)
+
+> select taken('(1,1)')
+ERROR 42501: permission denied for function chk (at 14)
+
+> create view zb as select '(1,1)'::c3 as x
+-- CREATE VIEW
+
+> select * from zb
+x:user
+(1,1)
+-- SELECT 1
+
+> create view zc as select '(1,99)'::c3 as x
+ERROR 23514: value for domain d3 violates check constraint "d3_check" (at 26)
+OBJECTS: schema=a369c_s datatype=d3 constraint=d3_check
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369c_s cascade
+-- DROP SCHEMA
+
+> drop role a369c_u
+-- DROP ROLE
+

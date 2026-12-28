@@ -1965,20 +1965,22 @@ impl Binder<'_, '_> {
         Ok(Expr::CoerceToDomain(Box::new(out), dc))
     }
 
-    /// `v`, just read from a literal at `loc`, against the domains in its type: `dc`, or as `again` binds them. The literal of
-    /// a stored text was read when that was made. What is bound to be shown (`deparse`) has calls that can't run, and only a
-    /// function's body as it is made is read there for the first time.
+    /// `v`, just read from a literal at `loc`, against the domains in its type: `dc`, or as `again` binds them. Whether it was:
+    /// not where nothing may run, and the literal of a stored text was read when that was made, if by a build that did; so
+    /// what isn't read here keeps its check for where it is evaluated. What is bound to be shown (`deparse`) has calls that
+    /// can't run, and only a function's body as it is made is read there for the first time.
     fn check_literal(
         &self,
         v: &Value,
         dc: &crate::sql::expr::DomainCoerce,
         loc: i32,
         again: impl FnOnce(&mut Binder) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.deparse {
-            if !(self.bound_before && dc.runs_functions()) {
-                dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+            if (self.bound_before || self.nothing_runs) && dc.runs_functions() {
+                return Ok(false);
             }
+            dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
         } else if self.new_body {
             let mut b = Binder::new(self.ctx, Vec::new());
             b.cat = self.cat.clone();
@@ -1986,7 +1988,7 @@ impl Binder<'_, '_> {
                 dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The constraints values of a domain (or of an array of one) must meet (none, maybe:
@@ -2120,10 +2122,11 @@ impl Binder<'_, '_> {
         }
         Ok(match e {
             Expr::Const(v, t) if v.is_null() => Expr::Const(v, t),
-            Expr::Const(v, t) if literal.is_some() && !self.unplanned => {
-                self.check_literal(&v, &c, literal.unwrap_or(-1), |_| Ok(None))?;
-                Expr::Const(v, t)
-            }
+            // (Read by the type's input function as it is analyzed, planned or not: a view's, a policy's.)
+            Expr::Const(v, t) if literal.is_some() => match self.check_literal(&v, &c, literal.unwrap_or(-1), |_| Ok(None))? && !self.unplanned {
+                true => Expr::Const(v, t),
+                false => Expr::CoerceToDomain(Box::new(Expr::Const(v, t)), c),
+            },
             e => Expr::CoerceToDomain(Box::new(e), c),
         })
     }
