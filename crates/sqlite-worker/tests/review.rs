@@ -128,3 +128,94 @@ async fn a_dead_nursery_is_noticed_late() {
     let r = run(&mut c, "SELECT 1").await.map(|_| ());
     println!("nursery: then a request hears {r:?}, billed {} us", billed.load(Relaxed) - before);
 }
+
+/// Polls a future so many times. When it's woken once more it's given up, unpolled: as by a client that leaves in that moment.
+struct GivenUp<F> {
+    inner: std::pin::Pin<Box<F>>,
+    polls: usize,
+}
+
+impl<F: Future> Future for GivenUp<F> {
+    type Output = Option<F::Output>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        if self.polls == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        self.polls -= 1;
+        self.inner.as_mut().poll(cx).map(Some)
+    }
+}
+
+/// A database, and the rows it's billed: read, written.
+async fn open_rows() -> (Arc<Db>, Arc<(AtomicU64, AtomicU64)>) {
+    let mut cfg = Config::new(Program::test());
+    cfg.warm = Duration::ZERO;
+    let billed = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+    let sum = billed.clone();
+    let meter = move |u: Used| {
+        sum.0.fetch_add(u.rows_read, Relaxed);
+        sum.1.fetch_add(u.rows_written, Relaxed);
+    };
+    (Db::open(&Pool::new(cfg), common::database().await, meter).unwrap(), billed)
+}
+
+/// E. Whenever a client leaves, a row that is there was billed.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_is_billed_whenever_its_client_leaves() {
+    let _turn = TURN.lock().await;
+    let (db, billed) = open_rows().await;
+    let mut keep = db.connect().await.unwrap();
+    run(&mut keep, "CREATE TABLE t(n)").await.unwrap();
+    let mut lost = vec![];
+    let (mut there, mut given_up) = (0, 0);
+    for round in 0..12 {
+        for polls in 1..=14 {
+            let before = billed.1.load(Relaxed);
+            let mut c = db.connect().await.unwrap();
+            let r = GivenUp { inner: Box::pin(run(&mut c, "INSERT INTO t VALUES (1)")), polls }.await;
+            given_up += r.is_none() as usize;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let Value::Integer(now) = run(&mut keep, "SELECT count(*) FROM t").await.unwrap().rows[0][0] else { panic!() };
+            if now > there && billed.1.load(Relaxed) == before {
+                lost.push((round, polls));
+            }
+            there = now;
+        }
+    }
+    println!("written: {there} rows are there, {} were billed, {given_up} given up; not billed (round, polls): {lost:?}", billed.1.load(Relaxed));
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// F. Wherever in the worker's frames a client leaves, what it had read is billed, and the connection's end isn't waited for in vain.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_read_is_billed_wherever_its_client_leaves() {
+    let _turn = TURN.lock().await;
+    let (db, billed) = open_rows().await;
+    let mut keep = db.connect().await.unwrap();
+    run(&mut keep, "CREATE TABLE t(n)").await.unwrap();
+    run(&mut keep, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30000) INSERT INTO t SELECT i FROM s").await.unwrap();
+    let (mut lost, mut late, mut given_up) = (vec![], vec![], 0);
+    for polls in (1..40).chain((40..400).step_by(9)) {
+        let before = billed.0.load(Relaxed);
+        let mut c = db.connect().await.unwrap();
+        let r = GivenUp { inner: Box::pin(run(&mut c, "SELECT n, randomblob(200) FROM t")), polls }.await;
+        given_up += r.is_none() as usize;
+        drop(c);
+        let began = Instant::now();
+        while billed.0.load(Relaxed) == before && began.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let rows = billed.0.load(Relaxed) - before;
+        if rows == 0 {
+            lost.push(polls);
+        }
+        if began.elapsed() > Duration::from_millis(500) {
+            late.push(polls);
+        }
+    }
+    println!("read: {given_up} given up; not billed after so many polls: {lost:?}; late: {late:?}");
+    // (One that is given up at once may not have read anything.)
+    assert!(lost.iter().all(|polls| *polls <= 3), "{lost:?}");
+    run(&mut keep, "SELECT 1").await.unwrap();
+}
