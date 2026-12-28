@@ -2002,7 +2002,7 @@ fn run_trigger(
                 )));
             }
             if let Some((as_given, Value::Record(new))) = &given {
-                as_given.set(Arc::ptr_eq(new, &r));
+                as_given.set(!it.ret_copy && Arc::ptr_eq(new, &r));
             }
             Ok(Some(r.to_vec()))
         }
@@ -2234,6 +2234,8 @@ struct Interp<'c, 'a> {
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
+    /// RETURN's expression was a variable other than NEW: a trigger returns a copy then, also where NEW was assigned to it.
+    ret_copy: bool,
     /// Errors being handled (innermost last), for RAISE; and GET STACKED DIAGNOSTICS.
     errors: Vec<Error>,
     savepoints: usize,
@@ -2392,6 +2394,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             strict_multi,
             ret_val: None,
             ret_ty: None,
+            ret_copy: false,
             errors: Vec::new(),
             savepoints: 0,
             atomic: true,
@@ -4083,6 +4086,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                     } else {
                         let (v, _) = self.eval(e, target.as_ref())?;
                         self.ret_val = Some(v);
+                        let var = e.text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')');
+                        self.ret_copy = !var.eq_ignore_ascii_case("new") && var.chars().all(|c| c.is_alphanumeric() || c == '_');
                     }
                 }
                 return Ok(Flow::Return);
