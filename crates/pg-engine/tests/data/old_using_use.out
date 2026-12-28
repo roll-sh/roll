@@ -1,0 +1,65 @@
+> select * from w1 order by 1
+1|x
+> select * from w2 order by 1
+9|2
+> select * from w3 order by 1
+x
+> select * from w4 order by 1
+1|2|4
+> select * from w5 order by 1
+1|2|x
+2||z
+5|5|
+> select * from w6 order by 1
+1|2|x|4
+> select * from w7 order by 1
+1
+> select * from w8 order by 1
+1|9
+> select * from w9 order by 1
+1|2|3|2|4
+> select string_agg(viewname || definition, e'\n' order by viewname) from pg_views where viewname ~ '^w[1-9]$'
+w1 SELECT a.id,
+    t.x
+   FROM (a
+     JOIN d t USING (id));
+w2 SELECT t.k,
+    a.v
+   FROM (a
+     JOIN d t USING (id, v, y));
+w3 SELECT t.b
+   FROM (a
+     JOIN d t(id, b, k, y, v, z) USING (id, v));
+w4 SELECT t.id,
+    t.w,
+    c.k
+   FROM (a t(id, w, y, z)
+     JOIN c USING (id));
+w5 SELECT id,
+    a.v,
+    t.x
+   FROM (a
+     FULL JOIN d t USING (id));
+w6 SELECT a.id,
+    a.v,
+    t.x,
+    u.k
+   FROM ((a
+     JOIN d t USING (id))
+     JOIN c u USING (id));
+w7 SELECT a.id
+   FROM (a
+     JOIN d USING (id));
+w8 SELECT q.id,
+    q.k_1
+   FROM (( SELECT d.id,
+            d.k AS k_1
+           FROM d) q
+     JOIN c USING (id));
+w9 SELECT t.id,
+    t.p,
+    t.q,
+    t.z,
+    u.r
+   FROM (a t(id, p, q, z)
+     JOIN c u(id, r) USING (id));

@@ -1,0 +1,187 @@
+> create schema a57d
+-- CREATE SCHEMA
+
+> set search_path = a57d
+-- SET
+
+> create table t(id int, a int default 5, b text default 0, c text default 5::text, d varchar default current_timestamp, e boolean default true, f serial, g int[] default array[1, 2], h int default length('abc'), i date default '2020-01-02', j numeric(6, 2) default 1.5, k jsonb default '{"a": 1}')
+-- CREATE TABLE
+
+> alter table t alter a type text
+-- ALTER TABLE
+
+> alter table t alter a type int using a::int
+-- ALTER TABLE
+
+> alter table t alter b type int using b::int
+-- ALTER TABLE
+
+> alter table t alter c type int using c::int
+ERROR 42804: default for column "c" cannot be cast automatically to type integer
+
+> alter table t alter d type timestamptz using d::timestamptz
+-- ALTER TABLE
+
+> alter table t alter e type text
+-- ALTER TABLE
+
+> alter table t alter e type boolean using e::boolean
+-- ALTER TABLE
+
+> alter table t alter f type bigint
+-- ALTER TABLE
+
+> alter table t alter f type text
+-- ALTER TABLE
+
+> alter table t alter f type int using f::int
+-- ALTER TABLE
+
+> alter table t alter g type text
+-- ALTER TABLE
+
+> alter table t alter g type int[] using g::int[]
+-- ALTER TABLE
+
+> alter table t alter h type text
+-- ALTER TABLE
+
+> alter table t alter h type numeric using h::numeric
+-- ALTER TABLE
+
+> alter table t alter h type int
+-- ALTER TABLE
+
+> alter table t alter i type text
+-- ALTER TABLE
+
+> alter table t alter i type date using i::date
+-- ALTER TABLE
+
+> alter table t alter i type int using 1
+ERROR 42804: default for column "i" cannot be cast automatically to type integer
+
+> alter table t alter j type text
+-- ALTER TABLE
+
+> alter table t alter j type numeric(4, 1) using j::numeric
+-- ALTER TABLE
+
+> alter table t alter k type text
+-- ALTER TABLE
+
+> alter table t alter k type jsonb using k::jsonb
+-- ALTER TABLE
+
+> select attname, format_type(atttypid, atttypmod) as type, pg_get_expr(adbin, adrelid) from pg_attribute join pg_attrdef on adrelid = attrelid and adnum = attnum where attrelid = 't'::regclass order by attnum
+attname:name | type:text | pg_get_expr:text
+a | integer | 5
+b | integer | 0
+c | text | (5)::text
+d | timestamp with time zone | CURRENT_TIMESTAMP
+e | boolean | true
+f | integer | nextval('t_f_seq'::regclass)
+g | integer[] | ARRAY[1, 2]
+h | integer | length('abc'::text)
+i | date | '2020-01-02'::date
+j | numeric(4,1) | 1.5
+k | jsonb | '{"a": 1}'::jsonb
+-- SELECT 11
+
+> insert into t(id) values (1)
+-- INSERT 0 1
+
+> select id, a, b, c, d is not null as d, e, f, g, h, i, j, k from t
+id:int4 | a:int4 | b:int4 | c:text | d:bool | e:bool | f:int4 | g:int4[] | h:int4 | i:date | j:numeric | k:jsonb
+1 | 5 | 0 | 5 | t | t | 1 | {1,2} | 3 | 2020-01-02 | 1.5 | {"a": 1}
+-- SELECT 1
+
+> create table p(id int, a int default 7) partition by list (id)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1)
+-- CREATE TABLE
+
+> create table q(a int default 3)
+-- CREATE TABLE
+
+> create table q1(z int) inherits (q)
+-- CREATE TABLE
+
+> alter table p alter a type text
+-- ALTER TABLE
+
+> alter table p alter a type int using a::int
+-- ALTER TABLE
+
+> alter table q alter a type text
+-- ALTER TABLE
+
+> alter table q alter a type int using a::int
+-- ALTER TABLE
+
+> insert into p(id) values (1)
+-- INSERT 0 1
+
+> insert into q1(z) values (1)
+-- INSERT 0 1
+
+> select * from p
+id:int4 | a:int4
+1 | 7
+-- SELECT 1
+
+> select * from q
+a:int4
+3
+-- SELECT 1
+
+> create table g(a int, b text generated always as (a) stored)
+-- CREATE TABLE
+
+> alter table g alter b type int using b::int
+ERROR 42611: cannot specify USING when altering type of generated column (at 21)
+DETAIL: Column "b" is a generated column.
+
+> insert into g values (4)
+-- INSERT 0 1
+
+> select * from g
+a:int4 | b:text
+4 | 4
+-- SELECT 1
+
+> select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'g'::regclass
+pg_get_expr:text
+a
+-- SELECT 1
+
+> create domain pos as int check (value > 0)
+-- CREATE DOMAIN
+
+> create table m(a pos default 5, b text default 5::pos)
+-- CREATE TABLE
+
+> alter table m alter a type text
+-- ALTER TABLE
+
+> alter table m alter a type pos using a::pos
+-- ALTER TABLE
+
+> alter table m alter b type int using b::int
+-- ALTER TABLE
+
+> insert into m default values
+-- INSERT 0 1
+
+> select * from m
+a:int4 | b:int4
+5 | 5
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a57d cascade
+-- DROP SCHEMA
+

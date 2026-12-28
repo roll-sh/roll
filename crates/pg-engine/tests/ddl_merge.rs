@@ -743,7 +743,7 @@ fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
         Event::Error(f) | Event::Notice(f) => Some(f.message),
         Event::Result { .. } => None,
     }).collect();
-    assert_eq!(said, ["entries: z0 of z: function nope(integer) does not exist"]);
+    assert_eq!(said, ["entries: public.z0 of public.z: function nope(integer) does not exist"]);
     drop((c, c2));
     engine.shutdown();
 }
@@ -1174,4 +1174,52 @@ fn commit_and_prepare_beside_temporary_tables() {
     assert_eq!(ask(&mut c, "SELECT (SELECT count(*) FROM kept), (SELECT count(*) FROM dl), to_regclass('pg_temp.od')"), "2|0|NULL");
     drop(c);
     engine.shutdown();
+}
+
+/// Two sessions change a table of the same name, each its own in a schema of its own, with a definition of every kind over it: neither
+/// changes anything of the other's. (A rule that had the word was stored anew by any rename: 40001 for the other.)
+#[test]
+fn changes_of_tables_that_share_only_a_name_go_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_engine, srv) = open(dir.path());
+    let mut both = [srv.connect("postgres"), srv.connect("postgres")];
+    for (c, s) in both.iter_mut().zip(["one", "two"]) {
+        for sql in [
+            &format!("create schema {s}") as &str,
+            &format!("set search_path = {s}"),
+            "create table t(a int primary key, b text default length('t')::text, check (a > 0)); create table u(a int); create table p(a int)",
+            "create view v as select a, b from t",
+            "alter view v alter a set default length('t')",
+            "create rule r as on delete to u do also delete from t where a = old.a",
+            "create policy p on p using (exists (select from t where t.a = p.a))",
+            "create statistics st on (a + 1), (b || 't') from t",
+            "create domain d as text default 't' check (value <> 't')",
+            "create index on t ((b || 't')) where a > 1",
+            "create function f() returns bigint begin atomic select count(*) from t; end",
+            "create function tg() returns trigger language plpgsql as 'begin return new; end'",
+            "create trigger tr before insert on t for each row when (new.b <> 't') execute function tg()",
+        ] {
+            run(c, sql);
+        }
+    }
+    for change in [
+        ["alter table t rename to t9", "alter table t9 rename to t"],
+        ["alter table t rename a to a9", "alter table t rename a9 to a"],
+        ["alter function f() rename to t", "alter function t() rename to f"],
+        ["create rule r2 as on insert to u do also nothing", "drop rule r2 on u"],
+    ] {
+        for sql in change {
+            for c in &mut both {
+                run(c, "begin");
+                run(c, sql);
+            }
+            for c in &mut both {
+                run(c, "commit");
+            }
+        }
+    }
+    for c in &mut both {
+        run(c, "insert into t values (1, 'x'); insert into u values (1); delete from u");
+        run(c, "do $$ begin if exists (select from t) then raise 'the rule left the row'; end if; end $$");
+    }
 }

@@ -1,0 +1,104 @@
+> create schema wn
+-- CREATE SCHEMA
+
+> create aggregate wn.sum(int) (sfunc = int4mul, stype = int, initcond = '1')
+-- CREATE AGGREGATE
+
+> create aggregate wn.ag(int) (sfunc = int4pl, stype = int, initcond = '100')
+-- CREATE AGGREGATE
+
+> create table wt(id int)
+-- CREATE TABLE
+
+> insert into wt values (2),(3)
+-- INSERT 0 2
+
+> create function wn.rn() returns bigint language internal window as 'window_row_number'
+-- CREATE FUNCTION
+
+> create view a1 as select wn.sum(id) s, wn.ag(id) a from wt
+-- CREATE VIEW
+
+> select pg_get_viewdef('a1'::regclass)
+pg_get_viewdef:text
+ SELECT wn.sum(id) AS s,
+    wn.ag(id) AS a
+   FROM wt;
+-- SELECT 1
+
+> create view a2 as select wn.sum(id) over () s, wn.ag(id) over () a, wn.rn() over () from wt
+-- CREATE VIEW
+
+> select pg_get_viewdef('a2'::regclass)
+pg_get_viewdef:text
+ SELECT wn.sum(id) OVER () AS s,
+    wn.ag(id) OVER () AS a,
+    wn.rn() OVER () AS rn
+   FROM wt;
+-- SELECT 1
+
+> create view a3 as select id from wt group by id having wn.ag(id) > 1 order by wn.sum(id)
+-- CREATE VIEW
+
+> select pg_get_viewdef('a3'::regclass)
+pg_get_viewdef:text
+ SELECT id
+   FROM wt
+  GROUP BY id
+ HAVING (wn.ag(id) > 1)
+  ORDER BY (wn.sum(id));
+-- SELECT 1
+
+> set search_path = wn, public
+-- SET
+
+> select pg_get_viewdef('a1'::regclass), pg_get_viewdef('a2'::regclass)
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT wn.sum(id) AS s,
+    ag(id) AS a
+   FROM wt; |  SELECT wn.sum(id) OVER () AS s,
+    ag(id) OVER () AS a,
+    rn() OVER () AS rn
+   FROM wt;
+-- SELECT 1
+
+> create function public.fa() returns int begin atomic select wn.ag(id) from wt; end
+-- CREATE FUNCTION
+
+> set search_path = public
+-- SET
+
+> select pg_get_functiondef('fa'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.fa()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT wn.ag(wt.id) AS ag
+    FROM wt;
+END
+
+-- SELECT 1
+
+> select * from a2
+s:int4 | a:int4 | rn:int8
+6 | 105 | 1
+6 | 105 | 2
+-- SELECT 2
+
+> drop function fa()
+-- DROP FUNCTION
+
+> drop view a1, a2, a3
+-- DROP VIEW
+
+> drop table wt
+-- DROP TABLE
+
+> drop schema wn cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to function wn.sum(integer)
+DETAIL: drop cascades to function wn.ag(integer)
+DETAIL: drop cascades to function wn.rn()
+-- DROP SCHEMA
+

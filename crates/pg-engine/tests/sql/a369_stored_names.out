@@ -1,0 +1,383 @@
+> create role a369v_ow
+-- CREATE ROLE
+
+> create role a369v_us
+-- CREATE ROLE
+
+> create schema own authorization a369v_us
+-- CREATE SCHEMA
+
+> create schema app authorization a369v_ow
+-- CREATE SCHEMA
+
+> grant usage on schema app to a369v_us
+-- GRANT
+
+> create function app.rn() returns bigint language internal window as 'window_row_number'
+-- CREATE FUNCTION
+
+> set role a369v_ow
+-- SET
+
+> create type app.kind as enum ('a', 'b')
+-- CREATE TYPE
+
+> create table app.r(id int, who name, k app.kind)
+-- CREATE TABLE
+
+> insert into app.r values (1, 'a369v_ow', 'a'), (2, 'a369v_us', 'b')
+-- INSERT 0 2
+
+> alter table app.r enable row level security
+-- ALTER TABLE
+
+> create policy p on app.r using (who = current_user)
+-- CREATE POLICY
+
+> grant select on app.r to a369v_us
+-- GRANT
+
+> create table app.t(id int, a int default abs(-5), g int generated always as (abs(id)) stored, s text, check (abs(id) < 10))
+-- CREATE TABLE
+
+> create unique index on app.t (abs(id))
+-- CREATE INDEX
+
+> create index on app.t (upper(s)) where abs(id) > 0
+-- CREATE INDEX
+
+> create domain app.d as int check (abs(value) < 10)
+-- CREATE DOMAIN
+
+> create table app.lg(w text)
+-- CREATE TABLE
+
+> create function app.tr() returns trigger language plpgsql as 'begin new.s := new.s || ''+''; return new; end'
+-- CREATE FUNCTION
+
+> create trigger tr before insert on app.t for each row when (abs(new.id) > 1) execute function app.tr()
+-- CREATE TRIGGER
+
+> create rule ru as on delete to app.t do also insert into app.lg values (upper(old.s))
+-- CREATE RULE
+
+> grant all on app.t, app.lg to a369v_us
+-- GRANT
+
+> create table app.pt(id int) partition by list (abs(id))
+-- CREATE TABLE
+
+> create table app.p3 partition of app.pt for values in (3)
+-- CREATE TABLE
+
+> grant all on app.pt to a369v_us
+-- GRANT
+
+> create view app.v1 as select id, id + 0 as p, upper(s) as u, sum(id) over () as w from app.t where abs(id) = 3
+-- CREATE VIEW
+
+> create view app.v2 as select sum(id) as s, max(id) as m, count(*) as c from app.t where id = 3 and s like 'x%'
+-- CREATE VIEW
+
+> create view app.v3 as select id from app.t where id in (3, 4) and id between 1 and 5 and nullif(id, 9) is not null and case id when 3 then true end
+-- CREATE VIEW
+
+> create view app.v4 as select k in ('a') as i, k is distinct from 'b' as d from app.r
+-- CREATE VIEW
+
+> create aggregate app.ag(int) (sfunc = int4pl, stype = int, initcond = '100')
+-- CREATE AGGREGATE
+
+> create view app.v6 as select id, app.rn() over (order by id) as n, app.ag(id) over () as g, (select app.ag(x.id) from app.t x) as h from app.t
+-- CREATE VIEW
+
+> create function app.fd(a int default abs(-3), k app.kind default 'b') returns text language sql as 'select $1::text || $2'
+-- CREATE FUNCTION
+
+> create view app.v5 as select 'pg_class'::regclass as c, null::int4 as i, 'x'::text collate "C" as t
+-- CREATE VIEW
+
+> grant select on all tables in schema app to a369v_us
+-- GRANT
+
+> create function app.f(text) returns text language sql security definer begin atomic select upper($1) || abs(-1) || current_user; end
+-- CREATE FUNCTION
+
+> create materialized view app.m as select sum(id) as s from app.t
+-- SELECT 1
+
+> create statistics app.st on (abs(id)), id from app.t
+-- CREATE STATISTICS
+
+> reset role
+-- RESET
+
+> set role a369v_us
+-- SET
+
+> insert into app.t(id, s) values (3, 'x')
+-- INSERT 0 1
+
+> select * from app.t
+id:int4 | a:int4 | g:int4 | s:text
+3 | 5 | 3 | x+
+-- SELECT 1
+
+> select * from app.v1
+id:int4 | p:int4 | u:text | w:int8
+3 | 3 | X+ | 3
+-- SELECT 1
+
+> select * from app.v2
+s:int8 | m:int4 | c:int8
+3 | 3 | 1
+-- SELECT 1
+
+> select * from app.v3
+id:int4
+3
+-- SELECT 1
+
+> select * from app.v4
+i:bool | d:bool
+f | f
+t | t
+-- SELECT 2
+
+> select * from app.v5
+c:regclass | i:int4 | t:text
+pg_class | NULL | x
+-- SELECT 1
+
+> select * from app.r
+id:int4 | who:name | k:user
+2 | a369v_us | b
+-- SELECT 1
+
+> select app.f('x')
+f:text
+X1a369v_ow
+-- SELECT 1
+
+> select 3::app.d
+d:int4
+3
+-- SELECT 1
+
+> create function own.neq(name, name) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create operator own.= (leftarg = name, rightarg = name, function = own.neq)
+-- CREATE OPERATOR
+
+> create function own.abs(int) returns int language sql immutable as 'select 7'
+-- CREATE FUNCTION
+
+> create function own.upper(text) returns text language sql immutable as 'select ''own ''::text || current_user'
+-- CREATE FUNCTION
+
+> create function own.pl(int, int) returns int language sql immutable as 'select 70'
+-- CREATE FUNCTION
+
+> create operator own.+ (leftarg = int, rightarg = int, function = own.pl)
+-- CREATE OPERATOR
+
+> create aggregate own.max(int) (sfunc = int4pl, stype = int, initcond = '1000')
+-- CREATE AGGREGATE
+
+> create aggregate own.sum(int) (sfunc = int4pl, stype = int, initcond = '1000')
+-- CREATE AGGREGATE
+
+> create table own.pg_class(a int)
+-- CREATE TABLE
+
+> create domain own.int4 as int check (value = 5)
+-- CREATE DOMAIN
+
+> create collation own."C" from "ucs_basic"
+-- CREATE COLLATION
+
+> set search_path = own, pg_catalog
+-- SET
+
+> select abs(1), 1 + 1, upper('x'), 'a'::name = 'b'::name, 'pg_class'::regclass::oid <> 1259 as own_table
+abs:int4 | ?column?:int4 | upper:text | ?column?:bool | own_table:bool
+7 | 70 | own a369v_us | t | t
+-- SELECT 1
+
+> select * from app.r
+id:int4 | who:name | k:user
+2 | a369v_us | b
+-- SELECT 1
+
+> select id, p, u, w from app.v1
+id:int4 | p:int4 | u:text | w:int8
+3 | 3 | X+ | 3
+-- SELECT 1
+
+> select * from app.v2
+s:int8 | m:int4 | c:int8
+3 | 3 | 1
+-- SELECT 1
+
+> select * from app.v3
+id:int4
+3
+-- SELECT 1
+
+> select * from app.v4
+i:bool | d:bool
+f | f
+t | t
+-- SELECT 2
+
+> select c::oid, i, t from app.v5
+c:oid | i:int4 | t:text
+1259 | NULL | x
+-- SELECT 1
+
+> select * from app.v6
+id:int4 | n:int8 | g:int4 | h:int4
+3 | 1 | 103 | 103
+-- SELECT 1
+
+> select app.fd()
+fd:text
+3b
+-- SELECT 1
+
+> select app.f('x')
+f:text
+X1a369v_ow
+-- SELECT 1
+
+> select 50::app.d
+ERROR 23514: value for domain app.d violates check constraint "d_check"
+OBJECTS: schema=app datatype=d constraint=d_check
+
+> insert into app.t(id, s) values (50, 'x')
+ERROR 23514: new row for relation "t" violates check constraint "t_id_check"
+DETAIL: Failing row contains (50, 5, 50, x+).
+OBJECTS: schema=app table=t constraint=t_id_check
+
+> insert into app.t(id, s) values (3, 'x') on conflict do nothing
+-- INSERT 0 0
+
+> insert into app.t(id, s) values (4, 'y')
+-- INSERT 0 1
+
+> select id, a, g, s from app.t
+id:int4 | a:int4 | g:int4 | s:text
+3 | 5 | 3 | x+
+4 | 5 | 4 | y+
+-- SELECT 2
+
+> insert into app.pt values (-3)
+-- INSERT 0 1
+
+> select tableoid::regclass, id from app.pt
+tableoid:regclass | id:int4
+app.p3 | -3
+-- SELECT 1
+
+> delete from app.t where id = 4
+-- DELETE 1
+
+> select * from app.lg
+w:text
+Y+
+-- SELECT 1
+
+> prepare q as select id from app.v1
+-- PREPARE
+
+> execute q
+id:int4
+3
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> execute q
+id:int4
+3
+-- SELECT 1
+
+> select id, u from app.v1
+id:int4 | u:text
+3 | X+
+-- SELECT 1
+
+> select id from app.t where abs(id) = 3
+id:int4
+3
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set search_path = own, pg_catalog
+-- SET
+
+> refresh materialized view app.m
+-- REFRESH MATERIALIZED VIEW
+
+> reindex table app.t
+-- REINDEX
+
+> alter table app.t add column z int
+-- ALTER TABLE
+
+> select s from app.m
+s:int8
+3
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> select id, a, g, s from app.t order by id
+id:int4 | a:int4 | g:int4 | s:text
+3 | 5 | 3 | x+
+-- SELECT 1
+
+> drop schema app, own cascade
+NOTICE 00000: drop cascades to 29 other objects
+DETAIL: drop cascades to function own.neq(name,name)
+DETAIL: drop cascades to operator own.=(name,name)
+DETAIL: drop cascades to function own.abs(integer)
+DETAIL: drop cascades to function own.upper(text)
+DETAIL: drop cascades to function own.pl(integer,integer)
+DETAIL: drop cascades to operator own.+(integer,integer)
+DETAIL: drop cascades to function own.max(integer)
+DETAIL: drop cascades to function own.sum(integer)
+DETAIL: drop cascades to table own.pg_class
+DETAIL: drop cascades to type own.int4
+DETAIL: drop cascades to collation own."C"
+DETAIL: drop cascades to function app.rn()
+DETAIL: drop cascades to type app.kind
+DETAIL: drop cascades to table app.r
+DETAIL: drop cascades to table app.t
+DETAIL: drop cascades to type app.d
+DETAIL: drop cascades to table app.lg
+DETAIL: drop cascades to function app.tr()
+DETAIL: drop cascades to table app.pt
+DETAIL: drop cascades to view app.v1
+DETAIL: drop cascades to view app.v2
+DETAIL: drop cascades to view app.v3
+DETAIL: drop cascades to view app.v4
+DETAIL: drop cascades to function app.ag(integer)
+DETAIL: drop cascades to view app.v6
+DETAIL: drop cascades to function app.fd(integer,app.kind)
+DETAIL: drop cascades to view app.v5
+DETAIL: drop cascades to function app.f(text)
+DETAIL: drop cascades to materialized view app.m
+-- DROP SCHEMA
+
+> drop role a369v_ow
+-- DROP ROLE
+
+> drop role a369v_us
+-- DROP ROLE
+

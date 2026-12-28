@@ -1,0 +1,342 @@
+> create schema a57w
+-- CREATE SCHEMA
+
+> set search_path = a57w, public
+-- SET
+
+> create role a57w_reader
+-- CREATE ROLE
+
+> grant usage on schema a57w to a57w_reader
+-- GRANT
+
+> create type ct as (u int, w text)
+-- CREATE TYPE
+
+> create table lg(r text)
+-- CREATE TABLE
+
+> create function say() returns trigger language plpgsql as 'begin insert into lg values (tg_name || '' '' || new::text); return new; end'
+-- CREATE FUNCTION
+
+> create function flat(ct) returns text language sql immutable as 'select $1::text'
+-- CREATE FUNCTION
+
+> create table t(u int, w text, constraint c check (flat(row(t.*)::ct) <> '(1,no)'))
+-- CREATE TABLE
+
+> create table p(u int, w text)
+-- CREATE TABLE
+
+> insert into p values (1, 'mine'), (2, 'other')
+-- INSERT 0 2
+
+> alter table p enable row level security
+-- ALTER TABLE
+
+> grant select, insert on p to a57w_reader
+-- GRANT
+
+> create policy only_mine on p using (row(p.*)::ct = row(p.u, 'mine')::ct) with check (row(p.*)::ct = row(p.u, 'mine')::ct)
+-- CREATE POLICY
+
+> create table k(u int, w text)
+-- CREATE TABLE
+
+> create unique index k_i on k ((flat(row(k.*)::ct))) where flat(row(k.*)::ct) <> '(0,x)'
+-- CREATE INDEX
+
+> create statistics k_s on (flat(row(k.*)::ct)), u from k
+-- CREATE STATISTICS
+
+> create table tr(u int, w text)
+-- CREATE TABLE
+
+> create trigger differs after update on tr for each row when (row(old.*) is distinct from row(new.*)) execute function say()
+-- CREATE TRIGGER
+
+> insert into tr values (1, 'a')
+-- INSERT 0 1
+
+> create table ru(u int, w text)
+-- CREATE TABLE
+
+> create rule keeps as on insert to ru do also insert into lg values ('rule ' || row(new.*)::text)
+-- CREATE RULE
+
+> create rule cond as on update to ru where row(old.*)::ct is distinct from row(new.*)::ct do also insert into lg values ('changed ' || row(old.*)::text || row(new.*)::text)
+-- CREATE RULE
+
+> create table base(id int, c ct)
+-- CREATE TABLE
+
+> create view v as select (c).* from base
+-- CREATE VIEW
+
+> create rule vi as on insert to v do instead insert into base values (1, row(new.*)::ct)
+-- CREATE RULE
+
+> create rule vu as on update to v do instead update base set c = row(new.*)::ct where (c).u = old.u
+-- CREATE RULE
+
+> create table pt(u int, w text) partition by list ((flat(row(pt.*)::ct)))
+-- CREATE TABLE
+
+> create table pt1 partition of pt for values in ('(1,a)', '(1,b)')
+-- CREATE TABLE
+
+> create table pt2 partition of pt default
+-- CREATE TABLE
+
+> create table par(u int, w text, constraint pc check (flat(row(par.*)::ct) <> '(9,no)') no inherit)
+-- CREATE TABLE
+
+> create table chi(extra int) inherits (par)
+-- CREATE TABLE
+
+> create table ty of ct (constraint tc check (flat(row(ty.*)::ct) <> '(3,no)'))
+-- CREATE TABLE
+
+> alter table t rename w to ww
+-- ALTER TABLE
+
+> alter table p rename w to ww
+-- ALTER TABLE
+
+> alter table k rename w to ww
+-- ALTER TABLE
+
+> alter table tr rename w to ww
+-- ALTER TABLE
+
+> alter table ru rename w to ww
+-- ALTER TABLE
+
+> alter view v rename w to ww
+-- ALTER VIEW
+
+> alter table par rename w to ww
+-- ALTER TABLE
+
+> alter table pt rename w to ww
+-- ALTER TABLE
+
+> insert into t values (1, 'yes'), (2, 'no') returning *
+u:int4 | ww:text
+1 | yes
+2 | no
+-- INSERT 0 2
+
+> insert into t values (1, 'no')
+ERROR 23514: new row for relation "t" violates check constraint "c"
+DETAIL: Failing row contains (1, no).
+OBJECTS: schema=a57w table=t constraint=c
+
+> set role a57w_reader
+-- SET
+
+> select * from p
+u:int4 | ww:text
+1 | mine
+-- SELECT 1
+
+> insert into p values (3, 'mine')
+-- INSERT 0 1
+
+> insert into p values (4, 'other')
+ERROR 42501: new row violates row-level security policy for table "p"
+
+> reset role
+-- RESET
+
+> insert into k values (1, 'a'), (1, 'b')
+-- INSERT 0 2
+
+> insert into k values (1, 'a')
+ERROR 23505: duplicate key value violates unique constraint "k_i"
+DETAIL: Key (flat(ROW(u, ww)::ct))=((1,a)) already exists.
+OBJECTS: schema=a57w table=k constraint=k_i
+
+> insert into k values (0, 'x'), (0, 'x')
+-- INSERT 0 2
+
+> analyze k
+-- ANALYZE
+
+> update tr set ww = 'b'
+-- UPDATE 1
+
+> update tr set ww = 'b'
+-- UPDATE 1
+
+> insert into ru values (1, 'r')
+-- INSERT 0 1
+
+> update ru set ww = 's'
+-- UPDATE 1
+
+> update ru set ww = 's'
+-- UPDATE 1
+
+> insert into v values (5, 'five')
+-- INSERT 0 1
+
+> update v set ww = 'cinq'
+-- UPDATE 1
+
+> select * from v
+u:int4 | ww:text
+5 | cinq
+-- SELECT 1
+
+> select * from lg order by 1
+r:text
+changed (1,r)(1,s)
+differs (1,b)
+rule (1,r)
+-- SELECT 3
+
+> insert into pt values (1, 'b'), (2, 'b')
+-- INSERT 0 2
+
+> select tableoid::regclass, * from pt order by u
+tableoid:regclass | u:int4 | ww:text
+pt1 | 1 | b
+pt2 | 2 | b
+-- SELECT 2
+
+> insert into par values (9, 'yes')
+-- INSERT 0 1
+
+> insert into chi values (9, 'yes', 0)
+-- INSERT 0 1
+
+> insert into par values (9, 'no')
+ERROR 23514: new row for relation "par" violates check constraint "pc"
+DETAIL: Failing row contains (9, no).
+OBJECTS: schema=a57w table=par constraint=pc
+
+> alter type ct rename attribute w to ww cascade
+-- ALTER TYPE
+
+> insert into ty values (3, 'yes')
+-- INSERT 0 1
+
+> insert into ty values (3, 'no')
+ERROR 23514: new row for relation "ty" violates check constraint "tc"
+DETAIL: Failing row contains (3, no).
+OBJECTS: schema=a57w table=ty constraint=tc
+
+> select conrelid::regclass, pg_get_constraintdef(oid) from pg_constraint where connamespace = 'a57w'::regnamespace and contype = 'c' order by 1, 2
+conrelid:regclass | pg_get_constraintdef:text
+t | CHECK ((flat(ROW(u, ww)::ct) <> '(1,no)'::text))
+par | CHECK ((flat(ROW(u, ww)::ct) <> '(9,no)'::text)) NO INHERIT
+ty | CHECK ((flat(ROW(u, ww)::ct) <> '(3,no)'::text))
+-- SELECT 3
+
+> select pg_get_indexdef('k_i'::regclass), pg_get_statisticsobjdef_expressions(oid) from pg_statistic_ext where stxname = 'k_s'
+pg_get_indexdef:text | pg_get_statisticsobjdef_expressions:text[]
+CREATE UNIQUE INDEX k_i ON a57w.k USING btree (flat(ROW(u, ww)::ct)) WHERE (flat(ROW(u, ww)::ct) <> '(0,x)'::text) | {"flat(ROW(u, ww)::ct)"}
+-- SELECT 1
+
+> select pg_get_expr(polqual, polrelid) from pg_policy where polrelid = 'p'::regclass
+pg_get_expr:text
+(ROW(u, ww)::ct = ROW(u, 'mine'::text)::ct)
+-- SELECT 1
+
+> select pg_get_triggerdef(oid) from pg_trigger where tgname = 'differs'
+pg_get_triggerdef:text
+CREATE TRIGGER differs AFTER UPDATE ON a57w.tr FOR EACH ROW WHEN (((old.u IS DISTINCT FROM new.u) OR (old.ww IS DISTINCT FROM new.ww))) EXECUTE FUNCTION say()
+-- SELECT 1
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename in ('vi', 'vu') order by rulename
+pg_get_ruledef:text
+CREATE RULE vi AS
+    ON INSERT TO a57w.v DO INSTEAD  INSERT INTO base (id, c)
+  VALUES (1, ROW(new.u, new.ww)::ct);
+CREATE RULE vu AS
+    ON UPDATE TO a57w.v DO INSTEAD  UPDATE base SET c = ROW(new.u, new.ww)::ct
+  WHERE ((base.c).u = old.u);
+-- SELECT 2
+
+> select pg_get_partkeydef('pt'::regclass)
+pg_get_partkeydef:text
+LIST (flat(ROW(u, ww)::ct))
+-- SELECT 1
+
+> alter table t rename u to x
+-- ALTER TABLE
+
+> alter table t rename ww to u
+-- ALTER TABLE
+
+> alter table t rename x to ww
+-- ALTER TABLE
+
+> insert into t values (7, 'seven') returning *
+ww:int4 | u:text
+7 | seven
+-- INSERT 0 1
+
+> alter table tr add extra int
+-- ALTER TABLE
+
+> alter table tr rename extra to more
+-- ALTER TABLE
+
+> update tr set more = 1
+-- UPDATE 1
+
+> update tr set u = 2
+-- UPDATE 1
+
+> select * from lg where r like 'differs%' order by 1
+r:text
+differs (1,b)
+differs (2,b,1)
+-- SELECT 2
+
+> create table dr(u int, w text, z int)
+-- CREATE TABLE
+
+> create policy dp on dr using (u > 0)
+-- CREATE POLICY
+
+> alter table dr enable row level security
+-- ALTER TABLE
+
+> insert into dr values (1, 'a', 1), (-1, 'b', 2)
+-- INSERT 0 2
+
+> grant select on dr to a57w_reader
+-- GRANT
+
+> alter table dr drop w
+-- ALTER TABLE
+
+> alter table dr add w int
+-- ALTER TABLE
+
+> alter table dr rename w to z2
+-- ALTER TABLE
+
+> set role a57w_reader
+-- SET
+
+> select * from dr
+u:int4 | z:int4 | z2:int4
+1 | 1 | NULL
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a57w cascade
+-- DROP SCHEMA
+
+> drop role a57w_reader
+-- DROP ROLE
+

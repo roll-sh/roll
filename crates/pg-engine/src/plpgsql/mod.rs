@@ -751,7 +751,13 @@ pub fn call_function_coll(
     // A non-volatile function's queries see the calling query's snapshot; a volatile one's
     // each take their own.
     let start = std::time::Instant::now();
-    let r = ctx.in_function(f.volatility != 'v', || call_function_in(ctx, f, args, coll));
+    if ctx.sess.nobodys() {
+        return Err(crate::error::internal(format!("function {} would run with the engine's own rights", f.name)));
+    }
+    // (Its statements are its own, also where a stored definition's constants are folded.)
+    let _open = crate::catalog::seal::seal(false);
+    let run = || ctx.in_function(f.volatility != 'v', || call_function_in(ctx, f, args, coll));
+    let r = crate::types::cast::in_world(crate::types::cast::CastWorld::Catalog, run);
     // pgstat_end_function_usage (not for a call that failed).
     if r.is_ok() {
         let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1116,6 +1122,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                         ) => {
                             let one = Function {
                                 body: text.clone(),
+                                body_at: off,
                                 ..f.clone()
                             };
                             let bind = |custom: bool| {
@@ -1486,6 +1493,7 @@ pub(crate) fn sql_record_type(ctx: &ExecCtx, f: &Function, bodies: &[u32]) -> Op
             };
             let one = Function {
                 body: crate::sql::parse::stmt_text(&f.body, last).trim_end_matches(';').to_string(),
+                body_at: crate::sql::parse::stmt_offset(&f.body, last),
                 ..f.clone()
             };
             let args: Vec<Expr> = f.args.iter().enumerate().map(|(i, (_, t))| Expr::Outer(1, i, t.clone())).collect();
@@ -3292,7 +3300,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         collate,
                     )?
                 {
-                    self.vars[slot].coll = Some(c.name);
+                    self.vars[slot].coll = Some(crate::types::collation::identity(&c));
                 }
                 self.vars[slot].constant = *constant;
                 self.vars[slot].not_null = *not_null;
