@@ -141,6 +141,15 @@ fn lease(id: &str) -> String {
     format!("mysql:db:{id}")
 }
 
+/// All of a node's cluster layer stands still, as when its machine is suspended, or goes on. (A release build can't, and
+/// there only what renews leases does: what ends them goes on.)
+fn suspend(c: &Cluster, on: bool) {
+    #[cfg(debug_assertions)]
+    c.fault_suspend(on);
+    #[cfg(not(debug_assertions))]
+    c.fault_freeze(on);
+}
+
 /// Which of `all` has database `id`, once it's where it stays: made on one node, it may belong on
 /// another.
 async fn owner(all: &[Machine], id: &str) -> usize {
@@ -229,8 +238,8 @@ async fn a_node_without_the_lease_answers_nothing() {
     let mut old = all[at].node.connect(&url).await.unwrap();
     old.query_drop("BEGIN").await.unwrap();
     old.query_drop("SELECT @@version").await.unwrap();
-    // It neither renews its leases nor hears that they are gone.
-    all[at].cluster.fault_freeze(true);
+    // It neither renews its leases nor hears that they are gone: nothing on it does before it is asked.
+    suspend(&all[at].cluster, true);
     let insert = async {
         while !all[1 - at].has(&id) {
             if let Ok(mut c) = all[1 - at].node.connect(&url).await {
@@ -241,6 +250,7 @@ async fn a_node_without_the_lease_answers_nothing() {
         all[1 - at].node.connect(&url).await.unwrap().query_drop("INSERT INTO t VALUES (1)").await.unwrap();
     };
     timeout(MS * 15_000, insert).await.expect("the other node takes over");
+    assert!(!cfg!(debug_assertions) || all[at].node.engine.in_use(&id), "something told the node, and this shows nothing");
     let told = timeout(MS * 5000, old.query::<i64, _>("SELECT COUNT(*) FROM t")).await.unwrap();
     assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
 }
@@ -348,7 +358,10 @@ async fn nothing_is_well_with_what_was_read_of_a_commit_that_is_lost() {
             all[at].cluster.fault_freeze(true);
             let other = async {
                 loop {
-                    if let Ok(mut c) = all[1 - at].node.connect(&url).await {
+                    // (Before it has the database itself, it asks the old one.)
+                    if let Ok(mut c) = all[1 - at].node.connect(&url).await
+                        && all[1 - at].has(&id)
+                    {
                         return rows(&mut c).await;
                     }
                     sleep(MS * 50).await;
@@ -789,7 +802,8 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
 }
 
 /// `first`: what happens to nodes, in any order, before it goes on with any of these.
-/// `readers`: those that stay connected only read.
+/// `readers`: those that stay connected only read, and a node that freezes does so as a whole, as when its machine is
+/// suspended: what ends its leases stands still too.
 async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> Vec<String> {
     let flaky = if seed.is_multiple_of(2) { 0.0 } else { 0.003 };
     let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
@@ -844,9 +858,10 @@ async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> V
             2 => {
                 // A node with something to lose, for longer than its lease lasts.
                 let at = all.iter().position(|m| dbs.iter().any(|d| m.has(&d.id))).unwrap_or(at);
-                all[at].cluster.fault_freeze(true);
+                let stops = |on| if readers { suspend(&all[at].cluster, on) } else { all[at].cluster.fault_freeze(on) };
+                stops(true);
                 sleep(MS * rng.gen_range(1500..5000)).await;
-                all[at].cluster.fault_freeze(false);
+                stops(false);
                 "froze"
             }
             3 => {
@@ -1027,13 +1042,14 @@ async fn who_came_by_a_node_that_stands_still_leaves_no_locks() {
         let (_w, all, id, url) = pair(&format!("mysql_stale_locks_{n}")).await;
         let at = owner(&all, &id).await;
         let (owner, entry) = (&all[at], &all[1 - at]);
-        let stay = owner.cluster.tenure(&lease(&id));
+        let (stay, known) = (owner.cluster.tenure(&lease(&id)), owner.cluster.nodes().len());
         let r = locks_of_a_node_that_stands_still(owner, entry, &url).await;
         if stay.is_some() && owner.cluster.tenure(&lease(&id)) == stay {
             return r.unwrap();
         }
         // The machine stood still, and the owner lost the database itself: that says nothing about the other node.
-        eprintln!("STALE: try {n}: the owner's own lease ran out, and {r:?}");
+        let s = owner.cluster.stats();
+        eprintln!("STALE: try {n}: the owner's own lease is gone (it knew of {known} nodes; since it began {} ran out and {} were handed over), and {r:?}", s.fenced, s.handoffs);
     }
     panic!("the owner never keeps its database for as long as this takes");
 }
