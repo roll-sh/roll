@@ -194,7 +194,9 @@ fn hands_on(e: &mut Expr) -> bool {
     if e.ty.kind != Kind::Decimal {
         return false;
     }
-    let of = |e: &mut Expr| drop(crate::walk::deeper(|| hands_on(e)));
+    let of = |e: &mut Expr| {
+        crate::walk::deeper(|| hands_on(e));
+    };
     match &mut e.kind {
         ExprKind::Call { function, args } => {
             let from = match function.0.name() {
