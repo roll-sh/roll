@@ -291,13 +291,31 @@ impl Typing<'_> {
         let below_it = to.is_some();
         let (low, high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
-        let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        let [mut above, mut below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        // Whether a change is refused mustn't hang on which bound a row fails first: the one that is no number is asked first.
+        let text = |e: &Expr| e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set);
+        let is_const = |e: &Expr| matches!(e.kind, ExprKind::Const(_));
+        let mut last_first = false;
+        if self.env.writing && self.env.mode.strict {
+            if x.ty.kind == Kind::Time && [&low, &high].iter().any(|e| text(e) && !is_const(e)) && [&low, &high].iter().any(|e| is_const(e)) {
+                (above.by, below.by) = (As::Real, As::Real);
+            }
+            let no_number = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1);
+            last_first = no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
+            if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e)) {
+                return Err(Error::new(1292, "Truncated incorrect INTEGER value: ''"));
+            }
+        }
         let one = |op, x: Expr, e: Expr, by| {
             let nullable = x.nullable || e.nullable;
             truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
         let nullable = x.nullable || low.nullable || high.nullable;
-        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)]), nullable))
+        let mut both = vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)];
+        if last_first {
+            both.reverse();
+        }
+        Ok(truth(ExprKind::And(both), nullable))
     }
 
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
@@ -365,6 +383,26 @@ impl Typing<'_> {
             (Some(e), _) => Err(e),
             (None, _) => Ok(()),
         }
+    }
+
+    /// A number that is written beside a column of dates or times has to say one, in a change: 1292 on an empty table too.
+    pub fn number_fits(self, e: &Expr, beside: &Expr, column: Option<&str>) -> Result<()> {
+        let ExprKind::Const(v @ (Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_))) = &e.kind else { return Ok(()) };
+        let (Some(column), true) = (column, self.env.writing && self.env.mode.strict) else { return Ok(()) };
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let (what, made) = match beside.ty.kind {
+            Kind::Date => ("date", cast::to_datetime(v, &e.ty, &mut env)?.is_some()),
+            Kind::DateTime | Kind::Timestamp => ("datetime", cast::to_datetime(v, &e.ty, &mut env)?.is_some()),
+            Kind::Time => ("time", cast::to_time(v, &e.ty, &mut env)?.is_some()),
+            _ => return Ok(()),
+        };
+        if made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
+        Err(Error::new(1292, format!("Incorrect {what} value: '{text}' for column '{column}' at row 1")))
     }
 
     /// The date a number says, if it says one.
@@ -508,6 +546,10 @@ impl Typing<'_> {
     /// A constant beside a column of years is a year, `1` as 2001, if it can be. (A year that was computed,
     /// `MAX(y)`, isn't written with zeros in front, and is a number.)
     fn year(self, e: &mut Expr, beside: &Expr) {
+        // (A year is one already; and a number that was sent is itself, 1 and not 2001.)
+        if e.ty.kind == Kind::Year {
+            return;
+        }
         if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year, true) = (&e.kind, &beside.kind, beside.ty.kind, beside.ty.zerofill)
             && let Some(y) = cast::year_beside(v, &e.ty, self.env) {
                 *e = constant(Value::UInt(y), Type::new(Kind::Year));
@@ -578,6 +620,10 @@ impl Typing<'_> {
             let mut by = self.by_one_of(&a, &b, c, dates, several);
             if a.ty.is_string() && b.ty.is_temporal() && !days {
                 by.0.by = As::Str(c);
+            }
+            // Beside a time every text of a list is one. (Alone it's compared as a text.)
+            if several && a.ty.kind == Kind::Time && b.ty.is_string() && !matches!(b.kind, ExprKind::Const(_)) {
+                by.0.by = As::Time;
             }
             (b, by)
         }).collect();

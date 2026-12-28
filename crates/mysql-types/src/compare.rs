@@ -117,12 +117,14 @@ pub struct Comparator {
     b: Type,
     /// That side is a constant: a text there that is no date is an error, not just before all dates.
     constant: [bool; 2],
+    /// That side isn't the same in every row. What is no date or time there ends a change (a constant was looked at before).
+    varies: [bool; 2],
 }
 
 impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
     pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
-        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()] }
+        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()] }
     }
 
     /// `x BETWEEN low AND high`: as the three are compared together. Numbers among texts make all of
@@ -165,7 +167,7 @@ impl Comparator {
             _ if t.is_string() || t.kind == Kind::Geometry => As::Str(t.collation),
             _ => As::Int,
         };
-        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2] }
+        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2] }
     }
 
     /// `None` when a side is NULL.
@@ -201,12 +203,13 @@ impl Comparator {
                 c.compare(&x, &y)
             }
             As::DateTime => {
-                let x = date_side(a, &self.a, self.b.kind, self.constant[0], env)?;
-                let y = date_side(b, &self.b, self.a.kind, self.constant[1], env)?;
+                let x = fitting(self.varies[0], env, |env| date_side(a, &self.a, self.b.kind, self.constant[0], env))?;
+                let y = fitting(self.varies[1], env, |env| date_side(b, &self.b, self.a.kind, self.constant[1], env))?;
                 x.cmp(&y)
             }
             As::Time => {
-                match (cast::to_time(a, &self.a, env)?, cast::to_time(b, &self.b, env)?) {
+                let x = fitting(self.varies[0], env, |env| cast::to_time(a, &self.a, env))?;
+                match (x, fitting(self.varies[1], env, |env| cast::to_time(b, &self.b, env))?) {
                     (Some(x), Some(y)) => x.cmp(&y),
                     _ => return Ok(None),
                 }
@@ -262,6 +265,18 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
     let whole = |c: &Arg, k: &Arg| c.column && c.ty.is_integer() && matches!(&k.value, Some(Value::Bytes(v)) if std::str::from_utf8(v).is_ok_and(|s| s.parse::<i128>().is_ok()));
     let decimal = |c: &Arg, k: &Arg| c.column && c.ty.kind == Kind::Decimal && k.ty.is_string() && k.value.is_some();
     if whole(a, b) || whole(b, a) || decimal(a, b) || decimal(b, a) { As::Decimal } else { numbers }
+}
+
+/// What `read` makes of a value of a row. When it warns that the value doesn't fit, a strict change ends: it must not take
+/// or leave a row for a value that says nothing.
+fn fitting<T>(varies: bool, env: &mut Env, read: impl FnOnce(&mut Env) -> Result<T>) -> Result<T> {
+    let before = env.warnings.count;
+    let made = read(env)?;
+    if varies && env.writing && env.mode.strict && env.warnings.count > before {
+        let said = env.warnings.kept.last().map_or_else(|| "Incorrect datetime value".into(), |w| w.message.clone());
+        return Err(Error::new(1292, said));
+    }
+    Ok(made)
 }
 
 fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) -> Result<crate::temporal::DateTime> {

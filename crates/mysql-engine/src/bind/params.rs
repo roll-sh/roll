@@ -142,6 +142,9 @@ impl Binder<'_> {
         if want.kind == Kind::Time && sits != Sits::Free && !self.skipped {
             return self.time(at, sent());
         }
+        if matches!(want.kind, Kind::Year | Kind::Bit) && sits != Sits::Free && !self.skipped {
+            return self.counted(at, sent(), want);
+        }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
             return Ok(sent());
         }
@@ -170,6 +173,33 @@ impl Binder<'_> {
             return Ok(typing::constant(made, ty));
         }
         Ok(typing::constant(made, made_ty))
+    }
+
+    /// A parameter that is compared with a year or bits: a whole number, and beside a year itself, 1 and not 2001.
+    fn counted(&mut self, at: ast::Span, sent: Expr, want: &Type) -> Bound<Expr> {
+        let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
+        if v.is_null() || sent.ty.is_temporal() || sent.ty.literal_bits || sent.ty.is_string() && sent.ty.is_binary() {
+            return Ok(sent);
+        }
+        let mut env = self.types.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let text = cast::to_text(v, &sent.ty, &env);
+        let digits = text.trim_ascii();
+        let digits = digits.strip_prefix(b"-").or(digits.strip_prefix(b"+")).unwrap_or(digits);
+        if sent.ty.is_string() && (digits.is_empty() || !digits.iter().all(u8::is_ascii_digit)) {
+            let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(&text));
+            if self.types.env.writing && self.types.env.mode.strict {
+                return Err(Error::new(1292, message).into());
+            }
+            self.note(at, 1292, message);
+        }
+        if want.kind == Kind::Bit {
+            return Ok(sent);
+        }
+        let n = cast::to_f64(v, &sent.ty, &mut env)?;
+        // (One below 0 is no year whatever is made of it.)
+        Ok(if n < 0.0 { sent } else { typing::constant(Value::UInt(n.min(65_535.0) as u64), Type::new(Kind::Year)) })
     }
 
     /// A parameter that is compared with a date.
