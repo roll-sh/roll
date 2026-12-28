@@ -125,7 +125,7 @@ impl Waits<'_> {
                 return false;
             }
         }
-        self.stays.get_or_insert_with(|| room.stays()).may(has, lacks)
+        self.stays.get_or_insert_with(|| room.stays()).may(has, lacks, in_use)
     }
 
     /// It found no room (once more), though what it lacked may have been there: then it goes to the end of the line, or nobody

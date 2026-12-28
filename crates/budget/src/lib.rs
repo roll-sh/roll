@@ -85,8 +85,11 @@ struct Held {
     all: Counts,
     /// What of it can go.
     spare: Counts,
-    /// What of it those hold who wait for more and keep what they have: [`Stays`].
+    /// What of it those hold who wait for more and keep what they have ([`Stays`]), with what is in use of their databases'
+    /// `spare`.
     stay: Counts,
+    /// That, which is there once for all of a database who wait: for how many, and how much.
+    in_use: HashMap<Arc<str>, (usize, usize)>,
     /// Who can give it up.
     keepers: Vec<(Who, Weak<dyn Spares>)>,
     /// When it was last asked for for those who wait.
@@ -157,6 +160,25 @@ impl Held {
     fn without_spare(&self, who: &Who) -> (usize, usize) {
         let ((owner, database), (o, d)) = (self.all.of(who), self.spare.of(who));
         (owner - o, database - d)
+    }
+
+    /// One more who waits, of a database that is using so much of what it keeps to spare.
+    fn stays(&mut self, who: &Who, has: usize, in_use: usize) {
+        let (waiting, before) = self.in_use.entry(who.database.clone()).or_default();
+        *waiting += 1;
+        self.stay.uncount(who, std::mem::replace(before, in_use));
+        self.stay.count(who, has + in_use);
+    }
+
+    fn goes_on(&mut self, who: &Who, has: usize) {
+        self.stay.uncount(who, has);
+        if let Some((waiting, in_use)) = self.in_use.get_mut(&who.database) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                self.stay.uncount(who, *in_use);
+                self.in_use.remove(&who.database);
+            }
+        }
     }
 }
 
@@ -500,28 +522,34 @@ impl Drop for InLine<'_> {
 pub struct Stays {
     budget: Arc<Budget>,
     who: Who,
-    n: usize,
+    /// What they hold, while they wait.
+    has: Option<usize>,
 }
 
 impl Stays {
-    /// Whether they may wait (on) for `lacks` more, holding `has`. It is to be asked again and again: those who could help may
-    /// begin to wait themselves.
-    pub fn may(&mut self, has: usize, lacks: usize) -> bool {
+    /// Whether they may wait (on) for `lacks` more, holding `has`, while their database is using `in_use` of what it keeps to
+    /// spare ([`Hold::spare_in_use`]): that can't go before those who wait do. It is to be asked again and again: those who
+    /// could help may begin to wait themselves.
+    pub fn may(&mut self, has: usize, lacks: usize, in_use: usize) -> bool {
         // One lock for both, or two who ask at one moment wouldn't see each other.
         let mut h = self.budget.held.lock();
-        h.stay.uncount(&self.who, std::mem::take(&mut self.n));
-        let may = has.checked_add(lacks).is_some_and(|n| self.budget.allows(&h.stay, &self.who, n).is_ok());
+        if let Some(has) = self.has.take() {
+            h.goes_on(&self.who, has);
+        }
+        h.stays(&self.who, has, in_use);
+        let may = self.budget.allows(&h.stay, &self.who, lacks).is_ok();
         if may {
-            h.stay.count(&self.who, has);
-            self.n = has;
+            self.has = Some(has);
+        } else {
+            h.goes_on(&self.who, has);
         }
         may
     }
 
     /// They go on, for now at least.
     pub fn go_on(&mut self) {
-        if self.n > 0 {
-            self.budget.held.lock().stay.uncount(&self.who, std::mem::take(&mut self.n));
+        if let Some(has) = self.has.take() {
+            self.budget.held.lock().goes_on(&self.who, has);
         }
     }
 }
@@ -580,7 +608,7 @@ impl Hold {
 
     /// For one who may have to wait for more and keep what they have.
     pub fn stays(&self) -> Stays {
-        Stays { budget: self.budget.clone(), who: self.who.clone(), n: 0 }
+        Stays { budget: self.budget.clone(), who: self.who.clone(), has: None }
     }
 
     /// [`Budget::left`] of whose this is.
@@ -679,7 +707,7 @@ mod tests {
 
     fn nothing_is_left(b: &Budget) -> bool {
         let h = b.held.lock();
-        [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty()) && h.waiting.is_empty()
+        [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty()) && h.in_use.is_empty() && h.waiting.is_empty()
     }
 
     #[tokio::test(start_paused = true)]
@@ -926,20 +954,28 @@ mod tests {
         let (a, a2, b, c) = (of("a", "1"), of("a", "2"), of("b", "3"), of("c", "4"));
         let (mut wa, mut wa2, mut wb, mut wc) = (a.stays(), a2.stays(), b.stays(), c.stays());
         // 400 of the node are open to each. Whoever else holds something isn't asked: they will be gone.
-        assert!(wa.may(200, 100));
-        assert!(!wb.may(150, 60), "200, 150 and 60 are more than 400, and both would wait");
-        assert!(wb.may(150, 50));
-        assert!(!wc.may(40, 20) && wc.may(40, 10));
+        assert!(wa.may(200, 100, 0));
+        assert!(!wb.may(150, 60, 0), "200, 150 and 60 are more than 400, and both would wait");
+        assert!(wb.may(150, 50, 0));
+        assert!(!wc.may(40, 20, 0) && wc.may(40, 10, 0));
         // The first turns out to lack more, now that the others wait too: there is nobody left who could help.
-        assert!(!wa.may(200, 20) && wa.may(200, 10));
+        assert!(!wa.may(200, 20, 0) && wa.may(200, 10, 0));
         wb.go_on();
-        assert!(wa.may(200, 100));
+        assert!(wa.may(200, 100, 0));
         // One owner's databases, and a database alone.
         drop((wb, wc));
-        assert!(!wa2.may(150, 60) && wa2.may(150, 50));
+        assert!(!wa2.may(150, 60, 0) && wa2.may(150, 50, 0));
         drop(wa2);
-        assert!(!wa.may(250, 60) && wa.may(250, 50));
-        drop(wa);
+        assert!(!wa.may(250, 60, 0) && wa.may(250, 50, 0));
+        // What a database is using of what it keeps to spare doesn't go before they do, and is there once for all who wait.
+        let (mut wa, mut again, mut wb) = (a.stays(), a.stays(), b.stays());
+        assert!(wa.may(150, 50, 50));
+        assert!(!wb.may(100, 60, 50) && wb.may(100, 40, 50));
+        drop(wb);
+        assert!(again.may(50, 50, 50) && !again.may(50, 60, 50));
+        wa.go_on();
+        assert!(again.may(50, 200, 50) && !again.may(50, 210, 50));
+        drop((wa, again));
         assert!(nothing_is_left(&all));
     }
 
