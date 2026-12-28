@@ -310,17 +310,17 @@ async fn one_that_needs_nearly_all_isnt_left_waiting_for_nobody() {
     assert_eq!(holds.await.unwrap(), "2\n");
 }
 
-/// Many small statements whose trigger needs much more than they do, in a third of the memory (they hold 26 MB, the trigger
-/// one, and each needs 3 more to bind it): what is kept for one beside what it has taken is for the others when it waits, or
+/// Many small statements whose trigger needs much more than they do, in a sixth of the memory (they hold 13 MB, the trigger
+/// half of one, and each needs 2 more to bind it): what is kept for one beside what it has taken is for the others when it waits, or
 /// all of it would be kept and nobody get on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_that_fire_a_large_trigger_are_all_answered() {
-    let n = Node::with(32 << 20).await;
+    let n = Node::with(16 << 20).await;
     let mut s = n.session(Some("test")).await;
-    for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(10_000))] {
+    for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(5000))] {
         assert_eq!(run(&mut s, &sql).await, "");
     }
-    let own = list(800);
+    let own = list(400);
     let (said, took) = n.at_once(40, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND id = 1", i * 10)).await;
     println!("{} of 40 that fire a large trigger, after {took:.1?}", said.iter().filter(|s| s.is_empty()).count());
     assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
@@ -362,7 +362,8 @@ async fn two_databases_never_wait_for_each_other() {
         let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(60_000));
         assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
     }
-    let sql = format!("INSERT INTO fires SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.3) = 0", list(100_000));
+    // (Each has its rows, and is there, before the other one's trigger comes.)
+    let sql = format!("INSERT INTO fires SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(1) = 0", list(100_000));
     for _ in 0..3 {
         let began = Instant::now();
         let ((x, _), (y, _)) = tokio::join!(a.at_once(1, |_| sql.clone()), b.at_once(1, |_| sql.clone()));
