@@ -50533,3 +50533,9 @@ So does whatever the server drops with CASCADE by itself: a temporary table's ro
 (a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+
+## A class's clause takes its place among a scan's conditions by cost (agent 368, cand/a368-50, 2026-12-28)
+
+`WHERE v = 1 AND v = 1 AND nextval('s') > 6` (or `v = k AND k = 1 AND ..`) asked nextval of every row, `v = 1` after it, and gave other rows than 18.6: the class's clauses (`ec_scan_constants`) are put behind the others, and the
+conditions had been sorted before. They are sorted again when a class made some (`order_restrictions`, order_qual_clauses). Older, on tables with and without a policy. Found by agent 373. Golden `a368_class_clause_order`.
+**Open**, older: `EXISTS (.. WHERE .. AND nextval('s') > 6)` is a hash semi join here; 18.6 keeps it a SubPlan (convert_EXISTS_sublink_to_join refuses a volatile WHERE).
