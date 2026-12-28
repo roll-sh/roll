@@ -392,6 +392,9 @@ impl Ddl<'_, '_> {
         }
         let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
         self.not_in_use(t.oid, "CREATE INDEX", &t.name)?;
+        if rv.inh && t.partkey.is_some() {
+            self.inheritors_not_in_use(t.oid, "CREATE INDEX")?;
+        }
         // ProcessUtilitySlow checks the whole partition tree first.
         if rv.inh && t.partkey.is_some() && (s.unique || s.primary) {
             let foreign = self
@@ -6664,14 +6667,13 @@ impl Ddl<'_, '_> {
             before: cat.clone(),
             concurrently: matches!(how, Deletion::Concurrently),
         };
-        if internal {
-            // heap_drop_with_catalog's CheckTableNotInUse (an open cursor reads the table, say).
-            for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
-                if let Some(t) = cat.tables.get(&t.obj.1) {
-                    self.ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
-                }
+        // heap_drop_with_catalog's CheckTableNotInUse, of each table that goes (an open cursor reads it, say).
+        for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
+            if let Some(t) = cat.tables.get(&t.obj.1) {
+                self.not_in_use(t.oid, "DROP TABLE", &t.name)?;
             }
-        } else {
+        }
+        if !internal {
             // What sql_drop event triggers will see.
             super::event_trigger::note_dropped(
                 &cat,
