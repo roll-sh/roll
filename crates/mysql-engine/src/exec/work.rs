@@ -296,6 +296,10 @@ impl Host for Evaluation {
         self.budget.give(bytes);
     }
 
+    fn taken(&self) -> usize {
+        self.budget.memory.load(Relaxed)
+    }
+
     fn tick(&self) -> Result<()> {
         self.killer.check()?;
         let held = self.given.lock().unwrap().elapsed();

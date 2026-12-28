@@ -19,8 +19,6 @@ use std::time::{Duration, Instant};
 const EVERY: u32 = 64;
 /// What is there more than was counted, before it's counted too.
 const STEP: usize = 256 << 10;
-/// At most so much is left out for constants: some may be gone and nobody said so.
-const CONSTANTS: usize = 64 << 20;
 
 thread_local! {
     /// The innermost that is at work on this thread.
@@ -37,8 +35,8 @@ struct Bounds<'a> {
     began: Instant,
     /// How long others had the thread meanwhile.
     waited: Cell<Duration>,
-    /// Bytes of constants that were computed.
-    constants: Cell<isize>,
+    /// What functions' results held of the statement's when this began.
+    results: usize,
     work: RefCell<Work>,
     left: Cell<u32>,
 }
@@ -52,7 +50,7 @@ struct Ended(Error);
 /// text it is made of, and what functions of constants answered, which is the statement's until its last copy is gone
 /// (`mysql_types::Work`).
 pub fn bounded<T>(grown: &Grown, work: &Work, options: &WorkOptions, f: impl FnOnce() -> T) -> Result<T> {
-    let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), options, began: Instant::now(), waited: Cell::default(), constants: Cell::new(0), work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
+    let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), options, began: Instant::now(), waited: Cell::default(), results: work.taken(), work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
     struct Around(*const Bounds<'static>);
     impl Drop for Around {
         fn drop(&mut self) {
@@ -94,16 +92,6 @@ pub fn long_step() {
     }
 }
 
-/// A function of constants answered `made` bytes, and its arguments of `gone` bytes aren't there any more.
-pub fn constant(made: usize, gone: usize) {
-    let b = AT_WORK.get();
-    if made + gone > 0 && !b.is_null() {
-        // SAFETY: as above.
-        let constants = unsafe { &(*b).constants };
-        constants.set(constants.get().saturating_add_unsigned(made).saturating_sub_unsigned(gone));
-    }
-}
-
 impl Bounds<'_> {
     #[inline]
     fn step(&self) {
@@ -141,7 +129,9 @@ impl Bounds<'_> {
         if holds > most {
             return Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", most >> 20)));
         }
-        let more = holds.saturating_sub(self.grown.is_planned() + (self.constants.get().max(0) as usize).min(CONSTANTS));
+        // What a constant holds that was computed: exactly that is counted by its function.
+        let results = self.work.try_borrow().map_or(0, |w| w.taken()).saturating_sub(self.results);
+        let more = holds.saturating_sub(self.grown.is_planned() + results);
         // Some of it was counted where it was made: a view's columns.
         let counted = self.grown.bytes().saturating_sub(self.counted);
         if more > counted + STEP { self.grown.add(more - counted) } else { Ok(()) }

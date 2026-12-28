@@ -183,12 +183,7 @@ impl Typing<'_> {
             let mut env = self.env.clone();
             env.warnings.clear();
             match bound.eval(&values, &mut env) {
-                Ok(v) if env.warnings.count == 0 => {
-                    // (Of less than 256 bytes nobody holds a part.)
-                    let held = |v: &Value| Some(v.heap_size()).filter(|n| *n >= 256).unwrap_or(0);
-                    crate::bounds::constant(held(&v), values.iter().map(held).sum());
-                    return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
-                }
+                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength }),
                 Err(e) if e.is_interrupt() => return Err(e),
                 _ => {}
             }
