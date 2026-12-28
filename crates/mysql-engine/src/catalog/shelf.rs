@@ -58,7 +58,7 @@ impl Compiled {
 
 /// Something that can go.
 enum One<'a> {
-    Body(Arc<Slot>),
+    Body(&'a Slot),
     Routine(&'a Name),
     Relation(&'a str, &'a str),
 }
@@ -200,11 +200,20 @@ impl Shelf {
 const AT_ONCE: usize = 256 << 10;
 
 impl budget::Spares for Shelf {
-    /// (Its locks are held for no longer than it takes to look something up: nobody waits, or asks for room, with one.)
+    /// Whoever asks may measure what they allocate meanwhile: what goes was allocated by others.
     fn give_up(&self, n: usize) -> usize {
+        thread_heap::aside(|| self.let_go(n))
+    }
+}
+
+impl Shelf {
+    /// (Its locks are held for no longer than it takes to look something up: nobody waits, or asks for room, with one.)
+    fn let_go(&self, n: usize) -> usize {
         let n = n.max(AT_ONCE);
         let mut found: Vec<(u64, usize, One)> = Vec::new();
-        for slot in self.bodies.lock().unwrap().iter().filter_map(Weak::upgrade) {
+        // (Whoever else has one may let go of it now: then it is dropped at the end, with the others.)
+        let slots: Vec<Arc<Slot>> = self.bodies.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+        for slot in &slots {
             let bytes = slot.program.lock().unwrap().as_ref().filter(|p| Arc::strong_count(p) == 1).map(|p| p.bytes);
             if let Some(bytes) = bytes {
                 found.push((slot.used.load(Relaxed), bytes, One::Body(slot)));
@@ -243,8 +252,7 @@ impl budget::Spares for Shelf {
         let routines_gone: Vec<_> = names.iter().map(|n| routines.remove(n)).collect();
         let relations_gone: Vec<_> = tables.iter().filter_map(|(schema, name)| relations.get_mut(schema)?.remove(name)).collect();
         drop((routines, relations));
-        // Whoever asks may measure what they allocate meanwhile: this was allocated by others.
-        thread_heap::aside(|| drop((bodies, routines_gone, relations_gone)));
+        drop((bodies, slots, routines_gone, relations_gone));
         gone
     }
 }

@@ -84,6 +84,8 @@ struct Held {
     spare: Counts,
     /// Who can give it up.
     keepers: Vec<(Who, Weak<dyn Spares>)>,
+    /// When it was last asked for for those who wait.
+    looked: Option<Instant>,
     /// In the order they came.
     waiting: VecDeque<Waiting>,
 }
@@ -241,6 +243,24 @@ impl Budget {
         gone > 0
     }
 
+    /// Have made room for those who wait, by whichever of them is the first to ask again: for the first of each database.
+    fn look(self: &Arc<Self>) {
+        let waiting: Vec<(Who, usize)> = {
+            let mut h = self.held.lock();
+            let now = Instant::now();
+            if h.spare.node == 0 || h.looked.is_some_and(|at| now < at + LOOK) {
+                return;
+            }
+            h.looked = Some(now);
+            let mut databases = HashSet::new();
+            h.waiting.iter().filter(|w| !w.to.is_closed() && databases.insert(w.who.database.clone())).map(|w| (w.who.clone(), w.n)).collect()
+        };
+        for (who, n) in &waiting {
+            self.make_room(who, *n);
+        }
+        self.grant();
+    }
+
     /// Those whose spares may be asked for from now on, until they are dropped.
     pub fn keeps_spares(&self, who: &Who, spares: Weak<dyn Spares>) {
         let mut h = self.held.lock();
@@ -283,11 +303,7 @@ impl Budget {
                     got.waits = false;
                     return Ok(hold);
                 }
-                Err(_) if look < until => {
-                    if self.make_room(who, n) {
-                        self.grant();
-                    }
-                }
+                Err(_) if look < until => self.look(),
                 _ => {
                     drop(got);
                     return self.take(who, n);
