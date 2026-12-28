@@ -3333,25 +3333,7 @@ impl Ddl<'_, '_> {
                 "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS",
             ));
         }
-        if parent.oid != t.oid && !self.is_superuser() {
-            // checkFkeyPermissions: REFERENCES on the table or on every referenced column.
-            let (me, dbo) = (self.me(), self.db_owner());
-            let ok = self
-                .cat
-                .rel_mask(parent.oid, me, dbo)
-                .is_none_or(|(p, _)| p & crate::catalog::acl::REFERENCES != 0)
-                || ref_cols.iter().all(|c| {
-                    self.cat.col_mask(parent.oid, *c as i32 + 1, me, dbo).0
-                        & crate::catalog::acl::REFERENCES
-                        != 0
-                });
-            if !ok {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for table {}", parent.name),
-                ));
-            }
-        }
+        self.may_refer(t, &parent, &ref_cols)?;
         if f.cols.iter().any(|&c| t.columns[c].virtual_gen) {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -3625,6 +3607,30 @@ impl Ddl<'_, '_> {
         period: bool,
     ) -> Result<()> {
         self.validate_fk_locking(t, parent, cols, ref_cols, name, match_full, period, lockmode::SHARE_ROW_EXCLUSIVE)
+    }
+
+    /// checkFkeyPermissions: the right to refer to `ref_cols` of `parent` from `t`.
+    fn may_refer(&self, t: &Table, parent: &Table, ref_cols: &[usize]) -> Result<()> {
+        if parent.oid != t.oid && !self.is_superuser() {
+            // checkFkeyPermissions: REFERENCES on the table or on every referenced column.
+            let (me, dbo) = (self.me(), self.db_owner());
+            let ok = self
+                .cat
+                .rel_mask(parent.oid, me, dbo)
+                .is_none_or(|(p, _)| p & crate::catalog::acl::REFERENCES != 0)
+                || ref_cols.iter().all(|c| {
+                    self.cat.col_mask(parent.oid, *c as i32 + 1, me, dbo).0
+                        & crate::catalog::acl::REFERENCES
+                        != 0
+                });
+            if !ok {
+                return Err(Error::new(
+                    code::INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied for table {}", parent.name),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether foreign key `name` of `cols` of `t` can refer to `ref_cols` of `parent`: their types and collations.
@@ -7803,6 +7809,7 @@ impl Ddl<'_, '_> {
             let Some(parent) = self.cat.tables.get(ref_table).cloned() else { continue };
             // (A partition's copy: its table's key has been looked at.)
             if key.parent == 0 {
+                self.may_refer(&t, &parent, ref_columns)?;
                 self.fk_keys_fit(&key.name, &t, columns, &parent, ref_columns)?;
             }
             // (A partitioned table's rows are its partitions', whose copies of the key are here too.)
