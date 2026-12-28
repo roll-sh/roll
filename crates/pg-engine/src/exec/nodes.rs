@@ -6630,8 +6630,8 @@ fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) ->
     let keys: Vec<SortKey> = cols
         .iter()
         .map(|&c| {
-            let expr = Expr::Col(c, types.get(c).cloned().unwrap_or(crate::types::DataType::Unknown));
-            SortKey { using: super::agg::coll_lt(&expr, Some(plan), ctx), expr, desc: false, nulls_first: false }
+            let ty = types.get(c).cloned().unwrap_or(crate::types::DataType::Unknown);
+            SortKey { using: super::agg::output_lt(plan, c, &ty, ctx), expr: Expr::Col(c, ty), desc: false, nulls_first: false }
         })
         .collect();
     // (No column with an order of its own, nor a bpchar's (without its trailing spaces),
@@ -6729,7 +6729,7 @@ impl Node for DistinctNode {
                             match t.may_sort_by_class() {
                                 true if t.collatable() => super::agg::string_order(&cat, n, t),
                                 true => crate::types::collation::for_sort(&cat, t).filter(|c| !c.deterministic),
-                                false => n.and_then(|n| crate::types::collation::by_name(&cat, n)),
+                                false => n.and_then(|n| crate::types::collation::by_varchar_class(&cat, Some(n), t).or_else(|| crate::types::collation::by_name(&cat, n))),
                             }
                         })
                         .collect()
@@ -6902,7 +6902,7 @@ impl UniqueNode {
             .iter()
             .map(|&c| {
                 let expr = Expr::Col(c, types[c].clone());
-                SortKey { using: super::agg::coll_lt(&expr, Some(&**plan), ctx), expr, desc: false, nulls_first: false }
+                SortKey { using: super::agg::output_lt(plan, c, &types[c], ctx), expr, desc: false, nulls_first: false }
             })
             .collect();
         let norms = types
@@ -7069,7 +7069,7 @@ impl SortedSetOpNode {
             cols.iter()
                 .map(|&c| {
                     let expr = Expr::Col(c, types[c].clone());
-                    SortKey { using: super::agg::coll_lt(&expr, Some(&**plan), ctx), expr, desc: false, nulls_first: false }
+                    SortKey { using: super::agg::output_lt(plan, c, &types[c], ctx), expr, desc: false, nulls_first: false }
                 })
                 .collect(),
         )
@@ -7642,7 +7642,7 @@ impl SetOpNode {
                 let c = match (&cat, self.nondet.get(i), types.get(i)) {
                     (Some(cat), Some(Some(n)), t) => match t {
                         Some(t) if t.may_sort_by_class() => super::agg::string_order(cat, Some(n), t),
-                        _ => crate::types::collation::by_name(cat, n),
+                        _ => t.and_then(|t| crate::types::collation::by_varchar_class(cat, Some(n), t)).or_else(|| crate::types::collation::by_name(cat, n)),
                     },
                     // (Composites with fields under nondeterministic collations.)
                     (Some(cat), _, Some(t)) if t.may_sort_by_class() => {
@@ -9956,7 +9956,7 @@ fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate:
     let by_value = |&(i, k): &(usize, &Expr)| {
         dirs.get(i).is_none_or(|d| d.2.is_none())
             && matches!(column_order(p, k, ctx), Some(None))
-            && (!sorted || ordered_by_value(p, k, ctx) == Some(true))
+            && (!sorted || order_of(p, k, ctx) == Some(Order::Value))
     };
     keys.iter().enumerate().take_while(by_value).count()
 }
@@ -9966,11 +9966,11 @@ fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate:
 /// by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort out because of its input's order asks
 /// this first.
 fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
-    keys.iter().all(|k| match ordered_by_value(p, &k.expr, ctx) {
-        Some(v) => v == key_by_value(k),
+    keys.iter().all(|k| match order_of(p, &k.expr, ctx) {
+        Some(v) => v == key_order(k),
         // (Not found. By the values: only certain of a column that sorts by them whoever sorts it. Else: a merge join may have
         // sorted them by the values.)
-        None if key_by_value(k) => matches!(column_order(p, &k.expr, ctx), Some(None)),
+        None if key_order(k) == Order::Value => matches!(column_order(p, &k.expr, ctx), Some(None)),
         None => !over_merge(p, ctx),
     })
 }
@@ -10020,7 +10020,7 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
         }
         // (What RETURNING gives comes as the rows were found.)
         Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
-        // (In an order of its own, which `ordered_by_value` reads.)
+        // (In an order of its own, which `order_of` reads.)
         Plan::Sort { .. } => false,
         // (No join below.)
         Plan::One
@@ -10036,44 +10036,62 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
     }
 }
 
-/// Whether a Sort by `k` compares the values as they are. (`USING <` beside a made default class is that: `sort_key_for`.)
-fn key_by_value(k: &SortKey) -> bool {
-    k.using.as_ref().is_none_or(|u| u.coll.as_ref().map_or(u.name == "<" && !k.expr.ty().collatable(), |c| c.bytewise()))
+/// What a key is sorted by.
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    /// The values as they are.
+    Value,
+    /// Another: this operator's, of this class's function where it is one's (else a collation's, an enum's labels, the fields' own).
+    By(&'static str, Option<u32>),
 }
 
-/// Of a Sort or an index scan that gives `p` its order: whether `e` is a key of it that goes by the values. None: not a key of it, or
-/// none is found.
-fn ordered_by_value(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<bool> {
+/// What a Sort by `k` goes by. (`USING <` beside a made default class is by the values: `sort_key_for`.)
+fn key_order(k: &SortKey) -> Order {
+    let Some(u) = &k.using else { return Order::Value };
+    match &u.coll {
+        None if u.name == "<" && !k.expr.ty().collatable() => Order::Value,
+        None => Order::By(u.name, None),
+        Some(c) if c.bytewise() && !c.by_function() => Order::Value,
+        Some(c) => Order::By(u.name, crate::catalog::partition::comparator_fn(c)),
+    }
+}
+
+/// Of a Sort or an index scan that gives `p` its order: what `e`, a key of it, goes by. None: not a key of it, or none is found.
+fn order_of(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<Order> {
     let e = e.uncollated();
     match p {
         Plan::Sort { keys, .. } => match keys.iter().find(|k| k.expr.uncollated().same_as(e)) {
-            Some(k) => Some(key_by_value(k)),
+            Some(k) => Some(key_order(k)),
             // (By another member of its class: certain only where all of the Sort is by the values.)
-            None => keys.iter().all(key_by_value).then_some(true),
+            None => keys.iter().all(|k| key_order(k) == Order::Value).then_some(Order::Value),
         },
         Plan::Scan(s) => {
             let (Expr::Col(c, _), (ix, b)) = (e, s.index.as_ref()?) else { return None };
             let i = ix.columns.iter().position(|k| matches!(k.key, crate::catalog::IndexKey::Column(at) if at == *c))?;
             // (`order`: by a made operator class, all of the index's keys in it.)
-            Some(b.order.get(i).is_none_or(|k| k.using.is_none()) && b.coll(i).is_none_or(|k| k.trims_only()))
+            Some(match b.order.get(i).filter(|k| k.using.is_some()) {
+                Some(k) => key_order(k),
+                None if b.coll(i).is_none_or(|k| k.trims_only()) => Order::Value,
+                None => Order::By("<", None),
+            })
         }
-        Plan::Project { input, exprs } => ordered_by_value(input, &super::agg::through_projection(e, exprs)?, ctx),
-        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => ordered_by_value(input, e, ctx),
+        Plan::Project { input, exprs } => order_of(input, &super::agg::through_projection(e, exprs)?, ctx),
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => order_of(input, e, ctx),
         Plan::Join { left, hash, nleft, meta, .. } => {
             // (A key it compares under a collation: its rows come in that one's order.)
             let collated = |i: usize| meta.method == Some(crate::sql::plan::JoinMethod::Merge) && meta.merge_dirs.get(i).is_some_and(|d| d.2.is_some());
             if e.columns().iter().all(|c| c < nleft) {
                 let key = hash.as_ref().and_then(|(l, _)| l.iter().position(|x| x.uncollated().same_as(e)));
-                return if key.is_some_and(collated) { Some(false) } else { ordered_by_value(left, e, ctx) };
+                return if key.is_some_and(collated) { Some(Order::By("<", None)) } else { order_of(left, e, ctx) };
             }
             // (A column of the inner side comes in the order of the outer's that it equals.)
             let (l, r) = hash.as_ref()?;
             let i = r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?;
-            if collated(i) { Some(false) } else { ordered_by_value(left, &l[i], ctx) }
+            if collated(i) { Some(Order::By("<", None)) } else { order_of(left, &l[i], ctx) }
         }
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| ordered_by_value(p.plan(), e, ctx)),
+        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| order_of(p.plan(), e, ctx)),
         // (A system table's columns: a name, an oid, a number.)
-        Plan::SysScan { .. } => Some(true),
+        Plan::SysScan { .. } => Some(Order::Value),
         _ => None,
     }
 }
@@ -10083,9 +10101,10 @@ fn column_order(plan: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<Option<Arc<crate
     let (ty, cat) = (e.ty(), ctx.catalog());
     match (ty.collatable(), e) {
         (false, _) => Some(crate::types::collation::for_sort(&cat, &ty)),
-        (true, Expr::Col(c, _)) => column_collation(plan, *c, ctx).map(|n| super::agg::string_order(&cat, Some(&n), &ty)),
+        // (varchar's operators are text's, whatever class it has: who goes by that says so.)
+        (true, Expr::Col(c, _)) => column_collation(plan, *c, ctx).map(|n| super::agg::string_order(&cat, Some(&n), super::agg::as_text(&ty))),
         (true, _) => match crate::sql::paths::colls::run_expr_collation(plan, e, ctx) {
-            Some(n) => Some(super::agg::string_order(&cat, Some(&n), &ty)),
+            Some(n) => Some(super::agg::string_order(&cat, Some(&n), super::agg::as_text(&ty))),
             None => by_bytes(plan, e, ctx).then_some(None),
         },
     }

@@ -1227,7 +1227,7 @@ impl Binder<'_, '_> {
     fn nondeterministic(&self, c: &OutCol) -> Option<String> {
         match self.out_col_collation(c, &c.ty) {
             super::Coll::Implicit(n) | super::Coll::Explicit(n, _) if c.ty.collatable() => {
-                crate::types::collation::by_name(&self.cat, &n).is_some_and(|k| !k.deterministic).then_some(n)
+                self.tells_apart(&n, &c.ty).then_some(n)
             }
             _ => None,
         }
@@ -1236,7 +1236,7 @@ impl Binder<'_, '_> {
     /// `plan`, whose rows are told apart by their columns' `types`, saying them: what reads a function's rows, or a WITH
     /// query's, as they are says none, and char(n) values went by their trailing spaces.
     fn typed_rows(&self, plan: Plan, types: &[DataType]) -> Plan {
-        let own = |t: &DataType| matches!(t, DataType::Bpchar(_)) || t.may_sort_by_class();
+        let own = |t: &DataType| matches!(t, DataType::Bpchar(_)) || t.may_sort_by_class() || self.cat.sorts_by_class(t);
         if self.deparse || !types.iter().any(own) || !crate::sql::paths::analyzejoins::row_types(&plan).contains(&DataType::Unknown) {
             return plan;
         }
@@ -2832,7 +2832,6 @@ impl Binder<'_, '_> {
                 let (keep, push) = if self.deparse || matches!(plan, Plan::One) {
                     (Some(h), None)
                 } else {
-                    // (The keys' nondeterministic collations.)
                     let colls: Vec<Option<String>> = groups
                         .iter()
                         .map(|g| match self.hashed_key(g) {
@@ -2840,7 +2839,7 @@ impl Binder<'_, '_> {
                             _ => None,
                         })
                         .collect();
-                    let key = |k: usize| Some(optimize::nondeterministic(&self.cat, colls.get(k)?.clone()));
+                    let key = |k: usize, t: &DataType| Some(optimize::GroupKey::of(&self.cat, colls.get(k)?.as_deref(), t));
                     having_to_where(h, &groups, sets.as_deref(), &key)
                 };
                 having = keep;
@@ -3173,8 +3172,7 @@ impl Binder<'_, '_> {
             proj.iter()
                 .map(|e| match self.collation_of(e) {
                     Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
-                        if e.ty().collatable()
-                            && crate::types::collation::by_name(&self.cat, &n).is_some_and(|k| !k.deterministic) =>
+                        if e.ty().collatable() && self.tells_apart(&n, &e.ty()) =>
                     {
                         Some(n)
                     }
@@ -3260,7 +3258,12 @@ impl Binder<'_, '_> {
                 // collation. Compare duplicates under the sort's collation.
                 on.push(match key.using.as_ref().and_then(|op| op.coll.as_ref()) {
                     Some(k) if !k.deterministic && col.ty().collatable() => {
-                        Expr::Collate(Box::new(col), k.name.clone(), -1)
+                        // (By a class: the collation is the column's.)
+                        let name = match self.nondeterministic_key(&proj[c]) {
+                            Expr::Collate(_, n, _) if k.by_function() => n,
+                            _ => k.name.clone(),
+                        };
+                        Expr::Collate(Box::new(col), name, -1)
                     }
                     _ => col,
                 });
@@ -8901,7 +8904,7 @@ fn having_to_where(
     h: Expr,
     groups: &[Expr],
     sets: Option<&[Vec<usize>]>,
-    key: &dyn Fn(usize) -> Option<Option<String>>,
+    key: &dyn Fn(usize, &DataType) -> Option<optimize::GroupKey>,
 ) -> (Option<Expr>, Option<Expr>) {
     let ng = groups.len();
     let mut parts = Vec::new();
@@ -8922,7 +8925,7 @@ fn having_to_where(
             }
         });
         let nullable = |k: &usize| sets.is_some_and(|ss| ss.iter().any(|s| !s.contains(k)));
-        // (A key grouped under a nondeterministic collation: a clause over it may tell apart rows of its group.)
+        // (A key grouped under a nondeterministic collation or by a made class: a clause over it may tell apart rows of its group.)
         if sub
             || optimize::grouping_conflict(&p, key)
             || p.is_volatile()

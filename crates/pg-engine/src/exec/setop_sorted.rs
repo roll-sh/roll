@@ -158,7 +158,7 @@ impl Order {
             .iter()
             .map(|&c| {
                 let expr = Expr::Col(c, types.get(c).cloned().unwrap_or(DataType::Unknown));
-                (c, SortKey { using: super::agg::coll_lt(&expr, Some(plan), ctx), expr, desc: false, nulls_first: false })
+                (c, SortKey { using: super::agg::output_lt(plan, c, &expr.ty(), ctx), expr, desc: false, nulls_first: false })
             })
             .collect();
         Order { keys, types: types.to_vec() }

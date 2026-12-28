@@ -3079,6 +3079,11 @@ impl Search<'_, '_, '_> {
         costs::clamp_rows(prod.min(rows))
     }
 
+    /// Whether varchar has a made default btree class.
+    fn varchar_class(&self) -> bool {
+        self.pl.cat.type_made_order(&DataType::Varchar(-1)).is_some()
+    }
+
     /// The nondeterministic collation an equivalence class's clauses compare under (None:
     /// a deterministic one).
     fn ec_nondet_collation(&self, ec: usize) -> Option<String> {
@@ -5670,8 +5675,13 @@ fn one_row_any(mut p: &Plan) -> bool {
     alias == "ANY_subquery" && matches!(p, Plan::One)
 }
 
-/// Key `k` of a unique path, compared under its nondeterministic collation if it has one.
-fn under(nondet: &[Option<String>], k: usize, e: Expr) -> Expr {
+/// Key `k` of a unique path, compared under its nondeterministic collation if it has one. (`text`: a varchar as text, whose `=` the
+/// join's clause has. A varchar marked with a collation goes by varchar's made class where it has one.)
+fn under(nondet: &[Option<String>], text: bool, k: usize, e: Expr) -> Expr {
+    let e = match nondet.get(k) {
+        Some(Some(_)) if text && matches!(e.ty(), DataType::Varchar(_)) => Expr::Relabel(Box::new(e), DataType::Text),
+        _ => e,
+    };
     match nondet.get(k) {
         Some(Some(name)) => Expr::Collate(Box::new(e), name.clone(), -1),
         _ => e,
@@ -7996,7 +8006,7 @@ impl Search<'_, '_, '_> {
                     let at = |g: usize| cols.iter().position(|&c| c == g).unwrap_or_else(|| self.misplaced(g));
                     let plan = Plan::Distinct {
                         input: Arc::new(proj),
-                        on: Some(keyx.iter().enumerate().map(|(k, e)| under(nondet, k, e.clone().remap_cols(&at))).collect()),
+                        on: Some(keyx.iter().enumerate().map(|(k, e)| under(nondet, self.varchar_class(), k, e.clone().remap_cols(&at))).collect()),
                         order: 0,
                         hashed: true,
                         nondet: Vec::new(),
@@ -8020,7 +8030,7 @@ impl Search<'_, '_, '_> {
                 let keys: Vec<SortKey> = key_pos
                     .iter()
                     .map(|&i| SortKey {
-                        expr: under(nondet, i - ncols, Expr::Col(i, ty(i))),
+                        expr: under(nondet, self.varchar_class(), i - ncols, Expr::Col(i, ty(i))),
                         desc: false,
                         nulls_first: false,
                         using: None,
@@ -8061,7 +8071,7 @@ impl Search<'_, '_, '_> {
                     input: Arc::new(p),
                     exprs,
                 };
-                let plan = if *hashed && *nkeys == cols.len() {
+                let plan = if *hashed && *nkeys == cols.len() && !(self.varchar_class() && nondet.iter().any(Option::is_some)) {
                     Plan::Distinct {
                         input: Arc::new(proj),
                         on: None,
@@ -8073,7 +8083,7 @@ impl Search<'_, '_, '_> {
                     // (Grouped on the keys, the other columns passed through.)
                     Plan::Distinct {
                         input: Arc::new(proj),
-                        on: Some((0..*nkeys).map(|i| under(nondet, i, Expr::Col(i, self.col_type(cols[i])))).collect()),
+                        on: Some((0..*nkeys).map(|i| under(nondet, self.varchar_class(), i, Expr::Col(i, self.col_type(cols[i])))).collect()),
                         order: 0,
                         hashed: true,
                         nondet: Vec::new(),
@@ -8083,7 +8093,7 @@ impl Search<'_, '_, '_> {
                         .iter()
                         .enumerate()
                         .map(|(i, &g)| SortKey {
-                            expr: under(nondet, i, Expr::Col(i, self.col_type(g))),
+                            expr: under(nondet, self.varchar_class(), i, Expr::Col(i, self.col_type(g))),
                             desc: false,
                             nulls_first: false,
                             using: None,

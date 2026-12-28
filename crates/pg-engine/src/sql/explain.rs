@@ -4417,7 +4417,8 @@ fn arm_orders(n: &ExNode, out: &mut Vec<Vec<usize>>) {
 /// when it isn't the database's default: its implicit COLLATE, or its column's.
 pub(crate) fn group_key_collation(input: &Plan, g: &Expr) -> Option<String> {
     match g {
-        Expr::Collate(_, n, -1) => Some(n.clone()),
+        // (Varchar's under its made class carries the default.)
+        Expr::Collate(_, n, -1) => Some(n.clone()).filter(|n| n != "default"),
         Expr::Col(j, _) => crate::sql::binder::optimize::output_collation(input, *j),
         _ => None,
     }
@@ -4859,19 +4860,22 @@ fn sort_suffix(k: &SortKey) -> String {
     }
     // A key sorted under its (non-byte-order) collation shows it (not the database default, nor
     // the order of a type that has no collation, an enum's or a composite's, which the engine
-    // carries as one: its `<` / `>` the type's own: show_sortorder_options).
-    let default_coll = k
-        .using
-        .as_ref()
-        .and_then(|op| op.coll.as_ref())
-        .is_some_and(|c| c.oid == crate::types::collation::DEFAULT_OID || c.name == "default" || !k.expr.ty().collatable());
+    // carries as one: its `<` / `>` the type's own: show_sortorder_options). (Nor the function of
+    // varchar's made class, under the default collation.)
+    let class = k.using.as_ref().and_then(|op| op.coll.as_ref()).filter(|c| c.by_function()).map(|c| crate::catalog::partition::comparator_collation(c));
+    let default_coll = matches!(class, Some(None))
+        || k.using
+            .as_ref()
+            .and_then(|op| op.coll.as_ref())
+            .is_some_and(|c| c.oid == crate::types::collation::DEFAULT_OID || c.name == "default" || !k.expr.ty().collatable());
     if let Some(coll) = k
         .using
         .as_ref()
         .and_then(|op| op.coll.as_ref())
         .filter(|_| !default_coll)
     {
-        let _ = write!(s, " COLLATE {}", coll_name(&coll.name));
+        let name = class.flatten().unwrap_or(&coll.name);
+        let _ = write!(s, " COLLATE {}", coll_name(name));
         if k.desc {
             s.push_str(" DESC");
         }
@@ -17023,7 +17027,8 @@ impl Builder<'_, '_> {
                 .iter()
                 .zip(&part)
                 .map(|(k, p)| match &k.expr {
-                    Expr::Collate(x, n, -1) if matches!(&**x, Expr::Col(..)) => {
+                    // (Varchar's under its made class carries the default.)
+                    Expr::Collate(x, n, -1) if n != "default" && matches!(&**x, Expr::Col(..)) => {
                         format!("{p} COLLATE {}{}", coll_name(n), sort_suffix(k))
                     }
                     _ => p.clone() + &sort_suffix(k),

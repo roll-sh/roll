@@ -5054,13 +5054,43 @@ pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::pla
         E::Col(j, _) if ty.collatable() => {
             let below = below?;
             let name = super::nodes::column_collation(below, *j, ctx).or_else(|| crate::sql::binder::optimize::output_collation(below, *j));
-            string_order(&ctx.catalog(), name.as_deref(), &ty)?
+            // (One that goes by varchar's made class is marked: the binder's `tells_apart`. A semi join's Unique goes by its `=`, text's.)
+            string_order(&ctx.catalog(), name.as_deref(), as_text(&ty))?
         }
-        e if ty.collatable() => string_order(&ctx.catalog(), crate::sql::paths::colls::run_expr_collation(below?, e, ctx).as_deref(), &ty)?,
+        e if ty.collatable() => string_order(&ctx.catalog(), crate::sql::paths::colls::run_expr_collation(below?, e, ctx).as_deref(), as_text(&ty))?,
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
     let lt = crate::sql::binder::sort_lt(&ty).ok()?;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
+}
+
+/// `coll_lt` of output column `c`, of type `ty`, of `plan`, a DISTINCT or a set operation: by varchar's made class where that is what
+/// tells its rows apart (the node says so beside its columns, or on its keys).
+pub(super) fn output_lt(plan: &crate::sql::plan::Plan, c: usize, ty: &crate::types::DataType, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
+    use crate::sql::expr::Expr as E;
+    use crate::sql::plan::Plan;
+    let mark = match plan {
+        Plan::Distinct { nondet, on, .. } => nondet.get(c).cloned().flatten().or_else(|| {
+            on.iter().flatten().find_map(|k| match k {
+                E::Collate(x, n, _) if matches!(**x, E::Col(j, _) if j == c) => Some(n.clone()),
+                _ => None,
+            })
+        }),
+        Plan::SetOp { nondet, .. } => nondet.get(c).cloned().flatten(),
+        _ => None,
+    };
+    match mark.and_then(|n| crate::types::collation::by_varchar_class(&ctx.catalog(), Some(&n), ty)) {
+        Some(k) => Some(Arc::new(FuncDef { coll: Some(k), ..(*crate::sql::binder::sort_lt(ty).ok()?).clone() })),
+        None => coll_lt(&E::Col(c, ty.clone()), Some(plan), ctx),
+    }
+}
+
+/// The type whose operators compare values of `ty`: varchar has none of its own.
+pub(crate) fn as_text(ty: &crate::types::DataType) -> &crate::types::DataType {
+    match ty {
+        T::Varchar(_) => &T::Text,
+        t => t,
+    }
 }
 
 /// The order of a string (or an array of them) of type `ty` under the collation named `name`
@@ -5072,6 +5102,9 @@ pub(crate) fn string_order(
     ty: &crate::types::DataType,
 ) -> Option<Arc<crate::types::collation::Collation>> {
     use crate::types::collation;
+    if let Some(c) = collation::by_varchar_class(cat, name, ty) {
+        return Some(c);
+    }
     if matches!(ty, T::Array(_)) && ty.own_order() {
         return collation::for_strings(collation::by_name(cat, name.unwrap_or("default"))?, ty);
     }

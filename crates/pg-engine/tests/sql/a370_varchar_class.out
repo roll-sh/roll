@@ -1,0 +1,836 @@
+> create schema a370_vc
+-- CREATE SCHEMA
+
+> set search_path = a370_vc
+-- SET
+
+> create function vc(varchar,varchar) returns int language sql immutable as $$ select btint4cmp(length($1),length($2)) $$
+-- CREATE FUNCTION
+
+> create function vl(varchar,varchar) returns bool language sql immutable as $$ select length($1)<length($2) $$
+-- CREATE FUNCTION
+
+> create function ve(varchar,varchar) returns bool language sql immutable as $$ select length($1)=length($2) $$
+-- CREATE FUNCTION
+
+> create function vg(varchar,varchar) returns bool language sql immutable as $$ select length($1)>length($2) $$
+-- CREATE FUNCTION
+
+> create operator <~~~ (leftarg=varchar,rightarg=varchar,function=vl)
+-- CREATE OPERATOR
+
+> create operator =~~~ (leftarg=varchar,rightarg=varchar,function=ve,commutator = =~~~)
+-- CREATE OPERATOR
+
+> create operator >~~~ (leftarg=varchar,rightarg=varchar,function=vg)
+-- CREATE OPERATOR
+
+> create operator class vo default for type varchar using btree as operator 1 <~~~, operator 3 =~~~, operator 5 >~~~, function 1 vc(varchar,varchar)
+-- CREATE OPERATOR CLASS
+
+> create domain dv as varchar(9)
+-- CREATE DOMAIN
+
+> create type cv as (v varchar, n int)
+-- CREATE TYPE
+
+> create table t(v varchar, w varchar(6), x text, d dv, a varchar[], c cv, n int)
+-- CREATE TABLE
+
+> insert into t select s,s,s,s,array[s]::varchar[],row(s,1)::cv,g from (select g, repeat(chr(97+g%5),g%4+1) s from generate_series(1,20) g) q
+-- INSERT 0 20
+
+> insert into t(n) values (21)
+-- INSERT 0 1
+
+> analyze t
+-- ANALYZE
+
+> select string_agg(n::text,' ') from (select n from t order by v, n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v desc, n) q
+string_agg:text
+21 3 7 11 15 19 2 6 10 14 18 1 5 9 13 17 4 8 12 16 20
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by w, n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by x, n) q
+string_agg:text
+20 5 10 15 16 1 6 11 12 17 2 7 8 13 18 3 4 9 14 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v::text, n) q
+string_agg:text
+20 5 10 15 16 1 6 11 12 17 2 7 8 13 18 3 4 9 14 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by x::varchar, n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by d, n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by a, n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by c, n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v collate "C", n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v using <, n) q
+string_agg:text
+20 5 10 15 16 1 6 11 12 17 2 7 8 13 18 3 4 9 14 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by lower(v), n) q
+string_agg:text
+20 5 10 15 16 1 6 11 12 17 2 7 8 13 18 3 4 9 14 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v||'', n) q
+string_agg:text
+20 5 10 15 16 1 6 11 12 17 2 7 8 13 18 3 4 9 14 19 21
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by coalesce(v,'x'), n) q
+string_agg:text
+4 8 12 16 20 21 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by case when n>3 then v end, n) q
+string_agg:text
+4 8 12 16 20 5 9 13 17 6 10 14 18 7 11 15 19 1 2 3 21
+-- SELECT 1
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> select string_agg(n||'.'||m,' ') from (select a.n,b.n m from t a join t b on a.v=b.v order by a.v,a.n,b.n) q
+string_agg:text
+4.4 8.8 12.12 16.16 20.20 1.1 5.5 9.9 13.13 17.17 2.2 6.6 10.10 14.14 18.18 3.3 7.7 11.11 15.15 19.19
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> select string_agg(length(v)::text,' ') from (select a.v from t a join t b on a.v=b.v order by a.v) q
+string_agg:text
+1 1 1 1 1 2 2 2 2 2 3 3 3 3 3 4 4 4 4 4
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> select count(*) from (select a.v from t a join t b on a.v=b.v union select v from t) q
+count:int8
+5
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> select count(*) from (select a.v from t a join t b on a.v=b.v group by a.v) q
+count:int8
+4
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> select sum(c) from (select v,count(*) c from t group by v) q where v='aa'
+sum:numeric
+NULL
+-- SELECT 1
+
+> select count(*) from (select v from t group by v having v<'c') q
+count:int8
+2
+-- SELECT 1
+
+> select string_agg(r::text,' ' order by n) from (select n,row_number() over (partition by v order by n) r from t) q
+string_agg:text
+1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 1
+-- SELECT 1
+
+> create collation if not exists ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> select count(*) from (select v collate ci from t group by 1) q
+count:int8
+5
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v collate "en-US-x-icu", n) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> select string_agg(distinct length(v)::text,',') , count(distinct v) from t
+string_agg:text | count:int8
+1,2,3,4 | 4
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select n from t order by v,n limit 4) q
+string_agg:text
+4 8 12 16
+-- SELECT 1
+
+> select string_agg(v,' ') from (select v from t where n<4 union all select w from t where n<4 order by 1) q
+string_agg:text
+bb bb ccc ccc dddd dddd
+-- SELECT 1
+
+> select count(*) from (select v from t group by v) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select w from t group by w) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select x from t group by x) q
+count:int8
+21
+-- SELECT 1
+
+> select count(*) from (select d from t group by d) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select a from t group by a) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select c from t group by c) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select distinct v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(distinct v), count(distinct w), count(distinct x) from t
+count:int8 | count:int8 | count:int8
+4 | 4 | 20
+-- SELECT 1
+
+> select count(*) from (select v from t union select w from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t union select x from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t intersect select v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t except all select v from t where n<5) q
+count:int8
+17
+-- SELECT 1
+
+> select count(*) from t where v='aa'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from t a join t b on a.v=b.v
+count:int8
+20
+-- SELECT 1
+
+> select count(*) from t a join t b on a.v =~~~ b.v
+count:int8
+100
+-- SELECT 1
+
+> select max(v), min(v), max(w), max(x) from t
+max:text | min:text | max:text | max:text
+eeee | a | eeee | eeee
+-- SELECT 1
+
+> select greatest('b'::varchar,'aaa'::varchar), greatest('b'::text,'aaa')
+greatest:varchar | greatest:text
+aaa | b
+-- SELECT 1
+
+> select string_agg(r::text,' ' order by n) from (select n, rank() over (order by v) r from t) q
+string_agg:text
+6 11 16 1 6 11 16 1 6 11 16 1 6 11 16 1 6 11 16 1 21
+-- SELECT 1
+
+> select string_agg(r::text,' ' order by n) from (select n, count(*) over (partition by v) r from t) q
+string_agg:text
+5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 1
+-- SELECT 1
+
+> select array['a'::varchar]=array['b'::varchar], array['a'::varchar]<array['b'::varchar], row('a'::varchar)=row('b'::varchar), row('a'::varchar)::text
+?column?:bool | ?column?:bool | ?column?:bool | row:text
+t | f | f | (a)
+-- SELECT 1
+
+> select 'a'::varchar = any(array['b']::varchar[]), array_position(array['a','bb']::varchar[],'cc'::varchar)
+?column?:bool | array_position:int4
+f | 2
+-- SELECT 1
+
+> select count(*) from t where v in ('a','bb')
+count:int8
+2
+-- SELECT 1
+
+> select 'a'::varchar is distinct from 'b'::varchar, nullif('a'::varchar,'b'::varchar)
+?column?:bool | nullif:text
+t | a
+-- SELECT 1
+
+> with recursive r(v) as (select v from t union select v from r) select count(*) from r
+ERROR 0A000: could not implement recursive UNION
+DETAIL: All column datatypes must be hashable.
+
+> select length(percentile_disc(0.5) within group (order by v)), mode() within group (order by v) is null from t
+length:int4 | ?column?:bool
+2 | f
+-- SELECT 1
+
+> select string_agg(n::text,' ') from (select distinct on (v) n from t order by v,n) q
+string_agg:text
+4 1 2 3 21
+-- SELECT 1
+
+> select string_agg(v,',' order by v,n) from t where n<9
+string_agg:text
+aa,bb,bbb,ccc,cccc,d,dddd,e
+-- SELECT 1
+
+> create table u(v varchar primary key)
+-- CREATE TABLE
+
+> insert into u values ('a')
+-- INSERT 0 1
+
+> insert into u values ('b')
+ERROR 23505: duplicate key value violates unique constraint "u_pkey"
+DETAIL: Key (v)=(b) already exists.
+OBJECTS: schema=a370_vc table=u constraint=u_pkey
+
+> insert into u values ('bb')
+-- INSERT 0 1
+
+> create index on t(v,n)
+-- CREATE INDEX
+
+> set enable_seqscan=off
+-- SET
+
+> select string_agg(n::text,' ') from (select n from t order by v,n offset 0) q
+string_agg:text
+4 8 12 16 20 1 5 9 13 17 2 6 10 14 18 3 7 11 15 19 21
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> select array_sort(array['bb','c','aaa']::varchar[])
+array_sort:varchar[]
+{c,bb,aaa}
+-- SELECT 1
+
+> select count(*) from (select v,n%2 from t group by cube(v,n%2)) q
+count:int8
+13
+-- SELECT 1
+
+> select count(*) from (select column1::varchar from (values ('a'),('b'),('cc')) z union select 'd'::varchar) q
+count:int8
+2
+-- SELECT 1
+
+> create function fv() returns setof varchar language sql as $$ select v from t $$
+-- CREATE FUNCTION
+
+> select count(*) from (select distinct fv() f) q
+count:int8
+5
+-- SELECT 1
+
+> insert into t(v, w, a, n) select v, w, a, n + 100 from t
+-- INSERT 0 21
+
+> insert into t(v, w, a, n) select v, w, a, n + 200 from t
+-- INSERT 0 42
+
+> analyze t
+-- ANALYZE
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_mergejoin=off
+-- SET
+
+> select count(*), sum(x.n) from t x where v in (select v from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where exists (select from t y where y.v = x.v)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where w in (select v from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where v in (select v collate ci from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where x.a in (select a from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*) from t x where (v, w) in (select v, w from t)
+count:int8
+80
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> select count(*), sum(x.n) from t x where v in (select v from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where exists (select from t y where y.v = x.v)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where w in (select v from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where v in (select v collate ci from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where x.a in (select a from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*) from t x where (v, w) in (select v, w from t)
+count:int8
+80
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_mergejoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> select count(*), sum(x.n) from t x where v in (select v from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where exists (select from t y where y.v = x.v)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where w in (select v from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where v in (select v collate ci from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*), sum(x.n) from t x where x.a in (select a from t)
+count:int8 | sum:int8
+80 | 12840
+-- SELECT 1
+
+> select count(*) from t x where (v, w) in (select v, w from t)
+count:int8
+80
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_sort=on
+-- SET
+
+> select count(*) from (select v from t union select x from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t except select v from t where n < 4) q
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select v from t intersect all select w from t) q
+count:int8
+84
+-- SELECT 1
+
+> select count(*) from (select distinct v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*), sum(c) from (select v, count(*) c from t group by v) q
+count:int8 | sum:numeric
+5 | 84
+-- SELECT 1
+
+> select count(*) from (select distinct on (v) v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(distinct v), count(distinct x) from t
+count:int8 | count:int8
+4 | 20
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_hashagg=off
+-- SET
+
+> select count(*) from (select v from t union select x from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t except select v from t where n < 4) q
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select v from t intersect all select w from t) q
+count:int8
+84
+-- SELECT 1
+
+> select count(*) from (select distinct v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*), sum(c) from (select v, count(*) c from t group by v) q
+count:int8 | sum:numeric
+5 | 84
+-- SELECT 1
+
+> select count(*) from (select distinct on (v) v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(distinct v), count(distinct x) from t
+count:int8 | count:int8
+4 | 20
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_hashjoin=off
+-- SET
+
+> set enable_nestloop=off
+-- SET
+
+> set enable_hashagg=off
+-- SET
+
+> select count(*) from (select v from t union select x from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t except select v from t where n < 4) q
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select v from t intersect all select w from t) q
+count:int8
+84
+-- SELECT 1
+
+> select count(*) from (select distinct v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*), sum(c) from (select v, count(*) c from t group by v) q
+count:int8 | sum:numeric
+5 | 84
+-- SELECT 1
+
+> select count(*) from (select distinct on (v) v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(distinct v), count(distinct x) from t
+count:int8 | count:int8
+4 | 20
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> set enable_seqscan=off
+-- SET
+
+> set enable_sort=off
+-- SET
+
+> select count(*) from (select v from t union select x from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*) from (select v from t except select v from t where n < 4) q
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select v from t intersect all select w from t) q
+count:int8
+84
+-- SELECT 1
+
+> select count(*) from (select distinct v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(*), sum(c) from (select v, count(*) c from t group by v) q
+count:int8 | sum:numeric
+5 | 84
+-- SELECT 1
+
+> select count(*) from (select distinct on (v) v from t) q
+count:int8
+5
+-- SELECT 1
+
+> select count(distinct v), count(distinct x) from t
+count:int8 | count:int8
+4 | 20
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> set search_path = a370_vc
+-- SET
+
+> create type en2 as enum ('p1','q1','p2','q2')
+-- CREATE TYPE
+
+> create function ec(en2,en2) returns int language sql immutable as $$ select bttextcmp(right($1::text,1), right($2::text,1)) $$
+-- CREATE FUNCTION
+
+> create function el(en2,en2) returns bool language sql immutable as $$ select right($1::text,1) < right($2::text,1) $$
+-- CREATE FUNCTION
+
+> create function ee(en2,en2) returns bool language sql immutable as $$ select right($1::text,1) = right($2::text,1) $$
+-- CREATE FUNCTION
+
+> create function eg(en2,en2) returns bool language sql immutable as $$ select right($1::text,1) > right($2::text,1) $$
+-- CREATE FUNCTION
+
+> create operator <~~~ (leftarg=en2,rightarg=en2,function=el)
+-- CREATE OPERATOR
+
+> create operator =~~~ (leftarg=en2,rightarg=en2,function=ee,commutator = =~~~)
+-- CREATE OPERATOR
+
+> create operator >~~~ (leftarg=en2,rightarg=en2,function=eg)
+-- CREATE OPERATOR
+
+> create operator class eo default for type en2 using btree as operator 1 <~~~, operator 3 =~~~, operator 5 >~~~, function 1 ec(en2,en2)
+-- CREATE OPERATOR CLASS
+
+> create table e2 (v en2, n int)
+-- CREATE TABLE
+
+> insert into e2 select (enum_range(null::en2))[g % 4 + 1], g from generate_series(1, 12) g
+-- INSERT 0 12
+
+> select string_agg(n::text, ' ') from (select n from (select n, v from e2 order by v) q order by v using <, n) q
+string_agg:text
+4 8 12 1 5 9 2 6 10 3 7 11
+-- SELECT 1
+
+> select string_agg(n::text, ' ') from (select n from (select n, v from e2 order by v using <) q order by v, n) q
+string_agg:text
+1 4 5 8 9 12 2 3 6 7 10 11
+-- SELECT 1
+
+> explain (costs off) select n from t order by v limit 3
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using t_v_n_idx on t
+-- EXPLAIN
+
+> explain (costs off) select v from t group by v
+QUERY PLAN:text
+Group
+  Group Key: v
+  ->  Sort
+        Sort Key: v
+        ->  Seq Scan on t
+-- EXPLAIN
+
+> explain (costs off) select row_number() over (partition by v order by n desc) from t
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY v ORDER BY n ROWS UNBOUNDED PRECEDING)
+  ->  Sort
+        Sort Key: v, n DESC
+        ->  Seq Scan on t
+-- EXPLAIN
+
+> explain (costs off) select v, n from t order by v desc, n
+QUERY PLAN:text
+Sort
+  Sort Key: v DESC, n
+  ->  Seq Scan on t
+-- EXPLAIN
+
+> explain (costs off) select w from t order by w collate "C"
+QUERY PLAN:text
+Sort
+  Sort Key: w COLLATE "C"
+  ->  Seq Scan on t
+-- EXPLAIN
+
+> explain (costs off) select a from t order by a
+QUERY PLAN:text
+Sort
+  Sort Key: a
+  ->  Seq Scan on t
+-- EXPLAIN
+
+> set client_min_messages = error
+-- SET
+
+> drop schema a370_vc cascade
+-- DROP SCHEMA
+
