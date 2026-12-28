@@ -32,6 +32,7 @@ pub struct Kept {
     plan: usize,
     /// How much it was to be when there was no room for it.
     refused: usize,
+    full: Option<Full>,
     /// It is a part of what the statement holds.
     place: Option<(Killer, All)>,
 }
@@ -42,7 +43,7 @@ const LITTLE: usize = 4 << 10;
 
 impl Kept {
     pub fn new(room: Option<Arc<dyn Room>>) -> Kept {
-        Kept { hold: room.map(|r| r.hold()), bytes: 0, plan: 0, refused: 0, place: None }
+        Kept { hold: room.map(|r| r.hold()), bytes: 0, plan: 0, refused: 0, full: None, place: None }
     }
 
     /// Of the statement that the killer ends: a place that is kept for that is kept for this too, and others know that
@@ -63,6 +64,11 @@ impl Kept {
         std::mem::take(&mut self.refused)
     }
 
+    /// What was full when there was no room for it: a parser only says that there was none.
+    pub(crate) fn why(&self) -> Option<Error> {
+        self.full.map(no_memory)
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -81,7 +87,7 @@ impl Kept {
             };
             if let Err(full) = grown {
                 if bytes > LITTLE || self.place.is_some() {
-                    self.refused = bytes;
+                    (self.refused, self.full) = (bytes, Some(full));
                     return Err(no_memory(full));
                 }
                 h.must_grow(n);

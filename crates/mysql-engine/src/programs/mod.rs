@@ -260,7 +260,7 @@ impl Session {
                 Err(e) if e.code == 1041 => {
                     tree.give_up();
                     tries -= 1;
-                    self.waits_where_it_is(&mut waits, began, e).await?;
+                    self.waits_where_it_is(&mut waits, began, tree.why().unwrap_or(e)).await?;
                 }
                 out => break out?,
             }

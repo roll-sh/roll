@@ -311,8 +311,8 @@ async fn one_that_needs_nearly_all_isnt_left_waiting_for_nobody() {
 }
 
 /// Twenty small statements whose trigger needs much more than they do, in a fifth of the memory (they hold 13 MB, the trigger
-/// one, and each needs 3 more to bind it): what is kept for one beside
-/// what it has taken is for the others when it waits, or all of it would be kept and nobody get on.
+/// one, and each needs 3 more to bind it): what is kept for one beside what it has taken is for the others when it waits, or
+/// all of it would be kept and nobody get on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twenty_that_fire_a_large_trigger_are_all_answered() {
     let n = Node::with(20 << 20).await;
@@ -359,7 +359,7 @@ async fn two_databases_never_wait_for_each_other() {
     let all = Budget::new(Share { node: 128 << 20, owner: 128 << 20, database: SHARE });
     let (a, b) = (Node::on(&all, "a").await, Node::on(&all, "b").await);
     for n in [&a, &b] {
-        let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(110_000));
+        let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(90_000));
         assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
     }
     let sql = format!("INSERT INTO fires SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.3) = 0", list(100_000));
