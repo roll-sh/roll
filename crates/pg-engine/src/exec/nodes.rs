@@ -1087,6 +1087,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     cond: cond.clone(),
                     out: None,
                     anti: *kind == JoinKind::Anti,
+                    outer_first: *kind == JoinKind::Semi && meta.outer_first,
                     nbuckets: meta.hash_buckets,
                     est: meta.hash_inner,
                     key: Arc::as_ptr(plan) as usize,
@@ -11195,6 +11196,11 @@ impl HashJoinNode {
             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right)
             && self.inner_empty()
         {
+            // (ExecHashJoin has read the outer side's first row by now, where it does that before the build: what comes
+            // of it, an error say, comes whatever the inner side has.)
+            if self.reads_outer_first() && self.first.is_none() && !self.parallel_aware(ctx) {
+                read_first(&self.left_plan, ctx)?;
+            }
             return Ok(Break(None));
         }
         // An inner or semi join on one oid column: the outer side may leave out the rows of
@@ -11575,6 +11581,19 @@ impl Node for HashJoinNode {
     }
 }
 
+/// Read the first row of an outer side whose join has no more use for it, the inner one having none: ExecHashJoin has read it
+/// before the build. (The scan's: what a sub-select put in place of its name computes of it, no volatile function in it,
+/// PostgreSQL computes above the join.)
+fn read_first(side: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
+    let mut side = side;
+    while let Plan::Project { input, exprs } = &**side
+        && !exprs.iter().any(crate::sql::paths::expr_volatile_deep)
+    {
+        side = input;
+    }
+    open(side, ctx)?.next(ctx).map(|_| ())
+}
+
 /// The right (probing) side's columns a Hash Right Semi / Anti Join reads: its keys' and
 /// its condition's (over the left row then the right one). None: all.
 fn semi_right_need(nleft: usize, rkeys: &[Expr], cond: Option<&Expr>) -> Option<Vec<bool>> {
@@ -11612,6 +11631,8 @@ struct RightSemiNode {
     cond: Option<Expr>,
     out: Option<std::vec::IntoIter<Row>>,
     anti: bool,
+    /// ExecHashJoin reads a row of the right side before hashing the left (`JoinMeta::outer_first`).
+    outer_first: bool,
     nbuckets: Option<u32>,
     /// The planner's estimate of the hashed (left) side: PostgreSQL's table, in batches
     /// past hash_mem (`hashjoin`).
@@ -11660,6 +11681,9 @@ impl RightSemiNode {
         hj.finish_build();
         let mut out = Vec::new();
         if hj.total_tuples == 0 {
+            if self.outer_first {
+                read_first(&self.right, ctx)?;
+            }
             return Ok(out);
         }
         let mut right = open_need(&self.right, self.rneed.clone(), ctx)?;

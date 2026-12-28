@@ -97,6 +97,103 @@ count:int8
 ERROR P0001: three
 CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
 
+> CREATE TABLE none (i int)
+-- CREATE TABLE
+
+> ANALYZE none
+-- ANALYZE
+
+> WITH q AS MATERIALIZED (SELECT i x FROM none) DELETE FROM five WHERE i NOT IN (SELECT a.x FROM (SELECT DISTINCT three(i + 2) x FROM five) a JOIN q b USING (x))
+-- DELETE 5
+
+> SELECT count(*) FROM five
+count:int8
+0
+-- SELECT 1
+
+> WITH q AS MATERIALIZED (SELECT i x FROM none), r AS (SELECT DISTINCT three(i) x FROM five) SELECT EXISTS (SELECT 1 FROM (SELECT x FROM q WHERE x > 2) a JOIN q b ON a.x = b.x LEFT JOIN r c ON c.x = a.x)
+exists:bool
+f
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT three(i) x FROM five OFFSET 0) a JOIN none b ON a.x = b.i
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT three(i + 2) x FROM five OFFSET 0) a JOIN none b ON a.x = b.i
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT three(i + 2) x FROM five OFFSET 0) a WHERE a.x IN (SELECT i FROM none)
+count:int8
+0
+-- SELECT 1
+
+> CREATE TABLE a AS SELECT g k, g % 5 v FROM generate_series(1,20) g
+-- SELECT 20
+
+> CREATE TABLE b AS SELECT g k, g % 3 v FROM generate_series(3,15) g
+-- SELECT 13
+
+> CREATE TABLE c(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO c VALUES (1,0),(2,1),(NULL,2)
+-- INSERT 0 3
+
+> ANALYZE a, b, c
+-- ANALYZE
+
+> CREATE VIEW vb AS SELECT k, 10 / v AS v FROM b
+-- CREATE VIEW
+
+> SELECT x.k, x.v, y.k FROM vb x JOIN (SELECT k FROM a WHERE k > 100000) y ON x.k = y.k
+k:int4 | v:int4 | k:int4
+-- SELECT 0
+
+> SELECT x.k, x.v FROM (SELECT k, 1 / (v - v) AS v FROM b WHERE v > 1) x WHERE EXISTS (SELECT 1 FROM b q WHERE q.k > 100000 AND q.k = x.k)
+k:int4 | v:int4
+-- SELECT 0
+
+> SELECT x.k, x.v FROM vb x WHERE x.k IN (SELECT k FROM a WHERE k > 100000)
+k:int4 | v:int4
+-- SELECT 0
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> WITH w0 AS MATERIALIZED (SELECT k, 1 / (v - v) AS v FROM a) SELECT count(*) FROM (SELECT k, v FROM c WHERE k > 100000) x WHERE x.k IN (SELECT k FROM w0)
+ERROR 22012: division by zero
+
+> WITH w0 AS MATERIALIZED (SELECT k, 1 / (v - v) AS v FROM a) DELETE FROM b WHERE (SELECT count(*) FROM (SELECT k, v FROM c WHERE k > 100000) x WHERE x.k IN (SELECT k FROM w0)) = 0
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM b
+count:int8
+13
+-- SELECT 1
+
+> WITH w0 AS MATERIALIZED (SELECT k, 1 / (v - v) AS v FROM a WHERE k > 99) SELECT count(*) FROM (SELECT k, v FROM c WHERE k > 100000) x WHERE x.k IN (SELECT k FROM w0)
+count:int8
+0
+-- SELECT 1
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) SELECT count(*) FROM (SELECT i x FROM five WHERE i > 9) a JOIN q b USING (x)
+count:int8
+0
+-- SELECT 1
+
 > SELECT count(*) FROM (SELECT i x FROM five WHERE i > 9) a JOIN (SELECT DISTINCT 6 / (i - 3) x FROM five) b USING (x)
 count:int8
 0
@@ -106,27 +203,29 @@ count:int8
 -- SET
 
 > WITH q AS MATERIALIZED (SELECT DISTINCT i + length(pg_sleep(1)::text) x FROM five) SELECT count(*) FROM q a JOIN q b USING (x)
-ERROR 57014: canceling statement due to statement timeout
+count:int8
+0
+-- SELECT 1
 
 > WITH q AS MATERIALIZED (SELECT DISTINCT i + length(pg_sleep(1)::text) x FROM five) DELETE FROM five WHERE i NOT IN (SELECT a.x FROM q a JOIN q b USING (x))
-ERROR 57014: canceling statement due to statement timeout
+-- DELETE 0
 
 > RESET statement_timeout
 -- RESET
 
 > SELECT count(*) FROM five
 count:int8
-5
+0
 -- SELECT 1
 
 > DO $$DECLARE n int; BEGIN FOR k IN 2..4 LOOP BEGIN WITH q AS MATERIALIZED (SELECT DISTINCT 6 / (i - k) x FROM five) SELECT count(*) INTO n FROM q a JOIN q b USING (x); RAISE NOTICE '% %', k, n; EXCEPTION WHEN division_by_zero THEN RAISE NOTICE '% failed', k; END; END LOOP; WITH q AS MATERIALIZED (SELECT DISTINCT 6 / (i - 9) x FROM five) SELECT count(*) INTO n FROM q a JOIN q b USING (x); RAISE NOTICE '%', n; END$$
-NOTICE 00000: 2 failed
+NOTICE 00000: 2 0
 CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
-NOTICE 00000: 3 failed
+NOTICE 00000: 3 0
 CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
-NOTICE 00000: 4 failed
+NOTICE 00000: 4 0
 CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
-NOTICE 00000: 2
+NOTICE 00000: 0
 CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
 -- DO
 
