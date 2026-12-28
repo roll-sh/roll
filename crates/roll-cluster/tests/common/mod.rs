@@ -58,7 +58,8 @@ impl Env {
             }
             Kind::DynamoDb => {
                 if let Ok(prefix) = std::env::var("ROLL_CLUSTER_AWS_TABLE") {
-                    assert!(prefix.contains("test"), "ROLL_CLUSTER_AWS_TABLE: a prefix with \"test\" in it, not {prefix:?}");
+                    // (The fleet's table is `roll-cluster`: nothing here may ever name it, or one that looks like it.)
+                    assert!(prefix.contains("test") && !prefix.starts_with("roll-cluster"), "ROLL_CLUSTER_AWS_TABLE: a prefix with \"test\" in it, and not of the fleet's table: {prefix:?}");
                     // (Random: there is none of that name.)
                     return Some(Env { kind, store: Store::Dynamo { endpoint: None, table: format!("{prefix}-{name}-{:016x}", random()) } });
                 }
