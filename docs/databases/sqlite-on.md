@@ -34,7 +34,7 @@ already end uploads and write under the whole bucket.
 | No owner is called `sqlite` | `https://roll.sh/sqlite` is a 404 |
 | The stack's parameters of today are written down: the way back needs them | `aws cloudformation describe-stacks --region us-east-1 --stack-name roll-cloud --query 'Stacks[0].Parameters'` |
 | So are the bucket's rules | `aws s3api get-bucket-lifecycle-configuration --bucket <bucket>` |
-| Nothing else waits in the template | the change set of step 1 shows it |
+| Nothing else comes along with it | step 1 makes its template from the live one, and its change set shows it |
 | There are three nodes on three instances, and no canary: the update of step 1 needs a further instance for each node | `deploy/cloud/deploy.sh status`, and the instances as in step 1's checks |
 | The account may run eight such instances at once (16 vCPUs), beside whatever else runs in it | `aws service-quotas get-service-quota --region us-east-1 --service-code ec2 --quota-code L-1216C47A --query Quota.Value` |
 
@@ -68,10 +68,26 @@ fits, and while a task waits for an instance [ECS only ever adds some](https://a
 the empty old ones stay until the last node has moved. That's six with three nodes, and eight if a fourth is added meanwhile. With a
 `MaxInstances` of six the last node would wait for an instance that can't come, and the update with it.
 
+**Not from main's template, but from the live one with roll sqlite's part added**, so that the trial changes one thing at a time (decided
+2026-12-28). Main's would bring what else has waited there, previews' builds above all (deploy/cloud/README.md, "Deploy status").
+Make it on the day:
+
+```sh
+aws cloudformation get-template --region us-east-1 --stack-name roll-cloud --template-stage Original \
+  --query TemplateBody --output text > live.yaml
+cp live.yaml trial.yaml
+git diff e20d724724^ e20d724724 -- deploy/cloud/aws/roll-cloud.yaml | patch trial.yaml   # roll sqlite's part (#3319)
+diff live.yaml trial.yaml
+```
+
+`patch` refuses the last piece, for its neighbours aren't live: put `ROLL_PRODUCTS` and `ROLL_SQLITE_TRIAL` into the node's task by hand, as main's
+template has them. The `diff` then shows the two parameters, the rule about the instances' size, two conditions, the bucket's rule and those two
+settings, **and nothing else**. `cfn-lint trial.yaml` finds nothing. Every update of this page is made from this file, also the way back.
+
 ```sh
 update() {
   aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
-    --template-file deploy/cloud/aws/roll-cloud.yaml --capabilities CAPABILITY_NAMED_IAM \
+    --template-file trial.yaml --capabilities CAPABILITY_NAMED_IAM \
     --s3-bucket roll-cloud-templates-<account> --s3-prefix roll-cloud \
     --parameter-overrides ImageTag=$(deploy/cloud/deploy.sh current) "$@"
 }
@@ -82,9 +98,9 @@ update $LARGE
 
 **Read the change set before the second command.** Expected: `DataBucket` modified with `Replacement: False`, the Auto Scaling group,
 the node's task definition (`Replacement: True` is right there: it's a new revision), the two services, the launch template if AWS has a newer
-image for ECS (then the new instances have a newer kernel too), and the templates of isolated work if their image is another. **Whatever else it lists
-has waited in the template since the last update**, and is decided on before this. If it replaces or removes the bucket, the table, the key
-or the load balancer, stop.
+image for ECS (then the new instances have a newer kernel too), and the templates of isolated work if their image is another. **If it lists
+anything else, stop**: then the file isn't the live template with this alone. The same if it replaces or removes the bucket, the table, the key
+or the load balancer.
 
 It's expected to take half an hour, and the empty old instances go about a quarter of an hour later. Neither was measured. If a new node doesn't become
 healthy, or one of the deploy's alarms goes off, ECS puts the task definition before back, and CloudFormation the rest.
@@ -272,12 +288,14 @@ Afterwards:
 - A worker in the fleet's own image on arm64, the same day (GitHub's machine, kernel 7.0, Docker 28.0.4 with its own profile): it's
   as step 4 says, each of its 37 threads too, and its parent has one filter. Without use the worker ended after 3 s and its parent 7 s later, and with rolld killed no worker
   was left after 0.1 s. **Open:** any of it on Graviton with ECS's kernel, which step 3 looks at.
-- `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
+- `cfn-lint` finds nothing in the template, nor in step 1's `trial.yaml`, which was made once to try the commands. With `Sqlite=false` roll sqlite's
+  part changes the bucket's rule alone.
 - `rolld/tests/databases.rs`, `what_is_tried_out_is_there_for_admins_alone`: an admin, a person's session and a token of theirs
   with `*`, against a real rolld.
 - A handover from one rolld to the next with roll sqlite in use, on 2026-12-28 on one x86-64 machine: two real rolld in a cluster on Postgres and object storage,
   and SIGUSR2 to the old one, as its supervisor sends it. Beside it some 24,000 requests and WebSockets through the other node, clients that send or read slowly
   among them: none hung, what was committed was there, and the old one left no process of SQLite's behind. Not through `rolld supervise` itself.
 - How step 1 goes is from the template and AWS's own description, and wasn't tried.
-- **Not tried:** anything on AWS. No change set was made, and the stack's parameters of today weren't read (the sign-in had
-  expired), so step 0 comes first. Neither were the certificate's order for these names, and a swap with roll sqlite on the fleet.
+- **Not tried:** anything on AWS. No change set was made. Step 0's reading was done on 2026-12-28: three nodes on three t4g.medium,
+  `MaxInstances` 6, an account limit of 32 vCPUs, and a live template that is behind main's. Do it again on the day.
+  The certificate's order for these names wasn't tried either, nor a swap with roll sqlite on the fleet.
