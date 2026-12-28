@@ -187,6 +187,14 @@ pub(super) fn node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Op
     Some(Box::new(KeptNode { plan: plan.clone(), need: need.map(Rc::from), store: None, at: 0 }))
 }
 
+/// `plan`'s first run begun, where it reads nothing of the rows around and keeps its rows for the runs after.
+pub(super) fn begin(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
+    if keeps(plan, ctx) && ctx.kept_entry(plan, || true, |k, _| k.made.is_none() && k.reads.as_ref().is_some_and(|r| r.rows.is_empty() && r.ctes.is_empty())) {
+        KeptNode { plan: plan.clone(), need: None, store: None, at: 0 }.next(ctx)?;
+    }
+    Ok(())
+}
+
 /// Whether `plan` keeps its rows, and running it can be seen (`explain::plan_observable`: any
 /// other gives the same rows again).
 #[inline(never)]

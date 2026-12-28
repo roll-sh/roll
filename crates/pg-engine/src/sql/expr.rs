@@ -85,6 +85,8 @@ pub struct Subquery {
     pub joined: Joined,
     /// Which form of a correlated EXISTS the plan runs, where it shows (`explain::mark_alternatives`).
     pub form: ExistsForm,
+    /// An EXISTS's query as written has sub-selects of its own: folded, its plan may have none left.
+    pub own_sublinks: bool,
 }
 
 /// What pull_up_sublinks and pull_up_subqueries make of an EXISTS or ANY sub-select. Decided as it is bound, by where and how it is written: the
@@ -1698,10 +1700,15 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 Value::Bool(false)
             })
         }
-        Expr::Not(a) => Ok(match truthy(&eval(a, row, ctx)?) {
-            Some(b) => Value::Bool(!b),
-            None => Value::Null,
-        }),
+        Expr::Not(a) => {
+            if let Expr::Subquery(s) = &**a {
+                ctx.begin_from(s, row)?;
+            }
+            Ok(match truthy(&eval(a, row, ctx)?) {
+                Some(b) => Value::Bool(!b),
+                None => Value::Null,
+            })
+        }
         Expr::IsNull(a, negated) => {
             let v = eval(a, row, ctx)?;
             // ROW(...) IS NULL is true only if every field is null.

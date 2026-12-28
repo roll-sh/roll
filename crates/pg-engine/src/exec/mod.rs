@@ -881,13 +881,56 @@ pub struct ScalarHash {
 /// A correlated EXISTS as a hash table of its correlated columns' values
 /// (convert_EXISTS_to_ANY): the subquery's parameters each key column compares with.
 pub struct ExistsHash {
+    /// The keys' outer sides, over the row around, and over the values passed in for `params`. (After a lock wait the same sub-select
+    /// is asked over a row of other columns, its `params` with them: `ExistsHash::over`.)
     keys_of: Vec<crate::sql::expr::Expr>,
+    passed: Vec<crate::sql::expr::Expr>,
+    params: Vec<crate::sql::expr::Expr>,
     /// The sub-select had no row, not one with a NULL key either.
     empty: bool,
     /// It is run as 18.6 runs it (`ExistsForm::Hashed`): what a key raises is the statement's. Else running the sub-select for the
     /// row decides, which may never reach the key.
     hashed: bool,
     keys: std::collections::HashSet<Vec<Value>>,
+}
+
+/// Whether 18.6 makes a join of EXISTS `s` (convert_EXISTS_sublink_to_join): it refuses one whose WHERE is volatile, not one whose FROM
+/// calls a volatile function.
+fn joined_once(s: &Subquery) -> bool {
+    use crate::sql::plan::Plan;
+    fn asks(p: &Plan) -> bool {
+        let volatile = |e: &crate::sql::expr::Expr| crate::sql::paths::expr_volatile_deep(e);
+        match p {
+            Plan::Scan(s) => s.filter.iter().any(volatile),
+            Plan::Filter { input, pred } => volatile(pred) || asks(input),
+            // (A function called in FROM, joined with its body: what it does is its own.)
+            Plan::Join { meta, .. } if meta.from_call.is_some() => false,
+            Plan::Join { left, right, cond, .. } => cond.iter().any(volatile) || asks(left) || asks(right),
+            p => crate::sql::explain::plan_inputs(p).into_iter().any(|c| asks(c)),
+        }
+    }
+    s.joined != crate::sql::expr::Joined::No && s.func.is_none() && s.params.iter().any(|p| !p.columns().is_empty()) && !asks(&s.plan)
+}
+
+impl ExistsHash {
+    /// Key side `o`, over the values passed in (`Outer(1, _)`), over the row they are `params` of.
+    fn over(o: &crate::sql::expr::Expr, params: &[crate::sql::expr::Expr]) -> Option<crate::sql::expr::Expr> {
+        use crate::sql::expr::Expr;
+        let mut ok = true;
+        let e = o.clone().transform(&mut |x| {
+            Ok(match x {
+                Expr::Outer(1, i, t) => match params.get(i) {
+                    Some(p) => p.clone(),
+                    None => {
+                        ok = false;
+                        Expr::Outer(1, i, t)
+                    }
+                },
+                x => x,
+            })
+        });
+        e.ok().filter(|_| ok)
+    }
 }
 
 /// An uncorrelated `x = ANY (subquery)` of a type whose `=` is equality of the values, as
@@ -1171,6 +1214,8 @@ struct Subplans {
     kept: HashMap<usize, kept::Kept>,
     /// Where each one's parameters come from (`kept::passed`), by subquery id.
     passed: HashMap<usize, Option<Rc<kept::Passed>>>,
+    /// The NOT EXISTS sub-selects asked before (`ExecCtx::begin_from`).
+    begun: std::collections::HashSet<usize>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
@@ -2401,6 +2446,48 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
+    /// The functions in the FROM of `s`, a NOT EXISTS that 18.6 makes an anti join of, run before it is asked for the first row. The join
+    /// reads its FROM whether or not a condition of the outer row alone (`outer.x > 2`) lets that row by; behind such a condition we would
+    /// first run them at a later row, and a volatile one would see what an UPDATE or DELETE has changed by then. (A row an EXISTS keeps
+    /// has passed the condition.) Only those whose arguments read no row.
+    #[inline(never)]
+    pub(crate) fn begin_from(&self, s: &Subquery, row: &[Value]) -> Result<()> {
+        use crate::sql::plan::Plan;
+        fn behind<'p>(p: &'p Arc<Plan>, gated: bool, out: &mut Vec<&'p Arc<Plan>>) {
+            match &**p {
+                Plan::Filter { input, pred } => {
+                    let gates = |e: &Expr| e.columns().is_empty() && !matches!(e, Expr::Const(..));
+                    let gate = match pred {
+                        Expr::And(all) => all.iter().any(gates),
+                        e => gates(e),
+                    };
+                    behind(input, gated || gate, out)
+                }
+                Plan::Project { input, .. } | Plan::Sort { input, .. } => behind(input, gated, out),
+                Plan::FunctionScan { .. } | Plan::PlCall { .. } if gated => out.push(p),
+                Plan::Join { meta, .. } if meta.from_call.is_some() => out.extend(gated.then_some(p)),
+                Plan::Join { left, right, params, .. } if params.is_empty() => {
+                    behind(left, gated, out);
+                    behind(right, gated, out)
+                }
+                _ => {}
+            }
+        }
+        if s.kind != SubqueryKind::Exists || s.joined == crate::sql::expr::Joined::No || self.instrumented() || !self.subplans().begun.insert(s.id) {
+            return Ok(());
+        }
+        let mut calls = Vec::new();
+        behind(&s.plan, false, &mut calls);
+        // (Not with a sub-select of its own. One that calls a volatile function keeps 18.6 from the join, though its call may be folded away
+        // here; one that sees the changes is asked for each row here, and before any in the join: begun alone, the FROM would be of
+        // another time than that.)
+        if calls.is_empty() || !joined_once(s) || s.own_sublinks {
+            return Ok(());
+        }
+        let params: Vec<Value> = s.params.iter().map(|p| eval(p, row, self)).collect::<Result<_>>()?;
+        self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || calls.into_iter().try_for_each(|p| kept::begin(p, self)))
+    }
+
     fn exists_hashed(&self, s: &Subquery) -> Result<Option<Rc<ExistsHash>>> {
         if let Some(h) = self.exists_hash.borrow().get(&s.id) {
             return Ok(h.clone());
@@ -2420,7 +2507,8 @@ impl<'a> ExecCtx<'a> {
                 crate::sql::plan::Plan::Project { exprs, .. } => exprs.iter().map(|e| e.ty()).collect(),
                 _ => Vec::new(),
             };
-            // (Each key's outer side over the row here: the values passed in for its `Outer(1, _)`.)
+            let outer_sides: Vec<crate::sql::expr::Expr> = keys.iter().map(|k| k.0.clone()).collect();
+            // (Each key's outer side over the row here.)
             let keys_of: Option<Vec<crate::sql::expr::Expr>> = keys
                 .iter()
                 .zip(&inner)
@@ -2429,22 +2517,7 @@ impl<'a> ExecCtx<'a> {
                         && o.ty().without_typmod() == it.without_typmod()
                         && crate::sql::binder::optimize::hashable_type(it)
                         && op.coll.as_ref().is_none_or(|c| c.deterministic))
-                    .then(|| {
-                        let mut ok = true;
-                        let e = o.clone().transform(&mut |x| {
-                            Ok(match x {
-                                crate::sql::expr::Expr::Outer(1, i, t) => match s.params.get(i) {
-                                    Some(p) => p.clone(),
-                                    None => {
-                                        ok = false;
-                                        crate::sql::expr::Expr::Outer(1, i, t)
-                                    }
-                                },
-                                x => x,
-                            })
-                        });
-                        e.ok().filter(|_| ok)
-                    })
+                    .then(|| ExistsHash::over(o, &s.params))
                     .flatten()
                 })
                 .collect();
@@ -2458,6 +2531,8 @@ impl<'a> ExecCtx<'a> {
             if let Some(keys_of) = keys_of.filter(|p| p.len() == keys.len())
                 && let Some(rows) = match s.form {
                     ExistsForm::Hashed => Some(collect(&Arc::new(plan), self, None)?),
+                    // (18.6 makes a join of it, which reads its FROM once: what is seen of that, a volatile function's run, is seen once.)
+                    _ if joined_once(s) && crate::sql::explain::plan_observable(&plan) => Some(collect(&Arc::new(plan), self, None)?),
                     ExistsForm::Free | ExistsForm::Plain => self.tried(plan)?,
                 }
             {
@@ -2466,7 +2541,8 @@ impl<'a> ExecCtx<'a> {
                     .into_iter()
                     .filter(|r| !r.iter().any(Value::is_null))
                     .collect();
-                made = Some(Rc::new(ExistsHash { keys_of, empty, hashed: s.form == ExistsForm::Hashed, keys }));
+                let passed = outer_sides;
+                made = Some(Rc::new(ExistsHash { keys_of, passed, params: s.params.clone(), empty, hashed: s.form == ExistsForm::Hashed, keys }));
             }
         }
         self.exists_hash.borrow_mut().insert(s.id, made.clone());
@@ -2578,7 +2654,12 @@ impl<'a> ExecCtx<'a> {
                     if h.hashed && h.empty {
                         return Ok(Value::Bool(false));
                     }
-                    match h.keys_of.iter().map(|e| eval(e, row, self)).collect::<Result<Vec<Value>>>() {
+                    let here = h.params.len() == s.params.len() && h.params.iter().zip(&s.params).all(|(a, b)| a.same_as(b));
+                    let moved: Option<Vec<crate::sql::expr::Expr>> = match here {
+                        true => None,
+                        false => Some(h.passed.iter().map(|o| ExistsHash::over(o, &s.params)).collect::<Option<_>>().ok_or_else(|| crate::error::internal("a key of a sub-select over no value of its row"))?),
+                    };
+                    match moved.as_ref().unwrap_or(&h.keys_of).iter().map(|e| eval(e, row, self)).collect::<Result<Vec<Value>>>() {
                         Ok(key) => return Ok(Value::Bool(!key.iter().any(Value::is_null) && h.keys.contains(&key))),
                         Err(e) if h.hashed || !derive::computing_failed(&e, self) => return Err(e),
                         // (Run for this row, below.)

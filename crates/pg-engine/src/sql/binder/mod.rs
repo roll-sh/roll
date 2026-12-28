@@ -736,6 +736,8 @@ pub(crate) struct Written {
     join_reads: bool,
     /// It has aggregates, windows or set-returning calls in its list.
     shaped: bool,
+    /// It has sub-selects of its own.
+    sublinks: bool,
 }
 
 impl Written {

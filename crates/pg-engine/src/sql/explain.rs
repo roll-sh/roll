@@ -5957,8 +5957,24 @@ impl Builder<'_, '_> {
                 self.refnames.insert(addr(input), name);
             }
             // (An inheritance tree's copy is range table entries of its own: the parent's
-            // next number, then its members'.)
-            if let Plan::Append { inputs, inh: Some(base), .. } = &*hplan {
+            // next number, then its members'. Alone, the plain one's.)
+            let scan_of = |m: &Arc<Plan>| {
+                let mut q: &Plan = m;
+                while let Plan::Project { input, .. } | Plan::Filter { input, .. } = q {
+                    q = input;
+                }
+                addr(q)
+            };
+            let tree_of = |p: &Plan| {
+                let mut p = p;
+                while let Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Filter { input, .. } = p {
+                    p = input;
+                }
+                if let Plan::Append { inputs, inh: Some(base), .. } = p { Some((inputs.clone(), base.clone())) } else { None }
+            };
+            if let Some((inputs, base)) = tree_of(&hplan) {
+                let of = tree_of(&s.plan).map(|(plain, _)| plain).filter(|plain| plain.len() == inputs.len() && !self.fresh_hashed.contains(&s.id));
+                let same: Option<Vec<String>> = of.and_then(|plain| plain.iter().map(|m| self.refnames.get(&scan_of(m)).cloned()).collect());
                 let next = self
                     .refnames
                     .values()
@@ -5967,11 +5983,8 @@ impl Builder<'_, '_> {
                     .unwrap_or(0)
                     + 1;
                 for (k, m) in inputs.iter().enumerate() {
-                    let mut q: &Plan = m;
-                    while let Plan::Project { input, .. } = q {
-                        q = input;
-                    }
-                    self.refnames.insert(addr(q), format!("{base}_{}", next + 1 + k));
+                    let name = same.as_ref().map_or_else(|| format!("{base}_{}", next + 1 + k), |n| n[k].clone());
+                    self.refnames.insert(scan_of(m), name);
                 }
             }
             let saved = std::mem::take(&mut self.pending);
@@ -22150,6 +22163,39 @@ pub(crate) fn exists_hashed_from(
                 }
             }
             members.push(Arc::new(hp));
+        }
+        // (An Append can't compute: a key that is an expression is a Result's above it, which costs. Members of another row layout keep
+        // it to themselves.)
+        let own = |m: &Arc<Plan>| if let Plan::Project { input, exprs } = &**m { Some((input.clone(), exprs.clone())) } else { None };
+        let over: Vec<(Arc<Plan>, Vec<Expr>)> = members.iter().filter_map(own).collect();
+        if let Some((scan, exprs)) = over.first()
+            && over.len() == members.len()
+            && exprs.iter().any(|e| !matches!(e, Expr::Col(..)))
+            && over.iter().all(|(m, es)| {
+                super::binder::plan_width(m) == super::binder::plan_width(scan) && es.len() == exprs.len() && es.iter().zip(exprs).all(|(a, b)| a.same_as(b))
+            })
+        {
+            // (The Append returns the columns they read.)
+            let mut read: Vec<(usize, DataType)> = Vec::new();
+            exprs.iter().for_each(|e| {
+                e.walk(&mut |x| {
+                    if let Expr::Col(c, t) = x
+                        && !read.iter().any(|r| r.0 == *c)
+                    {
+                        read.push((*c, t.clone()));
+                    }
+                })
+            });
+            read.sort_by_key(|r| r.0);
+            let columns: Vec<Expr> = read.iter().map(|(c, t)| Expr::Col(*c, t.clone())).collect();
+            let place = |c: usize| read.iter().position(|r| r.0 == c).expect("a column read");
+            let above: Vec<Expr> = exprs
+                .iter()
+                .map(|e| e.clone().transform(&mut |x| Ok(if let Expr::Col(c, t) = x { Expr::Col(place(c), t) } else { x })).expect("a column moved raises nothing"))
+                .collect();
+            let inputs = over.iter().map(|(m, _)| Arc::new(Plan::Project { input: m.clone(), exprs: columns.clone() })).collect();
+            let tree = Plan::Append { inputs, inh: inh.clone(), alias: None, pw: None, tree: None };
+            return Some((Plan::Project { input: Arc::new(tree), exprs: above }, keys0?));
         }
         return Some((Plan::Append { inputs: members, inh: inh.clone(), alias: None, pw: None, tree: None }, keys0?));
     }

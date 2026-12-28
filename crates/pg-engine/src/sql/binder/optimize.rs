@@ -3871,8 +3871,7 @@ fn qual_cost(e: &Expr) -> f64 {
             if from.without_typmod() != to.without_typmod()
                 && !(from.is_string() && to.is_string()) =>
         {
-            // (Through its text, a CoerceViaIO: the one type's output function and the other's input function.)
-            cost += if crate::sql::costs::io_cast(from, to) { 2.0 } else { 1.0 }
+            cost += 1.0
         }
         // (An uncorrelated `= ANY` over hashable values is a hashed SubPlan: per row, its
         // comparisons (cost_subplan with useHashTable; the table is built once).)

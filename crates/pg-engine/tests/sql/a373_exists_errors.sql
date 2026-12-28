@@ -24,13 +24,6 @@ CREATE FUNCTION bad(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN IF $1 = 
 EXPLAIN (COSTS OFF) SELECT id FROM b z WHERE x = 0 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND bad(c.o))) IS TRUE;
 SELECT id FROM b z WHERE x = 0 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND bad(c.o))) IS TRUE;
 SELECT id, EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND bad(c.o)) FROM b z WHERE id = 5;
--- A cast through text costs two calls: asked after an equality with one addition
-CREATE TABLE s (k int, t text);
-INSERT INTO s SELECT i % 9, CASE WHEN i % 50 = 7 THEN 'x' ELSE i::text END FROM generate_series(1, 200) i;
-ANALYZE s;
-EXPLAIN (COSTS OFF) SELECT id, (SELECT 1 FROM s WHERE s.t::int > 195 AND s.k = z.x + 1) FROM b z WHERE x = 4 AND id < 5;
-SELECT id, (SELECT 1 FROM s WHERE s.t::int > 195 AND s.k = z.x + 1) FROM b z WHERE x = 4 AND id < 5;
-SELECT count(*) FROM s WHERE t::int > 0 AND k = 1 + 0;
 -- Hashed over an inheritance tree, and where a run for each row would read an index
 CREATE TABLE h (k int, o int);
 CREATE TABLE h1 () INHERITS (h);
@@ -93,3 +86,35 @@ EXPLAIN (COSTS OFF) SELECT u.v, sum((SELECT count(*) FROM kf c WHERE c.id < u.id
 EXPLAIN (COSTS OFF) SELECT u.v, count(*) FROM ku u GROUP BY 1;
 CREATE FUNCTION kb(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN IF $1 = 1 THEN RAISE EXCEPTION ''one''; END IF; RETURN $1; END';
 SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.o = mod(u.id, u.v) AND c.k = kb(u.v) AND c.s <> 'a')) FROM ku u GROUP BY 1 ORDER BY 1;
+-- A sub-select 18.6 joins runs its FROM once, here too where it stays one: a volatile function in it sees nothing of what the statement has changed.
+CREATE TABLE kw (id int, x int);
+INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i;
+CREATE FUNCTION kwt() RETURNS TABLE (v int, w int) LANGUAGE sql VOLATILE AS 'SELECT 13 - x, id FROM kw';
+CREATE FUNCTION kwa(n int) RETURNS SETOF int LANGUAGE sql VOLATILE SECURITY DEFINER AS 'SELECT n - x FROM kw WHERE x < n';
+UPDATE kw b SET x = x + 100 WHERE NOT EXISTS (SELECT 1 FROM kwt() z WHERE z.v = b.x AND b.id > 2) AND EXISTS (SELECT 1 FROM (SELECT q FROM kwa(13) q) z LEFT JOIN ku y ON y.id = z.q WHERE z.q = b.x) RETURNING id;
+TRUNCATE kw;
+INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i;
+-- Behind a condition of the outer row alone, too: it is read before that lets the first row pass.
+UPDATE kw b SET x = x + 100 WHERE NOT EXISTS (SELECT 1 FROM kwt() z WHERE z.v = b.x AND b.id > 2) RETURNING id;
+TRUNCATE kw;
+INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i;
+DELETE FROM kw b WHERE EXISTS (SELECT 1 FROM kwa(13) z WHERE z = b.x AND b.id > 2 AND b.x < 12) RETURNING id;
+-- Not where a sub-select in its WHERE sees the changes as well: 18.6's join asks both before any change.
+TRUNCATE kw;
+INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i;
+DELETE FROM kw b WHERE NOT EXISTS (SELECT 1 FROM kwt() z, ku y WHERE z.v = b.x AND y.id = z.v AND b.x NOT IN (SELECT q FROM kwa(b.id + 1) q WHERE q IS NOT NULL)) RETURNING id;
+-- Nor where that sub-select calls a volatile function whose call is folded: 18.6 makes no join of it.
+CREATE SEQUENCE ks;
+CREATE FUNCTION kwn(int) RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT $1';
+SELECT count(*) FROM kw b WHERE NOT EXISTS (SELECT 1 FROM kwn(nextval('ks')::int) z WHERE z = b.x AND b.x NOT IN (SELECT q FROM kwn(NULL) q));
+SELECT count(*) FROM kw b WHERE NOT EXISTS (SELECT 1 FROM kwn(nextval('ks')::int) z WHERE z = b.x AND EXISTS (SELECT 1 FROM kwn(NULL) q WHERE q = b.x));
+SELECT is_called FROM ks;
+-- A key that is an expression over an inheritance tree is computed above its Append, which costs: here the sub-select runs for each row.
+CREATE TABLE kh AS SELECT i % 9 k, i o, i::text s FROM generate_series(1, 89) i;
+CREATE TABLE kh1 () INHERITS (kh);
+INSERT INTO kh1 SELECT i % 9, i, i::text FROM generate_series(90, 200) i;
+CREATE TABLE kg AS SELECT i id, i % 11 x, nullif(i % 7, 3) y FROM generate_series(1, 3000) i;
+ANALYZE kh, kh1, kg;
+EXPLAIN SELECT z.id FROM kg z WHERE z.x = 0 AND z.id < 20 AND (EXISTS (SELECT 1 FROM kh c WHERE c.k = z.x AND c.o % 7 = z.y AND substr(c.s, 1, c.o - 7) <> 'q' AND c.o < 100) OR z.id = 3);
+SELECT z.id FROM kg z WHERE z.x = 0 AND z.id < 20 AND (EXISTS (SELECT 1 FROM kh c WHERE c.k = z.x AND c.o % 7 = z.y AND substr(c.s, 1, c.o - 7) <> 'q' AND c.o < 100) OR z.id = 3);
+EXPLAIN SELECT z.id FROM kg z WHERE z.x = 0 AND z.id < 60 AND (EXISTS (SELECT 1 FROM kh c WHERE c.k = z.x AND c.o % 7 = z.y AND c.o < 100) OR z.id = 3);

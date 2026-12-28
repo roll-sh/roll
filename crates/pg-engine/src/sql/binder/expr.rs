@@ -4867,6 +4867,7 @@ impl Binder<'_, '_> {
                 tlist: self.binding_tlist(),
                 joined: Joined::No,
                 form: Default::default(),
+                own_sublinks: false,
             }));
             let rs = if one {
                 vec![sq]
@@ -4898,6 +4899,7 @@ impl Binder<'_, '_> {
             tlist: self.binding_tlist(),
             joined: Joined::No,
             form: Default::default(),
+            own_sublinks: false,
         })))
     }
 
@@ -4970,6 +4972,7 @@ impl Binder<'_, '_> {
         let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat, kind == T::ExistsSublink);
         let written = self.last_written;
         self.level().sublinks.push(rt_up);
+        self.level().written.sublinks = true;
         let deferred = std::mem::take(&mut self.deferred);
         (self.defer_level, self.deferred) = saved_defer;
         self.arm_limit = saved_limit;
@@ -5036,6 +5039,7 @@ impl Binder<'_, '_> {
                 tlist: self.binding_tlist(),
                 joined,
                 form: Default::default(),
+                own_sublinks: written.sublinks,
             }))),
             T::ExprSublink => {
                 if cols.len() != 1 {
@@ -5076,6 +5080,7 @@ impl Binder<'_, '_> {
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
                     form: Default::default(),
+                    own_sublinks: false,
                 })))
             }
             T::ArraySublink => {
@@ -5120,6 +5125,7 @@ impl Binder<'_, '_> {
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
                     form: Default::default(),
+                    own_sublinks: false,
                 })))
             }
             T::AnySublink | T::AllSublink => {
@@ -5186,6 +5192,7 @@ impl Binder<'_, '_> {
                             tlist: self.binding_tlist(),
                             joined,
                             form: Default::default(),
+                            own_sublinks: false,
                         })));
                     }
                 }
@@ -5234,6 +5241,7 @@ impl Binder<'_, '_> {
                     tlist: self.binding_tlist(),
                     joined,
                     form: Default::default(),
+                    own_sublinks: false,
                 })))
             }
             _ => Err(crate::error::unsupported("this kind of subquery")),
@@ -8981,6 +8989,7 @@ impl Binder<'_, '_> {
             tlist: self.binding_tlist(),
             joined: Joined::No,
             form: Default::default(),
+            own_sublinks: false,
         }));
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)

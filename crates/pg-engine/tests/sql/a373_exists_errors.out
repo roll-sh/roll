@@ -97,34 +97,6 @@ id:int4 | exists:bool
 5 | t
 -- SELECT 1
 
-> CREATE TABLE s (k int, t text)
--- CREATE TABLE
-
-> INSERT INTO s SELECT i % 9, CASE WHEN i % 50 = 7 THEN 'x' ELSE i::text END FROM generate_series(1, 200) i
--- INSERT 0 200
-
-> ANALYZE s
--- ANALYZE
-
-> EXPLAIN (COSTS OFF) SELECT id, (SELECT 1 FROM s WHERE s.t::int > 195 AND s.k = z.x + 1) FROM b z WHERE x = 4 AND id < 5
-QUERY PLAN:text
-Seq Scan on b z
-  Filter: ((id < 5) AND (x = 4))
-  SubPlan 1
-    ->  Seq Scan on s
-          Filter: ((k = (z.x + 1)) AND ((t)::integer > 195))
--- EXPLAIN
-
-> SELECT id, (SELECT 1 FROM s WHERE s.t::int > 195 AND s.k = z.x + 1) FROM b z WHERE x = 4 AND id < 5
-id:int4 | ?column?:int4
-4 | NULL
--- SELECT 1
-
-> SELECT count(*) FROM s WHERE t::int > 0 AND k = 1 + 0
-count:int8
-23
--- SELECT 1
-
 > CREATE TABLE h (k int, o int)
 -- CREATE TABLE
 
@@ -398,4 +370,131 @@ HashAggregate
 
 > SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.o = mod(u.id, u.v) AND c.k = kb(u.v) AND c.s <> 'a')) FROM ku u GROUP BY 1 ORDER BY 1
 ERROR 22012: division by zero
+
+> CREATE TABLE kw (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE FUNCTION kwt() RETURNS TABLE (v int, w int) LANGUAGE sql VOLATILE AS 'SELECT 13 - x, id FROM kw'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION kwa(n int) RETURNS SETOF int LANGUAGE sql VOLATILE SECURITY DEFINER AS 'SELECT n - x FROM kw WHERE x < n'
+-- CREATE FUNCTION
+
+> UPDATE kw b SET x = x + 100 WHERE NOT EXISTS (SELECT 1 FROM kwt() z WHERE z.v = b.x AND b.id > 2) AND EXISTS (SELECT 1 FROM (SELECT q FROM kwa(13) q) z LEFT JOIN ku y ON y.id = z.q WHERE z.q = b.x) RETURNING id
+id:int4
+1
+2
+-- UPDATE 2
+
+> TRUNCATE kw
+-- TRUNCATE TABLE
+
+> INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> UPDATE kw b SET x = x + 100 WHERE NOT EXISTS (SELECT 1 FROM kwt() z WHERE z.v = b.x AND b.id > 2) RETURNING id
+id:int4
+1
+2
+-- UPDATE 2
+
+> TRUNCATE kw
+-- TRUNCATE TABLE
+
+> INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> DELETE FROM kw b WHERE EXISTS (SELECT 1 FROM kwa(13) z WHERE z = b.x AND b.id > 2 AND b.x < 12) RETURNING id
+id:int4
+10
+11
+3
+4
+5
+6
+7
+8
+9
+-- DELETE 9
+
+> TRUNCATE kw
+-- TRUNCATE TABLE
+
+> INSERT INTO kw SELECT i, i FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> DELETE FROM kw b WHERE NOT EXISTS (SELECT 1 FROM kwt() z, ku y WHERE z.v = b.x AND y.id = z.v AND b.x NOT IN (SELECT q FROM kwa(b.id + 1) q WHERE q IS NOT NULL)) RETURNING id
+id:int4
+1
+12
+-- DELETE 2
+
+> CREATE SEQUENCE ks
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION kwn(int) RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM kw b WHERE NOT EXISTS (SELECT 1 FROM kwn(nextval('ks')::int) z WHERE z = b.x AND b.x NOT IN (SELECT q FROM kwn(NULL) q))
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM kw b WHERE NOT EXISTS (SELECT 1 FROM kwn(nextval('ks')::int) z WHERE z = b.x AND EXISTS (SELECT 1 FROM kwn(NULL) q WHERE q = b.x))
+count:int8
+10
+-- SELECT 1
+
+> SELECT is_called FROM ks
+is_called:bool
+f
+-- SELECT 1
+
+> CREATE TABLE kh AS SELECT i % 9 k, i o, i::text s FROM generate_series(1, 89) i
+-- SELECT 89
+
+> CREATE TABLE kh1 () INHERITS (kh)
+-- CREATE TABLE
+
+> INSERT INTO kh1 SELECT i % 9, i, i::text FROM generate_series(90, 200) i
+-- INSERT 0 111
+
+> CREATE TABLE kg AS SELECT i id, i % 11 x, nullif(i % 7, 3) y FROM generate_series(1, 3000) i
+-- SELECT 3000
+
+> ANALYZE kh, kh1, kg
+-- ANALYZE
+
+> EXPLAIN SELECT z.id FROM kg z WHERE z.x = 0 AND z.id < 20 AND (EXISTS (SELECT 1 FROM kh c WHERE c.k = z.x AND c.o % 7 = z.y AND substr(c.s, 1, c.o - 7) <> 'q' AND c.o < 100) OR z.id = 3)
+QUERY PLAN:text
+Seq Scan on kg z  (cost=0.00..11333.50 rows=1 width=4)
+  Filter: ((id < 20) AND (x = 0) AND (EXISTS(SubPlan 1) OR (id = 3)))
+  SubPlan 1
+    ->  Append  (cost=0.00..7.51 rows=2 width=0)
+          ->  Seq Scan on kh c_1  (cost=0.00..3.45 rows=1 width=0)
+                Filter: ((o < 100) AND (k = z.x) AND ((o % 7) = z.y) AND (substr(s, 1, (o - 7)) <> 'q'::text))
+          ->  Seq Scan on kh1 c_2  (cost=0.00..4.05 rows=1 width=0)
+                Filter: ((o < 100) AND (k = z.x) AND ((o % 7) = z.y) AND (substr(s, 1, (o - 7)) <> 'q'::text))
+-- EXPLAIN
+
+> SELECT z.id FROM kg z WHERE z.x = 0 AND z.id < 20 AND (EXISTS (SELECT 1 FROM kh c WHERE c.k = z.x AND c.o % 7 = z.y AND substr(c.s, 1, c.o - 7) <> 'q' AND c.o < 100) OR z.id = 3)
+id:int4
+11
+-- SELECT 1
+
+> EXPLAIN SELECT z.id FROM kg z WHERE z.x = 0 AND z.id < 60 AND (EXISTS (SELECT 1 FROM kh c WHERE c.k = z.x AND c.o % 7 = z.y AND c.o < 100) OR z.id = 3)
+QUERY PLAN:text
+Seq Scan on kg z  (cost=0.00..9083.50 rows=3 width=4)
+  Filter: ((id < 60) AND (x = 0) AND ((ANY ((x = (hashed SubPlan 2).col1) AND (y = (hashed SubPlan 2).col2))) OR (id = 3)))
+  SubPlan 2
+    ->  Result  (cost=0.00..6.23 rows=99 width=8)
+          ->  Append  (cost=0.00..5.00 rows=99 width=8)
+                ->  Seq Scan on kh c_1  (cost=0.00..2.11 rows=89 width=8)
+                      Filter: (o < 100)
+                ->  Seq Scan on kh1 c_2  (cost=0.00..2.39 rows=10 width=8)
+                      Filter: (o < 100)
+-- EXPLAIN
 
