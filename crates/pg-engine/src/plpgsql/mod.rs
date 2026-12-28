@@ -3657,6 +3657,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         if e.severity == crate::error::Severity::Fatal {
             return Err(e);
         }
+        // (A wait for a lock says that it was canceled when the session was terminated: no handler has a say in that.)
+        if let Some(end) = crate::exec::client_end() {
+            return Err(end.error);
+        }
         let Some(h) = b
             .handlers
             .iter()
@@ -5510,6 +5514,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         if rank >= min_rank || (matches!(severity, crate::error::Severity::Log | crate::error::Severity::Warning) && crate::log::active()) {
             e.severity = severity;
             self.cx().notice(e);
+            // (It may have waited for the client, and for long.)
+            self.cx().check_now()?;
         }
         Ok(())
     }

@@ -6272,9 +6272,10 @@ impl TxnState {
     /// CHECK_FOR_INTERRUPTS: a cancel, or the transaction's timeout (which ends the session).
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to user request",
+            // (ProcessInterrupts: a termination, or a client that is gone, before a cancel.)
+            return Err(crate::exec::client_end().map_or_else(
+                || Error::new(code::QUERY_CANCELED, "canceling statement due to user request"),
+                |end| end.error,
             ));
         }
         if self.txn_deadline.is_some_and(|d| Instant::now() >= d) {

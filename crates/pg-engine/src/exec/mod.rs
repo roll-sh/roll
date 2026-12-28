@@ -594,6 +594,29 @@ pub fn flush_live_notices() {
     });
 }
 
+/// Why this thread's session is over although a statement of it runs: it was terminated, or its client is gone.
+pub struct ClientEnd {
+    /// FATAL: no handler catches it.
+    pub error: Error,
+    /// Something raised or made by the open transaction couldn't be sent for it: the transaction doesn't commit.
+    pub unsent: bool,
+}
+
+thread_local! {
+    /// `ClientEnd` of the connection this thread serves, as of now.
+    static CLIENT_END: RefCell<Option<Box<dyn Fn() -> Option<ClientEnd>>>> = const { RefCell::new(None) };
+}
+
+/// Install (or remove, for a session's own work as it ends) what says whether this thread's client is gone.
+pub fn set_client_end(f: Option<Box<dyn Fn() -> Option<ClientEnd>>>) {
+    CLIENT_END.with(|c| *c.borrow_mut() = f);
+}
+
+/// Whether this thread's session is over (None: it isn't, or the thread serves no connection).
+pub fn client_end() -> Option<ClientEnd> {
+    CLIENT_END.with(|c| c.borrow().as_ref().and_then(|f| f()))
+}
+
 /// Install (or remove) this thread's notice sink.
 pub fn set_notice_sink(sink: Option<Box<dyn FnMut(&[Error])>>) {
     NOTICE_SINK.with(|s| *s.borrow_mut() = sink);
