@@ -11967,7 +11967,15 @@ impl RightSemiNode {
 impl Node for RightSemiNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if self.out.is_none() {
-            self.out = Some(self.run(ctx)?.into_iter());
+            let out = match self.run(ctx) {
+                // (As `HashJoinNode::outer_empty_or`: without a row of the right side the left one never ran.)
+                Err(e) if self.outer_first && !matches!(&e.code[..2], "57" | "53" | "58" | "XX") => match open_need(&self.right, self.rneed.clone(), ctx)?.next(ctx)? {
+                    None => Vec::new(),
+                    Some(_) => return Err(e),
+                },
+                r => r?,
+            };
+            self.out = Some(out.into_iter());
         }
         Ok(self.out.as_mut().and_then(Iterator::next))
     }

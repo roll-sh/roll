@@ -42578,6 +42578,17 @@ Goldens a365_reduced_joins, a365_or_computed.
 - Open: EXPLAIN VERBOSE shows the arms' ctids, or nothing, for that whole row (`ROW(..)` in each arm), and its width isn't in the estimates.
 Goldens a365_marked_sources, a365_marked_unions.
 
+## IN and EXISTS over a sub-select that stays one are joins too (agent 365, cand/a365-69, 2026-12-29)
+
+A query that runs a part 18.6 never runs, or the other way round, raises other errors, and calls other functions. These made plans differ:
+- **`no_rows`** (`binder/sublink.rs`): IN over a sub-select known to have no rows is no rows, as EXISTS was.
+- **A user function's call is no sub-select** there (`plan_clean_with`), and **`barrier_corr`** lifts an EXISTS's conditions out of a grouping (about its grouping columns) and past a volatile column. A column only such a condition read was made NULL below it: it gets its place back (nothing else reads the list of an EXISTS).
+- **What a sub-select computes is lifted over the query's own semi and anti joins** (`joinpath/lift.rs`), and computed above them, for the rows that are left. It stopped at them, and computed it in the scan: `SELECT y.v FROM c JOIN (SELECT k, 1/(v-3) AS v FROM a) y USING (k) WHERE k IN (..)` divided by zero for a row the IN leaves out.
+- **`fold_filter_own`** (`explain.rs`) counts what a filter's sub-plans cost (`subplan_costs`) for a CTE, function, VALUES or sub-select scan, a HAVING and a join, as for a table's.
+- **A Hash Right Semi Join whose hashed side fails** asks the other side for a row (`exec/nodes.rs`, as `outer_empty_or`): 18.6 has read that first, and without one never runs the hashed side.
+- Open: IN over a select list that is volatile itself, EXISTS over a barrier view (18.6 joins it; its conditions stay above the view), over a set-returning list or a UNION stay sub-plans, run for each row. A sub-select's aggregate nothing reads is dropped here, kept in 18.6 (Group for GroupAggregate), which moves costs a little.
+Golden a365_joined_sublinks.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

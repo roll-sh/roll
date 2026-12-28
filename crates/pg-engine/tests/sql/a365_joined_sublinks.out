@@ -1,0 +1,457 @@
+> CREATE SCHEMA a365_js
+-- CREATE SCHEMA
+
+> SET search_path = a365_js
+-- SET
+
+> CREATE TABLE a(k int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE b(k int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE c(k int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE em(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT g, g%5 FROM generate_series(1,20) g
+-- INSERT 0 20
+
+> INSERT INTO b SELECT g, g%3 FROM generate_series(3,15) g
+-- INSERT 0 13
+
+> INSERT INTO c VALUES (1,0), (2,1), (NULL,2)
+-- INSERT 0 3
+
+> CREATE VIEW ve AS SELECT k, v FROM a WHERE false
+-- CREATE VIEW
+
+> CREATE VIEW vb AS SELECT k, 10/v AS v FROM b
+-- CREATE VIEW
+
+> ANALYZE a, b, c, em
+-- ANALYZE
+
+> CREATE FUNCTION vo(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF i = 5 THEN RAISE EXCEPTION 'five'; END IF; RETURN i; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION im(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN IF i = 5 THEN RAISE EXCEPTION 'five'; END IF; RETURN i; END $$
+-- CREATE FUNCTION
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT v FROM ve)
+QUERY PLAN:text
+Aggregate
+  ->  Result
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT v FROM b WHERE false AND b.k = x.v)
+QUERY PLAN:text
+Aggregate
+  ->  Result
+        One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k NOT IN (SELECT v FROM ve)
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a x
+        Filter: (NOT (ANY (k = (hashed SubPlan 1).col1)))
+        SubPlan 1
+          ->  Result
+                One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x LEFT JOIN b ON b.k = x.k WHERE x.k IN (SELECT v FROM ve)
+QUERY PLAN:text
+Aggregate
+  ->  Result
+        One-Time Filter: false
+-- EXPLAIN
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, vo(k) AS v FROM b) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT k, vo(k) AS v FROM b) z) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = z.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on z
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, random() AS v FROM b) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, count(*) AS v FROM b GROUP BY k) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  HashAggregate
+                          Group Key: b.k
+                          ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, row_number() OVER () AS v FROM b) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, im(k) AS v FROM b OFFSET 0) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE NOT EXISTS (SELECT 1 FROM (SELECT k, vo(k) AS v FROM b) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Anti Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE NOT EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT k, vo(k) AS v FROM b) z) q WHERE q.k = x.k)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Anti Join
+        Hash Cond: (x.k = z.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on z
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT k, vo(k) AS v FROM b) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT * FROM (SELECT k, vo(k) AS v FROM b) z) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = z.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on z
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT k, random() AS v FROM b) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT k, count(*) AS v FROM b GROUP BY k) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  HashAggregate
+                          Group Key: b.k
+                          ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT k, row_number() OVER () AS v FROM b) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT k, im(k) AS v FROM b OFFSET 0) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.k)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a x WHERE x.k IN (SELECT v FROM (SELECT k, vo(k) AS v FROM b) q)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (x.k = q.v)
+        ->  Seq Scan on a x
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  Seq Scan on b
+-- EXPLAIN
+
+> SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, vo(k) AS v FROM b WHERE k > 5) q WHERE q.k = x.k)
+count:int8
+10
+-- SELECT 1
+
+> SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT k, vo(k) AS v FROM b) q WHERE q.k = x.k)
+ERROR P0001: five
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+
+> SELECT count(*) FROM a x WHERE NOT EXISTS (SELECT 1 FROM (SELECT k, count(*) FROM b GROUP BY k) q WHERE q.k = x.k)
+count:int8
+7
+-- SELECT 1
+
+> SELECT count(*) FROM a x WHERE x.k IN (SELECT k FROM (SELECT k, random() AS v FROM b) q)
+count:int8
+13
+-- SELECT 1
+
+> SELECT count(*) FROM a x WHERE EXISTS (SELECT 1 FROM (SELECT v, count(*) FROM b GROUP BY v) q WHERE q.v = x.v)
+count:int8
+12
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x.k, y.v FROM c x JOIN (SELECT k, 1/(v-3) AS v FROM a) y ON x.k = y.k WHERE y.k IN (SELECT v FROM b)
+QUERY PLAN:text
+Hash Join
+  Output: x.k, (1 / (a.v - 3))
+  Hash Cond: (a.k = x.k)
+  ->  Seq Scan on a365_js.a
+        Output: a.k, a.v
+  ->  Hash
+        Output: x.k, b.v
+        ->  Hash Join
+              Output: x.k, b.v
+              Hash Cond: (x.k = b.v)
+              ->  Seq Scan on a365_js.c x
+                    Output: x.k, x.v
+              ->  Hash
+                    Output: b.v
+                    ->  HashAggregate
+                          Output: b.v
+                          Group Key: b.v
+                          ->  Seq Scan on a365_js.b
+                                Output: b.v
+-- EXPLAIN
+
+> SELECT x.k, y.v FROM c x JOIN (SELECT k, 1/(v-3) AS v FROM a) y ON x.k = y.k WHERE y.k IN (SELECT v FROM b)
+k:int4 | v:int4
+1 | 0
+2 | -1
+-- SELECT 2
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x.k, y.v FROM c x RIGHT JOIN (SELECT k, 1/(v-3) AS v FROM a) y ON x.k = y.k WHERE y.k IN (SELECT v FROM (SELECT v, count(*) FROM b GROUP BY v) z)
+QUERY PLAN:text
+Hash Left Join
+  Output: x.k, (1 / (a.v - 3))
+  Hash Cond: (a.k = x.k)
+  ->  Hash Join
+        Output: a.v, a.k
+        Inner Unique: true
+        Hash Cond: (a.k = z.v)
+        ->  Seq Scan on a365_js.a
+              Output: a.k, a.v
+        ->  Hash
+              Output: z.v
+              ->  Subquery Scan on z
+                    Output: z.v
+                    ->  HashAggregate
+                          Output: b.v, NULL::bigint
+                          Group Key: b.v
+                          ->  Seq Scan on a365_js.b
+                                Output: b.k, b.v
+  ->  Hash
+        Output: x.k
+        ->  Seq Scan on a365_js.c x
+              Output: x.k
+-- EXPLAIN
+
+> SELECT x.k, y.v FROM c x RIGHT JOIN (SELECT k, 1/(v-3) AS v FROM a) y ON x.k = y.k WHERE y.k IN (SELECT v FROM (SELECT v, count(*) FROM b GROUP BY v) z)
+k:int4 | v:int4
+1 | 0
+2 | -1
+-- SELECT 2
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT y.k, y.v FROM (SELECT k, 1/(v-3) AS v FROM a) y WHERE y.k IN (SELECT v FROM b) AND NOT EXISTS (SELECT 1 FROM c WHERE c.k = y.k AND c.v = 0)
+QUERY PLAN:text
+Hash Anti Join
+  Output: a.k, (1 / (a.v - 3))
+  Hash Cond: (a.k = c.k)
+  ->  Hash Join
+        Output: a.k, a.v
+        Inner Unique: true
+        Hash Cond: (a.k = b.v)
+        ->  Seq Scan on a365_js.a
+              Output: a.k, a.v
+        ->  Hash
+              Output: b.v
+              ->  HashAggregate
+                    Output: b.v
+                    Group Key: b.v
+                    ->  Seq Scan on a365_js.b
+                          Output: b.v
+  ->  Hash
+        Output: c.k
+        ->  Seq Scan on a365_js.c
+              Output: c.k
+              Filter: (c.v = 0)
+-- EXPLAIN
+
+> SELECT y.k, y.v FROM (SELECT k, 1/(v-3) AS v FROM a) y WHERE y.k IN (SELECT v FROM b) AND NOT EXISTS (SELECT 1 FROM c WHERE c.k = y.k AND c.v = 0)
+k:int4 | v:int4
+2 | -1
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(y.k), count(y.v) FROM (SELECT k, im(k) AS v FROM a) y WHERE y.k IN (SELECT v FROM (SELECT v, vo(3) FROM b) z)
+QUERY PLAN:text
+Aggregate
+  Output: sum(a.k), count(im(a.k))
+  ->  Hash Join
+        Output: a.k
+        Inner Unique: true
+        Hash Cond: (a.k = z.v)
+        ->  Seq Scan on a365_js.a
+              Output: a.k, a.v
+        ->  Hash
+              Output: z.v
+              ->  HashAggregate
+                    Output: z.v
+                    Group Key: z.v
+                    ->  Subquery Scan on z
+                          Output: z.v
+                          ->  Seq Scan on a365_js.b
+                                Output: b.v, vo(3)
+-- EXPLAIN
+
+> SELECT sum(y.k), count(y.v) FROM (SELECT k, im(k) AS v FROM a) y WHERE y.k IN (SELECT v FROM (SELECT v, vo(3) FROM b) z)
+sum:int8 | count:int8
+3 | 2
+-- SELECT 1
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT k, v FROM b) SELECT * FROM w WHERE k NOT IN (SELECT v FROM em)
+QUERY PLAN:text
+CTE Scan on w  (cost=1.13..1.42 rows=6 width=8)
+  Filter: (NOT (ANY (k = (hashed SubPlan 2).col1)))
+  CTE w
+    ->  Seq Scan on b  (cost=0.00..1.13 rows=13 width=8)
+  SubPlan 2
+    ->  Seq Scan on em  (cost=0.00..0.00 rows=1 width=4)
+-- EXPLAIN
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT k, v FROM b) SELECT * FROM w WHERE k NOT IN (SELECT v FROM a)
+QUERY PLAN:text
+CTE Scan on w  (cost=2.38..2.67 rows=6 width=8)
+  Filter: (NOT (ANY (k = (hashed SubPlan 2).col1)))
+  CTE w
+    ->  Seq Scan on b  (cost=0.00..1.13 rows=13 width=8)
+  SubPlan 2
+    ->  Seq Scan on a  (cost=0.00..1.20 rows=20 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM generate_series(1,50) g WHERE g NOT IN (SELECT v FROM a)
+QUERY PLAN:text
+Function Scan on generate_series g  (cost=1.25..1.88 rows=25 width=4)
+  Filter: (NOT (ANY (g = (hashed SubPlan 1).col1)))
+  SubPlan 1
+    ->  Seq Scan on a  (cost=0.00..1.20 rows=20 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM (VALUES (1), (2)) g(k) WHERE k NOT IN (SELECT v FROM a)
+QUERY PLAN:text
+Values Scan on "*VALUES*"  (cost=1.25..1.28 rows=1 width=4)
+  Filter: (NOT (ANY (column1 = (hashed SubPlan 1).col1)))
+  SubPlan 1
+    ->  Seq Scan on a  (cost=0.00..1.20 rows=20 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM (SELECT k, v FROM b OFFSET 0) g WHERE k NOT IN (SELECT v FROM a)
+QUERY PLAN:text
+Subquery Scan on g  (cost=1.25..2.54 rows=6 width=8)
+  Filter: (NOT (ANY (g.k = (hashed SubPlan 1).col1)))
+  ->  Seq Scan on b  (cost=0.00..1.13 rows=13 width=8)
+  SubPlan 1
+    ->  Seq Scan on a  (cost=0.00..1.20 rows=20 width=4)
+-- EXPLAIN
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT k, v FROM b) SELECT * FROM w WHERE (SELECT count(*) FROM a WHERE a.v = w.k) > 1
+QUERY PLAN:text
+CTE Scan on w  (cost=1.13..17.93 rows=4 width=8)
+  Filter: ((SubPlan 2) > 1)
+  CTE w
+    ->  Seq Scan on b  (cost=0.00..1.13 rows=13 width=8)
+  SubPlan 2
+    ->  Aggregate  (cost=1.26..1.27 rows=1 width=8)
+          ->  Seq Scan on a  (cost=0.00..1.25 rows=4 width=0)
+                Filter: (v = w.k)
+-- EXPLAIN
+
+> WITH w0 AS MATERIALIZED (SELECT k, im(k) AS v FROM c WHERE 10/v > 1) SELECT sum(x.k), count(y.v) FROM w0 x LEFT JOIN w0 y ON x.k = y.k WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT k, vo(k) AS v FROM em WHERE k IS NULL) z) q WHERE q.k = x.k)
+sum:int8 | count:int8
+NULL | 0
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_js CASCADE
+-- DROP SCHEMA
+
