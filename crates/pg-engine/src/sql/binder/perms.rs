@@ -54,6 +54,8 @@ pub struct Perms {
     /// older than the transaction's last lock (`current`). (Raised if a plan is found to fit a newer
     /// one as it is: `lock`.)
     pub over: Over,
+    /// Of the functions it calls whose statements it holds the plans of (`Plan::Context::folds`).
+    pub folds: Vec<std::sync::Arc<crate::sql::plan::Folds>>,
 }
 
 /// A catalog version (see `Perms::over`).
@@ -100,6 +102,11 @@ impl Perms {
         self.over.get() >= ctx.txn.borrow().locked_at()
     }
 
+    /// Whether planning a function's statement in it failed: the statement is bound again to run again.
+    pub fn bind_again(&self) -> bool {
+        self.folds.iter().any(|f| f.bind_again())
+    }
+
     /// Whether it changes a relation's rows.
     fn writes(&self) -> bool {
         self.locks.iter().any(|l| l.1 >= LockMode::RowExclusive)
@@ -143,6 +150,7 @@ impl Perms {
         for (oid, mode) in &other.locks {
             self.note_lock(*oid, *mode);
         }
+        self.folds.extend(other.folds.iter().cloned());
     }
 
     /// Note relation `oid` is locked in `mode` (the stronger, when it already is).
