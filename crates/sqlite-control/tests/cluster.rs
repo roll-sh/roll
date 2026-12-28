@@ -37,11 +37,22 @@ async fn serve(node: Node, store: &MemoryStore, name: &'static str) -> (Node, Ar
     (node, cluster)
 }
 
+/// Until each knows of the other, every database belongs on it, and moves later.
+async fn meet(a: &Cluster, b: &Cluster) {
+    let met = async {
+        while a.nodes().len() < 2 || b.nodes().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), met).await.expect("they find each other");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_through_any_node_runs_on_the_databases_owner() {
     let (shared, store) = (Shared::new("sqlite_cluster"), MemoryStore::new());
     let (a, cluster_a) = join(&shared, &store, "node-a").await;
     let (b, cluster_b) = join(&shared, &store, "node-b").await;
+    meet(&cluster_a, &cluster_b).await;
 
     let mut databases = Vec::new();
     for i in 0..12 {
@@ -120,6 +131,7 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
     let (shared, store) = (Shared::new("sqlite_lost"), MemoryStore::new());
     let (a, cluster) = join(&shared, &store, "node-a").await;
     let (b, other) = join(&shared, &store, "node-b").await;
+    meet(&cluster, &other).await;
     let id = loop {
         let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d", "token": false })).await;
         let id = d["id"].as_str().unwrap().to_string();
@@ -213,7 +225,7 @@ async fn a_database_that_moved_is_claimed_by_its_new_node() {
         };
         tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("{what}"));
     };
-    until("they find each other", &|| cluster_a.nodes().len() == 2 && cluster_b.nodes().len() == 2).await;
+    meet(&cluster_a, &cluster_b).await;
     // One that belongs on the second node, and is on the first.
     let (key, token) = loop {
         let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await;
@@ -230,6 +242,73 @@ async fn a_database_that_moved_is_claimed_by_its_new_node() {
     until("its new node opens and claims it", &|| cluster_b.unheld(&key) == Some(true)).await;
     let (status, said) = b.data(&token, "SELECT COUNT(*) FROM t").await;
     assert_eq!(said["results"][0]["rows"][0][0], 0, "{status} {said}");
+}
+
+/// A database moves to another node while its worker stands still, for five others have their turns there: that waits for no turn of its.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_whose_worker_stands_still_moves_as_any_other() {
+    let read = |pid: u32, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+    // The workers that come from a process which was started with this argument, and which of them are stopped. (Other tests have theirs.)
+    let workers = |mark: &str| {
+        let marked = |pid: u32| read(pid, "cmdline").split('\0').any(|a| a == mark);
+        let parent = |pid: u32| read(pid, "stat").rsplit(')').next().and_then(|s| s.split_whitespace().nth(1)?.parse::<u32>().ok());
+        let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        all.filter(|pid| marked(*pid) && parent(*pid).is_some_and(marked)).collect::<Vec<_>>()
+    };
+    let stopped = |pid: u32| read(pid, "stat").contains(") T ");
+    let endless = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s";
+    // (With as many places as nobody needs, none ever stands still.)
+    for places in [1000, 1] {
+        let (shared, store) = (Shared::new("sqlite_still"), MemoryStore::new());
+        let (mark, mut program) = (format!("--skip=still-{places}"), sqlite_worker::Program::test());
+        program.args.push(mark.clone().into());
+        let worker = sqlite_worker::Config { cores: sqlite_worker::Cores::new(places), ..sqlite_worker::Config::new(program) };
+        let (a, cluster_a) = serve(shared.node_of("node-a", sqlite_control::engine::IDLE, worker).await, &store, "node-a").await;
+        // (Each is another's.)
+        a.sqlite.control.paid_by(Box::new(|id| Ok(Some(tenant_control::Payer { account: id.into(), percent: 100 }))));
+        let (b, cluster_b) = join(&shared, &store, "node-b").await;
+        meet(&cluster_a, &cluster_b).await;
+        // One that belongs on the second node and is on the first, and five that belong there.
+        let (mut mine, mut others) = (None, vec![]);
+        while mine.is_none() || others.len() < 5 {
+            let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await;
+            let (key, token) = (tenant_control::lease_key(sqlite_control::PRODUCT, d["id"].as_str().unwrap()), d["auth"]["token"].as_str().unwrap().to_string());
+            match cluster_a.preferred(&key).is_some_and(|n| n.id == "node-b") {
+                true if mine.is_none() && cluster_a.acquire(&key).unwrap().is_some() => mine = Some((key, token)),
+                false if others.len() < 5 => others.push(token),
+                _ => {}
+            }
+        }
+        let (key, token) = mine.unwrap();
+        assert_eq!(a.data(&token, "CREATE TABLE t (a)").await.0, StatusCode::OK);
+        let [worker] = workers(&mark)[..] else { panic!("one was asked so far") };
+        let a = Arc::new(a);
+        let busy: Vec<_> = others.iter().chain([&token]).cloned().map(|t| {
+            let a = a.clone();
+            tokio::spawn(async move { a.data(&t, endless).await })
+        }).collect();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let still = workers(&mark).into_iter().filter(|w| stopped(*w)).count();
+        assert!(if places == 1 { (3..=6).contains(&still) } else { still == 0 }, "{still}");
+        // (It's its own that stands still at this moment.)
+        while places == 1 && !stopped(worker) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let began = std::time::Instant::now();
+        cluster_a.handoff(&key);
+        let moves = async {
+            while cluster_b.unheld(&key) != Some(true) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), moves).await.expect("it moves");
+        let (status, said) = b.data(&token, "INSERT INTO t VALUES (1)").await;
+        println!("{places} places: written on its new node after {:?}", began.elapsed());
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        busy.iter().for_each(|b| b.abort());
+    }
 }
 
 /// A node that is cut off still takes a database for its own, which another one has by now. The first write is the new
@@ -270,6 +349,7 @@ async fn the_node_that_takes_over_writes_and_the_one_before_doesnt() {
     let last = last.await.unwrap();
     assert!(last.acquire(&key).unwrap().is_some());
     let (b, cluster_b) = serve(shared.node_with("node-b", Duration::from_secs(60)).await, &there, "node-b").await;
+    meet(&last, &cluster_b).await;
     last.drain(Duration::from_secs(10)).await;
     let claimed = async {
         while cluster_b.unheld(&key) != Some(true) {

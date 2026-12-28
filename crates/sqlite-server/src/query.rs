@@ -282,17 +282,25 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
         return Err(own().into());
     }
     let mut room = (cfg.answer_bytes as u64).min(c.limits().answer_bytes);
-    let until = start + cfg.statement_time;
-    let bounds = |room| Bounds { read_only: q.read_only, time_ms: until.saturating_duration_since(Instant::now()).as_millis() as u64, answer_bytes: room, truncate: true };
+    // (All of them together end later for others' turns by their time once more at most.)
+    let (mut until, mut later) = (start + cfg.statement_time, cfg.statement_time);
+    c.may_wait(later);
+    let bounds = |until: Instant, room| Bounds { read_only: q.read_only, time_ms: until.saturating_duration_since(Instant::now()).as_millis() as u64, answer_bytes: room, truncate: true };
     let plain = |sql: &str| sqlite_worker::Statement::new(sql, vec![]);
     if q.transaction {
         // (One that writes takes its turn now, before it has read what another may change.)
-        c.execute(plain(if q.read_only { "BEGIN" } else { "BEGIN IMMEDIATE" }), bounds(room)).await.map_err(at(0))?;
+        c.execute(plain(if q.read_only { "BEGIN" } else { "BEGIN IMMEDIATE" }), bounds(until, room)).await.map_err(at(0))?;
+        let waited = c.waited();
+        (until, later) = (until + waited, later.saturating_sub(waited));
+        c.may_wait(later);
     }
     let mut results = vec![];
     for (i, s) in q.statements.into_iter().enumerate() {
         let Params(args, named) = s.params;
-        let a = c.execute(sqlite_worker::Statement { sql: s.sql, args, named, want_rows: true }, bounds(room)).await.map_err(at(i))?;
+        let a = c.execute(sqlite_worker::Statement { sql: s.sql, args, named, want_rows: true }, bounds(until, room)).await.map_err(at(i))?;
+        let waited = c.waited();
+        (until, later) = (until + waited, later.saturating_sub(waited));
+        c.may_wait(later);
         if c.state().autocommit == q.transaction {
             // (What isn't committed is rolled back with the connection.)
             return Err(match c.committed() {
@@ -306,7 +314,7 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
         results.push(a);
     }
     if q.transaction {
-        c.execute(plain("COMMIT"), bounds(room)).await.map_err(at(last))?;
+        c.execute(plain("COMMIT"), bounds(until, room)).await.map_err(at(last))?;
     }
     Ok(results)
 }

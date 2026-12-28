@@ -195,6 +195,34 @@ async fn a_cursor_that_committed_never_says_busy() {
     assert_eq!(a["response"]["entries"][0]["error"]["code"], "NOT_RUN");
 }
 
+/// All statements of a request together wait for others' turns no longer than their time once more, however many they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_of_many_statements_that_wait_for_turns_ends_in_time() {
+    const SOME: &str = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100000) SELECT count(*) FROM s";
+    let _turn = TURN.lock().await;
+    let pool = Pool::new(sqlite_worker::Config { warm: Duration::ZERO, cores: sqlite_worker::Cores::new(1), ..sqlite_worker::Config::new(Program::test()) });
+    let store = common::storage::node(&common::storage::new_bucket(Duration::ZERO)).await;
+    let mut dbs = vec![];
+    for id in ["sqlite/a", "sqlite/b", "sqlite/c", "sqlite/d", "sqlite/e", "sqlite/f"] {
+        dbs.push(Db::open_of(&pool, Who::new(id, id), common::storage::create(&store, id).await, |_| {}).unwrap());
+    }
+    let mine = dbs.pop().unwrap();
+    let others: Vec<_> = dbs.into_iter().map(|db| tokio::spawn(async move {
+        loop {
+            let q = Query::parse(json!({ "sql": SOME }).to_string().as_bytes()).unwrap();
+            let _ = query(&db, q, &Config::default()).await;
+        }
+    })).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let many = Query::parse(json!({ "statements": vec![json!({ "sql": SOME }); 100], "transaction": true }).to_string().as_bytes()).unwrap();
+    let began = Instant::now();
+    let r = query(&mine, many, &Config { statement_time: Duration::from_secs(1), ..Config::default() }).await;
+    let took = began.elapsed();
+    others.iter().for_each(|o| o.abort());
+    println!("1 s for 100 statements beside five others: {took:?}");
+    assert!(r.is_err() && took < Duration::from_secs(3), "{took:?}");
+}
+
 /// Before the server stops, its WebSockets are closed: what runs is answered, and no new one is taken.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_stops_answers_first() {

@@ -97,9 +97,12 @@ impl Usage {
                 p.used.insert(id.to_string(), u);
             }
         }
-        if !std::mem::replace(&mut p.timer, true) {
+        // (Without a runtime this process ends, and whoever ends it flushes. A database dropped then is counted too.)
+        if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && !std::mem::replace(&mut p.timer, true)
+        {
             let me = self.clone();
-            tokio::spawn(async move {
+            runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(me.every).await;
                     // (Once more after the last use, with nothing to write: whoever keeps something for those in use hears it.)

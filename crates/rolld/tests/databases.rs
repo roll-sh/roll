@@ -126,6 +126,36 @@ async fn a_killed_rolld_has_everything_it_acknowledged() {
     assert_eq!(rolld.api(Method::POST, agent, &format!("/v1/sqlite/databases/{id}/tokens"), json!({})).await.0, StatusCode::FORBIDDEN);
 }
 
+/// A worker of SQLite's stands still while it has nothing to do, and while others have their turn. One like that ends with its rolld too,
+/// whether that is killed or stops in order (a swap): it's nobody's then.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rolld_that_ends_leaves_no_stopped_worker_behind() {
+    let status = |pid: u32, what: &str| std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find_map(|l| Some(l.strip_prefix(what)?.trim().to_string()));
+    let children = |of: u32| std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|p| status(*p, "PPid:") == Some(of.to_string())).collect::<Vec<u32>>();
+    let wait = async |what: &str, is: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !is() {
+            assert!(began.elapsed().as_secs() < 30, "not {what} within 30 s");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        println!("{what} after {:?}", began.elapsed());
+    };
+    let home = tempfile::tempdir().unwrap();
+    for signal in [libc::SIGKILL, libc::SIGTERM] {
+        let mut rolld = start(home.path()).await;
+        let (_, d) = rolld.api(Method::POST, ADMIN, "/v1/sqlite/databases", json!({ "name": "still" })).await;
+        rolld.sql(d["auth"]["token"].as_str().unwrap(), "SELECT 1").await;
+        let workers: Vec<u32> = children(rolld.child.id()).into_iter().flat_map(children).collect();
+        assert_eq!(workers.len(), 1, "{workers:?}");
+        wait("standing still", &|| status(workers[0], "State:").is_some_and(|s| s.starts_with('T'))).await;
+        // (This test's own child, which it hasn't reaped.)
+        unsafe { libc::kill(rolld.child.id() as libc::pid_t, signal) };
+        wait("gone", &|| status(workers[0], "State:").is_none_or(|s| s.starts_with('Z'))).await;
+        let _ = rolld.child.wait();
+    }
+}
+
 /// A database that moves to another project leaves the logins its old one made for it behind
 /// (docs/secrets.md, "When a resource moves"): the token and the user roll secrets made there stop,
 /// and one made by hand goes on. What forbids something in the new project is about it from then on.
