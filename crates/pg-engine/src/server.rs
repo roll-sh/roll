@@ -413,12 +413,57 @@ impl Read for IdleRead {
 
 // ── framing ──
 
+/// What is sent to a connection's client.
+struct Wire {
+    s: Arc<TcpStream>,
+    /// pg_terminate_backend was called on its session (once it has a backend).
+    terminated: std::sync::OnceLock<Arc<AtomicBool>>,
+    /// A send was given up: the client has part of a message, so nothing more is sent.
+    cut: AtomicBool,
+}
+
+/// How long a send waits for a client that doesn't read before it looks whether the session was terminated.
+const SEND_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Wire {
+    fn new(s: Arc<TcpStream>) -> std::io::Result<Wire> {
+        s.set_write_timeout(Some(SEND_LOOK))?;
+        Ok(Wire { s, terminated: Default::default(), cut: AtomicBool::new(false) })
+    }
+
+    /// Send all of `b`, however long the client takes to read. Only a termination ends the wait
+    /// (ProcessClientWriteInterrupt; not a cancel): a client that never read kept its session, with its locks, its
+    /// database and the server's shutdown.
+    fn send(&self, mut b: &[u8]) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind as K};
+        let given_up = || Error::new(K::BrokenPipe, "the session was terminated while its client didn't read");
+        if self.cut.load(Ordering::Relaxed) {
+            return Err(given_up());
+        }
+        while !b.is_empty() {
+            match (&*self.s).write(b) {
+                Ok(0) => return Err(K::WriteZero.into()),
+                Ok(n) => b = &b[n..],
+                Err(e) if e.kind() == K::Interrupted => {}
+                Err(e) if matches!(e.kind(), K::WouldBlock | K::TimedOut) => {
+                    if self.terminated.get().is_some_and(|t| t.load(Ordering::SeqCst)) {
+                        self.cut.store(true, Ordering::Relaxed);
+                        return Err(given_up());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Conn {
     store: std::sync::Weak<crate::storage::Store>,
     rd: BufReader<IdleRead>,
     /// The connection's one socket, which the reader, notices, notifications and the
     /// backend table share (PostgreSQL's backend has one descriptor per connection).
-    wr: Arc<TcpStream>,
+    wr: Arc<Wire>,
     out: BytesMut,
     /// Where the message being written starts (to drop it if a panic cuts it short).
     partial: Option<usize>,
@@ -589,7 +634,7 @@ impl Conn {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.out.is_empty() {
-            (&*self.wr).write_all(&self.out)?;
+            self.wr.send(&self.out)?;
             self.out.clear();
         }
         Ok(())
@@ -1066,7 +1111,7 @@ fn handle(
     let mut c = Conn {
         store: Default::default(),
         rd: BufReader::with_capacity(16 << 10, IdleRead::new(stream.clone(), reading.clone())?),
-        wr: stream.clone(),
+        wr: Arc::new(Wire::new(stream.clone())?),
         out: BytesMut::with_capacity(8 << 10),
         partial: None,
         fatal: false,
@@ -1085,7 +1130,7 @@ fn handle(
     };
     // Notices a statement raises before it waits for a lock go out then, as Postgres
     // flushes each notice: after what the connection had buffered (`Conn::unflushed`).
-    let live = stream.clone();
+    let live = c.wr.clone();
     crate::exec::set_notice_sink(Some(Box::new(move |ns: &[Error]| {
         let mut b = UNFLUSHED.with(|u| std::mem::take(&mut *u.borrow_mut()));
         if crate::log::active() {
@@ -1101,7 +1146,7 @@ fn handle(
             let len = (b.len() - at) as i32;
             b[at..at + 4].copy_from_slice(&len.to_be_bytes());
         }
-        let _ = (&*live).write_all(&b);
+        let _ = live.send(&b);
     })));
     struct NoSink;
     impl Drop for NoSink {
@@ -1140,6 +1185,7 @@ fn handle(
         pid,
     };
     c.terminated = Some(terminated.clone());
+    let _ = c.wr.terminated.set(terminated.clone());
     c.rd.get_mut().terminated = Some(terminated.clone());
     c.reads = engine.read_counter(pid);
     if crate::log::active() {
@@ -1349,7 +1395,7 @@ fn handle(
         return c.flush();
     }
     s.state.peer.set(peer);
-    s.state.local_addr.set(c.wr.local_addr().ok().filter(|_| !unix));
+    s.state.local_addr.set(c.wr.s.local_addr().ok().filter(|_| !unix));
     *s.state.log_conn.borrow_mut() = c.log.clone();
     s.preload_libraries();
     s.take_changed_settings();
@@ -1362,7 +1408,7 @@ fn handle(
         for n in notes {
             notification(&mut b, n);
         }
-        (&*wr).write_all(&b)
+        wr.send(&b)
     }));
 
     for e in &startup_notices {
@@ -1459,7 +1505,7 @@ fn handle(
     drop(s);
     drop(proc);
     drop(_guard);
-    let _ = c.wr.shutdown(std::net::Shutdown::Write);
+    let _ = c.wr.s.shutdown(std::net::Shutdown::Write);
     r
 }
 
@@ -1501,7 +1547,7 @@ fn startup_packet(c: &mut Conn, engine: &Engine) -> std::io::Result<Option<(i32,
             _ => "",
         };
         if !refused.is_empty() {
-            (&*c.wr).write_all(b"N")?;
+            c.wr.send(b"N")?;
             // (What came with the request, before its answer, could have been injected.)
             if !c.rd.buffer().is_empty() {
                 c.error(
@@ -1523,7 +1569,7 @@ fn startup_packet(c: &mut Conn, engine: &Engine) -> std::io::Result<Option<(i32,
                 b.extend_from_slice(b"EFATAL:  ");
                 b.extend_from_slice(m.as_bytes());
                 b.extend_from_slice(b"\n\0");
-                (&*c.wr).write_all(&b)?;
+                c.wr.send(&b)?;
             } else {
                 c.error(&Error::new(code::FEATURE_NOT_SUPPORTED, m).fatal());
             }
@@ -2801,7 +2847,7 @@ fn data_rows(c: &mut Conn, s: &Session, r: &QueryResult, formats: &[i16]) -> Res
 /// the rows as they're made and the rows before an error; memory stays bounded for any
 /// result: a client that stops reading stops the statement, as a full socket does a backend.
 struct WireSink {
-    wr: Arc<TcpStream>,
+    wr: Arc<Wire>,
     /// The portal's result formats (an Execute's); empty: text, and a simple query's
     /// RowDescription goes out first.
     formats: Vec<i16>,
@@ -2814,8 +2860,8 @@ impl WireSink {
             let mut b = u.borrow_mut();
             f(&mut b)?;
             if b.len() >= 8 << 10 {
-                (&*self.wr)
-                    .write_all(&b)
+                self.wr
+                    .send(&b)
                     .map_err(|e| crate::session::sink::connection_lost(&e))?;
                 b.clear();
             }
