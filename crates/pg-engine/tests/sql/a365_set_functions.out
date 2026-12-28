@@ -1111,6 +1111,79 @@ to_regclass:regclass
 NULL
 -- SELECT 1
 
+> CREATE FUNCTION same(l int, k int) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN k; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tens(p int) RETURNS TABLE (a int, b int) LANGUAGE sql VOLATILE AS $$SELECT same(1, i), 1 / (p - 2) FROM four$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION zero() RETURNS TABLE (a int, b int) LANGUAGE sql VOLATILE AS $$SELECT i, 1 / 0 FROM four WHERE i > 90$$
+-- CREATE FUNCTION
+
+> EXPLAIN (COSTS OFF) SELECT a FROM tens(2)
+QUERY PLAN:text
+Function Scan on tens
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT b FROM zero()
+QUERY PLAN:text
+Function Scan on zero
+-- EXPLAIN
+
+> SELECT CASE WHEN i > 90 THEN (SELECT max(a) FROM tens(2)) END FROM four
+case:int4
+NULL
+NULL
+NULL
+NULL
+-- SELECT 4
+
+> SELECT CASE WHEN i > 90 THEN (SELECT max(b) FROM tens(2)) END FROM four
+case:int4
+NULL
+NULL
+NULL
+NULL
+-- SELECT 4
+
+> SELECT CASE WHEN i > 90 THEN (SELECT max(b) FROM zero()) END FROM four
+case:int4
+NULL
+NULL
+NULL
+NULL
+-- SELECT 4
+
+> SELECT a FROM tens(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "tens" statement 1
+
+> SELECT count(*) FROM tens(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "tens" statement 1
+
+> SELECT a FROM zero()
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero" statement 1
+
+> SELECT count(*) FROM zero()
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero" statement 1
+
+> SELECT count(*) FROM tens(3)
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(*) FROM four, zero() WHERE i > 90
+count:int8
+0
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM zero()) FROM four WHERE i < 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "zero" statement 1
+
 > SELECT count(*) FROM sixth_s(2)
 count:int8
 4
