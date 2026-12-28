@@ -1,0 +1,225 @@
+> CREATE SCHEMA a365_fr
+-- CREATE SCHEMA
+
+> SET search_path = a365_fr
+-- SET
+
+> CREATE TABLE e(i int)
+-- CREATE TABLE
+
+> CREATE TABLE lg(n serial, t text)
+-- CREATE TABLE
+
+> CREATE TABLE d(k int)
+-- CREATE TABLE
+
+> INSERT INTO d VALUES (1), (2)
+-- INSERT 0 2
+
+> ANALYZE e, d
+-- ANALYZE
+
+> CREATE FUNCTION one(OUT a int, OUT b int) LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT i, i FROM e $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION onev(OUT a int, OUT b int) LANGUAGE sql VOLATILE AS $$ SELECT i, i FROM e $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ones() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT i FROM e $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION w(OUT a int, OUT b int) LANGUAGE plpgsql VOLATILE AS $$ BEGIN INSERT INTO lg(t) VALUES ('w'); a := 1; b := 1; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ws(OUT a int, OUT b int) LANGUAGE sql VOLATILE AS $$ INSERT INTO lg(t) VALUES ('ws'); SELECT 1, 1 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bad(OUT a int, OUT b int) LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 1 / (count(*) - count(*))::int, 1 FROM d $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION many() RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT i FROM e $$
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM one() m JOIN w() n USING (a)
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m JOIN ws() n USING (a)
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+ws
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM onev() m JOIN w() n USING (a)
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM ones() m JOIN w() n ON n.a = m
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m, w() n WHERE m.a = n.a
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m, w() n WHERE m.a > 0
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m, w() n WHERE m.a > 0 OR m.b > 0
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m JOIN w() n USING (a) JOIN ws() o USING (a)
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM many() m JOIN w() n ON n.a = m
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m LEFT JOIN w() n USING (a)
+count:int8
+1
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM d LEFT JOIN one() m ON true JOIN w() n USING (a)
+count:int8
+0
+-- SELECT 1
+
+> SELECT t FROM lg ORDER BY n
+t:text
+w
+-- SELECT 1
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM one() m JOIN bad() n USING (a)
+ERROR 22012: division by zero
+CONTEXT: SQL function "bad" statement 1
+
+> SELECT count(*) FROM many() m JOIN bad() n ON n.a = m
+count:int8
+0
+-- SELECT 1
+
+> SELECT * FROM one() m WHERE a IS NULL
+a:int4 | b:int4
+NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM one() m WHERE a > 0
+a:int4 | b:int4
+-- SELECT 0
+
+> DELETE FROM d WHERE NOT EXISTS (SELECT 1 FROM one() m JOIN bad() n USING (a))
+ERROR 22012: division by zero
+CONTEXT: SQL function "bad" statement 1
+
+> SELECT count(*) FROM d
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM one() m JOIN w() n USING (a)
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Nested Loop (actual rows=0.00 loops=1)
+        Join Filter: (m.a = n.a)
+        Rows Removed by Join Filter: 1
+        ->  Function Scan on one m (actual rows=1.00 loops=1)
+        ->  Function Scan on w n (actual rows=1.00 loops=1)
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_fr CASCADE
+-- DROP SCHEMA
+
