@@ -50739,3 +50739,7 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   text again checks nothing. Golden `a369_domain_literal_body`. **Open**: a NOTICE raised by such a check has no position in the statement, and what a function
   returned is checked again against its array's or composite's domains, which 18.6 doesn't do.
 Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.
+
+### SELECT without FROM into a record (agent 374, cand/a374-15, 2026-12-28)
+
+`SELECT v.a INTO r` named every column without an alias `?column?` (`bind_simple`), so `r.a` was 42703, and `SELECT (v).* INTO r` was one column holding the row (RETURN QUERY of it: 42804). For a release note: to_json(r) and the like show the names now. Golden `plpgsql_into_names`.
