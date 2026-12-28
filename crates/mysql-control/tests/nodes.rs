@@ -540,8 +540,9 @@ struct Txn {
 struct Read {
     began: Instant,
     ended: Instant,
-    /// From when on others have to know as much.
-    told: Instant,
+    /// From when on others have to know as much. `None`: its transaction didn't end well, and it may be of a commit that
+    /// was never stored. It isn't older than what others were told before it, all the same.
+    told: Option<Instant>,
     /// Row, whose change it is, its money.
     rows: Vec<(u32, u64, i64)>,
     what: &'static str,
@@ -605,7 +606,7 @@ impl Client {
         let prepared = self.rng.gen_bool(0.3);
         let rows: Vec<(u32, u64, i64)> = if prepared { self.soon("a read", c.exec(sql, ())).await? } else { self.soon("a read", c.query(sql)).await? };
         let ended = Instant::now();
-        Ok(Read { began, ended, told: ended, rows, what: "a read" })
+        Ok(Read { began, ended, told: Some(ended), rows, what: "a read" })
     }
 
     /// Move money from one row to another.
@@ -670,10 +671,10 @@ impl Client {
                     return self.soon("COMMIT", c.query_drop("COMMIT")).await;
                 }
                 // The lock may come from a commit that isn't stored yet, and the read has that too: told once this is answered.
-                self.soon("COMMIT", c.query_drop("COMMIT")).await?;
-                first.told = Instant::now();
+                let r = self.soon("COMMIT", c.query_drop("COMMIT")).await;
+                first.told = r.is_ok().then(Instant::now);
                 self.db.reads.lock().unwrap().push(first);
-                Ok(())
+                r
             }
             // Long enough to fall asleep.
             _ => {
@@ -691,10 +692,9 @@ impl Client {
             (Err(e), Some(_)) if code(e).is_none_or(|c| c == 1053) => End::Unknown,
             (Err(_), Some(_)) => End::Failed,
         };
-        if r.as_ref().err().is_none_or(|e| code(e).is_some_and(|c| c != 1053)) {
-            t.reads.iter_mut().for_each(|r| r.told = Instant::now());
-            self.db.reads.lock().unwrap().append(&mut t.reads);
-        }
+        let told = r.as_ref().err().is_none_or(|e| code(e).is_some_and(|c| c != 1053)).then(Instant::now);
+        t.reads.iter_mut().for_each(|r| r.told = told);
+        self.db.reads.lock().unwrap().append(&mut t.reads);
         self.db.txns.lock().unwrap().push(t);
         r
     }
@@ -759,7 +759,8 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
         }
     }
     for r in reads {
-        r.rows.iter().filter_map(|(k, v, _)| Some((*k, *place.get(&(*k, *v))?))).for_each(|(k, n)| told[k as usize].push((r.told, n, r.what)));
+        let Some(at) = r.told else { continue };
+        r.rows.iter().filter_map(|(k, v, _)| Some((*k, *place.get(&(*k, *v))?))).for_each(|(k, n)| told[k as usize].push((at, n, r.what)));
     }
     for t in &mut told {
         t.sort_unstable();
@@ -776,7 +777,9 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
         let mut at: HashMap<u32, usize> = HashMap::new();
         for (k, v, _) in &r.rows {
             let Some(n) = place.get(&(*k, *v)) else {
-                wrong.push(format!("somebody was told of {v}'s change of row {k}, which isn't stored"));
+                if r.told.is_some() {
+                    wrong.push(format!("somebody was told of {v}'s change of row {k}, which isn't stored"));
+                }
                 continue;
             };
             at.insert(*k, *n);
