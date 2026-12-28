@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// About how many bytes of row data the storage upgrade moves per transaction.
 static UPGRADE_BATCH_BYTES: AtomicUsize = AtomicUsize::new(32 << 20);
@@ -1893,7 +1893,7 @@ impl Engine {
                 if let Err(e) = db.persist_sequences() {
                     warn!(database = %db.name, error = %e, "saving sequence positions failed");
                 }
-                crate::exec::sizing::kept::persist(&db);
+                self.keep_models(&db);
             }
             match db.store.close() {
                 Ok(()) => info!(database = %db.name, "closed idle database"),
@@ -2105,6 +2105,17 @@ impl Engine {
     /// does that, and nothing else uses the database before.
     fn needs_index_upgrade(db: &Database) -> bool {
         db.catalog().index_key_format < crate::storage::keys::INDEX_KEY_FORMAT
+    }
+
+    /// The database is closing cleanly: its tables' models are kept for its next open, GIN's with the last commits in them.
+    fn keep_models(&self, db: &Arc<Database>) {
+        let mut s = self.internal_session(db);
+        s.apply_begin();
+        if let Err(e) = s.apply_step(crate::exec::sizing::amkeep::catch_up).and_then(|_| s.apply_commit()) {
+            debug!(database = %db.name, error = %e.message, "GIN indexes' models aren't kept with the last commits");
+        }
+        drop(s);
+        crate::exec::sizing::kept::persist(db);
     }
 
     /// An internal session on `db` as the bootstrap superuser, whatever it is called by now
@@ -3190,7 +3201,7 @@ impl Engine {
                 }
                 // A terminated session may still commit. Rebuild as after a crash.
                 if db.sessions.load(Ordering::Acquire) == 0 {
-                    crate::exec::sizing::kept::persist(&db);
+                    self.keep_models(&db);
                 }
             }
             if let Err(e) = db.store.close() {

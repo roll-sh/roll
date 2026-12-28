@@ -50589,3 +50589,13 @@ the scan asks every condition of the rows again.
 - **Index key format 6** (`Engine::recollated`): these changes give expressions other values, so a database from before gets its indexes with an expression or a predicate rebuilt at its first login, where a collation that isn't the bytes' own is in use anywhere
   in it. **Stored generated columns keep their values** (`warn_of_generated` names those whose expression has such a comparison): a value may be old on purpose, its function replaced or its setting changed since, and an earlier form of this that computed them
   again wrote over such rows, over a child's own expression, and read a definition back under a search_path a stranger can write to. Not looked at: rows a CHECK would refuse now, and partition keys that are such expressions (a row may be in another partition).
+- **Index key format 6** (`Engine::recollated`): these changes give expressions other values, so a database from before gets its indexes with an expression or a predicate rebuilt at its first login, and stored generated columns that hold another value than
+  their expression gives computed again (`recompute_generated`: ALTER TABLE .. SET EXPRESSION in a session of the table's owner, only where a row differs), where a collation that isn't the bytes' own is in use anywhere in it. Not looked at: rows a CHECK
+  would refuse now, and partition keys that are such expressions (a row may be in another partition than its key says now).
+
+## A GIN index's page model over a clean close (agent 371, cand/a371-54, 2026-12-28)
+
+The first plan that asked for a GIN index's pages after a restart read the whole table for its model. What the planner needs of it once its entries are forgotten is ten numbers (`GinIndex::summary`): they are kept with the heap's models
+(`kept.rs`, key 0x2d, valid only with the marker, used once) and registered with the commit watch before any session writes (`amkeep::gin_restore`), so that later commits go into it as ever. At the close the models take the commits no plan
+had asked about (`catch_up`, indexes on columns only: no function runs for a close); one that can't isn't kept. What the build read (`RelFiles::gin_built`) isn't kept, so a VACUUM after the restart drops a model with a pending list
+(`gin_list_emptied`), and the next plan makes it from the rows, with no fewer pages than the file had (it is still smaller than 18.6's, whose tree grew by splits: 47 for 71 pages). GiST's models have entries, and aren't kept. Test: models_kept::a_gin_indexs_pages_outlive_a_clean_restart.
