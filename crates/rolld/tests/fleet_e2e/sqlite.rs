@@ -167,23 +167,28 @@ impl Sqlite {
     /// A token works through each node, is revoked through one, and the next request through another is refused.
     pub fn revoked(&self, w: &World) {
         let d = &self.busy[0];
-        let curl = |node: usize, method: &str, url: &str, token: &str, body: &str| -> (String, Value) {
-            let auth = format!("authorization: Bearer {token}");
-            let out = docker(&["exec", &container(node), "curl", "-s", "-m", "20", "-X", method, "-w", "\n%{http_code}", "-H", &auth, "-H", "content-type: application/json", "-d", body, url]);
+        let curl = |node: usize, method: &str, url: &str, token: &str, body: &str, more: &[&str]| -> (String, Value) {
+            let (name, auth) = (container(node), format!("authorization: Bearer {token}"));
+            let mut args = vec!["exec", &name, "curl", "-s", "-m", "20", "-X", method, "-w", "\n%{http_code}", "-H", &auth, "-H", "content-type: application/json", "-d", body, url];
+            args.extend(more);
+            let out = docker(&args);
             let (text, status) = out.rsplit_once('\n').unwrap_or(("", &out));
             (status.to_string(), serde_json::from_str(text).unwrap_or(Value::Null))
         };
         let tokens = format!("http://127.0.0.1:7070/v1/sqlite/databases/{}/tokens", d.id);
         for (node, name) in NODES[..3].iter().enumerate() {
             let other = (node + 1) % 3;
-            let (status, t) = curl(node, "POST", &tokens, TOKEN, r#"{"name":"short"}"#);
+            let (status, t) = curl(node, "POST", &tokens, TOKEN, r#"{"name":"short"}"#, &[]);
             let (Some(id), Some(token)) = (t["id"].as_str(), t["token"].as_str()) else {
                 w.problem(P, format!("a token made through {name}: {status} {t}"));
                 continue;
             };
-            let ask = |at: usize| curl(at, "POST", "http://127.0.0.1:56390/query", token, r#"{"sql":"SELECT 1"}"#).0;
+            // At that node's own HTTPS port, by the database's name and with the load balancer's header, as a client's
+            // request comes. (Its certificate is checked by every other request of the test.)
+            let (url, there) = (format!("https://{}:8443/query", d.host), format!("{}:8443:127.0.0.1", d.host));
+            let ask = |at: usize| curl(at, "POST", &url, token, r#"{"sql":"SELECT 1"}"#, &["--haproxy-protocol", "--resolve", &there, "-k"]).0;
             let works = ask(other);
-            let (gone, _) = curl(node, "DELETE", &format!("{tokens}/{id}"), TOKEN, "");
+            let (gone, _) = curl(node, "DELETE", &format!("{tokens}/{id}"), TOKEN, "", &[]);
             let refused = ask(other);
             if (works.as_str(), gone.as_str(), refused.as_str()) != ("200", "200", "401") {
                 w.problem(P, format!("a token revoked through {name}: before {works}, revoking {gone}, then through {} {refused}", NODES[other]));
@@ -287,7 +292,8 @@ pub async fn setup(w: &World) -> Arc<Sqlite> {
         let host = format!("{id}.sqlite.{REGION}.{DOMAIN}");
         assert!(made["http_url"].as_str().is_some_and(|u| u.contains(&host)), "its address is its own host name: {made}");
         let d = Db { id, host, token, sent: Mutex::default(), acks: Mutex::default() };
-        let node = roll_cluster::placement::rendezvous(&key(&d), NODES[..3].iter().copied()).and_then(|n| NODES.iter().position(|m| *m == n)).unwrap();
+        let members = NODES.map(member);
+        let node = roll_cluster::placement::rendezvous(&key(&d), members[..3].iter().map(String::as_str)).and_then(|n| members.iter().position(|m| m == n)).unwrap();
         if own[node].len() < 2 {
             own[node].push(d);
         } else if more.is_none() {
