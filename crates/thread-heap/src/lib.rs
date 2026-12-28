@@ -24,7 +24,7 @@ pub const IDLE_ROOM: i64 = i64::MAX / 4;
 
 thread_local! {
     /// [`Counting`] subtracts every allocation on this thread and adds every free back. Only `search_painless::guard` may set
-    /// it, which puts it back; everybody else uses [`Measure`].
+    /// it, which puts it back, and [`aside`], which does the same; everybody else uses [`Measure`].
     pub static ROOM: Cell<i64> = const { Cell::new(IDLE_ROOM) };
 }
 
