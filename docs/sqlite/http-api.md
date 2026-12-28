@@ -63,7 +63,8 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `POST /v1/sqlite/databases/{id}/import` | a SQLite file (`application/vnd.sqlite3`, into a database without tables only) or SQL text (`application/sql`) | `{ "size_bytes": number }`. All of it or nothing |
 
 **Usage** counts every statement, those that fail and those that run out of time too. One whose client
-leaves counts its working time and no rows, as nobody says how many it had read. A SQLite file that is dumped or imported counts 40
+leaves is stopped and counts what it had read and written, as the others do. Only one that doesn't stop, and whose process has to
+be ended, counts its working time alone. A SQLite file that is dumped or imported counts 40
 rows for each of its 4 KiB pages.
 
 Creating a branch or a database is instant: a row, and one small object.

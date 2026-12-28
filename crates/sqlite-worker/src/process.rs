@@ -378,8 +378,11 @@ pub(crate) struct Worker {
 
 impl Worker {
     /// Its processor time since the last look, in microseconds, of all that runs in it: the kernel's word, not its own. (Also of one
-    /// that crashed: it's reaped only when it's told to end.) Its start isn't in it: that belongs to the wake.
-    pub fn worked(&self) -> u64 {
+    /// that crashed: it's reaped only when it's told to end.) Its start isn't in it: that belongs to the wake. Several statements that
+    /// run at once are one count: whoever looks has what is new for all of them.
+    ///
+    /// Where the kernel doesn't say, it's `passed`, the time since whoever asks began: too much rather than nothing.
+    pub fn worked(&self, passed: Duration) -> u64 {
         let mut counted = self.worked.lock();
         if self.dead() {
             return 0;
@@ -388,10 +391,8 @@ impl Worker {
             let pid = self.nursery.hear().of.get(&self.id).copied();
             *counted = pid.map(|pid| (pid, control::start(&self.orders).unwrap_or(0)));
         }
-        let Some((pid, before)) = &mut *counted else { return 0 };
-        let more = processor_us(*pid).map_or(0, |now| now.saturating_sub(*before));
-        *before += more;
-        more
+        let now = counted.and_then(|(pid, _)| processor_us(pid));
+        more(counted.as_mut().map(|c| &mut c.1), now, passed)
     }
 
     pub fn order(&self, order: Order, socket: Option<BorrowedFd<'_>>) -> io::Result<()> {
@@ -434,6 +435,18 @@ impl Worker {
     }
 }
 
+/// What is new since `before`, which it is then. Without a clock, `passed`.
+fn more(before: Option<&mut u64>, now: Option<u64>, passed: Duration) -> u64 {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let (Some(before), Some(now)) = (before, now) else {
+        SAID.call_once(|| tracing::warn!("this system doesn't say how much processor time SQLite's processes had: working time (work_ms) counts the time that statements took instead, their waiting too"));
+        return passed.as_micros() as u64;
+    };
+    let more = now.saturating_sub(*before);
+    *before += more;
+    more
+}
+
 /// The processor time that process `pid` has had, in microseconds.
 #[cfg(target_os = "linux")]
 fn processor_us(pid: u32) -> Option<u64> {
@@ -467,6 +480,13 @@ mod tests {
             let database = (node / 4).max(128);
             (node, Room::of(Share { node: node * MB, owner: (node / 2).max(database) * MB, database: database * MB }))
         })
+    }
+
+    #[test]
+    fn working_time_is_what_is_new_and_without_a_clock_what_passed() {
+        let (mut before, passed) = (1_000, Duration::from_micros(700));
+        assert_eq!([Some(5_000), Some(5_000), Some(5_600)].map(|now| more(Some(&mut before), now, passed)), [4_000, 0, 600]);
+        assert_eq!((more(Some(&mut before), None, passed), more(None, Some(9_000), passed), before), (700, 700, 5_600));
     }
 
     #[test]

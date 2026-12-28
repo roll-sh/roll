@@ -4,7 +4,7 @@ use budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
 use crate::process::{Pool, Worker};
 use crate::store::{self, Snapshot, Writer};
-use crate::wire::{self, Bounds, Column, Counts, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
+use crate::wire::{self, Bounds, Column, Cost, Counts, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
@@ -12,7 +12,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -139,6 +139,70 @@ struct Link {
     requests: u64,
     socket: BufReader<UnixStream>,
     worker: Arc<Worker>,
+    /// Where in the worker's words it is, so that who gives up midway leaves a place to go on from ([`Left`]): so much of the next
+    /// frame's head, and what is still to come of the frame before it.
+    head: ([u8; 8], usize),
+    left: usize,
+}
+
+impl Link {
+    fn new(id: u64, socket: UnixStream, worker: Arc<Worker>) -> Self {
+        Link { id, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker, head: Default::default(), left: 0 }
+    }
+
+    /// The next frame's lengths: of its message, and of the bytes behind it.
+    async fn next(&mut self, max_raw: usize) -> Result<(usize, usize), Error> {
+        while self.head.1 < 8 {
+            match self.socket.read(&mut self.head.0[self.head.1..]).await {
+                Ok(n) if n > 0 => self.head.1 += n,
+                _ => return Err(CRASHED),
+            }
+        }
+        let (message, raw) = wire::reply_lengths(self.head.0, max_raw).map_err(|_| CRASHED)?;
+        (self.head.1, self.left) = (0, message + raw);
+        Ok((message, raw))
+    }
+
+    /// So many bytes of the frame. (The buffer grows with what arrives, not with what was announced.)
+    async fn part(&mut self, n: usize) -> Result<Vec<u8>, Error> {
+        let mut buf = Vec::new();
+        while buf.len() < n {
+            match (&mut self.socket).take((n - buf.len()) as u64).read_buf(&mut buf).await {
+                Ok(got) if got > 0 => self.left -= got,
+                _ => return Err(CRASHED),
+            }
+        }
+        Ok(buf)
+    }
+
+    /// What its request had cost, which its worker says last, also to nobody. The rest isn't looked at, nor kept.
+    async fn cost(&mut self, max_raw: usize) -> Result<Cost, Error> {
+        loop {
+            while self.left > 0 {
+                let there = self.socket.fill_buf().await.map_err(|_| CRASHED)?.len().min(self.left);
+                if there == 0 {
+                    return Err(CRASHED);
+                }
+                self.socket.consume(there);
+                self.left -= there;
+            }
+            let (message, _) = self.next(max_raw).await?;
+            if message <= SHORT
+                && let FromWorker::End { cost, .. } = wire::decode(&self.part(message).await?).map_err(|_| CRASHED)?
+            {
+                return Ok(cost);
+            }
+        }
+    }
+}
+
+/// An end is never longer: a state, and an error's message.
+const SHORT: usize = 2 * wire::MAX_ERROR;
+
+/// What a worker says that a request cost, which a tenant's code can be in: no more than `time` allows.
+fn believed(cost: Cost, time: Duration) -> Used {
+    let most = (time.as_micros() as u64 + 1).saturating_mul(ROWS_A_MICROSECOND);
+    Used { rows_read: cost.rows_read.min(most), rows_written: cost.rows_written.min(most), ..Used::default() }
 }
 
 impl Db {
@@ -204,6 +268,11 @@ impl Db {
     /// for as long as this is open. It answers before [`Db::may_grow`] does.
     pub fn may_write(&self, write: bool) {
         self.writes.store(write, Relaxed);
+    }
+
+    /// The most bytes behind a worker's message.
+    fn max_raw(&self) -> usize {
+        (self.pool.cfg.limits.stage_bytes as usize + 2 * PAGE).max(FRAME)
     }
 
     /// The most pages it may have now.
@@ -283,7 +352,7 @@ impl Db {
                 return Err(Error::Closed);
             }
             match socket {
-                Ok(socket) => return Ok(Link { id, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker }),
+                Ok(socket) => return Ok(Link::new(id, socket, worker)),
                 Err(_) if again => again = false,
                 Err(e) => return Err(Error::Start(e)),
             }
@@ -472,7 +541,7 @@ impl Rewrite {
         let worker = Arc::new(db.pool.take(&db.who()).await?);
         worker.order(Order::Start { version: self.version() + 1, pages: count }, None).map_err(Error::Start)?;
         let socket = worker.connect(1).map_err(Error::Start)?;
-        let link = Link { id: 1, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker };
+        let link = Link::new(1, socket, worker);
         let mut c = Conn::new(link, User::new(&db)?, None, Told::default());
         (c.whole, c.writer) = (true, self.writer.take());
         let answer = c.execute(Statement::new(sql, vec![]), Bounds { read_only: true, ..bounds }).await;
@@ -778,8 +847,8 @@ impl Conn {
     /// Count a request whose end nobody will hear of.
     fn cut_off(&mut self) {
         if std::mem::take(&mut self.busy) {
-            // (Nobody says what it read.)
-            let work_us = self.link.as_ref().map_or(0, |l| l.worker.worked());
+            // (What it read is counted when its worker says it: see [`Left`]. One that has to be ended says nothing.)
+            let work_us = self.link.as_ref().map_or(0, |l| l.worker.worked(self.began.elapsed()));
             (self.user.0.meter)(Used { queries: self.counts as u64, work_us, ..Used::default() });
         }
     }
@@ -790,7 +859,7 @@ impl Conn {
     fn leave(&mut self) {
         self.cut_off();
         let Some(link) = self.link.take() else { return };
-        let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), db: self.user.0.clone(), _user: User::new(&self.user.0), _slot: self.slot.take() };
+        let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), began: self.began, db: self.user.0.clone(), _user: User::new(&self.user.0), _slot: self.slot.take() };
         self.writer = None;
         self.state = State { autocommit: true, version: self.state.version, ..State::default() };
         match tokio::runtime::Handle::try_current() {
@@ -871,23 +940,15 @@ impl Conn {
         Ok(db.pool.moving.wait(&db.who(), n, self.patience()).await?)
     }
 
-    /// So many bytes from the worker. (The buffer grows with what arrives, not with what was announced.)
+    /// So many bytes of the worker's frame.
     async fn part(&mut self, n: usize) -> Result<Vec<u8>, Error> {
-        let link = self.link.as_mut().ok_or(CRASHED)?;
-        let mut buf = Vec::new();
-        match (&mut link.socket).take(n as u64).read_to_end(&mut buf).await {
-            Ok(got) if got == n => Ok(buf),
-            _ => Err(CRASHED),
-        }
+        self.link.as_mut().ok_or(CRASHED)?.part(n).await
     }
 
     async fn serve(&mut self) -> Result<Said, Error> {
         loop {
-            let max_raw = (self.user.0.pool.cfg.limits.stage_bytes as usize + 2 * PAGE).max(FRAME);
-            let link = self.link.as_mut().ok_or(CRASHED)?;
-            let mut head = [0; 8];
-            link.socket.read_exact(&mut head).await.map_err(|_| CRASHED)?;
-            let (length, raw) = wire::reply_lengths(head, max_raw).map_err(|_| CRASHED)?;
+            let max_raw = self.user.0.max_raw();
+            let (length, raw) = self.link.as_mut().ok_or(CRASHED)?.next(max_raw).await?;
             let mut held = self.moving(length.saturating_mul(DECODED)).await?;
             let message = wire::decode(&self.part(length).await?).map_err(|_| CRASHED)?;
             if let FromWorker::Rows { version } = message {
@@ -919,8 +980,11 @@ impl Conn {
                     // (From here on it may be there, also if nobody waits for the answer.)
                     let before = (self.handed, self.pages);
                     (self.handed, self.pages) = (true, Some(count));
-                    // To its end, even if nobody waits for this connection any more: the worker must hear what became of it.
-                    let whole = tokio::spawn(async move {
+                    // To its end, even if nobody waits for this connection any more: the worker must hear what became of it, and what
+                    // it wrote counts.
+                    let (to, whole) = tokio::sync::oneshot::channel();
+                    let (db, began, kill_at) = (self.user.0.clone(), self.began, self.kill_at);
+                    let whole_commit = async move {
                         let _held = held;
                         let answer = match user.0.commit(writer, base, count, &pages, in_use, raw).await? {
                             Ok(version) => {
@@ -933,6 +997,11 @@ impl Conn {
                         let frame = wire::header(&answer, 0).map_err(|_| CRASHED)?;
                         link.socket.get_mut().write_all(&frame).await.map_err(|_| CRASHED)?;
                         Ok::<_, Error>((link, matches!(answer, ToWorker::Committed { .. })))
+                    };
+                    tokio::spawn(async move {
+                        if let Err(Ok((link, _))) = to.send(whole_commit.await) {
+                            Left { link, kill_at: kill_at.max(Instant::now() + GRACE), began, _user: User::new(&db), db, _slot: None }.end().await;
+                        }
                     });
                     let (link, handed) = whole.await.map_err(|_| CRASHED)??;
                     self.link = Some(link);
@@ -953,9 +1022,9 @@ impl Conn {
                     if !self.rows.whole() {
                         return Err(CRASHED);
                     }
-                    // What it cost is what its worker says, which a tenant's code can be in: no more than the time allows.
-                    let most = (self.began.elapsed().as_micros() as u64 + 1).saturating_mul(ROWS_A_MICROSECOND);
-                    (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: cost.rows_read.min(most), rows_written: cost.rows_written.min(most), commits: 0, work_us: self.link.as_ref().map_or(0, |l| l.worker.worked()) });
+                    let time = self.began.elapsed();
+                    let work_us = self.link.as_ref().map_or(0, |l| l.worker.worked(time));
+                    (self.user.0.meter)(Used { queries: self.counts as u64, work_us, ..believed(cost, time) });
                     self.state = state;
                     self.told.add(&self.user.0, state.version);
                     self.busy = false;
@@ -1069,6 +1138,7 @@ impl Drop for Conn {
 struct Left {
     link: Link,
     kill_at: Instant,
+    began: Instant,
     db: Arc<Db>,
     _user: Result<User, Error>,
     _slot: Option<OwnedSemaphorePermit>,
@@ -1078,14 +1148,20 @@ impl Left {
     async fn end(mut self) {
         let _ = self.link.worker.order(Order::Interrupt { id: self.link.id, request: self.link.requests }, None);
         let _ = self.link.socket.get_mut().shutdown().await;
-        // Once its thread closes the socket it has stopped. (Whatever it still says was asked for by nobody.)
-        let mut nobody = tokio::io::sink();
-        let closed = tokio::io::copy(&mut self.link.socket, &mut nobody);
-        let stopped = tokio::time::timeout_at(self.kill_at, closed).await.is_ok();
-        // (What it still did, for as long as it didn't stop.)
-        let work_us = self.link.worker.worked();
-        if work_us > 0 {
-            (self.db.meter)(Used { work_us, ..Used::default() });
+        let left = Instant::now();
+        // What it did for nobody counts as if somebody had waited, or whoever leaves just before the end would read for nothing.
+        let mut cost = Cost::default();
+        let ends = async {
+            if let Ok(c) = self.link.cost(self.db.max_raw()).await {
+                cost = c;
+            }
+            // Once its thread closes the socket it has stopped.
+            tokio::io::copy(&mut self.link.socket, &mut tokio::io::sink()).await
+        };
+        let stopped = tokio::time::timeout_at(self.kill_at, ends).await.is_ok();
+        let used = Used { work_us: self.link.worker.worked(left.elapsed()), ..believed(cost, self.began.elapsed()) };
+        if used != Used::default() {
+            (self.db.meter)(used);
         }
         if !stopped {
             self.link.worker.kill();
