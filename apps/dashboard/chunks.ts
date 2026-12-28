@@ -79,7 +79,7 @@ function plan(any: string, get: Get): Map<string, string> {
           : is(/\/components\/resource\/\w+\/page\.tsx$/)
             ? [card, OFTEN]
             : HOME_OPENS.some((path) => r.endsWith(`/src/${path}`))
-              ? [shell, BUDGET]
+              ? [shell, OFTEN]
               : is(/\/routes\/.*\?/)
                 ? [is(/\/projects\/\$id\//) ? project : [], PAGE]
                 : [shell, LATER];
