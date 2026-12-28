@@ -1497,7 +1497,7 @@ fn lift(
                 nul,
             )
         }
-        // A semi / anti join of a subquery's join tree as bound (`flatten_join_subquery`):
+        // A semi / anti join, the query's own or of a subquery's join tree as bound (`flatten_join_subquery`):
         // pull_up_subqueries goes on into both its sides; its row is its left side's, its
         // right side's columns read by its clauses only (no outer join above nulls those).
         Plan::Join {
@@ -1510,7 +1510,7 @@ fn lift(
             nleft: _,
             nright: _,
             meta,
-        } if cx.semi && params.is_empty() && meta.method.is_none() && meta.from_call.is_none() => {
+        } if params.is_empty() && meta.method.is_none() && meta.from_call.is_none() => {
             let (l2, ml, nl) = lift(left, nulled, anulled, None, cx);
             cx.merged = false;
             let nleft2 = crate::sql::binder::plan_width(&l2);
