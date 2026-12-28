@@ -357,21 +357,23 @@ impl Session {
         self.larger_place(wanted, tries).await.map(|()| true)
     }
 
-    /// What a statement that can't begin again compiles or binds found no room (`e`), and gave back what it had: it waits
-    /// where it is, no longer than for a row, until there is more room than there was.
+    /// What a statement that can't begin again binds or compiles found no room (`e`), and gave back what it had: it waits where
+    /// it is, no longer than for a row, until there is as much room as it lacked and it is its turn.
     pub(crate) async fn waits_where_it_is(&self, waits: &mut Waits<'_>, since: Instant, e: Error) -> Result<()> {
-        let (place, mut before) = (self.killer.place(), None);
+        let place = self.killer.place();
+        let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
+        let room = room.hold();
+        place.keeps_no_more();
+        waits.was_refused(room.fits(lacks));
         loop {
-            let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
-            let left = room.hold().left();
-            if before.is_some_and(|b| left > b || left >= lacks) {
-                return Ok(());
-            }
-            before.get_or_insert(left);
-            if !waits.may(place, lacks, left, &self.engine.held) || since.elapsed() > place.patience() / 3 {
+            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, room.left(), &self.engine.held) {
                 return Err(e);
             }
+            // (First: whoever was refused with room there would try without a pause.)
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+            if waits.is_its_turn(place, lacks, |n| room.fits(n)) {
+                return Ok(());
+            }
         }
     }
 

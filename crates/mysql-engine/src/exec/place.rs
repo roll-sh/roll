@@ -11,6 +11,7 @@ use super::turns::{self, Placed, Turns};
 use crate::api::Killer;
 use budget::{Full, Hold};
 use mysql_types::Result;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -67,36 +68,96 @@ impl Drop for Kept {
 /// the last is refused, and gives back what it has. It is asked again and again, as what is lacking turns out to be more,
 /// and those who could help are over. (A lock isn't seen here: if who has the memory waits for a row that one of these has
 /// locked, only the time ends it.)
+///
+/// Those who have to do something once more for it, as binding, do that one after the other: all at once each would get a
+/// part, and none enough.
 #[derive(Default)]
-pub struct Stuck(Mutex<usize>);
+pub struct Stuck(Mutex<Line>);
 
-/// One of them, or not yet.
-pub struct Waits<'a>(&'a Stuck, usize);
+#[derive(Default)]
+struct Line {
+    holds: usize,
+    /// In the order they came: a number for each, and what it lacks as far as it knows.
+    line: VecDeque<(u64, usize)>,
+    came: u64,
+    /// Whose turn it is, and the place of its statement: that may wait for something else in the middle of its turn.
+    turn: Option<(u64, usize)>,
+}
+
+/// One of them, or not yet: what it holds of that, and its number in the line.
+pub struct Waits<'a>(&'a Stuck, usize, Option<u64>);
 
 impl Stuck {
     pub fn nobody(&self) -> Waits<'_> {
-        Waits(self, 0)
+        Waits(self, 0, None)
     }
 }
 
 impl Waits<'_> {
     /// Whether `place` may wait (on) for `lacks` bytes more, of which `free` are there, beside all `statements`.
     pub fn may(&mut self, place: &Place, lacks: usize, free: usize, statements: &All) -> bool {
-        let mut waiting = self.0.0.lock().unwrap();
-        *waiting -= std::mem::take(&mut self.1);
+        let mut all = self.0.0.lock().unwrap();
+        all.holds -= std::mem::take(&mut self.1);
         let has = place.has();
-        if statements.load(Relaxed).saturating_sub(*waiting + has) + free < lacks {
+        if statements.load(Relaxed).saturating_sub(all.holds + has) + free < lacks {
             return false;
         }
-        *waiting += has;
+        all.holds += has;
         self.1 = has;
+        true
+    }
+
+    /// It found no room (once more), though what it lacked may have been there: then it goes to the end of the line, or nobody
+    /// behind it would ever try. It has the turn no longer.
+    pub fn was_refused(&mut self, though_it_fits: bool) {
+        let mut all = self.0.0.lock().unwrap();
+        let Some(me) = self.2 else { return };
+        all.turn.take_if(|t| t.0 == me);
+        if though_it_fits && let Some(at) = all.line.iter().position(|w| w.0 == me) && let Some(it) = all.line.remove(at) {
+            all.line.push_back(it);
+        }
+    }
+
+    /// Whether it is its turn to try once more: nobody else does, and of those who came before there is room for nobody
+    /// (`fits`, by what one lacks). It has the turn until it [`Waits::was_refused`] or is dropped, and doesn't wait meanwhile.
+    pub fn is_its_turn(&mut self, place: &Place, lacks: usize, fits: impl Fn(usize) -> bool) -> bool {
+        let its = std::ptr::from_ref(place).addr();
+        let (me, turn, least_before) = {
+            let mut all = self.0.0.lock().unwrap();
+            let me = *self.2.get_or_insert_with(|| {
+                all.came += 1;
+                let me = all.came;
+                all.line.push_back((me, lacks));
+                me
+            });
+            all.line.iter_mut().filter(|w| w.0 == me).for_each(|w| w.1 = lacks);
+            all.turn.take_if(|t| t.0 == me);
+            (me, all.turn, all.line.iter().take_while(|w| w.0 != me).map(|w| w.1).min())
+        };
+        // (Asked without the lock, and no more than twice: whoever keeps what can go is asked for it in turn.)
+        let may = match turn {
+            Some((_, whose)) => whose == its && fits(lacks),
+            None => fits(lacks) && !least_before.is_some_and(fits),
+        };
+        let mut all = self.0.0.lock().unwrap();
+        // Somebody else may have it by now.
+        if !may || all.turn.is_some_and(|(_, whose)| whose != its) {
+            return false;
+        }
+        all.turn.get_or_insert((me, its));
+        all.holds -= std::mem::take(&mut self.1);
         true
     }
 }
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        *self.0.0.lock().unwrap() -= self.1;
+        let mut all = self.0.0.lock().unwrap();
+        all.holds -= self.1;
+        if let Some(me) = self.2 {
+            all.line.retain(|w| w.0 != me);
+            all.turn.take_if(|t| t.0 == me);
+        }
     }
 }
 
@@ -114,6 +175,12 @@ impl Place {
     /// From here on what it did shows.
     pub fn no_way_back(&self) {
         self.again.store(false, Relaxed);
+    }
+
+    /// It waits where it is, with what it has taken: what is kept for it beside that is for others. (It was given twice what it
+    /// had wanted, and many who wait would keep all of the memory from each other.)
+    pub fn keeps_no_more(&self) {
+        *self.kept.lock().unwrap() = None;
     }
 
     /// Everything that it has goes back.
@@ -267,5 +334,43 @@ impl Place {
 fn count(all: Option<&All>, f: impl Fn(&AtomicUsize) -> usize) {
     if let Some(a) = all {
         f(a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn those_who_wait_try_one_after_the_other_in_the_order_they_came() {
+        let (stuck, places) = (Stuck::default(), [(); 4].map(|()| Place::default()));
+        let [mut a, mut b, mut c, mut again] = [(); 4].map(|()| stuck.nobody());
+        // Nobody has room for what they lack: they stand in the line.
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 10) && !b.is_its_turn(&places[1], 30, |n| n <= 10) && !c.is_its_turn(&places[2], 30, |n| n <= 10));
+        // The first lacks more than there is, and holds up nobody who would fit. The one who came later waits.
+        assert!(!c.is_its_turn(&places[2], 30, |n| n <= 40));
+        assert!(b.is_its_turn(&places[1], 30, |n| n <= 40));
+        // While that one tries nobody else does, but its own statement, which may wait in the middle of it.
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90) && !c.is_its_turn(&places[2], 30, |n| n <= 90));
+        assert!(again.is_its_turn(&places[1], 5, |n| n <= 90));
+        drop(again);
+        // It was refused once more, as it lacks more than it knew, and asks again: whoever came first is next.
+        b.was_refused(false);
+        assert!(!b.is_its_turn(&places[1], 60, |n| n <= 90));
+        assert!(a.is_its_turn(&places[0], 50, |n| n <= 90));
+        // That one is refused though there seems to be room for it: the others try before it does again.
+        a.was_refused(true);
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90));
+        assert!(b.is_its_turn(&places[1], 60, |n| n <= 90));
+        b.was_refused(true);
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90) && c.is_its_turn(&places[2], 30, |n| n <= 90));
+        c.was_refused(false);
+        // Who is through, refused or killed leaves the line, whether it had the turn or not.
+        drop(a);
+        drop(b);
+        assert!(c.is_its_turn(&places[2], 30, |n| n <= 40));
+        drop(c);
+        let all = stuck.0.lock().unwrap();
+        assert!(all.line.is_empty() && all.turn.is_none() && all.holds == 0);
     }
 }

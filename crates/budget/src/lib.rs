@@ -206,27 +206,24 @@ impl Budget {
         }
     }
 
-    /// Have so much given up that there is room for `n`, if there can be, without the lock: whether anything was.
+    /// How much has to go for `n` more, and who is to be asked for it, one after the other: nothing and nobody if there is room.
+    /// `None` when there wouldn't be even without all that nobody is using.
     #[cold]
-    fn make_room(&self, who: &Who, n: usize) -> bool {
+    fn room(&self, who: &Who, n: usize) -> Option<(usize, Vec<Arc<dyn Spares>>)> {
         let sum = |held: usize| held.saturating_add(n);
         let (its, owners) = self.bounds(who);
         // What somebody holds of the owner's, the database's and the node's.
         let fits = |owner: usize, database: usize, node: usize| sum(database) <= its && sum(owner) <= owners && sum(node) <= self.part(sum(owner));
         let (owner, database, node, mut keepers) = {
             let mut h = self.held.lock();
-            if h.spare.node == 0 {
-                return false;
-            }
             let ((owner, database), node) = (h.all.of(who), h.all.node);
-            // (Something may have gone meanwhile.)
             if fits(owner, database, node) {
-                return true;
+                return Some((0, vec![]));
             }
             // Nobody is asked for who won't fit without all of it either: on a full node that is each who waits.
             let (o, d) = h.stays(who);
             if !fits(o, d, node - h.spare.node) {
-                return false;
+                return None;
             }
             let full = sum(node) > self.part(sum(owner));
             h.keepers.retain(|k| k.1.strong_count() > 0);
@@ -235,12 +232,12 @@ impl Budget {
             let of: Vec<_> = of.filter_map(|(k, s)| Some((h.spare.databases.get(&k.database).copied()?, k.clone(), s.upgrade()?))).collect();
             (owner, database, node, of)
         };
-        // Nothing goes for who won't fit all the same, with what is in use and stays.
+        // What is in use stays.
         let idle: Vec<usize> = keepers.iter().map(|k| k.2.idle()).collect();
         let can = |of: &dyn Fn(&Who) -> bool| keepers.iter().zip(&idle).filter(|(k, _)| of(&k.1)).map(|(_, n)| n).sum::<usize>();
         let (own, theirs, all) = (can(&|k| k.database == who.database), can(&|k| k.owner == who.owner), can(&|_| true));
         if !fits(owner.saturating_sub(theirs), database.saturating_sub(own), node.saturating_sub(all)) {
-            return false;
+            return None;
         }
         // The first bound that `add` would go past, by how much, and whose go for it.
         let (over, whose): (usize, &dyn Fn(&Who) -> bool) = match () {
@@ -250,14 +247,22 @@ impl Budget {
         };
         // Whoever keeps most of it gives first.
         keepers.sort_by_key(|k| std::cmp::Reverse(k.0));
+        Some((over, keepers.into_iter().filter(|k| whose(&k.1)).map(|k| k.2).collect()))
+    }
+
+    /// Have so much given up that there is room for `n`, if there can be, without the lock: whether to try once more.
+    #[cold]
+    fn make_room(&self, who: &Who, n: usize) -> bool {
+        let Some((over, keepers)) = self.room(who, n) else { return false };
         let mut gone = 0;
-        for (_, _, spares) in keepers.iter().filter(|k| whose(&k.1)) {
+        for spares in keepers {
             if gone >= over {
                 break;
             }
             gone += spares.give_up(over - gone);
         }
-        gone > 0
+        // (Or something has gone meanwhile.)
+        over == 0 || gone > 0
     }
 
     /// Have made room for those who wait, by whichever of them is the first to ask again: for the first of each database.
@@ -518,6 +523,12 @@ impl Hold {
         n > self.budget.small && self.budget.held.lock().waiting.iter().any(|w| !w.to.is_closed() && (w.who.database == self.who.database || w.who.owner == self.who.owner))
     }
 
+    /// Whether [`Hold::grow`] by so much would be allowed now, once what can go has gone; nothing goes for the question. (What is
+    /// [`Hold::left`] is no promise: more of the node is open to who asks for little.)
+    pub fn fits(&self, n: usize) -> bool {
+        self.budget.room(&self.who, n).is_some()
+    }
+
     /// [`Budget::left`] of whose this is, without what their database keeps to spare and is using now. (It asks who keeps it.)
     pub fn left(&self) -> usize {
         let (spare, keepers) = {
@@ -691,12 +702,14 @@ mod tests {
         assert_eq!((first.has(), b.held(), b.left(&one)), (vec![4, 5, 6], 45, 35));
         // Nothing goes for who won't fit anyway.
         assert_eq!(hold.grow(36), Err(Full::Database));
+        // Nor for who only asks whether they would fit.
+        assert!(hold.fits(16) && !hold.fits(36));
         assert_eq!(first.has(), [4, 5, 6]);
         // Nor when what could go is in use.
         let left = hold.left();
         first.0.lock().iter_mut().take(2).for_each(|i| i.1 = true);
         assert_eq!((left - hold.left(), b.left(&hold.who)), (20, left));
-        assert_eq!(hold.grow(16), Err(Full::Database));
+        assert!(!hold.fits(16) && hold.grow(16) == Err(Full::Database));
         assert_eq!(first.has(), [4, 5, 6]);
         first.0.lock().iter_mut().for_each(|i| i.1 = false);
         // The other database's go when their owner has no more room: of 80 it holds 45 already.
@@ -845,5 +858,22 @@ mod tests {
         assert!(first.goes_past(90) && !first.goes_past(1) && !b.nothing(&other).goes_past(90));
         drop(first);
         assert_eq!(waits.await.unwrap(), Ok(60));
+    }
+
+    /// Somebody who holds little may fill more of the node than with what they ask for: `fits` says what `grow` will.
+    #[test]
+    fn what_is_left_is_no_promise_and_what_fits_is() {
+        let b = Budget::new(Share { node: 1 << 30, owner: 256 << 20, database: 256 << 20 });
+        let mut others = Vec::new();
+        for owner in ["b", "c", "d"] {
+            let mut h = b.nothing(&Who::new(owner, owner));
+            h.must_grow(205 << 20);
+            others.push(h);
+        }
+        let mut mine = b.nothing(&Who::new("a", "a"));
+        let n = 100 << 20;
+        assert!(mine.left() >= n && !mine.fits(n) && mine.grow(n) == Err(Full::Node), "{}", mine.left() >> 20);
+        others.pop();
+        assert!(mine.fits(n) && mine.grow(n).is_ok());
     }
 }

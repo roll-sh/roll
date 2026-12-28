@@ -385,7 +385,7 @@ impl Session {
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
-        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
+        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_) | What::Values(..)), lets_go)), false);
         let (mut assigns, mut anew) = (false, false);
         let engine = self.engine.clone();
         let (mut waits, mut since) = (engine.turns.stuck.nobody(), None);
@@ -421,7 +421,7 @@ impl Session {
                     executes: self.executes,
                     // (A function may give one a value, and so may a trigger: of any table that a change names. A
                     // cascade fires none. Whatever is still unknown is bound once more.)
-                    given: !assigns && functions.is_empty() && (matches!(what, What::Query(_)) || !relations.values().flatten().any(|r| matches!(&**r, Relation::Table(t) if !t.triggers.is_empty()))),
+                    given: !assigns && functions.is_empty() && (matches!(what, What::Query(_) | What::Values(..)) || !relations.values().flatten().any(|r| matches!(&**r, Relation::Table(t) if !t.triggers.is_empty()))),
                     system: &system,
                     locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
@@ -463,7 +463,7 @@ impl Session {
                             self.may_call(functions.keys()).await?;
                         }
                         if !matches!(what, What::Rules(_)) {
-                            self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
+                            self.programs.bound(&relations, &functions, !matches!(what, What::Query(_) | What::Values(..)));
                         }
                         for (code, message) in notes.into_values() {
                             self.warnings.warn(code, message);
@@ -495,6 +495,11 @@ impl Session {
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
                     What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.informed(&n.name, (q, params)).await?)),
+                    // (What it asks for is looked up in a query that has them: copied for that alone.)
+                    What::Values(q, list) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => {
+                        let whole = with_items(q, list);
+                        Some(Arc::new(self.informed(&n.name, (&whole, params)).await?))
+                    }
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
@@ -541,15 +546,14 @@ impl Session {
         if let [e] = list && let Some(v) = self.alone(e, params).await? {
             return Ok(vec![v]);
         }
-        let items = list.iter().map(|e| ast::SelectItem::Expr { expr: e.clone(), alias: None, name: String::new() }).collect();
         let select = ast::Select {
-            hints: vec![], options: Default::default(), items, from: vec![], filter: None, group_by: vec![], rollup: false,
+            hints: vec![], options: Default::default(), items: vec![], from: vec![], filter: None, group_by: vec![], rollup: false,
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
         let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
         // (A program's step may be where this is asked, and a function's call in it the next one.)
-        let (mut rows, columns) = deep(self.small_query_as(&q, params, Relations::new(), usize::MAX, locks)).await?;
+        let (mut rows, columns) = deep(self.small_query_as(What::Values(&q, list), params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
@@ -595,13 +599,13 @@ impl Session {
 
     /// The rows of a query, in memory. It stops reading once it has `enough`.
     pub(crate) async fn small_query(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize) -> Result<(Vec<Row>, Vec<Output>)> {
-        self.small_query_as(q, params, relations, enough, false).await
+        self.small_query_as(What::Query(q), params, relations, enough, false).await
     }
 
     /// `sets`: for SET, DO, and what a procedure computes, whose reads aren't a SELECT's: they lock the rows,
     /// shared and at every level, and take no snapshot. In a function or a trigger it is as the statement around
     /// it reads.
-    async fn small_query_as(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
+    async fn small_query_as(&mut self, q: What<'_>, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
         // It may be a part of a statement that has a place already.
         if self.programs.nested.is_some() || self.killer.place().is_taken() {
             let mut env = self.env();
@@ -632,12 +636,12 @@ impl Session {
         out
     }
 
-    async fn small_query_with(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
-        if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
+    async fn small_query_with(&mut self, what: What<'_>, params: &Params, relations: Relations, enough: usize, sets: bool, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
+        if let What::Query(q) = what && q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
         let _bound = self.grown.until_dropped();
-        let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
+        let plan = self.bind_with(env, params, Mode::Use, what, relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
         let nested = self.programs.nested.is_some();
@@ -829,7 +833,9 @@ impl Session {
         // Not all of it, unless it must be: somebody else has room beside it.
         let fair = all.min(most / 4 * 3);
         let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
-        let n = if n > wanted { n } else { all };
+        // Nor then: whoever waits behind it keeps their text, and a session that is over some bytes. All there was a moment ago
+        // may never be there again.
+        let n = if n > wanted { n } else { wanted + ((all - wanted) / 2).min(LEAST) };
         let until = tokio::time::Instant::now() + place.patience();
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
@@ -1509,6 +1515,8 @@ pub(crate) fn asks_about_the_last(s: &S) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum What<'a> {
     Query(&'a ast::Query),
+    /// A query of no table that has no items: these are what it answers. (So nobody copies them, long as they may be.)
+    Values(&'a ast::Query, &'a [ast::Expr]),
     Insert(&'a ast::Insert),
     Update(&'a ast::Update),
     Delete(&'a ast::Delete),
@@ -1519,6 +1527,14 @@ pub(crate) enum What<'a> {
     Updatable(&'a crate::catalog::View),
     /// An expression beside no table.
     Alone(&'a ast::Expr),
+}
+
+fn with_items(q: &ast::Query, list: &[ast::Expr]) -> ast::Query {
+    let mut q = q.clone();
+    if let ast::QueryBody::Select(s) = &mut q.body {
+        s.items = list.iter().map(|e| ast::SelectItem::Expr { expr: e.clone(), alias: None, name: String::new() }).collect();
+    }
+    q
 }
 
 /// What it became.
@@ -1533,10 +1549,14 @@ pub(crate) enum Meant {
     Alone(Option<crate::plan::Expr>),
 }
 
-impl What<'_> {
-    fn bind(self, b: &mut Binder) -> Bound<Meant> {
+impl<'a> What<'a> {
+    fn bind(self, b: &mut Binder<'a>) -> Bound<Meant> {
         Ok(match self {
             What::Query(q) => Meant::Query(b.query(q)?),
+            What::Values(q, list) => {
+                b.given = Some(list);
+                Meant::Query(b.query(q)?)
+            }
             What::Insert(i) => Meant::Insert(b.insert(i)?),
             What::Update(u) => Meant::Target(b.update(u)?),
             What::Delete(d) => Meant::Target(b.delete(d)?),
