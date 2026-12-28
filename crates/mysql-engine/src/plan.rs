@@ -391,6 +391,18 @@ impl Late {
 }
 
 impl Query {
+    /// The expressions of its select list, where nothing has to look at their values before they are the answer.
+    pub fn listed_mut(&mut self) -> Option<&mut Vec<Expr>> {
+        let mut at = &mut self.root;
+        loop {
+            match &mut at.op {
+                Op::Project { exprs, .. } => return Some(exprs),
+                Op::Sort { input, .. } | Op::Limit { input, .. } => at = Arc::make_mut(input),
+                _ => return None,
+            }
+        }
+    }
+
     /// The query of an INSERT … SELECT. MySQL evaluates its select list for each row just before that one is written,
     /// after ORDER BY, LIMIT, DISTINCT and the groups, also where the table is its own source: a user variable is what
     /// a trigger made of it, and a function counts the rows written so far. Everything else (conditions, what
