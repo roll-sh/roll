@@ -778,7 +778,6 @@ fn many_queues_that_move_at_once_are_all_asked_for() {
         });
         let b = Node::start(&env, "b");
         client.block_on(known_on(&b, &format!("q{}", many - 1)));
-        meta.answered.lock().clear();
         let before = b.cluster.owned_count();
         let began = Instant::now();
         a.kill();
@@ -788,7 +787,8 @@ fn many_queues_that_move_at_once_are_all_asked_for() {
         if silent {
             assert!(took < Duration::from_secs(12), "{took:?}");
         } else {
-            assert!(answered >= moved, "{answered} of {moved}");
+            // Those it took when it joined have asked, too.
+            assert_eq!(answered, many);
         }
     }
 }
