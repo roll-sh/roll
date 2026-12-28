@@ -570,6 +570,7 @@ impl Binder<'_> {
             let mut its = Vec::with_capacity(r.len());
             for (((a, x), b), column) in left.iter().zip(&bound).zip(r).zip(&mut columns) {
                 let mut y = column.next().expect("one for each row");
+                self.types.time_fits(&mut y, x);
                 // Only a constant becomes another one by what it stands beside. For anything else its type is enough.
                 let own = light || matches!(x.kind, ExprKind::Const(_));
                 let mut beside = if own { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
@@ -627,8 +628,8 @@ impl Binder<'_> {
     fn literals(&self, a: (&ast::Expr, &mut Expr), b: (&ast::Expr, &mut Expr), at: Beside) -> Bound<()> {
         let local = |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Column(c) if self.is_local(c));
         let said = |e: &ast::Expr| !matches!(e.kind, ast::ExprKind::Param(_)) && !local(e);
-        let column = |e: &ast::Expr| match &e.kind {
-            ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
+        let column = |e: &ast::Expr| match &itself(e).kind {
+            ast::ExprKind::Column(c) if !local(itself(e)) => Some(c.name.name.clone()),
             _ => None,
         };
         if said(a.0) {
@@ -646,7 +647,7 @@ impl Binder<'_> {
     /// [`Typing::number_fits`], of what is written beside a column: a variable's number is nobody's mistake, and one that is
     /// sent was looked at.
     fn numbers_fit(&self, column: (&ast::Expr, &Expr), others: &[(&ast::Expr, &Expr)]) -> Bound<()> {
-        let ast::ExprKind::Column(c) = &column.0.kind else { return Ok(()) };
+        let ast::ExprKind::Column(c) = &itself(column.0).kind else { return Ok(()) };
         for (written, e) in others {
             if !matches!(written.kind, ast::ExprKind::UserVar(_) | ast::ExprKind::Param(_) | ast::ExprKind::Column(_)) {
                 self.types.number_fits(e, column.1, Some(&c.name.name))?;
@@ -924,6 +925,14 @@ pub fn wrong_arguments(r: &crate::catalog::Routine, given: usize) -> Error {
 
 fn one_column() -> Error {
     Error::new(1241, "Operand should contain 1 column(s)")
+}
+
+/// `c` for `(SELECT c)`, which is the column to all that stands beside it.
+fn itself(e: &ast::Expr) -> &ast::Expr {
+    match &e.kind {
+        ast::ExprKind::Subquery(q) => alone(q).map_or(e, itself),
+        _ => e,
+    }
 }
 
 /// The expression of a query that is nothing but it, of no table: it has one row, whatever is around it.

@@ -322,6 +322,14 @@ impl Typing<'_> {
                     }
                 }
             }
+            // Beside a column of times an empty bound is one only where the other is empty too.
+            if x.ty.kind == Kind::Time && matches!(x.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && empty(&low) != empty(&high) {
+                let known = |e: &Expr| matches!(&e.kind, ExprKind::Const(v) if !v.is_null());
+                if known(&low) && known(&high) {
+                    let e = if empty(&low) { &mut low } else { &mut high };
+                    e.kind = ExprKind::Refused("Truncated incorrect INTEGER value: ''".into());
+                }
+            }
             last_first = matches!(high.kind, ExprKind::Refused(_)) || no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
             if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e) && !empty(e)) {
                 let bad = [&low, &high].into_iter().find(|e| no_number(e) && !empty(e)).map(|e| match &e.kind {
@@ -420,6 +428,21 @@ impl Typing<'_> {
             (Some(_), None) if changes => Err(Error::new(1292, format!("Truncated incorrect {what} value: '{text}'"))),
             (Some(e), _) => Err(e),
             (None, _) => Ok(()),
+        }
+    }
+
+    /// Among several rows a text beside a TIME has to say one, in a change, once a row gets there. (An empty one doesn't.)
+    pub fn time_fits(self, e: &mut Expr, beside: &Expr) {
+        let ExprKind::Const(v @ Value::Bytes(b)) = &e.kind else { return };
+        if beside.ty.kind != Kind::Time || !e.ty.is_string() || !self.env.writing || !self.env.mode.strict {
+            return;
+        }
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        if b.is_empty() || !matches!(cast::to_time(v, &e.ty, &mut env), Ok(Some(_))) || env.warnings.count > 0 {
+            let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
+            e.kind = ExprKind::Refused(format!("Truncated incorrect time value: '{text}'").into());
         }
     }
 

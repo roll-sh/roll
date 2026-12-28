@@ -94,13 +94,18 @@ impl Catalog {
         if self.counts.lock().unwrap().get(&t.id).is_some_and(lately) {
             return Ok(r);
         }
+        // Seldom, and wherever a statement is by then: in a trigger's, a function's.
+        crate::walk::deep(self.recounted(schema, name, &r, t, stats)).await
+    }
+
+    async fn recounted(&self, schema: &str, name: &str, r: &Arc<Relation>, t: &Table, stats: &Stats) -> Result<Arc<Relation>> {
         let rows = row_estimate(&self.db, t).await?;
         self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         if rows.abs_diff(stats.rows) * 5 <= stats.rows {
-            return Ok(r);
+            return Ok(r.clone());
         }
-        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..(**stats).clone() }).await?)), ..(**t).clone() })));
-        self.replace(schema, name, &r, &new);
+        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..stats.clone() }).await?)), ..t.clone() })));
+        self.replace(schema, name, r, &new);
         Ok(new)
     }
 

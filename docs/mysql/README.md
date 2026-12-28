@@ -546,7 +546,8 @@ in both.
 a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
 stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
 BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
-doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00. That isn't copied.
+doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it.
+That isn't copied.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
@@ -567,7 +568,8 @@ columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
 
 Queries over the same mixtures answer with other rows in 50 of 2,400 at random: a text or an ENUM column beside a date
 column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), and `i IN (SELECT da …)`. Compare columns of
-one type, or `CAST` one of them. The recorded questions are in `tests/compat/sql/review`; what differs is in `pending.txt`.
+one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
+`tests/compat/sql/review`, and listed in `pending.txt`.
 
 ### What a function may take
 

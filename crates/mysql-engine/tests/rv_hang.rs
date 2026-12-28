@@ -50,6 +50,8 @@ async fn h1_a_client_hangs_up() {
     let mut c = plain(&server.url).await;
     for q in ["SET cte_max_recursion_depth = 1000000", "CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 7500) SELECT n, n % 1000, CONCAT('some text of row ', n) FROM q",
         "INSERT INTO t SELECT id + 7500, n, s FROM t", "INSERT INTO t SELECT id + 15000, n, s FROM t", "INSERT INTO t SELECT id + 30000, n, s FROM t", "CREATE TABLE k (id INT PRIMARY KEY, n INT)", "INSERT INTO k VALUES (1, 0), (2, 0)", "CREATE TABLE into_it (id INT PRIMARY KEY, n INT)",
+        // (For what goes through a whole table: seconds of it.)
+        "CREATE TABLE large (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO large SELECT b.id * 60000 + a.id, a.n, a.s FROM t a JOIN t b ON b.id <= 12",
         "CREATE PROCEDURE ever() BEGIN LOOP SET @a = 1; END LOOP; END", "CREATE PROCEDURE ever_caught() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @b = 1; LOOP SET @a = (SELECT MAX(id) FROM k); END LOOP; END", "CREATE FUNCTION takes_long(x INT) RETURNS INT NO SQL BEGIN DO SLEEP(0.01); RETURN x; END"] {
         c.query_drop(q).await.unwrap();
     }
@@ -65,8 +67,8 @@ async fn h1_a_client_hangs_up() {
             ("a sort", "SELECT COUNT(*) FROM (SELECT a.s, b.id FROM t a JOIN t b ON b.id < 60 ORDER BY CONCAT(a.s, b.s) LIMIT 5000000) q"),
             ("rows that nobody takes", "SELECT a.s, b.s FROM t a JOIN t b ON a.id <> b.id"), ("an insert", "INSERT INTO into_it SELECT a.id * 1000 + b.id, takes_long(1) FROM t a JOIN t b ON b.id < 500"), ("a wait for a lock", "UPDATE k SET n = 2 WHERE id = 2"), ("a user lock", "SELECT GET_LOCK('held', 600)"), ("two statements", "SELECT SLEEP(1); SELECT SLEEP(600)"),
             // Work that isn't a query's: a long text that is read and planned, a table that is changed, much that is stored.
-            ("a long text", "@long"), ("an index that is made", "ALTER TABLE t ADD KEY rv (s, n), ADD KEY rv2 (n, s), ADD KEY rv3 ((CONCAT(s, REPEAT('x', 200))))"), ("a table that is copied", "ALTER TABLE t MODIFY n BIGINT, ADD c VARCHAR(400) AS (REPEAT(s, 10)) STORED"),
-            ("a check of a table", "CHECK TABLE t, t, t, t, t, t, t, t, t, t"), ("texts put together", "SELECT LENGTH(GROUP_CONCAT(a.s, b.s ORDER BY b.s, a.s)) FROM t a JOIN t b ON b.id < 200"), ("a window", "SELECT SUM(x) FROM (SELECT SUM(a.n) OVER (PARTITION BY b.id ORDER BY a.s, a.id ROWS BETWEEN 200 PRECEDING AND CURRENT ROW) AS x FROM t a JOIN t b ON b.id < 100) q"),
+            ("a long text", "@long"), ("an index that is made", "ALTER TABLE large ADD KEY rv (s, n), ADD KEY rv2 (n, s), ADD KEY rv3 ((CONCAT(s, REPEAT('x', 200))))"), ("a table that is copied", "ALTER TABLE large MODIFY n BIGINT, ADD c VARCHAR(400) AS (REPEAT(s, 10)) STORED"),
+            ("a check of a table", "CHECK TABLE large, large, large, large, large, large, large, large"), ("texts put together", "SELECT LENGTH(GROUP_CONCAT(a.s, b.s ORDER BY b.s, a.s)) FROM t a JOIN t b ON b.id < 200"), ("a window", "SELECT SUM(x) FROM (SELECT SUM(a.n) OVER (PARTITION BY b.id ORDER BY a.s, a.id ROWS BETWEEN 200 PRECEDING AND CURRENT ROW) AS x FROM t a JOIN t b ON b.id < 100) q"),
         ] {
             if !what.contains(&only) {
                 continue;
@@ -78,16 +80,20 @@ async fn h1_a_client_hangs_up() {
             if what == "a user lock" {
                 blocks.query_drop("DO GET_LOCK('held', 0)").await.unwrap();
             }
+            c.query_drop("UPDATE k SET n = 0 WHERE id = 1").await.unwrap();
             let (port, cut) = relay(address.clone(), reset).await;
             let opts = OptsBuilder::from_opts(Opts::from_url(&server.url).unwrap()).ip_or_hostname("127.0.0.1").tcp_port(port).prefer_socket(false).max_allowed_packet(Some(64 << 20)).wait_timeout(Some(28_800));
             let mut far = Conn::new(opts).await.unwrap();
             far.query_drop("USE test").await.unwrap();
             let id: u64 = far.query_first("SELECT CONNECTION_ID()").await.unwrap().unwrap();
-            // It holds a row, and has changed it.
-            far.query_drop("BEGIN").await.unwrap();
-            far.query_drop("UPDATE k SET n = 77 WHERE id = 1").await.unwrap();
-            // (30 MB of small conditions.)
-            let q = if q == "@long" { format!("SELECT COUNT(*) FROM t WHERE {}", (0..1_500_000).map(|i| format!("n <> {}", i + 5_000)).collect::<Vec<_>>().join(" AND ")) } else { q.to_string() };
+            // It holds a row, and has changed it. (These three would commit it.)
+            let changes = what == "an index that is made" || what == "a table that is copied" || what == "a check of a table";
+            if !changes {
+                far.query_drop("BEGIN").await.unwrap();
+                far.query_drop("UPDATE k SET n = 77 WHERE id = 1").await.unwrap();
+            }
+            // (As many conditions as there is room for: more are refused at once.)
+            let q = if q == "@long" { format!("SELECT COUNT(*) FROM t WHERE {}", (0..std::env::var("RV_CONDITIONS").map_or(100_000, |n| n.parse().unwrap())).map(|i| format!("n <> {}", i + 5_000)).collect::<Vec<_>>().join(" AND ")) } else { q.to_string() };
             let nobody = what == "rows that nobody takes";
             let j = tokio::spawn(async move {
                 if nobody {
@@ -99,12 +105,12 @@ async fn h1_a_client_hangs_up() {
                 }
                 far.query_drop(q).await
             });
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(Duration::from_millis(if what == "a long text" { 250 } else { 1500 })).await;
             let runs: Option<(String, Option<String>)> = c.exec_first("SELECT command, state FROM information_schema.processlist WHERE id = ?", (id,)).await.unwrap();
             let done = j.is_finished();
             let began = Instant::now();
             let kill = std::env::var_os("RV_KILL").is_some();
-            let cut = if kill { c.query_drop(format!("KILL {id}")).await.unwrap(); Some(cut) } else { let _ = cut.send(()); None };
+            let cut = if kill { let said = c.query_drop(format!("KILL {id}")).await; if !done { said.unwrap(); } Some(cut) } else { let _ = cut.send(()); None };
             let (mut gone, mut free, mut slowest) = (None, None, Duration::ZERO);
             while began.elapsed() < Duration::from_secs(60) && (gone.is_none() || free.is_none()) {
                 let asked = Instant::now();
@@ -129,6 +135,9 @@ async fn h1_a_client_hangs_up() {
                 wrong.push(format!("{how}, {what}: gone after {gone:?}, its row free after {free:?}"));
             }
         }
+        // Neither of the two was made, in part or whole.
+        let made: (String, String) = c.query_first("SHOW CREATE TABLE large").await.unwrap().unwrap();
+        if made.1.contains("rv") || made.1.contains("bigint") || made.1.contains("`c`") { wrong.push(format!("the table was changed: {}", made.1)); }
         let left: u64 = c.query_first("SELECT COUNT(*) FROM into_it").await.unwrap().unwrap();
         if left > 0 { wrong.push(format!("{left} rows of the insert are there")); }
     }
