@@ -3454,16 +3454,18 @@ impl Rel {
 
 /// The value a clause on column `col` equates the key to, if it is `key = const`.
 fn const_equated(rel: &Rel, key: &Expr) -> bool {
-    eq_const(rel, key) || bool_const(rel, key)
+    eq_const(rel, key, None) || bool_const(rel, key)
 }
 
 /// An equality of `key` with a constant among the relation's clauses: an equivalence class
-/// with a constant, making `key` redundant as a sort key.
-fn eq_const(rel: &Rel, key: &Expr) -> bool {
+/// with a constant, making `key` redundant as a sort key. `under`: the collation the key sorts under, an index's (None: its own).
+fn eq_const(rel: &Rel, key: &Expr, under: Option<&str>) -> bool {
     rel.quals.iter().any(|q| match q {
         Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 => {
-            (matches_key(&args[0], key) && scan_const(&args[1]))
-                || (matches_key(&args[1], key) && scan_const(&args[0]))
+            let own = || under.map(str::to_string).or_else(|| derived_collation(&rel.table, key));
+            [(&args[0], &args[1]), (&args[1], &args[0])]
+                .into_iter()
+                .any(|(x, k)| matches_key(x, key) && scan_const(k) && crate::sql::binder::optimize::fixes_key(d, x, key, own))
         }
         _ => false,
     })
@@ -3494,7 +3496,7 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
     }
     let mut keys = Vec::new();
     for (i, k) in ii.keys.iter().enumerate() {
-        if eq_const(rel, k) {
+        if eq_const(rel, k, index_collation(ii, i)) {
             continue;
         }
         let c = &ii.ix.columns[i];

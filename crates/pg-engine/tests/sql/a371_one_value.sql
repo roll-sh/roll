@@ -1,0 +1,22 @@
+-- which keys an equality with a constant leaves one value: by the comparison's collation, the key's and the index's, and by whose comparison it is
+create collation ovc (provider = icu, locale = 'und-u-ks-level2', deterministic = false); create domain ovd as text collate ovc; create domain ovb as text collate "C";
+create table ov(p text, z text collate ovc, n int, b text); insert into ov select v, v, (x * 7) % 401, case x % 2 when 0 then 'x' else 'x ' end from (select x, case x % 3 when 0 then 'a' when 1 then 'A' else 'b' end v from generate_series(1, 400) x) s;
+create index ovz on ov (z, n); create index ovp on ov (p, n); create index ovcz on ov (z collate "C", n); vacuum analyze ov;
+select min(n), max(n) from ov where z = 'A'; select n from ov where z = 'A' order by n limit 5; select n from ov where z = 'a' order by n desc limit 5; select count(*) from ov where z = 'A' and n between 5 and 25;
+select n from ov where p = 'A' collate ovc order by n limit 5; select n from ov where p::ovd = 'A' order by n limit 5; select n from ov where z in ('A') order by n limit 5;
+set enable_seqscan = off; set enable_sort = off; set enable_bitmapscan = off;
+select min(n), max(n) from ov where z = 'A'; select n from ov where z = 'A' order by n limit 5; select n from ov where z = 'a' order by n desc limit 5; select n from ov order by z, n limit 5; select n from ov where z <= 'A' order by z, n limit 5;
+select n from ov where p = 'A' collate ovc order by n limit 5; select n from ov where p::ovd = 'A' order by n limit 5; select n from ov where z collate "C" = 'A' order by n limit 5;
+reset enable_seqscan; reset enable_sort; reset enable_bitmapscan;
+create table ou(p text, n int, z text collate ovc, unique (p, n)); insert into ou values ('a', 1, 'a'), ('A', 1, 'A'), ('b', 2, 'b'); create unique index ouz on ou (z collate "C", n); create table ok(n int, big text); insert into ok values (1, 'a'), (2, 'b'); analyze ou; analyze ok;
+select n from ok where n in (select n from ou where p = 'A' collate ovc); select n from ok where n in (select n from ou where p::ovd = 'A'); select n from ok where exists (select from ou where ou.n = ok.n and ou.z = 'A'); select n from ok where n in (select n from ou where p = 'A');
+select ok.n, ou.p from ok left join ou on ou.n = ok.n and ou.p = 'A' collate ovc order by 1, 2 collate "C"; select count(*) from ok left join ou on ou.n = ok.n and ou.z = 'A';
+create table ob(b text, n int, unique (b, n)); insert into ob values ('x', 1), ('x ', 1), ('y', 2); analyze ob;
+select count(*) from (select distinct b from ob where b::bpchar = 'x') s; select quote_literal(b) from ob where b::bpchar = 'x' order by b desc; select count(*) from ok left join ob on ob.n = ok.n and ob.b::bpchar = 'x'; select count(*) from ok where n in (select n from ob where b::bpchar = 'x');
+select count(*) from ov where b in (select s.b from ob s where s.b::bpchar = 'x'); select count(*) from ov where b in (select s.b from ob s where s.b::bpchar = 'x' and s.n = 1);
+select count(*) from (select distinct on (p || '') p from ov where p || '' = 'A' collate ovc order by p || '', n) s; select distinct p || '' x from ov where p || '' = 'A' collate ovc order by x; select x from (select p || '' x from ov where n < 9) s where x = 'a'::ovd order by x;
+select z::ovb x from ov where z = 'A' and n < 12 order by z::ovb; select count(*) from (select distinct z::ovb from ov where z = 'A') s; select z::ovb, count(*) from ov where z = 'A' group by 1 order by 1;
+create table ot(b text); insert into ot values ('x'), ('x  '), ('z'); analyze ot;
+create unique index on ot (b); select count(*) from ob left join ot on ot.b::bpchar = ob.b::bpchar; select count(*) from ob left join ot on ot.b = ob.b; select count(*) from ot join ob on ob.b::bpchar = ot.b::bpchar; select count(*) from ot left join (select distinct b from ob) d on d.b::bpchar = ot.b::bpchar; select count(*) from ot where b::bpchar in (select ob.b::bpchar from ob); select count(*) from ot where exists (select from ob where ob.b::bpchar = ot.b::bpchar);
+set enable_hashjoin = off; select count(*) from ot join ob on ob.b::bpchar = ot.b::bpchar; select count(*) from ot where b::bpchar in (select ob.b::bpchar from ob); set enable_mergejoin = off; select count(*) from ot join ob on ob.b::bpchar = ot.b::bpchar; select count(*) from ot where b::bpchar in (select ob.b::bpchar from ob); reset enable_hashjoin; reset enable_mergejoin; drop table ot;
+drop table ov, ou, ob, ok; drop domain ovd; drop domain ovb; drop collation ovc;
