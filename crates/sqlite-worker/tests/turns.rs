@@ -79,6 +79,11 @@ async fn owners_have_the_same_and_so_have_the_databases_of_one() {
     let (a, b) = (had[0] + had[1], had[2]);
     assert!((0.3..0.7).contains(&(b / (a + b))), "{had:?}");
     assert!((0.25..0.75).contains(&(had[1] / a)), "{had:?}");
+    // There is one place, so all of them together work for no more than one core, and leave little of it. (gVisor binds no process to a
+    // core and stops one late. A busy machine gives less.)
+    if !std::fs::read_to_string("/proc/version").unwrap_or_default().contains("gvisor") {
+        assert!((1500.0..3600.0).contains(&(a + b)), "{had:?}");
+    }
 }
 
 /// A database's short statements don't wait for its long ones to end, also while it takes turns with others: for a turn at most.
