@@ -1,0 +1,192 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create collation oci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table op(a int, r int4range) partition by list(a)
+-- CREATE TABLE
+
+> create table op1 partition of op for values in (1)
+-- CREATE TABLE
+
+> alter table only op add primary key(a, r without overlaps)
+ERROR XX000: column "a" of table "op1" is not marked NOT NULL
+
+> alter table only op add primary key(a)
+ERROR XX000: column "a" of table "op1" is not marked NOT NULL
+
+> alter table op1 alter a set not null
+-- ALTER TABLE
+
+> alter table only op add primary key(a, r without overlaps)
+ERROR XX000: column "r" of table "op1" is not marked NOT NULL
+
+> alter table op1 alter r set not null
+-- ALTER TABLE
+
+> alter table only op add primary key(a, r without overlaps)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, contype from pg_constraint where contype in ('p', 'n') and conrelid in ('op'::regclass, 'op1'::regclass) order by 1, 2
+conrelid:regclass | conname:name | contype:char
+op | op_a_not_null | n
+op | op_pkey | p
+op | op_r_not_null | n
+op1 | op1_a_not_null | n
+op1 | op1_r_not_null | n
+-- SELECT 5
+
+> select indexrelid::regclass, indisvalid from pg_index where indrelid = 'op'::regclass
+indexrelid:regclass | indisvalid:bool
+op_pkey | f
+-- SELECT 1
+
+> create table oq(a int, r int4range)
+-- CREATE TABLE
+
+> create table oq1() inherits (oq)
+-- CREATE TABLE
+
+> alter table only oq add primary key(a)
+ERROR XX000: column "a" of table "oq1" is not marked NOT NULL
+
+> alter table only oq add primary key(a, r without overlaps)
+ERROR XX000: column "a" of table "oq1" is not marked NOT NULL
+
+> alter table oq add primary key(a, r without overlaps)
+-- ALTER TABLE
+
+> select attrelid::regclass, attname, attnotnull from pg_attribute where attrelid in ('oq'::regclass, 'oq1'::regclass) and attnum > 0 order by 1, 2
+attrelid:regclass | attname:name | attnotnull:bool
+oq | a | t
+oq | r | t
+oq1 | a | t
+oq1 | r | t
+-- SELECT 4
+
+> create table oe(x text collate oci, n int, exclude using gist(x with =))
+-- CREATE TABLE
+
+> insert into oe select 'w' || g, g from generate_series(1, 300) g
+-- INSERT 0 300
+
+> insert into oe values ('W7', 0)
+ERROR 23P01: conflicting key value violates exclusion constraint "oe_x_excl"
+DETAIL: Key (x)=(W7) conflicts with existing key (x)=(w7).
+OBJECTS: schema=public table=oe constraint=oe_x_excl
+
+> insert into oe values ('w7', 0)
+ERROR 23P01: conflicting key value violates exclusion constraint "oe_x_excl"
+DETAIL: Key (x)=(w7) conflicts with existing key (x)=(w7).
+OBJECTS: schema=public table=oe constraint=oe_x_excl
+
+> insert into oe values ('W301', 301), ('é', 302)
+-- INSERT 0 2
+
+> insert into oe values ('É', 0)
+ERROR 23P01: conflicting key value violates exclusion constraint "oe_x_excl"
+DETAIL: Key (x)=(É) conflicts with existing key (x)=(é).
+OBJECTS: schema=public table=oe constraint=oe_x_excl
+
+> insert into oe values ('e', 303), (null, 304), (null, 305)
+-- INSERT 0 3
+
+> update oe set x = 'W8' where n = 9
+ERROR 23P01: conflicting key value violates exclusion constraint "oe_x_excl"
+DETAIL: Key (x)=(W8) conflicts with existing key (x)=(w8).
+OBJECTS: schema=public table=oe constraint=oe_x_excl
+
+> update oe set x = 'W9' where n = 9
+-- UPDATE 1
+
+> delete from oe where n = 7
+-- DELETE 1
+
+> insert into oe values ('W7', 7)
+-- INSERT 0 1
+
+> select x, n from oe where n in (7, 9, 301) order by n
+x:text | n:int4
+W7 | 7
+W9 | 9
+W301 | 301
+-- SELECT 3
+
+> create table of(x varchar(5) collate oci, c char(4) collate oci, n int, exclude using gist(x with =, n with =), exclude using gist(c with =))
+-- CREATE TABLE
+
+> insert into of values ('a', 'a', 1), ('A', 'b', 2)
+-- INSERT 0 2
+
+> insert into of values ('A', 'c', 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "of_x_n_excl"
+DETAIL: Key (x, n)=(A, 1) conflicts with existing key (x, n)=(a, 1).
+OBJECTS: schema=public table=of constraint=of_x_n_excl
+
+> insert into of values ('c', 'A  ', 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "of_c_excl"
+DETAIL: Key (c)=(A   ) conflicts with existing key (c)=(a   ).
+OBJECTS: schema=public table=of constraint=of_c_excl
+
+> insert into of values ('c', 'C', 1) on conflict do nothing
+-- INSERT 0 1
+
+> insert into of values ('C', 'c', 1) on conflict do nothing
+-- INSERT 0 0
+
+> select * from of order by n, x collate "C"
+x:varchar | c:bpchar | n:int4
+a | a    | 1
+c | C    | 1
+A | b    | 2
+-- SELECT 3
+
+> create table og(x text, n int)
+-- CREATE TABLE
+
+> insert into og values ('a', 1), ('A', 2)
+-- INSERT 0 2
+
+> alter table og add exclude using gist((x collate oci) with =)
+ERROR 23P01: could not create exclusion constraint "og_x_excl"
+DETAIL: Key (x)=(a) conflicts with key (x)=(A).
+OBJECTS: schema=public table=og constraint=og_x_excl
+
+> delete from og where n = 2
+-- DELETE 1
+
+> alter table og add exclude using gist((x collate oci) with =)
+-- ALTER TABLE
+
+> insert into og values ('A', 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "og_x_excl"
+DETAIL: Key (x)=(A) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=og constraint=og_x_excl
+
+> insert into og values ('B', 2)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into og values ('c', 3)
+-- INSERT 0 1
+
+> insert into og values ('C', 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "og_x_excl"
+DETAIL: Key (x)=(C) conflicts with existing key (x)=(c).
+OBJECTS: schema=public table=og constraint=og_x_excl
+
+> rollback
+-- ROLLBACK
+
+> drop table op, oq, oq1, oe, of, og
+-- DROP TABLE
+
+> drop extension btree_gist
+-- DROP EXTENSION
+
+> drop collation oci
+-- DROP COLLATION
+

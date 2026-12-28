@@ -209,7 +209,7 @@ impl Binder<'_, '_> {
                     };
                     let leading_eq = matches!(&con.kind, ConstraintKind::Exclusion { ops, .. } if ops.first().is_some_and(|o| o == "="));
                     // (A btree's and a hash index's entries are keyed under the collation. A GiST
-                    // index's by the value's bytes; no other method keeps any.)
+                    // index's under a nondeterministic one, else by the value's bytes; no other method keeps any.)
                     let one_key = |i: usize| {
                         let c = &ix.columns[i];
                         self.cat.equal_has_key(&ix.method, c.opclass, &keys[i].ty())
@@ -3947,7 +3947,7 @@ fn value_location(n: &Node) -> i32 {
 /// sort by bytes or is nondeterministic (`keys::KeyColl`): the index's COLLATE, else the
 /// column's, else the expression's (a COLLATE in it, else its columns' one collation), else
 /// the database default; a range's, its subtype collation. None: by bytes (btree and hash
-/// indexes only; pattern and made operator classes compare bytes).
+/// indexes, and GiST ones' nondeterministic columns; pattern and made operator classes compare bytes).
 pub(crate) fn key_colls(
     cat: &crate::catalog::Catalog,
     t: &Table,
@@ -3955,6 +3955,16 @@ pub(crate) fn key_colls(
     keys: &[Expr],
 ) -> Vec<Option<crate::storage::keys::KeyColl>> {
     use crate::types::collation;
+    // (GiST's, kept for an exclusion constraint's `=` alone, under a nondeterministic collation: equal values have one key.)
+    if ix.method == "gist" {
+        let one = |(c, k): (&crate::catalog::IndexColumn, &Expr)| {
+            let ty = k.ty();
+            let coll = ty.collatable().then(|| collation::by_name(cat, &key_collation(t, c, k)))?.filter(|c| !c.deterministic)?;
+            Some(crate::storage::keys::KeyColl { coll: collation::for_strings(coll, &ty)?, bpchar: matches!(ty, DataType::Bpchar(_)) })
+        };
+        let v: Vec<_> = ix.columns.iter().zip(keys).map(one).collect();
+        return if v.iter().any(Option::is_some) { v } else { Vec::new() };
+    }
     if !matches!(ix.method.as_str(), "btree" | "hash") {
         return Vec::new();
     }
