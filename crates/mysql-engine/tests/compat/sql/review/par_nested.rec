@@ -1,0 +1,1494 @@
+>>> 41a7b10d s1 CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, d DECIMAL(20,3), v VARCHAR(30))
+  ok 0
+>>> 96ec65f6 s1 INSERT INTO t VALUES (1, 9007199254740993, 1.5, '3'), (2, 2, 2.5, 'b')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 457f7835 s1 SET @a = '9007199254740993', @o = '1', @z = '0', @x = 'b'
+  ok 0
+>>> b7bf1c56 s1 PREPARE p FROM 'SELECT id, ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((? + 1) + 1) +
+  ok 0 Statement prepared
+>>> 5968de9e s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(67) charset 63 binary
+  = id | a
+  1 | 9007199254741053
+  2 | 9007199254741053
+  rows 2
+>>> 3f61de3c s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(67) charset 63 binary
+  = id | a
+  1 | 61
+  2 | 61
+  rows 2
+>>> 5118c6ab s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(67) charset 63 binary
+  = id | a
+  1 | 60
+  2 | 60
+  rows 2
+>>> 7a01a64a s1 PREPARE p FROM 'SELECT id, COALESCE(COALESCE(COALESCE(COALESCE(COALESCE(COALESCE(COALESCE(COALESCE(C
+  ok 0 Statement prepared
+>>> 5a68e031 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 not_null binary
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 4061dfcf s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 not_null binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 5018c518 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 not_null binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 6c72d98a s1 PREPARE p FROM 'SELECT id, COALESCE(NULL, COALESCE(NULL, COALESCE(NULL, COALESCE(NULL, COALESCE(NULL
+  ok 0 Statement prepared
+>>> 5768db78 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65535,31) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 4161e162 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65535,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 5318c9d1 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65535,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> a44ae4e2 s1 PREPARE p FROM 'SELECT id, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, IF(1, I
+  ok 0 Statement prepared
+>>> 5868dd0b s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 4261e2f5 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 5218c83e s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 0ff3057a s1 PREPARE p FROM 'SELECT id, CASE WHEN 1 THEN CASE WHEN 1 THEN CASE WHEN 1 THEN CASE WHEN 1 THEN CASE 
+  ok 0 Statement prepared
+>>> 5d68e4ea s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 3b61d7f0 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 5518ccf7 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 120ba0c8 s1 PREPARE p FROM 'SELECT id, -----------------------------------------(?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5e68e67d s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | -9.007199254740992e15
+  2 | -9.007199254740992e15
+  rows 2
+>>> 3c61d983 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | -1
+  2 | -1
+  rows 2
+>>> 5418cb64 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | -0
+  2 | -0
+  rows 2
+>>> 80f179ca s1 PREPARE p FROM 'SELECT id, NULLIF(NULLIF(NULLIF(NULLIF(NULLIF(NULLIF(NULLIF(NULLIF(NULLIF(NULLIF(NUL
+  ok 0 Statement prepared
+>>> 5b68e1c4 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 3d61db16 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 5718d01d s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 5242c3c5 s1 PREPARE p FROM 'SELECT id, (? + ?) * (? - ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 3c001c15 s1 EXECUTE p USING @a, @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 5f9d4085 s1 EXECUTE p USING @o, @o, @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 441c62e5 s1 EXECUTE p USING @z, @z, @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> bb548124 s1 PREPARE p FROM 'SELECT id, COALESCE(?, ?) + b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 0b53707d s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 18014398509481986
+  2 | 9007199254740995
+  rows 2
+>>> a7177495 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 9007199254740994
+  2 | 3
+  rows 2
+>>> 9a934ac5 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> 2ed715cb s1 PREPARE p FROM 'SELECT id, IF(?, ?, ?) = b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 93ab5a06 s1 EXECUTE p USING @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> 9b7bc96c s1 EXECUTE p USING @o, @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 48c77e8b s1 EXECUTE p USING @z, @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> bce0cb36 s1 PREPARE p FROM 'SELECT id, CASE ? WHEN ? THEN ? ELSE ? END AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 3b001a82 s1 EXECUTE p USING @a, @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 5e9d3ef2 s1 EXECUTE p USING @o, @o, @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 431c6152 s1 EXECUTE p USING @z, @z, @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 335e6039 s1 PREPARE p FROM 'SELECT id, CASE b WHEN ? THEN ? END AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 0a536eea s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 9007199254740993
+  2 | \N
+  rows 2
+>>> a6177302 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+>>> 99934932 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+>>> 04e8668f s1 PREPARE p FROM 'SELECT id, GREATEST(?, ?, b) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 09536d57 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> a517716f s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> 9893479f s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> 0ebfa9ea s1 PREPARE p FROM 'SELECT id, (? + ?) = b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 08536bc4 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> a4176fdc s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 1
+  rows 2
+>>> 9793460c s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 0fa60ee7 s1 PREPARE p FROM 'SELECT id, -? = -b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5c68e357 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> 3e61dca9 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 5618ce8a s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 96e29672 s1 PREPARE p FROM 'SELECT id, ABS(? - b) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5168d206 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 9007199254740991
+  rows 2
+>>> 4761ead4 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 9007199254740992
+  2 | 1
+  rows 2
+>>> 4918ba13 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> 9f33e240 s1 PREPARE p FROM 'SELECT id, ? BETWEEN ? AND b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 07536a31 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> a3176e49 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 96934479 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 2f211c04 s1 PREPARE p FROM 'SELECT id, b BETWEEN ? AND ? AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 0653689e s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> a2176cb6 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 959342e6 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> d7c6fe73 s1 PREPARE p FROM 'SELECT id, ? IN (b, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 0553670b s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> a1176b23 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 94934153 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 9555401e s1 PREPARE p FROM 'SELECT id, ? IN (?, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 94ab5b99 s1 EXECUTE p USING @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 9c7bcaff s1 EXECUTE p USING @o, @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 47c77cf8 s1 EXECUTE p USING @z, @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 5fe667a2 s1 PREPARE p FROM 'SELECT id, MOD(?, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 04536578 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> a0176990 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 93933fc0 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 842964af s1 PREPARE p FROM 'SELECT id, MOD(b, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5268d399 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 2
+  rows 2
+>>> 4861ec67 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 4818b880 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> f9ba4d24 s1 PREPARE p FROM 'SELECT id, ? DIV ? AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 035363e5 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> af17812d s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> a293575d s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> fb615189 s1 PREPARE p FROM 'SELECT id, ? DIV b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5418a193 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 4503599627370496
+  rows 2
+>>> 59139e6d s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 3efe5df8 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> bda59bd0 s1 PREPARE p FROM 'SELECT id, CONCAT(? + ?, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 91ab56e0 s1 EXECUTE p USING @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a medium_blob(262480,31) charset 255
+  = id | a
+  1 | 1.8014398509481984e169007199254740993
+  2 | 1.8014398509481984e169007199254740993
+  rows 2
+>>> 9d7bcc92 s1 EXECUTE p USING @o, @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a medium_blob(262480,31) charset 255
+  = id | a
+  1 | 21
+  2 | 21
+  rows 2
+>>> 4ac781b1 s1 EXECUTE p USING @z, @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a medium_blob(262480,31) charset 255
+  = id | a
+  1 | 00
+  2 | 00
+  rows 2
+>>> 6f5bc643 s1 PREPARE p FROM 'SELECT id, (SELECT ? + ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 02536252 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1.8014398509481984e16
+  2 | 1.8014398509481984e16
+  rows 2
+>>> ae177f9a s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 2
+  2 | 2
+  rows 2
+>>> a19355ca s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> ff0b34e4 s1 PREPARE p FROM 'SELECT id, (SELECT ?) = b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5318a000 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> 58139cda s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 3ffe5f8b s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 91504654 s1 PREPARE p FROM 'SELECT id, (SELECT ? + b) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5618a4b9 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 18014398509481986
+  2 | 9007199254740995
+  rows 2
+>>> 57139b47 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 9007199254740994
+  2 | 3
+  rows 2
+>>> 40fe611e s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(22) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> 6d9c2225 s1 PREPARE p FROM 'SELECT id, COALESCE((SELECT ?), b) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5518a326 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 9007199254740993
+  2 | 9007199254740993
+  rows 2
+>>> 561399b4 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 41fe62b1 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 14b7a520 s1 PREPARE p FROM 'SELECT id, ? = ? AND ? <> b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 92ab5873 s1 EXECUTE p USING @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 1
+  rows 2
+>>> 9e7bce25 s1 EXECUTE p USING @o, @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 49c7801e s1 EXECUTE p USING @z, @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 7fd37bf6 s1 PREPARE p FROM 'SELECT id, NOT ? = b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5818a7df s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 1
+  rows 2
+>>> 55139821 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 42fe6444 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 968b2f54 s1 PREPARE p FROM 'SELECT id, (?, b) = (b, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 1b57812e s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> a8ea57b6 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> c4dbee26 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 6db9787c s1 PREPARE p FROM 'SELECT id, b = ANY (SELECT ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5718a64c s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 0
+  rows 2
+>>> 5413968e s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 43fe65d7 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 77c981f6 s1 PREPARE p FROM 'SELECT id, ? = ANY (SELECT b FROM t x) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5a18ab05 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 531394fb s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 44fe676a s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 53d94959 s1 PREPARE p FROM 'SELECT id, ? + d AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5918a972 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(68,30) charset 63 binary
+  = id | a
+  1 | 9007199254740994.500000000000000000000000000000
+  2 | 9007199254740995.500000000000000000000000000000
+  rows 2
+>>> 52139368 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(68,30) charset 63 binary
+  = id | a
+  1 | 2.500000000000000000000000000000
+  2 | 3.500000000000000000000000000000
+  rows 2
+>>> 45fe68fd s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(68,30) charset 63 binary
+  = id | a
+  1 | 1.500000000000000000000000000000
+  2 | 2.500000000000000000000000000000
+  rows 2
+>>> 86c578e0 s1 PREPARE p FROM 'SELECT id, (? + b) * d AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5c18ae2b s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(43,3) charset 63 binary
+  = id | a
+  1 | 27021597764222979.000
+  2 | 22517998136852487.500
+  rows 2
+>>> 511391d5 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(43,3) charset 63 binary
+  = id | a
+  1 | 13510798882111491.000
+  2 | 7.500
+  rows 2
+>>> 36fe5160 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(43,3) charset 63 binary
+  = id | a
+  1 | 13510798882111489.500
+  2 | 5.000
+  rows 2
+>>> 36bebafe s1 PREPARE p FROM 'SELECT id, COALESCE(d, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 5b18ac98 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 1.500000000000000000000000000000
+  2 | 2.500000000000000000000000000000
+  rows 2
+>>> 50139042 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 1.500000000000000000000000000000
+  2 | 2.500000000000000000000000000000
+  rows 2
+>>> 37fe52f3 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 1.500000000000000000000000000000
+  2 | 2.500000000000000000000000000000
+  rows 2
+>>> f1e1fc45 s1 PREPARE p FROM 'SELECT id, COALESCE(?, d) * 3 AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> e2113258 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 27021597764222979.000000000000000000000000000000
+  2 | 27021597764222979.000000000000000000000000000000
+  rows 2
+>>> 3f15b416 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 3.000000000000000000000000000000
+  2 | 3.000000000000000000000000000000
+  rows 2
+>>> b105cd33 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 0.000000000000000000000000000000
+  2 | 0.000000000000000000000000000000
+  rows 2
+>>> 00ea5fed s1 PREPARE p FROM 'SELECT id, IF(b > ?, ?, d) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 1c5782c1 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 1.500
+  2 | 2.500
+  rows 2
+>>> a9ea5949 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> c5dbefb9 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 75098874 s1 PREPARE p FROM 'SELECT id, ROUND(? * d, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 19577e08 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 13510798882111489.500000000000000000000000000000
+  2 | 22517998136852482.500000000000000000000000000000
+  rows 2
+>>> a6ea5490 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 1.500000000000000000000000000000
+  2 | 2.500000000000000000000000000000
+  rows 2
+>>> c2dbeb00 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a newdecimal(67,30) charset 63 binary
+  = id | a
+  1 | 0.000000000000000000000000000000
+  2 | 0.000000000000000000000000000000
+  rows 2
+>>> 44af2b2d s1 PREPARE p FROM 'SELECT id, ? << ? AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 1a577f9b s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65535,31) charset 63 binary
+  = id | a
+  1 | 0x00000000000000000000000000000000
+  2 | 0x00000000000000000000000000000000
+  rows 2
+>>> a7ea5623 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65535,31) charset 63 binary
+  = id | a
+  1 | b
+  2 | b
+  rows 2
+>>> c3dbec93 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65535,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> e98ec003 s1 PREPARE p FROM 'SELECT id, ? XOR b AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> e31133eb s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 4015b5a9 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> b005cba0 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> 3ea468f5 s1 PREPARE p FROM 'SELECT id, SUBSTRING(v, ?, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 1f57877a s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(120,31) charset 255
+  = id | a
+  1 | 
+  2 | 
+  rows 2
+>>> acea5e02 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(120,31) charset 255
+  = id | a
+  1 | 3
+  2 | b
+  rows 2
+>>> c8dbf472 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(120,31) charset 255
+  = id | a
+  1 | 
+  2 | 
+  rows 2
+>>> 26302191 s1 PREPARE p FROM 'SELECT id, NULLIF(?, b) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> e411357e s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | \N
+  2 | 9007199254740993
+  rows 2
+>>> 3d15b0f0 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 1
+  rows 2
+>>> b305d059 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  rows 2
+>>> 33b3d4b7 s1 PREPARE p FROM 'SELECT id, NULLIF(b, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> e5113711 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(20) charset 63 binary
+  = id | a
+  1 | \N
+  2 | 2
+  rows 2
+>>> 3e15b283 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(20) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> b205cec6 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(20) charset 63 binary
+  = id | a
+  1 | 9007199254740993
+  2 | 2
+  rows 2
+>>> 425e3709 s1 PREPARE p FROM 'SELECT id, INTERVAL(b, ?, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 2057890d s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(2) charset 63 not_null binary
+  = id | a
+  1 | 2
+  2 | 0
+  rows 2
+>>> adea5f95 s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(2) charset 63 not_null binary
+  = id | a
+  1 | 2
+  2 | 2
+  rows 2
+>>> c9dbf605 s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(2) charset 63 not_null binary
+  = id | a
+  1 | 2
+  2 | 2
+  rows 2
+>>> e321aa9b s1 PREPARE p FROM 'SELECT id, ELT(?, v, ?) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 1d578454 s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+>>> aaea5adc s1 EXECUTE p USING @o, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | 3
+  2 | b
+  rows 2
+>>> c6dbf14c s1 EXECUTE p USING @z, @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(65532,31) charset 255
+  = id | a
+  1 | \N
+  2 | \N
+  rows 2
+>>> 38135671 s1 PREPARE p FROM 'SELECT id, JSON_ARRAY(? + 1, b) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> e61138a4 s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a json(4294967292,31) charset 255 binary
+  = id | a
+  1 | [9007199254740994, 9007199254740993]
+  2 | [9007199254740994, 2]
+  rows 2
+>>> 4315ba62 s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a json(4294967292,31) charset 255 binary
+  = id | a
+  1 | [2, 9007199254740993]
+  2 | [2, 2]
+  rows 2
+>>> b505d37f s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a json(4294967292,31) charset 255 binary
+  = id | a
+  1 | [1, 9007199254740993]
+  2 | [1, 2]
+  rows 2
+>>> 4ff676f7 s1 PREPARE p FROM 'SELECT SUM(b * ?), SUM(? + d), MAX(b - ?), AVG(COALESCE(b, ?)) FROM t'
+  ok 0 Statement prepared
+>>> 5d9d3d5f s1 EXECUTE p USING @o, @o, @o, @o
+# SUM(b * ?) newdecimal(62) charset 63 binary
+# SUM(? + d) newdecimal(89,30) charset 63 binary
+# MAX(b - ?) longlong(22) charset 63 binary
+# AVG(COALESCE(b, ?)) newdecimal(26,4) charset 63 binary
+  = SUM(b * ?) | SUM(? + d) | MAX(b - ?) | AVG(COALESCE(b, ?))
+  9007199254740995 | 6.000000000000000000000000000000 | 9007199254740992 | 4503599627370497.5000
+  rows 1
+>>> 3a0018ef s1 EXECUTE p USING @a, @a, @a, @a
+# SUM(b * ?) newdecimal(62) charset 63 binary
+# SUM(? + d) newdecimal(89,30) charset 63 binary
+# MAX(b - ?) longlong(22) charset 63 binary
+# AVG(COALESCE(b, ?)) newdecimal(26,4) charset 63 binary
+  = SUM(b * ?) | SUM(? + d) | MAX(b - ?) | AVG(COALESCE(b, ?))
+  error 1690 22003 BIGINT value is out of range in '(`test`.`t`.`b` * ?)'
+>>> 9000a22e s1 PREPARE p FROM 'SELECT b + ? AS x, COUNT(*) FROM t GROUP BY x HAVING x > ? ORDER BY x'
+  ok 0 Statement prepared
+>>> abea5c6f s1 EXECUTE p USING @o, @o
+# x longlong(22) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  3 | 1
+  9007199254740994 | 1
+  rows 2
+>>> 1e5785e7 s1 EXECUTE p USING @a, @a
+# x longlong(22) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  9007199254740995 | 1
+  18014398509481986 | 1
+  rows 2
+>>> c6d1cb48 s1 PREPARE p FROM 'SELECT b FROM t UNION SELECT ? + 1 ORDER BY b'
+  ok 0 Statement prepared
+>>> 4415bbf5 s1 EXECUTE p USING @o
+# b longlong(22) charset 63
+  = b
+  2
+  9007199254740993
+  rows 2
+>>> e7113a37 s1 EXECUTE p USING @a
+# b longlong(22) charset 63
+  = b
+  2
+  9007199254740993
+  9007199254740994
+  rows 3
+>>> 82731347 s1 PREPARE p FROM 'SELECT id, SUM(b + ?) OVER (ORDER BY id ROWS ? PRECEDING) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> b0ea644e s1 EXECUTE p USING @o, @o
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 13577496 s1 EXECUTE p USING @a, @a
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 9d9cfcff s1 PREPARE p FROM 'SELECT * FROM (SELECT b + ? AS x FROM t) q WHERE x = ? ORDER BY x'
+  ok 0 Statement prepared
+>>> b1ea65e1 s1 EXECUTE p USING @o, @o
+# x longlong(22) charset 63 binary
+  = x
+  rows 0
+>>> 14577629 s1 EXECUTE p USING @a, @a
+# x longlong(22) charset 63 binary
+  = x
+  rows 0
+>>> 3543a5ca s1 PREPARE p FROM 'WITH q AS (SELECT ? AS x) SELECT id FROM t JOIN q ON b = x ORDER BY id'
+  ok 0 Statement prepared
+>>> 4115b73c s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e8113bca s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> aacb2979 s1 PREPARE p FROM 'SELECT id FROM t WHERE b IN (SELECT ? UNION SELECT 2) ORDER BY id'
+  ok 0 Statement prepared
+>>> 4215b8cf s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> e9113d5d s1 EXECUTE p USING @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> c214d2cf s1 PREPARE p FROM 'WITH RECURSIVE r AS (SELECT ? AS n UNION ALL SELECT n + ? FROM r WHERE n < 3) SELECT
+  ok 0 Statement prepared
+>>> 42e7788d s1 EXECUTE p USING @o, @o
+# n blob(262128) charset 255 blob
+  = n
+  1
+  2
+  3
+  rows 3
+>>> 15553925 s1 EXECUTE p USING @a, @a
+# n blob(262128) charset 255 blob
+  = n
+  9007199254740993
+  rows 1
+>>> 9f4850c7 s1 PREPARE p FROM 'UPDATE t SET b = b + ?, v = b * ? WHERE id = 1'
+  ok 0 Statement prepared
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 14553792 s1 EXECUTE p USING @a, @a
+  error 1690 22003 BIGINT value is out of range in '(`test`.`t`.`b` * ?)'
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 2.500 | b
+  rows 2
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 9e484f34 s1 PREPARE p FROM 'UPDATE t SET b = b + ?, v = b * ? WHERE id = 1'
+  ok 0 Statement prepared
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 41e776fa s1 EXECUTE p USING @o, @o
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740994 | 1.500 | 9007199254740994
+  2 | 2 | 2.500 | b
+  rows 2
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 1cc04c3c s1 PREPARE p FROM 'UPDATE t SET v = ? + ? WHERE id = 1'
+  ok 0 Statement prepared
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 135535ff s1 EXECUTE p USING @a, @a
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 68dc10ce s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 1.8014398509481984e16
+  2 | 2 | 2.500 | b
+  rows 2
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 1dc04dcf s1 PREPARE p FROM 'UPDATE t SET v = ? + ? WHERE id = 1'
+  ok 0 Statement prepared
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 40e77567 s1 EXECUTE p USING @o, @o
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 69dc1261 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 2
+  2 | 2 | 2.500 | b
+  rows 2
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 62db0187 s1 PREPARE p FROM 'UPDATE t SET v = CONCAT(? + 1) WHERE id = 1'
+  ok 0 Statement prepared
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> da1125c0 s1 EXECUTE p USING @a
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6adc13f4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 9007199254740994
+  2 | 2 | 2.500 | b
+  rows 2
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 61dafff4 s1 PREPARE p FROM 'UPDATE t SET v = CONCAT(? + 1) WHERE id = 1'
+  ok 0 Statement prepared
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> 4715c0ae s1 EXECUTE p USING @o
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6bdc1587 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 2
+  2 | 2 | 2.500 | b
+  rows 2
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> ed1fe5b1 s1 PREPARE p FROM 'UPDATE t SET d = COALESCE(?, d) + 0.5 WHERE id = 2'
+  ok 0 Statement prepared
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> db112753 s1 EXECUTE p USING @a
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6cdc171a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 9007199254740993.500 | b
+  rows 2
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> ec1fe41e s1 PREPARE p FROM 'UPDATE t SET d = COALESCE(?, d) + 0.5 WHERE id = 2'
+  ok 0 Statement prepared
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 4815c241 s1 EXECUTE p USING @o
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6ddc18ad s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 1.500 | b
+  rows 2
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 3b32af97 s1 PREPARE p FROM 'INSERT INTO t (id, b, v) SELECT id + 10, ? - b, ? + b FROM t'
+  ok 0 Statement prepared
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 1255346c s1 EXECUTE p USING @a, @a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5edc0110 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 2.500 | b
+  11 | 0 | \N | 18014398509481986
+  12 | 9007199254740991 | \N | 9007199254740995
+  rows 4
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 3a32ae04 s1 PREPARE p FROM 'INSERT INTO t (id, b, v) SELECT id + 10, ? - b, ? + b FROM t'
+  ok 0 Statement prepared
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> 3fe773d4 s1 EXECUTE p USING @o, @o
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5fdc02a3 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 2.500 | b
+  11 | -9007199254740992 | \N | 9007199254740994
+  12 | -1 | \N | 3
+  rows 4
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> e2f41bb6 s1 PREPARE p FROM 'INSERT INTO t VALUES (2, 1, 1, 1) ON DUPLICATE KEY UPDATE b = VALUES(b) + ?, d = d *
+  ok 0 Statement prepared
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> 115532d9 s1 EXECUTE p USING @a, @a
+  ok 2
+>>> 8a6bae51 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 9007199254740994 | 22517998136852482.500 | b
+  rows 2
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> e3f41d49 s1 PREPARE p FROM 'INSERT INTO t VALUES (2, 1, 1, 1) ON DUPLICATE KEY UPDATE b = VALUES(b) + ?, d = d *
+  ok 0 Statement prepared
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> 3ee77241 s1 EXECUTE p USING @o, @o
+  ok 0
+>>> 896bacbe s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 2.500 | b
+  rows 2
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> ec96ae1e s1 PREPARE p FROM 'DELETE FROM t WHERE b - ? = 0'
+  ok 0 Statement prepared
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 681443e1 s1 EXECUTE p USING @a
+  ok 1
+>>> 886bab2b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  2 | 2 | 2.500 | b
+  rows 1
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> ed96afb1 s1 PREPARE p FROM 'DELETE FROM t WHERE b - ? = 0'
+  ok 0 Statement prepared
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 4517fc1f s1 EXECUTE p USING @o
+  ok 0
+>>> 876ba998 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 2.500 | b
+  rows 2
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> e2371661 s1 PREPARE p FROM 'DELETE FROM t WHERE ? IN (b, 7)'
+  ok 0 Statement prepared
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 6714424e s1 EXECUTE p USING @a
+  ok 1
+>>> 8e6bb49d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  2 | 2 | 2.500 | b
+  rows 1
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> e13714ce s1 PREPARE p FROM 'DELETE FROM t WHERE ? IN (b, 7)'
+  ok 0 Statement prepared
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 4417fa8c s1 EXECUTE p USING @o
+  ok 0
+>>> 8d6bb30a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 from test.t
+# d newdecimal(22,3) charset 63 from test.t
+# v var_string(120) charset 255 from test.t
+  = id | b | d | v
+  1 | 9007199254740993 | 1.500 | 3
+  2 | 2 | 2.500 | b
+  rows 2
+>>> 3200e402 s1 ROLLBACK
+  ok 0

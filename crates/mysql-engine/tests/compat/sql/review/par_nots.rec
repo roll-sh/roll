@@ -1,0 +1,1976 @@
+>>> c0c3180f s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, s VARCHAR(10), d DATE, e ENUM('x','y','2'), KEY a 
+  ok 0
+>>> 6b5f64d1 s1 INSERT INTO t VALUES (1, 1, 1, '1', '2024-01-01', 'x'), (2, 2, 1, 'b', '2024-01-02', 'y'), (3, NULL,
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> b208cf20 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 069eb78d s1 SELECT id FROM t WHERE NOT a = b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> e0d222ee s1 SELECT id, NOT a = b AS n, NOT (NOT a = b) AS m, (NOT a = b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> 937789b8 s1 SELECT id FROM t WHERE NOT a <> b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 66eac939 s1 SELECT id, NOT a <> b AS n, NOT (NOT a <> b) AS m, (NOT a <> b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> d61d98e2 s1 SELECT id FROM t WHERE NOT a < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 5dd2c8f1 s1 SELECT id, NOT a < b AS n, NOT (NOT a < b) AS m, (NOT a < b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> a35ce920 s1 SELECT id FROM t WHERE NOT a > b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 8bc594cb s1 SELECT id, NOT a > b AS n, NOT (NOT a > b) AS m, (NOT a > b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> e4fedda5 s1 SELECT id FROM t WHERE NOT a <= b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> b7f1d662 s1 SELECT id, NOT a <= b AS n, NOT (NOT a <= b) AS m, (NOT a <= b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> 3cc0837f s1 SELECT id FROM t WHERE NOT a >= b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bee03fd8 s1 SELECT id, NOT a >= b AS n, NOT (NOT a >= b) AS m, (NOT a >= b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> f1909391 s1 SELECT id FROM t WHERE NOT a <=> b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  rows 3
+>>> 6f0f33ee s1 SELECT id, NOT a <=> b AS n, NOT (NOT a <=> b) AS m, (NOT a <=> b) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> c34b91dd s1 SELECT id FROM t WHERE NOT a = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> a332c07e s1 SELECT id, NOT a = 2 AS n, NOT (NOT a = 2) AS m, (NOT a = 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 26214a88 s1 SELECT id FROM t WHERE NOT a <> 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> a726c089 s1 SELECT id, NOT a <> 2 AS n, NOT (NOT a <> 2) AS m, (NOT a <> 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 2c31c832 s1 SELECT id FROM t WHERE NOT a < 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> 36676fa1 s1 SELECT id, NOT a < 2 AS n, NOT (NOT a < 2) AS m, (NOT a < 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> ad33a1d0 s1 SELECT id FROM t WHERE NOT a > 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 82e9e25b s1 SELECT id, NOT a > 2 AS n, NOT (NOT a > 2) AS m, (NOT a > 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 64d145b5 s1 SELECT id FROM t WHERE NOT a <= 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 097f5d92 s1 SELECT id, NOT a <= 2 AS n, NOT (NOT a <= 2) AS m, (NOT a <= 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 077eae6f s1 SELECT id FROM t WHERE NOT a >= 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 25059128 s1 SELECT id, NOT a >= 2 AS n, NOT (NOT a >= 2) AS m, (NOT a >= 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> f4a1e921 s1 SELECT id FROM t WHERE NOT a <=> 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 58891e9e s1 SELECT id, NOT a <=> 2 AS n, NOT (NOT a <=> 2) AS m, (NOT a <=> 2) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> daaff188 s1 SELECT id FROM t WHERE NOT a = NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 6afbe4cd s1 SELECT id, NOT a = NULL AS n, NOT (NOT a = NULL) AS m, (NOT a = NULL) IS NULL AS o FROM t ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> 8be4dccf s1 SELECT id FROM t WHERE NOT a <> NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 684926a4 s1 SELECT id, NOT a <> NULL AS n, NOT (NOT a <> NULL) AS m, (NOT a <> NULL) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> 79461dd5 s1 SELECT id FROM t WHERE NOT a < NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5da83042 s1 SELECT id, NOT a < NULL AS n, NOT (NOT a < NULL) AS m, (NOT a < NULL) IS NULL AS o FROM t ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> b262b977 s1 SELECT id FROM t WHERE NOT a > NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0973d128 s1 SELECT id, NOT a > NULL AS n, NOT (NOT a > NULL) AS m, (NOT a > NULL) IS NULL AS o FROM t ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> d8dd3000 s1 SELECT id FROM t WHERE NOT a <= NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c3b2f21b s1 SELECT id, NOT a <= NULL AS n, NOT (NOT a <= NULL) AS m, (NOT a <= NULL) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> 7bea9c66 s1 SELECT id FROM t WHERE NOT a >= NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f7639d11 s1 SELECT id, NOT a >= NULL AS n, NOT (NOT a >= NULL) AS m, (NOT a >= NULL) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> 9021f034 s1 SELECT id FROM t WHERE NOT a <=> NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 2d5925ad s1 SELECT id, NOT a <=> NULL AS n, NOT (NOT a <=> NULL) AS m, (NOT a <=> NULL) IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | 0 | 1 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 4efaa259 s1 SELECT id FROM t WHERE NOT s = '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> a3b1d288 s1 SELECT id FROM t WHERE NOT s <> '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> cbba045e s1 SELECT id FROM t WHERE NOT s < '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> db2aa09c s1 SELECT id FROM t WHERE NOT s > '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> b28a6605 s1 SELECT id FROM t WHERE NOT s <= '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 53e1b2f7 s1 SELECT id FROM t WHERE NOT s >= '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 1ccccf71 s1 SELECT id FROM t WHERE NOT s <=> '4' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  5
+  rows 4
+>>> 8a2d81b9 s1 SELECT id FROM t WHERE NOT s = 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 777beb98 s1 SELECT id FROM t WHERE NOT s <> 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 0bcfd54e s1 SELECT id FROM t WHERE NOT s < 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 1daa385c s1 SELECT id FROM t WHERE NOT s > 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 2e0b5fa5 s1 SELECT id FROM t WHERE NOT s <= 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> c3385e7f s1 SELECT id FROM t WHERE NOT s >= 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 5f0bf471 s1 SELECT id FROM t WHERE NOT s <=> 4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  5
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 3f4cbf25 s1 SELECT id FROM t WHERE NOT a = '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 3a7a09c2 s1 SELECT id, NOT a = '2abc' AS n, NOT (NOT a = '2abc') AS m, (NOT a = '2abc') IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> c12e84be s1 SELECT id FROM t WHERE NOT a <> '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 821da3c1 s1 SELECT id, NOT a <> '2abc' AS n, NOT (NOT a <> '2abc') AS m, (NOT a <> '2abc') IS NULL AS o FROM t O
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 5e249ea4 s1 SELECT id FROM t WHERE NOT a < '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> b12297ad s1 SELECT id, NOT a < '2abc' AS n, NOT (NOT a < '2abc') AS m, (NOT a < '2abc') IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 5e03dd76 s1 SELECT id FROM t WHERE NOT a > '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> c0ba308b s1 SELECT id, NOT a > '2abc' AS n, NOT (NOT a > '2abc') AS m, (NOT a > '2abc') IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 2a0b8d6d s1 SELECT id FROM t WHERE NOT a <= '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 78db511e s1 SELECT id, NOT a <= '2abc' AS n, NOT (NOT a <= '2abc') AS m, (NOT a <= '2abc') IS NULL AS o FROM t O
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 8ea21063 s1 SELECT id FROM t WHERE NOT a >= '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 7e52e0a8 s1 SELECT id, NOT a >= '2abc' AS n, NOT (NOT a >= '2abc') AS m, (NOT a >= '2abc') IS NULL AS o FROM t O
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 90fb8c11 s1 SELECT id FROM t WHERE NOT a <=> '2abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> e12f19ae s1 SELECT id, NOT a <=> '2abc' AS n, NOT (NOT a <=> '2abc') AS m, (NOT a <=> '2abc') IS NULL AS o FROM 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 7f2fdd19 s1 SELECT id FROM t WHERE NOT d = '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> 7a493e44 s1 SELECT id FROM t WHERE NOT d <> '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 69cbd548 s1 SELECT id FROM t WHERE NOT d < '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  5
+  rows 3
+>>> ecabae7a s1 SELECT id FROM t WHERE NOT d > '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> eb1c061f s1 SELECT id FROM t WHERE NOT d <= '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  rows 2
+>>> 2707c81d s1 SELECT id FROM t WHERE NOT d >= '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> ba0d81e9 s1 SELECT id FROM t WHERE NOT d <=> '2024-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 235c1391 s1 SELECT id FROM t WHERE NOT d = 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> db831a40 s1 SELECT id FROM t WHERE NOT d <> 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  rows 1
+>>> a45f7ef4 s1 SELECT id FROM t WHERE NOT d < 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4dcaccfa s1 SELECT id FROM t WHERE NOT d > 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 7c698c53 s1 SELECT id FROM t WHERE NOT d <= 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 17683eb5 s1 SELECT id FROM t WHERE NOT d >= 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 3c09db61 s1 SELECT id FROM t WHERE NOT d <=> 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> c4715dbe s1 SELECT id FROM t WHERE NOT e = 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> fb398117 s1 SELECT id FROM t WHERE NOT e <> 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  5
+  rows 2
+>>> 5245d45d s1 SELECT id FROM t WHERE NOT e < 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  5
+  rows 2
+>>> e7a003df s1 SELECT id FROM t WHERE NOT e > 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 10557736 s1 SELECT id FROM t WHERE NOT e <= 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5d439e54 s1 SELECT id FROM t WHERE NOT e >= 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> c3ae4522 s1 SELECT id FROM t WHERE NOT e <=> 'y' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  rows 3
+>>> fd818e89 s1 SELECT id FROM t WHERE NOT e = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> cba52934 s1 SELECT id FROM t WHERE NOT e <> 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  5
+  rows 2
+>>> aa4449de s1 SELECT id FROM t WHERE NOT e < 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  5
+  rows 3
+>>> 04f89acc s1 SELECT id FROM t WHERE NOT e > 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 79b8c0d1 s1 SELECT id FROM t WHERE NOT e <= 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 5b7d06bb s1 SELECT id FROM t WHERE NOT e >= 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 5ecd799d s1 SELECT id FROM t WHERE NOT e <=> 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  rows 3
+>>> deba39c8 s1 SELECT id FROM t WHERE NOT a = 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 643c51b7 s1 SELECT id, NOT a = 2.5 AS n, NOT (NOT a = 2.5) AS m, (NOT a = 2.5) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 510be161 s1 SELECT id FROM t WHERE NOT a <> 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e678ebfe s1 SELECT id, NOT a <> 2.5 AS n, NOT (NOT a <> 2.5) AS m, (NOT a <> 2.5) IS NULL AS o FROM t ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 9028fb97 s1 SELECT id FROM t WHERE NOT a < 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 7d8e0f74 s1 SELECT id, NOT a < 2.5 AS n, NOT (NOT a < 2.5) AS m, (NOT a < 2.5) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 14818c19 s1 SELECT id FROM t WHERE NOT a > 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> a6a6486a s1 SELECT id, NOT a > 2.5 AS n, NOT (NOT a > 2.5) AS m, (NOT a > 2.5) IS NULL AS o FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> eecb62f0 s1 SELECT id FROM t WHERE NOT a <= 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> fe56f1a5 s1 SELECT id, NOT a <= 2.5 AS n, NOT (NOT a <= 2.5) AS m, (NOT a <= 2.5) IS NULL AS o FROM t ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 8bbad92e s1 SELECT id FROM t WHERE NOT a >= 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 1fc5af83 s1 SELECT id, NOT a >= 2.5 AS n, NOT (NOT a >= 2.5) AS m, (NOT a >= 2.5) IS NULL AS o FROM t ORDER BY i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> e025974c s1 SELECT id FROM t WHERE NOT a <=> 2.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> e44f7d37 s1 SELECT id, NOT a <=> 2.5 AS n, NOT (NOT a <=> 2.5) AS m, (NOT a <=> 2.5) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 91ae6eb4 s1 SELECT id FROM t WHERE NOT a = 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 51f51e67 s1 SELECT id, NOT a = 1.5e0 AS n, NOT (NOT a = 1.5e0) AS m, (NOT a = 1.5e0) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 64a84ae5 s1 SELECT id FROM t WHERE NOT a <> 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0223aba2 s1 SELECT id, NOT a <> 1.5e0 AS n, NOT (NOT a <> 1.5e0) AS m, (NOT a <> 1.5e0) IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> e09a4d67 s1 SELECT id FROM t WHERE NOT a < 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> 1c01a7ec s1 SELECT id, NOT a < 1.5e0 AS n, NOT (NOT a < 1.5e0) AS m, (NOT a < 1.5e0) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 3abdfc9d s1 SELECT id FROM t WHERE NOT a > 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> dd0175e2 s1 SELECT id, NOT a > 1.5e0 AS n, NOT (NOT a > 1.5e0) AS m, (NOT a > 1.5e0) IS NULL AS o FROM t ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 5a75331c s1 SELECT id FROM t WHERE NOT a <= 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> 477038e9 s1 SELECT id, NOT a <= 1.5e0 AS n, NOT (NOT a <= 1.5e0) AS m, (NOT a <= 1.5e0) IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 3ed8a81e s1 SELECT id FROM t WHERE NOT a >= 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 7fdd3e17 s1 SELECT id, NOT a >= 1.5e0 AS n, NOT (NOT a >= 1.5e0) AS m, (NOT a >= 1.5e0) IS NULL AS o FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 6f2a7890 s1 SELECT id FROM t WHERE NOT a <=> 1.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> dac81887 s1 SELECT id, NOT a <=> 1.5e0 AS n, NOT (NOT a <=> 1.5e0) AS m, (NOT a <=> 1.5e0) IS NULL AS o FROM t O
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 86668f38 s1 SELECT id FROM t WHERE NOT (a, b) = (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> d923fa0b s1 SELECT id, NOT (a, b) = (2, 1) AS n, NOT (NOT (a, b) = (2, 1)) AS m, (NOT (a, b) = (2, 1)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 92488535 s1 SELECT id FROM t WHERE NOT (a, b) <> (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 3a0aead2 s1 SELECT id, NOT (a, b) <> (2, 1) AS n, NOT (NOT (a, b) <> (2, 1)) AS m, (NOT (a, b) <> (2, 1)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | 0 | 1 | 0
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 04a0bc99 s1 SELECT id FROM t WHERE NOT (a, b) < (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> ff2d288e s1 SELECT id, NOT (a, b) < (2, 1) AS n, NOT (NOT (a, b) < (2, 1)) AS m, (NOT (a, b) < (2, 1)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> fa72ba23 s1 SELECT id FROM t WHERE NOT (a, b) > (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 13a74510 s1 SELECT id, NOT (a, b) > (2, 1) AS n, NOT (NOT (a, b) > (2, 1)) AS m, (NOT (a, b) > (2, 1)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 9efe3966 s1 SELECT id FROM t WHERE NOT (a, b) <= (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 4688b0a3 s1 SELECT id, NOT (a, b) <= (2, 1) AS n, NOT (NOT (a, b) <= (2, 1)) AS m, (NOT (a, b) <= (2, 1)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 7dde81ac s1 SELECT id FROM t WHERE NOT (a, b) >= (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 53468f41 s1 SELECT id, NOT (a, b) >= (2, 1) AS n, NOT (NOT (a, b) >= (2, 1)) AS m, (NOT (a, b) >= (2, 1)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> c78a1f28 s1 SELECT id FROM t WHERE NOT (a, b) <=> (2, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 7336595b s1 SELECT id, NOT (a, b) <=> (2, 1) AS n, NOT (NOT (a, b) <=> (2, 1)) AS m, (NOT (a, b) <=> (2, 1)) IS 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 684f665a s1 SELECT id FROM t WHERE NOT (a, b) = (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  5
+  rows 4
+>>> 752ccb59 s1 SELECT id, NOT (a, b) = (4, 1) AS n, NOT (NOT (a, b) = (4, 1)) AS m, (NOT (a, b) = (4, 1)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | 1 | 0 | 0
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> a5f2e143 s1 SELECT id FROM t WHERE NOT (a, b) <> (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 354b853c s1 SELECT id, NOT (a, b) <> (4, 1) AS n, NOT (NOT (a, b) <> (4, 1)) AS m, (NOT (a, b) <> (4, 1)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | 0 | 1 | 0
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> dd254f8f s1 SELECT id FROM t WHERE NOT (a, b) < (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 56e89154 s1 SELECT id, NOT (a, b) < (4, 1) AS n, NOT (NOT (a, b) < (4, 1)) AS m, (NOT (a, b) < (4, 1)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> 986c0a95 s1 SELECT id FROM t WHERE NOT (a, b) > (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> b876c3b2 s1 SELECT id, NOT (a, b) > (4, 1) AS n, NOT (NOT (a, b) > (4, 1)) AS m, (NOT (a, b) > (4, 1)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> 4479ceec s1 SELECT id FROM t WHERE NOT (a, b) <= (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a1155531 s1 SELECT id, NOT (a, b) <= (4, 1) AS n, NOT (NOT (a, b) <= (4, 1)) AS m, (NOT (a, b) <= (4, 1)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> c7b72f26 s1 SELECT id FROM t WHERE NOT (a, b) >= (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 60cd6de3 s1 SELECT id, NOT (a, b) >= (4, 1) AS n, NOT (NOT (a, b) >= (4, 1)) AS m, (NOT (a, b) >= (4, 1)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> 3b2e58ca s1 SELECT id FROM t WHERE NOT (a, b) <=> (4, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 04a8eca5 s1 SELECT id, NOT (a, b) <=> (4, 1) AS n, NOT (NOT (a, b) <=> (4, 1)) AS m, (NOT (a, b) <=> (4, 1)) IS 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 50915e47 s1 SELECT id FROM t WHERE NOT (a, b) = (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  5
+  rows 2
+>>> 0281f0a8 s1 SELECT id, NOT (a, b) = (NULL, 1) AS n, NOT (NOT (a, b) = (NULL, 1)) AS m, (NOT (a, b) = (NULL, 1)) 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | 1 | 0 | 0
+  4 | \N | \N | 1
+  5 | 1 | 0 | 0
+  rows 5
+>>> bb3c8e18 s1 SELECT id FROM t WHERE NOT (a, b) <> (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 7a714efb s1 SELECT id, NOT (a, b) <> (NULL, 1) AS n, NOT (NOT (a, b) <> (NULL, 1)) AS m, (NOT (a, b) <> (NULL, 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | 0 | 1 | 0
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> 89d7f434 s1 SELECT id FROM t WHERE NOT (a, b) < (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 9aa18e95 s1 SELECT id, NOT (a, b) < (NULL, 1) AS n, NOT (NOT (a, b) < (NULL, 1)) AS m, (NOT (a, b) < (NULL, 1)) 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> dd67e7a2 s1 SELECT id FROM t WHERE NOT (a, b) > (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a5d9c157 s1 SELECT id, NOT (a, b) > (NULL, 1) AS n, NOT (NOT (a, b) > (NULL, 1)) AS m, (NOT (a, b) > (NULL, 1)) 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> 0c39f869 s1 SELECT id FROM t WHERE NOT (a, b) <= (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ff45cc46 s1 SELECT id, NOT (a, b) <= (NULL, 1) AS n, NOT (NOT (a, b) <= (NULL, 1)) AS m, (NOT (a, b) <= (NULL, 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> 649ef233 s1 SELECT id FROM t WHERE NOT (a, b) >= (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e14c3188 s1 SELECT id, NOT (a, b) >= (NULL, 1) AS n, NOT (NOT (a, b) >= (NULL, 1)) AS m, (NOT (a, b) >= (NULL, 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | \N | \N | 1
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | \N | \N | 1
+  rows 5
+>>> af3b0917 s1 SELECT id FROM t WHERE NOT (a, b) <=> (NULL, 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 0af35a44 s1 SELECT id, NOT (a, b) <=> (NULL, 1) AS n, NOT (NOT (a, b) <=> (NULL, 1)) AS m, (NOT (a, b) <=> (NULL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 88923e78 s1 SELECT id FROM t WHERE NOT a + 0 = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> 22a6d327 s1 SELECT id FROM t WHERE NOT a + 0 <> 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 50ce42d3 s1 SELECT id FROM t WHERE NOT a + 0 < 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> 775f63e5 s1 SELECT id FROM t WHERE NOT a + 0 > 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 42a481ce s1 SELECT id FROM t WHERE NOT a + 0 <= 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> dbeed2f4 s1 SELECT id FROM t WHERE NOT a + 0 >= 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 3e9f3364 s1 SELECT id FROM t WHERE NOT a + 0 <=> 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 8054b788 s1 SELECT id FROM t WHERE NOT a = (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> cf8c67d5 s1 SELECT id, NOT a = (SELECT 2) AS n, NOT (NOT a = (SELECT 2)) AS m, (NOT a = (SELECT 2)) IS NULL AS o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> db9867ff s1 SELECT id FROM t WHERE NOT a <> (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 4e21a394 s1 SELECT id, NOT a <> (SELECT 2) AS n, NOT (NOT a <> (SELECT 2)) AS m, (NOT a <> (SELECT 2)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> c472f6ed s1 SELECT id FROM t WHERE NOT a < (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> d988d08a s1 SELECT id, NOT a < (SELECT 2) AS n, NOT (NOT a < (SELECT 2)) AS m, (NOT a < (SELECT 2)) IS NULL AS o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 03806087 s1 SELECT id FROM t WHERE NOT a > (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 4df14438 s1 SELECT id, NOT a > (SELECT 2) AS n, NOT (NOT a > (SELECT 2)) AS m, (NOT a > (SELECT 2)) IS NULL AS o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> c2727760 s1 SELECT id FROM t WHERE NOT a <= (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 87f2e90b s1 SELECT id, NOT a <= (SELECT 2) AS n, NOT (NOT a <= (SELECT 2)) AS m, (NOT a <= (SELECT 2)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 0 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> a1e77346 s1 SELECT id FROM t WHERE NOT a >= (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 1dac7a79 s1 SELECT id, NOT a >= (SELECT 2) AS n, NOT (NOT a >= (SELECT 2)) AS m, (NOT a >= (SELECT 2)) IS NULL A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> df5c1174 s1 SELECT id FROM t WHERE NOT a <=> (SELECT 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 276cfff5 s1 SELECT id, NOT a <=> (SELECT 2) AS n, NOT (NOT a <=> (SELECT 2)) AS m, (NOT a <=> (SELECT 2)) IS NUL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+# m longlong(1) charset 63 not_null binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | 1 | 0 | 0
+  4 | 1 | 0 | 0
+  5 | 1 | 0 | 0
+  rows 5
+>>> 0d8b9ef8 s1 SELECT id FROM t WHERE NOT a = ANY (SELECT b FROM t x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 885a2437 s1 SELECT id, NOT a = ANY (SELECT b FROM t x) AS n, NOT (NOT a = ANY (SELECT b FROM t x)) AS m, (NOT a 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | \N | \N | 1
+  3 | \N | \N | 1
+  4 | \N | \N | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> 97b0c335 s1 SELECT id FROM t WHERE NOT a <> ANY (SELECT b FROM t x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8b0939f2 s1 SELECT id, NOT a <> ANY (SELECT b FROM t x) AS n, NOT (NOT a <> ANY (SELECT b FROM t x)) AS m, (NOT 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | \N | 0
+  3 | \N | \N | 1
+  4 | 0 | \N | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 3a1c6cb7 s1 SELECT id FROM t WHERE NOT a < ANY (SELECT b FROM t x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8681dedc s1 SELECT id, NOT a < ANY (SELECT b FROM t x) AS n, NOT (NOT a < ANY (SELECT b FROM t x)) AS m, (NOT a 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | 1 | 1
+  5 | 0 | 1 | 0
+  rows 5
+>>> e538a19d s1 SELECT id FROM t WHERE NOT a > ANY (SELECT b FROM t x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f109182a s1 SELECT id, NOT a > ANY (SELECT b FROM t x) AS n, NOT (NOT a > ANY (SELECT b FROM t x)) AS m, (NOT a 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | \N | 0
+  5 | \N | 1 | 1
+  rows 5
+>>> 511548f0 s1 SELECT id FROM t WHERE NOT a <= ANY (SELECT b FROM t x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d5c35849 s1 SELECT id, NOT a <= ANY (SELECT b FROM t x) AS n, NOT (NOT a <= ANY (SELECT b FROM t x)) AS m, (NOT 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | \N | 1 | 1
+  5 | 0 | \N | 0
+  rows 5
+>>> 173bbfaa s1 SELECT id FROM t WHERE NOT a >= ANY (SELECT b FROM t x) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 321c69ff s1 SELECT id, NOT a >= ANY (SELECT b FROM t x) AS n, NOT (NOT a >= ANY (SELECT b FROM t x)) AS m, (NOT 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | \N | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> 6de41e18 s1 SELECT id FROM t WHERE NOT a = ALL (SELECT b FROM t x WHERE b > 0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 7b3aa923 s1 SELECT id, NOT a = ALL (SELECT b FROM t x WHERE b > 0) AS n, NOT (NOT a = ALL (SELECT b FROM t x WHE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 1 | 0
+  3 | \N | \N | 1
+  4 | 1 | 1 | 0
+  5 | 1 | 1 | 0
+  rows 5
+>>> a71705d5 s1 SELECT id FROM t WHERE NOT a <> ALL (SELECT b FROM t x WHERE b > 0) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  rows 1
+>>> c86e2d92 s1 SELECT id, NOT a <> ALL (SELECT b FROM t x WHERE b > 0) AS n, NOT (NOT a <> ALL (SELECT b FROM t x W
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 0 | 1 | 0
+  3 | \N | \N | 1
+  4 | 0 | 1 | 0
+  5 | 0 | 1 | 0
+  rows 5
+>>> aebd49c3 s1 SELECT id FROM t WHERE NOT a < ALL (SELECT b FROM t x WHERE b > 0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  rows 3
+>>> ee621bf0 s1 SELECT id, NOT a < ALL (SELECT b FROM t x WHERE b > 0) AS n, NOT (NOT a < ALL (SELECT b FROM t x WHE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 1 | 0
+  5 | 0 | 0 | 0
+  rows 5
+>>> b892d31d s1 SELECT id FROM t WHERE NOT a > ALL (SELECT b FROM t x WHERE b > 0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 83e18296 s1 SELECT id, NOT a > ALL (SELECT b FROM t x WHERE b > 0) AS n, NOT (NOT a > ALL (SELECT b FROM t x WHE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 1 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 0 | 0
+  5 | 1 | 1 | 0
+  rows 5
+>>> 24da6070 s1 SELECT id FROM t WHERE NOT a <= ALL (SELECT b FROM t x WHERE b > 0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> 2e0ed809 s1 SELECT id, NOT a <= ALL (SELECT b FROM t x WHERE b > 0) AS n, NOT (NOT a <= ALL (SELECT b FROM t x W
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 0 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 1 | 1 | 0
+  5 | 0 | 0 | 0
+  rows 5
+>>> 895afbc6 s1 SELECT id FROM t WHERE NOT a >= ALL (SELECT b FROM t x WHERE b > 0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  rows 3
+>>> 44e8ec17 s1 SELECT id, NOT a >= ALL (SELECT b FROM t x WHERE b > 0) AS n, NOT (NOT a >= ALL (SELECT b FROM t x W
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+# m longlong(1) charset 63 binary
+# o longlong(1) charset 63 not_null binary
+  = id | n | m | o
+  1 | 1 | 0 | 0
+  2 | 1 | 0 | 0
+  3 | \N | \N | 1
+  4 | 0 | 0 | 0
+  5 | 1 | 1 | 0
+  rows 5
+>>> 6704509d s1 SELECT id FROM t WHERE NOT s = _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> d2d8ac3a s1 SELECT id FROM t WHERE NOT s <> _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 4e7971c8 s1 SELECT id FROM t WHERE NOT s < _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 77572c7e s1 SELECT id FROM t WHERE NOT s > _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 45d6f459 s1 SELECT id FROM t WHERE NOT s <= _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 514504bb s1 SELECT id FROM t WHERE NOT s >= _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> 22044c85 s1 SELECT id FROM t WHERE NOT s <=> _latin1'b' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  rows 4
+>>> 74b840b8 s1 SELECT id FROM t WHERE NOT (a > 1 AND b < 3) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  5
+  rows 3
+>>> cf01159a s1 SELECT id FROM t WHERE NOT (a > 1 OR b < 3) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 7068b3e4 s1 SELECT id FROM t WHERE NOT a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> d42984d4 s1 SELECT id FROM t WHERE NOT a BETWEEN 1 AND 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  rows 2
+>>> 1dd2ce22 s1 SELECT id FROM t WHERE NOT a IN (1, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a25b5bd3 s1 SELECT id FROM t WHERE NOT a IN (1, 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  rows 2
+>>> dd15bb0e s1 SELECT id FROM t WHERE NOT s LIKE 'b%' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> 20404d8a s1 SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t x WHERE x.a = t.b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  rows 2
+>>> 86ad0879 s1 SELECT id FROM t WHERE NOT a IS NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 546bd1da s1 SELECT id FROM t WHERE ! a = 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+  warning 1287 '!' is deprecated and will be removed in a future release. Please use NOT instead
+>>> e5c1d5a1 s1 SELECT id FROM t WHERE NOT NOT a = 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 13e074d5 s1 DELETE FROM t WHERE NOT a = 2
+  ok 3
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 59a28f79 s1 DELETE FROM t WHERE NOT s = 4
+  error 1292 22007 Truncated incorrect DOUBLE value: 'b'
+>>> 734b2342 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 4c76fc3d s1 SELECT x.id, y.id FROM t x LEFT JOIN t y ON NOT x.a = y.a ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.x (t.id)
+# id long(11) charset 63 no_default_value from test.y (t.id)
+  = id | id
+  1 | 2
+  1 | 4
+  1 | 5
+  2 | 1
+  2 | 4
+  2 | 5
+  3 | \N
+  4 | 1
+  4 | 2
+  4 | 5
+  5 | 1
+  5 | 2
+  5 | 4
+  rows 13
+>>> 73948720 s1 SELECT x.id, y.id FROM t x LEFT JOIN t y ON NOT x.a <> y.a ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.x (t.id)
+# id long(11) charset 63 no_default_value from test.y (t.id)
+  = id | id
+  1 | 1
+  2 | 2
+  3 | \N
+  4 | 4
+  5 | 5
+  rows 5

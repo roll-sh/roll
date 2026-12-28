@@ -1,0 +1,1275 @@
+>>> ee8cbee1 s1 CREATE TABLE j (id INT AUTO_INCREMENT PRIMARY KEY, q VARCHAR(10), state VARCHAR(10), at INT, n INT D
+  ok 0
+>>> d1d01979 s1 INSERT INTO j (q, state, at) VALUES ('a', 'new', 1), ('b', 'new', 1), ('a', 'new', 2), ('b', 'new', 
+  ok 8 id 1 Records: 8  Duplicates: 0  Warnings: 0
+>>> f2b0b688 s1 INSERT INTO j (q, state, at) SELECT q, 'done', at + 10 FROM j WHERE state = 'done'
+  ok 2 id 9 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5064d234 s1 INSERT INTO j (q, state, at) SELECT IF(id % 2, 'a', 'b'), 'done', id + 20 FROM j
+  ok 10 id 12 Records: 10  Duplicates: 0  Warnings: 0
+>>> 739c698a s1 ANALYZE TABLE j
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.j | analyze | status | OK
+  rows 1
+>>> 7c038ecc s1 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> d5f245af s2 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> e0248f5e s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> d5843da4 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a98d1247 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  2 | b | run
+  rows 1
+>>> 841e7283 s2 ROLLBACK
+  ok 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> e12490f1 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4f48e1c3 s2 BEGIN
+  ok 0
+>>> 0b606413 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> a88d10b4 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 831e70f0 s2 ROLLBACK
+  ok 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> de248c38 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5048e356 s2 BEGIN
+  ok 0
+>>> ff8d0c74 s2 DELETE FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> ab8d156d s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 861e75a9 s2 ROLLBACK
+  ok 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> df248dcb s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5148e4e9 s2 BEGIN
+  ok 0
+>>> 86fe7ae3 s2 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> aa8d13da s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 851e7416 s2 ROLLBACK
+  ok 0
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> e42495aa s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5248e67c s2 BEGIN
+  ok 0
+>>> 3df9481c s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> a58d0bfb s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 881e78cf s2 ROLLBACK
+  ok 0
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> e524973d s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5348e80f s2 BEGIN
+  ok 0
+>>> 7fe86ed9 s2 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> a48d0a68 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 871e773c s2 ROLLBACK
+  ok 0
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 549c2422 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 5448e9a2 s2 BEGIN
+  ok 0
+>>> d6843f37 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a78d0f21 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  2 | b | run
+  rows 1
+>>> 8a1e7bf5 s2 ROLLBACK
+  ok 0
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 559c25b5 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 5548eb35 s2 BEGIN
+  ok 0
+>>> 0a606280 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> a68d0d8e s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 891e7a62 s2 ROLLBACK
+  ok 0
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 529c20fc s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 5648ecc8 s2 BEGIN
+  ok 0
+>>> 008d0e07 s2 DELETE FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> a18d05af s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 8c1e7f1b s2 ROLLBACK
+  ok 0
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> 539c228f s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 5748ee5b s2 BEGIN
+  ok 0
+>>> 85fe7950 s2 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> a08d041c s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 8b1e7d88 s2 ROLLBACK
+  ok 0
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> 509c1dd6 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> c2bbb189 s2 BEGIN
+  ok 0
+>>> 3ef949af s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> da10ffcc s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 28eb7e40 s2 ROLLBACK
+  ok 0
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> 519c1f69 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> c1bbaff6 s2 BEGIN
+  ok 0
+>>> 7ee86d46 s2 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> db11015f s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 29eb7fd3 s2 ROLLBACK
+  ok 0
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> c24ca64c s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c0bbae63 s2 BEGIN
+  ok 0
+>>> d78440ca s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> dc1102f2 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  2 | b | run
+  rows 1
+>>> 2aeb8166 s2 ROLLBACK
+  ok 0
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> c34ca7df s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> bfbbacd0 s2 BEGIN
+  ok 0
+>>> 0d606739 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> dd110485 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 2beb82f9 s2 ROLLBACK
+  ok 0
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> c44ca972 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c6bbb7d5 s2 BEGIN
+  ok 0
+>>> 018d0f9a s2 DELETE FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d610f980 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 2ceb848c s2 ROLLBACK
+  ok 0
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> c54cab05 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c5bbb642 s2 BEGIN
+  ok 0
+>>> 88fe7e09 s2 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> d710fb13 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 2deb861f s2 ROLLBACK
+  ok 0
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> be4ca000 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c4bbb4af s2 BEGIN
+  ok 0
+>>> 3ff94b42 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> d810fca6 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 2eeb87b2 s2 ROLLBACK
+  ok 0
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> bf4ca193 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c3bbb31c s2 BEGIN
+  ok 0
+>>> 7de86bb3 s2 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> d910fe39 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 2feb8945 s2 ROLLBACK
+  ok 0
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> e2249284 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cabbbe21 s2 BEGIN
+  ok 0
+>>> 14531f4e s2 UPDATE j SET n = 9 WHERE state = 'new' AND q = 'b'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 30eb8ad8 s2 ROLLBACK
+  ok 0
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 4e9c1ab0 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> c9bbbc8e s2 BEGIN
+  ok 0
+>>> 155320e1 s2 UPDATE j SET n = 9 WHERE state = 'new' AND q = 'b'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 31eb8c6b s2 ROLLBACK
+  ok 0
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> c04ca326 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c8bdf992 s2 BEGIN
+  ok 0
+>>> 12531c28 s2 UPDATE j SET n = 9 WHERE state = 'new' AND q = 'b'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> baf31fdb s2 ROLLBACK
+  ok 0
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> e3249417 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c9bdfb25 s2 BEGIN
+  ok 0
+>>> 26145aab s2 DELETE FROM j WHERE state = 'new' AND at = 2 AND q = 'b'
+  ok 1
+>>> b9f31e48 s2 ROLLBACK
+  ok 0
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> 4f9c1c43 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> c6bdf66c s2 BEGIN
+  ok 0
+>>> 25145918 s2 DELETE FROM j WHERE state = 'new' AND at = 2 AND q = 'b'
+  ok 1
+>>> bcf32301 s2 ROLLBACK
+  ok 0
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> c14ca4b9 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c7bdf7ff s2 BEGIN
+  ok 0
+>>> 28145dd1 s2 DELETE FROM j WHERE state = 'new' AND at = 2 AND q = 'b'
+  ok 1
+>>> bbf3216e s2 ROLLBACK
+  ok 0
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> d82482c6 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c4bdf346 s2 BEGIN
+  ok 0
+>>> 596c03bc s2 SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> bef32627 s2 ROLLBACK
+  ok 0
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> 5c9c30ba s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> c5bdf4d9 s2 BEGIN
+  ok 0
+>>> 5a6c054f s2 SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> bdf32494 s2 ROLLBACK
+  ok 0
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> ca4cb2e4 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> c2bdf020 s2 BEGIN
+  ok 0
+>>> 5b6c06e2 s2 SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> c0f3294d s2 ROLLBACK
+  ok 0
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> d9248459 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c3bdf1b3 s2 BEGIN
+  ok 0
+>>> 6a70f977 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> bff327ba s2 ROLLBACK
+  ok 0
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> 5d9c324d s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d0be062a s2 BEGIN
+  ok 0
+>>> 6970f7e4 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> b2f31343 s2 ROLLBACK
+  ok 0
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> cb4cb477 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> d1be07bd s2 BEGIN
+  ok 0
+>>> 6c70fc9d s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> b1f311b0 s2 ROLLBACK
+  ok 0
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> 2d8fdfd3 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cec0419b s2 BEGIN
+  ok 0
+>>> 7675c2bb s2 INSERT INTO j (id, q, state, at) VALUES (500, 'b', 'new', 0)
+  ok 1 id 500
+>>> b4f0d7d2 s2 ROLLBACK
+  ok 0
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 49cf105f s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> cdc04008 s2 BEGIN
+  ok 0
+>>> 7575c128 s2 INSERT INTO j (id, q, state, at) VALUES (500, 'b', 'new', 0)
+  ok 1 id 500
+>>> b5f0d965 s2 ROLLBACK
+  ok 0
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> 60ac5d3d s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> d0c044c1 s2 BEGIN
+  ok 0
+>>> 7875c5e1 s2 INSERT INTO j (id, q, state, at) VALUES (500, 'b', 'new', 0)
+  ok 1 id 500
+>>> b2f0d4ac s2 ROLLBACK
+  ok 0
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> 2c8fde40 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cfc0432e s2 BEGIN
+  ok 0
+>>> 6642ccac s2 INSERT INTO j (id, q, state, at) VALUES (501, 'a', 'new', 9)
+  ok 1 id 501
+>>> b3f0d63f s2 ROLLBACK
+  ok 0
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> 48cf0ecc s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d2c047e7 s2 BEGIN
+  ok 0
+>>> 6742ce3f s2 INSERT INTO j (id, q, state, at) VALUES (501, 'a', 'new', 9)
+  ok 1 id 501
+>>> b0f0d186 s2 ROLLBACK
+  ok 0
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> 5fac5baa s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> d1c04654 s2 BEGIN
+  ok 0
+>>> 6842cfd2 s2 INSERT INTO j (id, q, state, at) VALUES (501, 'a', 'new', 9)
+  ok 1 id 501
+>>> b1f0d319 s2 ROLLBACK
+  ok 0
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> 2f8fe2f9 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d4c04b0d s2 BEGIN
+  ok 0
+>>> d884425d s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e2110c64 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  2 | b | run
+  rows 1
+>>> aef0ce60 s2 ROLLBACK
+  ok 0
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> 2e8fe166 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d3c0497a s2 BEGIN
+  ok 0
+>>> 0c6065a6 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> e3110df7 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> aff0cff3 s2 ROLLBACK
+  ok 0
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> 696c7c00 s1 BEGIN
+  ok 0
+>>> 318fe61f s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c6c03503 s2 BEGIN
+  ok 0
+>>> 028d112d s2 DELETE FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 6c18a167 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> bcf0e46a s2 ROLLBACK
+  ok 0
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> 6a6c7d93 s1 BEGIN
+  ok 0
+>>> 308fe48c s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c5c03370 s2 BEGIN
+  ok 0
+>>> 87fe7c76 s2 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6b189fd4 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> bdf0e5fd s2 ROLLBACK
+  ok 0
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> 7b7de177 s1 BEGIN
+  ok 0
+>>> 338fe945 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d4c289a4 s2 BEGIN
+  ok 0
+>>> 40f94cd5 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 6e18a48d s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 46f8796d s2 ROLLBACK
+  ok 0
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 7a7ddfe4 s1 BEGIN
+  ok 0
+>>> 328fe7b2 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d5c28b37 s2 BEGIN
+  ok 0
+>>> 7ce86a20 s2 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6d18a2fa s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 45f877da s2 ROLLBACK
+  ok 0
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 7d7de49d s1 BEGIN
+  ok 0
+>>> 4bcf1385 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d6c28cca s2 BEGIN
+  ok 0
+>>> d1843758 s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 68189b1b s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  2 | b | run
+  rows 1
+>>> 44f87647 s2 ROLLBACK
+  ok 0
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 7c7de30a s1 BEGIN
+  ok 0
+>>> 4acf11f2 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d7c28e5d s2 BEGIN
+  ok 0
+>>> 0f606a5f s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 67189988 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 43f874b4 s2 ROLLBACK
+  ok 0
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 777ddb2b s1 BEGIN
+  ok 0
+>>> 45cf0a13 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d0c28358 s2 BEGIN
+  ok 0
+>>> fb8d0628 s2 DELETE FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 6a189e41 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 42f87321 s2 ROLLBACK
+  ok 0
+>>> 3d07b118 s1 ROLLBACK
+  ok 0
+>>> 767dd998 s1 BEGIN
+  ok 0
+>>> 44cf0880 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d1c284eb s2 BEGIN
+  ok 0
+>>> 8afe812f s2 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 69189cae s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 41f8718e s2 ROLLBACK
+  ok 0
+>>> 3e07b2ab s1 ROLLBACK
+  ok 0
+>>> 797dde51 s1 BEGIN
+  ok 0
+>>> 47cf0d39 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d2c2867e s2 BEGIN
+  ok 0
+>>> 39f941d0 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 641894cf s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 40f86ffb s2 ROLLBACK
+  ok 0
+>>> 3f07b43e s1 ROLLBACK
+  ok 0
+>>> 787ddcbe s1 BEGIN
+  ok 0
+>>> 46cf0ba6 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> d3c28811 s2 BEGIN
+  ok 0
+>>> 83e87525 s2 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6318933c s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 3ff86e68 s2 ROLLBACK
+  ok 0
+>>> 4007b5d1 s1 ROLLBACK
+  ok 0
+>>> 737dd4df s1 BEGIN
+  ok 0
+>>> 5eac5a17 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> ccc27d0c s2 BEGIN
+  ok 0
+>>> d28438eb s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6616595e s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  2 | b | run
+  rows 1
+>>> 3ef86cd5 s2 ROLLBACK
+  ok 0
+>>> 3907aacc s1 ROLLBACK
+  ok 0
+>>> 727dd34c s1 BEGIN
+  ok 0
+>>> 5dac5884 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> cdc27e9f s2 BEGIN
+  ok 0
+>>> 0e6068cc s2 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 67165af1 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> 3df86b42 s2 ROLLBACK
+  ok 0
+>>> 3a07ac5f s1 ROLLBACK
+  ok 0
+>>> 757b996e s1 BEGIN
+  ok 0
+>>> 5cac56f1 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 5ac59b2d s2 BEGIN
+  ok 0
+>>> fc8d07bb s2 DELETE FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 64165638 s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> c0f567e4 s2 ROLLBACK
+  ok 0
+>>> c70ac8ed s1 ROLLBACK
+  ok 0
+>>> 767b9b01 s1 BEGIN
+  ok 0
+>>> 5bac555e s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 59c5999a s2 BEGIN
+  ok 0
+>>> 89fe7f9c s2 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 651657cb s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> c1f56977 s2 ROLLBACK
+  ok 0
+>>> c60ac75a s1 ROLLBACK
+  ok 0
+>>> 737b9648 s1 BEGIN
+  ok 0
+>>> 5aac53cb s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 58c59807 s2 BEGIN
+  ok 0
+>>> 3af94363 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 6a165faa s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> c2f56b0a s2 ROLLBACK
+  ok 0
+>>> c50ac5c7 s1 ROLLBACK
+  ok 0
+>>> 747b97db s1 BEGIN
+  ok 0
+>>> 59ac5238 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 57c59674 s2 BEGIN
+  ok 0
+>>> 82e87392 s2 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6b16613d s2 SELECT id, q, state FROM j WHERE n > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+  = id | q | state
+  rows 0
+>>> c3f56c9d s2 ROLLBACK
+  ok 0
+>>> c40ac434 s1 ROLLBACK
+  ok 0
+>>> 797b9fba s1 BEGIN
+  ok 0
+>>> 358fec6b s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 56c594e1 s2 BEGIN
+  ok 0
+>>> 13531dbb s2 UPDATE j SET n = 9 WHERE state = 'new' AND q = 'b'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> bcf56198 s2 ROLLBACK
+  ok 0
+>>> c30ac2a1 s1 ROLLBACK
+  ok 0
+>>> 7a7ba14d s1 BEGIN
+  ok 0
+>>> 51cf1cf7 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 55c5934e s2 BEGIN
+  ok 0
+>>> 1853259a s2 UPDATE j SET n = 9 WHERE state = 'new' AND q = 'b'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> bdf5632b s2 ROLLBACK
+  ok 0
+>>> c20ac10e s1 ROLLBACK
+  ok 0
+>>> 777b9c94 s1 BEGIN
+  ok 0
+>>> 58ac50a5 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 54c591bb s2 BEGIN
+  ok 0
+>>> 1953272d s2 UPDATE j SET n = 9 WHERE state = 'new' AND q = 'b'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> bef564be s2 ROLLBACK
+  ok 0
+>>> c10abf7b s1 ROLLBACK
+  ok 0
+>>> 787b9e27 s1 BEGIN
+  ok 0
+>>> 348fead8 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 53c59028 s2 BEGIN
+  ok 0
+>>> 27145c3e s2 DELETE FROM j WHERE state = 'new' AND at = 2 AND q = 'b'
+  ok 1
+>>> bff56651 s2 ROLLBACK
+  ok 0
+>>> c00abde8 s1 ROLLBACK
+  ok 0
+>>> 6d7b8cd6 s1 BEGIN
+  ok 0
+>>> 50cf1b64 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 52c58e95 s2 BEGIN
+  ok 0
+>>> 2a1460f7 s2 DELETE FROM j WHERE state = 'new' AND at = 2 AND q = 'b'
+  ok 1
+>>> b8f55b4c s2 ROLLBACK
+  ok 0
+>>> bf0abc55 s1 ROLLBACK
+  ok 0
+>>> 6e7b8e69 s1 BEGIN
+  ok 0
+>>> 57ac4f12 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 51c58d02 s2 BEGIN
+  ok 0
+>>> 29145f64 s2 DELETE FROM j WHERE state = 'new' AND at = 2 AND q = 'b'
+  ok 1
+>>> b9f55cdf s2 ROLLBACK
+  ok 0
+>>> be0abac2 s1 ROLLBACK
+  ok 0
+>>> 6f795165 s1 BEGIN
+  ok 0
+>>> bb887098 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 40c7b0d6 s2 BEGIN
+  ok 0
+>>> 5c6c0875 s2 SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 32fcd71f s2 ROLLBACK
+  ok 0
+>>> ad0cde96 s1 ROLLBACK
+  ok 0
+>>> 6e794fd2 s1 BEGIN
+  ok 0
+>>> d7c7a124 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 41c7b269 s2 BEGIN
+  ok 0
+>>> 556bfd70 s2 SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 31fcd58c s2 ROLLBACK
+  ok 0
+>>> ae0ce029 s1 ROLLBACK
+  ok 0
+>>> 6d794e3f s1 BEGIN
+  ok 0
+>>> 46ae72e6 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 3ec7adb0 s2 BEGIN
+  ok 0
+>>> 566bff03 s2 SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 34fcda45 s2 ROLLBACK
+  ok 0
+>>> ab0cdb70 s1 ROLLBACK
+  ok 0
+>>> 6c794cac s1 BEGIN
+  ok 0
+>>> bc88722b s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3fc7af43 s2 BEGIN
+  ok 0
+>>> 6b70fb0a s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 33fcd8b2 s2 ROLLBACK
+  ok 0
+>>> ac0cdd03 s1 ROLLBACK
+  ok 0
+>>> 6b794b19 s1 BEGIN
+  ok 0
+>>> d8c7a2b7 s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 44c7b722 s2 BEGIN
+  ok 0
+>>> 6670f32b s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 2efcd0d3 s2 ROLLBACK
+  ok 0
+>>> b10ce4e2 s1 ROLLBACK
+  ok 0
+>>> 6a794986 s1 BEGIN
+  ok 0
+>>> 47ae7479 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 45c7b8b5 s2 BEGIN
+  ok 0
+>>> 6570f198 s2 SELECT id FROM j WHERE q = 'b' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  2
+  rows 1
+>>> 2dfccf40 s2 ROLLBACK
+  ok 0
+>>> b20ce675 s1 ROLLBACK
+  ok 0
+>>> 697947f3 s1 BEGIN
+  ok 0
+>>> bd8873be s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 42c7b3fc s2 BEGIN
+  ok 0
+>>> 7775c44e s2 INSERT INTO j (id, q, state, at) VALUES (500, 'b', 'new', 0)
+  ok 1 id 500
+>>> 30fcd3f9 s2 ROLLBACK
+  ok 0
+>>> af0ce1bc s1 ROLLBACK
+  ok 0
+>>> 68794660 s1 BEGIN
+  ok 0
+>>> d9c7a44a s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 43c7b58f s2 BEGIN
+  ok 0
+>>> 7a75c907 s2 INSERT INTO j (id, q, state, at) VALUES (500, 'b', 'new', 0)
+  ok 1 id 500
+>>> 2ffcd266 s2 ROLLBACK
+  ok 0
+>>> b00ce34f s1 ROLLBACK
+  ok 0
+>>> 77795dfd s1 BEGIN
+  ok 0
+>>> 44ae6fc0 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 48c7bd6e s2 BEGIN
+  ok 0
+>>> 7975c774 s2 INSERT INTO j (id, q, state, at) VALUES (500, 'b', 'new', 0)
+  ok 1 id 500
+>>> 3afce3b7 s2 ROLLBACK
+  ok 0
+>>> b50ceb2e s1 ROLLBACK
+  ok 0
+>>> 76795c6a s1 BEGIN
+  ok 0
+>>> be887551 s1 UPDATE j SET state = 'run', n = n + 1 WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 49c7bf01 s2 BEGIN
+  ok 0
+>>> 6942d165 s2 INSERT INTO j (id, q, state, at) VALUES (501, 'a', 'new', 9)
+  ok 1 id 501
+>>> 39fce224 s2 ROLLBACK
+  ok 0
+>>> b60cecc1 s1 ROLLBACK
+  ok 0
+>>> 6977095c s1 BEGIN
+  ok 0
+>>> dac7a5dd s1 DELETE FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1
+  ok 1
+>>> 46c9f8df s2 BEGIN
+  ok 0
+>>> 6242c660 s2 INSERT INTO j (id, q, state, at) VALUES (501, 'a', 'new', 9)
+  ok 1 id 501
+>>> 2cfa8f16 s2 ROLLBACK
+  ok 0
+>>> b30f269f s1 ROLLBACK
+  ok 0
+>>> 6a770aef s1 BEGIN
+  ok 0
+>>> 45ae7153 s1 SELECT id FROM j WHERE q = 'a' AND state = 'new' ORDER BY at LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+  = id
+  1
+  rows 1
+>>> 45c9f74c s2 BEGIN
+  ok 0
+>>> 6342c7f3 s2 INSERT INTO j (id, q, state, at) VALUES (501, 'a', 'new', 9)
+  ok 1 id 501
+>>> 2dfa90a9 s2 ROLLBACK
+  ok 0
+>>> b20f250c s1 ROLLBACK
+  ok 0
+>>> 1936b1f6 s1 SELECT id, q, state, at, n FROM j ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.j
+# q var_string(40) charset 255 multiple_key part_key from test.j
+# state var_string(40) charset 255 multiple_key part_key from test.j
+# at long(11) charset 63 part_key from test.j
+# n long(11) charset 63 from test.j
+  = id | q | state | at | n
+  1 | a | new | 1 | 0
+  2 | b | new | 1 | 0
+  3 | a | new | 2 | 0
+  4 | b | new | 2 | 0
+  5 | a | done | 1 | 0
+  6 | b | done | 1 | 0
+  7 | a | new | 3 | 0
+  8 | b | new | 3 | 0
+  9 | a | done | 11 | 0
+  10 | b | done | 11 | 0
+  12 | a | done | 25 | 0
+  13 | b | done | 26 | 0
+  14 | a | done | 29 | 0
+  15 | b | done | 30 | 0
+  16 | a | done | 21 | 0
+  17 | b | done | 22 | 0
+  18 | a | done | 23 | 0
+  19 | b | done | 24 | 0
+  20 | a | done | 27 | 0
+  21 | b | done | 28 | 0
+  rows 20

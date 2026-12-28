@@ -1,0 +1,3195 @@
+>>> 082d5883 s1 CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, d DECIMAL(20,0), e DECIMAL(40,20), 
+  ok 0
+>>> 633569d4 s1 INSERT INTO t VALUES (1, 9007199254740991, 9007199254740991, 9007199254740991, 9007199254740991, NUL
+  ok 1
+>>> 5e4292d3 s1 INSERT INTO t VALUES (2, 9007199254740992, 9007199254740992, 9007199254740992, 9007199254740992, NUL
+  ok 1
+>>> 03d2720a s1 INSERT INTO t VALUES (3, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, NUL
+  ok 1
+>>> 9ed058c1 s1 INSERT INTO t VALUES (4, 9007199254740994, 9007199254740994, 9007199254740994, 9007199254740994, NUL
+  ok 1
+>>> 7a3d1e53 s1 INSERT INTO t VALUES (5, 9223372036854775807, 9223372036854775807, 9223372036854775807, 0.1, NULL)
+  ok 1
+>>> dbd0dfcb s1 INSERT INTO t VALUES (6, -9223372036854775808, NULL, -9223372036854775808, 0.1, NULL)
+  ok 1
+>>> 91fd3e56 s1 INSERT INTO t VALUES (7, -9007199254740993, NULL, -9007199254740993, -9007199254740993, NULL)
+  ok 1
+>>> 43ff0178 s1 INSERT INTO t VALUES (8, 0, 0, 0, 0, 0)
+  ok 1
+>>> c44cb332 s1 INSERT INTO t VALUES (9, 1, 1, 1, 1, 1)
+  ok 1
+>>> 4991e1bd s1 INSERT INTO t VALUES (10, 2, 2, 2, 2, 2)
+  ok 1
+>>> d203408f s1 INSERT INTO t VALUES (11, 3, 3, 3, 3, 3)
+  ok 1
+>>> 637180b6 s1 INSERT INTO t VALUES (20, NULL, 18446744073709551615, 18446744073709551615, 0.1, NULL), (21, 9007199
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> b208cf20 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 77945be3 s1 SELECT id FROM t WHERE b = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> d8b2d418 s1 SELECT id FROM t WHERE b > 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> 02142d3b s1 SELECT id FROM t WHERE b <= 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 9
+>>> f88d9922 s1 SELECT id FROM t WHERE 9007199254740992e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> 23209198 s1 SELECT id FROM t WHERE NOT b = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  rows 10
+>>> f76f5f6f s1 SELECT id FROM t WHERE b <=> 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> fee6f80b s1 SELECT id FROM t WHERE b BETWEEN 9007199254740992e0 AND 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> ca376f0a s1 SELECT id FROM t WHERE b IN (9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 28799364 s1 SELECT id FROM t WHERE b IN (9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> a7be2c8c s1 SELECT id FROM t WHERE b = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 594fb24f s1 SELECT id FROM t WHERE b > 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> 8ad94b24 s1 SELECT id FROM t WHERE b <= 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 9
+>>> c2f501d1 s1 SELECT id FROM t WHERE 9007199254740993e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> a3bd6fcf s1 SELECT id FROM t WHERE NOT b = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  rows 10
+>>> 1f4516b8 s1 SELECT id FROM t WHERE b <=> 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> e9396859 s1 SELECT id FROM t WHERE b BETWEEN 9007199254740993e0 AND 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 96e9fc93 s1 SELECT id FROM t WHERE b IN (9007199254740993e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> d2f615c5 s1 SELECT id FROM t WHERE b IN (9007199254740993e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 57ce663a s1 SELECT id FROM t WHERE b = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 010938cf s1 SELECT id FROM t WHERE b > -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  21
+  rows 10
+>>> f0aaedb2 s1 SELECT id FROM t WHERE b <= -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  7
+  rows 2
+>>> 32c06401 s1 SELECT id FROM t WHERE -9007199254740992e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  21
+  rows 10
+>>> abca894f s1 SELECT id FROM t WHERE NOT b = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 279c49c6 s1 SELECT id FROM t WHERE b <=> -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 28c61cf9 s1 SELECT id FROM t WHERE b BETWEEN -9007199254740992e0 AND -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> de3205d9 s1 SELECT id FROM t WHERE b IN (-9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 82c2559b s1 SELECT id FROM t WHERE b IN (-9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 430ea296 s1 SELECT id FROM t WHERE b = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 23a5aca3 s1 SELECT id FROM t WHERE b > 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f639549e s1 SELECT id FROM t WHERE b <= 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> da8d956d s1 SELECT id FROM t WHERE 9223372036854775807e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ee4cb123 s1 SELECT id FROM t WHERE NOT b = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 95740a22 s1 SELECT id FROM t WHERE b <=> 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 06bcc8b9 s1 SELECT id FROM t WHERE b BETWEEN 9223372036854775807e0 AND 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 97f635f9 s1 SELECT id FROM t WHERE b IN (9223372036854775807e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b5fe1abb s1 SELECT id FROM t WHERE b IN (9223372036854775807e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 98e3d339 s1 SELECT id FROM t WHERE b = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 713894fe s1 SELECT id FROM t WHERE b > 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f47eff61 s1 SELECT id FROM t WHERE b <= 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 78569314 s1 SELECT id FROM t WHERE 18446744073709551615e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f624aa7e s1 SELECT id FROM t WHERE NOT b = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 7087194d s1 SELECT id FROM t WHERE b <=> 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 09b95d47 s1 SELECT id FROM t WHERE b BETWEEN 18446744073709551615e0 AND 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f38338dc s1 SELECT id FROM t WHERE b IN (18446744073709551615e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ba3d6e96 s1 SELECT id FROM t WHERE b IN (18446744073709551615e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e69c531b s1 SELECT id FROM t WHERE b = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 01cd29ce s1 SELECT id FROM t WHERE b > 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> deb98173 s1 SELECT id FROM t WHERE b <= 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 69791014 s1 SELECT id FROM t WHERE 9223372036854775808e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> cc742e4e s1 SELECT id FROM t WHERE NOT b = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 493a3d4f s1 SELECT id FROM t WHERE b <=> 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d0efa901 s1 SELECT id FROM t WHERE b BETWEEN 9223372036854775808e0 AND 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fac46f5e s1 SELECT id FROM t WHERE b IN (9223372036854775808e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0f1ff430 s1 SELECT id FROM t WHERE b IN (9223372036854775808e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4b0c663b s1 SELECT id FROM t WHERE b = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 036b0dfe s1 SELECT id FROM t WHERE b > 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  21
+  rows 9
+>>> 46f29fa3 s1 SELECT id FROM t WHERE b <= 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  7
+  8
+  rows 3
+>>> 4873d944 s1 SELECT id FROM t WHERE 0.1e0 < b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  21
+  rows 9
+>>> 5f4ff27e s1 SELECT id FROM t WHERE NOT b = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 28e9745f s1 SELECT id FROM t WHERE b <=> 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> acd2ff31 s1 SELECT id FROM t WHERE b BETWEEN 0.1e0 AND 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 3454802a s1 SELECT id FROM t WHERE b IN (0.1e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e704d684 s1 SELECT id FROM t WHERE b IN (0.1e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b81d7c6f s1 SELECT id FROM t WHERE b = 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 15fb1120 s1 SELECT id FROM t WHERE b > 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  21
+  rows 9
+>>> 5af263bd s1 SELECT id FROM t WHERE b = 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> dcce6664 s1 SELECT id FROM t WHERE b > 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  21
+  rows 7
+>>> 8d273cf4 s1 SELECT id FROM t WHERE b = 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1538294b s1 SELECT id FROM t WHERE b > 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 3d2eb3d5 s1 SELECT id FROM t WHERE b = -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 8eafb00a s1 SELECT id FROM t WHERE b > -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  21
+  rows 9
+>>> dfff753e s1 SELECT id FROM t WHERE b = POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 99d978dd s1 SELECT id FROM t WHERE b > POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> cc46d4a2 s1 SELECT id FROM t WHERE b = SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> 2798ecf3 s1 SELECT id FROM t WHERE b > SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  21
+  rows 7
+>>> 73d030a2 s1 SELECT id FROM t WHERE b = 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 6e98f2cd s1 SELECT id FROM t WHERE b > 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> 9244aa59 s1 SELECT id FROM t WHERE b = -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b1d945b8 s1 SELECT id FROM t WHERE b > -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  21
+  rows 10
+>>> 6e6d51e3 s1 SELECT id FROM t WHERE b = CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> cea24fa4 s1 SELECT id FROM t WHERE b > CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> b7948d29 s1 SELECT id FROM t WHERE b = 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 3ec84e8e s1 SELECT id FROM t WHERE b > 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  21
+  rows 9
+>>> 7e75bbb4 s1 SELECT id FROM t WHERE b = RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 34a9cb0f s1 SELECT id FROM t WHERE b > RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  21
+  rows 9
+>>> 81900dda s1 SELECT id FROM t WHERE b = ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> b4cce643 s1 SELECT id FROM t WHERE b > ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  21
+  rows 7
+>>> bb1ad005 s1 SELECT id FROM t WHERE b = PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fa03bd1a s1 SELECT id FROM t WHERE b > PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  21
+  rows 6
+>>> 31def59b s1 SELECT id FROM t WHERE b = CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 8dcab778 s1 SELECT id FROM t WHERE b > CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  rows 3
+>>> bb036ee4 s1 SELECT id FROM t WHERE u = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 5a25932f s1 SELECT id FROM t WHERE u > 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> d111f4a2 s1 SELECT id FROM t WHERE u <= 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  8
+  9
+  10
+  11
+  rows 6
+>>> 2d0f783f s1 SELECT id FROM t WHERE 9007199254740992e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> 271d5cbf s1 SELECT id FROM t WHERE NOT u = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> 4bb51ea8 s1 SELECT id FROM t WHERE u <=> 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> f2c1393a s1 SELECT id FROM t WHERE u BETWEEN 9007199254740992e0 AND 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 63089a2b s1 SELECT id FROM t WHERE u IN (9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 4509758d s1 SELECT id FROM t WHERE u IN (9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> a3ef81fb s1 SELECT id FROM t WHERE u = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> fe587978 s1 SELECT id FROM t WHERE u > 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> 728bd1a1 s1 SELECT id FROM t WHERE u <= 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  8
+  9
+  10
+  11
+  rows 6
+>>> 13d8bde0 s1 SELECT id FROM t WHERE 9007199254740993e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> 0c7d5f88 s1 SELECT id FROM t WHERE NOT u = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> f21df8df s1 SELECT id FROM t WHERE u <=> 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 839c2574 s1 SELECT id FROM t WHERE u BETWEEN 9007199254740993e0 AND 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> f13a9fc2 s1 SELECT id FROM t WHERE u IN (9007199254740993e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 10938ecc s1 SELECT id FROM t WHERE u IN (9007199254740993e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> ab6511cb s1 SELECT id FROM t WHERE u = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1603e706 s1 SELECT id FROM t WHERE u > -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> ec1ad88d s1 SELECT id FROM t WHERE u <= -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e4041130 s1 SELECT id FROM t WHERE -9007199254740992e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> 40fb7e36 s1 SELECT id FROM t WHERE NOT u = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> 27ec8cbf s1 SELECT id FROM t WHERE u <=> -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 79650e18 s1 SELECT id FROM t WHERE u BETWEEN -9007199254740992e0 AND -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5d1a491e s1 SELECT id FROM t WHERE u IN (-9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 379391f0 s1 SELECT id FROM t WHERE u IN (-9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 9f811f1f s1 SELECT id FROM t WHERE u = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 2e4f7962 s1 SELECT id FROM t WHERE u > 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  22
+  rows 2
+>>> 23ff7fb5 s1 SELECT id FROM t WHERE u <= 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  21
+  rows 10
+>>> 596c8184 s1 SELECT id FROM t WHERE 9223372036854775807e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  22
+  rows 2
+>>> bc771eb2 s1 SELECT id FROM t WHERE NOT u = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  22
+  rows 11
+>>> 8530ea73 s1 SELECT id FROM t WHERE u <=> 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 22615ad8 s1 SELECT id FROM t WHERE u BETWEEN 9223372036854775807e0 AND 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 016fb2b6 s1 SELECT id FROM t WHERE u IN (9223372036854775807e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> c3a0c238 s1 SELECT id FROM t WHERE u IN (9223372036854775807e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 52c282f2 s1 SELECT id FROM t WHERE u = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 6cc98f0d s1 SELECT id FROM t WHERE u > 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ce7285d8 s1 SELECT id FROM t WHERE u <= 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> 3e0c691d s1 SELECT id FROM t WHERE 18446744073709551615e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0fddb65d s1 SELECT id FROM t WHERE NOT u = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> 5fc8a48e s1 SELECT id FROM t WHERE u <=> 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bfbc1296 s1 SELECT id FROM t WHERE u BETWEEN 18446744073709551615e0 AND 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fb9f5b65 s1 SELECT id FROM t WHERE u IN (18446744073709551615e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1b37ccff s1 SELECT id FROM t WHERE u IN (18446744073709551615e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0826ac72 s1 SELECT id FROM t WHERE u = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> cd1fcb8f s1 SELECT id FROM t WHERE u > 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  22
+  rows 2
+>>> 95a5e444 s1 SELECT id FROM t WHERE u <= 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  21
+  rows 10
+>>> 2f2ee61d s1 SELECT id FROM t WHERE 9223372036854775808e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  22
+  rows 2
+>>> fb87465f s1 SELECT id FROM t WHERE NOT u = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  22
+  rows 11
+>>> 9cb0bd9e s1 SELECT id FROM t WHERE u <=> 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 5236c360 s1 SELECT id FROM t WHERE u BETWEEN 9223372036854775808e0 AND 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 11b504c1 s1 SELECT id FROM t WHERE u IN (9223372036854775808e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> 5c4da9b3 s1 SELECT id FROM t WHERE u IN (9223372036854775808e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  21
+  rows 1
+>>> c2d40e02 s1 SELECT id FROM t WHERE u = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1fd3379f s1 SELECT id FROM t WHERE u > 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> 44b995f8 s1 SELECT id FROM t WHERE u <= 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 846d982d s1 SELECT id FROM t WHERE 0.1e0 < u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> 0cd4dacf s1 SELECT id FROM t WHERE NOT u = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> 0c82416e s1 SELECT id FROM t WHERE u <=> 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> dd0586b0 s1 SELECT id FROM t WHERE u BETWEEN 0.1e0 AND 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4a9ab485 s1 SELECT id FROM t WHERE u IN (0.1e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ee4aef9f s1 SELECT id FROM t WHERE u IN (0.1e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 20695c8c s1 SELECT id FROM t WHERE u = 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1615c49b s1 SELECT id FROM t WHERE u > 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> 850c3d40 s1 SELECT id FROM t WHERE u = 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 720d80a9 s1 SELECT id FROM t WHERE u > 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  20
+  21
+  22
+  rows 9
+>>> 1e7ebc1f s1 SELECT id FROM t WHERE u = 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> dae69ff8 s1 SELECT id FROM t WHERE u > 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bea01176 s1 SELECT id FROM t WHERE u = -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 1fc9a1a1 s1 SELECT id FROM t WHERE u > -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> cc813579 s1 SELECT id FROM t WHERE u = POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 7be654da s1 SELECT id FROM t WHERE u > POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> 72ac4077 s1 SELECT id FROM t WHERE u = SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> 3dad1606 s1 SELECT id FROM t WHERE u > SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  20
+  21
+  22
+  rows 9
+>>> 658a4869 s1 SELECT id FROM t WHERE u = 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 0763540e s1 SELECT id FROM t WHERE u > 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> 49e968d4 s1 SELECT id FROM t WHERE u = -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ececd675 s1 SELECT id FROM t WHERE u > -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 12
+>>> 472ac108 s1 SELECT id FROM t WHERE u = CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 2b6c63f7 s1 SELECT id FROM t WHERE u > CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> dcca791a s1 SELECT id FROM t WHERE u = 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 66cec545 s1 SELECT id FROM t WHERE u > 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> 86d5b82b s1 SELECT id FROM t WHERE u = RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 81ed0330 s1 SELECT id FROM t WHERE u > RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  22
+  rows 11
+>>> 80482627 s1 SELECT id FROM t WHERE u = ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> 388b8d6e s1 SELECT id FROM t WHERE u > ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  20
+  21
+  22
+  rows 9
+>>> ba4895c6 s1 SELECT id FROM t WHERE u = PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4ff1c951 s1 SELECT id FROM t WHERE u > PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 8
+>>> 8d0dfcbc s1 SELECT id FROM t WHERE u = CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 1a48a80f s1 SELECT id FROM t WHERE u > CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  22
+  rows 6
+>>> 30ec0b05 s1 SELECT id FROM t WHERE d = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> bdfa1f1e s1 SELECT id FROM t WHERE d > 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  rows 5
+>>> 4e2f13a1 s1 SELECT id FROM t WHERE d <= 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  7
+  8
+  9
+  10
+  11
+  rows 8
+>>> d056d28c s1 SELECT id FROM t WHERE 9007199254740992e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  rows 5
+>>> ea43eafe s1 SELECT id FROM t WHERE NOT d = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 12
+>>> e4ed3b7d s1 SELECT id FROM t WHERE d <=> 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 73ab2ee9 s1 SELECT id FROM t WHERE d BETWEEN 9007199254740992e0 AND 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 91c4f6fc s1 SELECT id FROM t WHERE d IN (9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 6afbd936 s1 SELECT id FROM t WHERE d IN (9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 0ecdcba6 s1 SELECT id FROM t WHERE d = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 12414f1d s1 SELECT id FROM t WHERE d > 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  rows 5
+>>> acb536a2 s1 SELECT id FROM t WHERE d <= 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  7
+  8
+  9
+  10
+  11
+  rows 8
+>>> 0295ad63 s1 SELECT id FROM t WHERE 9007199254740993e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  20
+  21
+  rows 5
+>>> 49f2ebfd s1 SELECT id FROM t WHERE NOT d = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 12
+>>> 853e3a7e s1 SELECT id FROM t WHERE d <=> 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> f2d2d997 s1 SELECT id FROM t WHERE d BETWEEN 9007199254740993e0 AND 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 93e9c8a5 s1 SELECT id FROM t WHERE d IN (9007199254740993e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> c02fab3f s1 SELECT id FROM t WHERE d IN (9007199254740993e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 2a229068 s1 SELECT id FROM t WHERE d = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b3816349 s1 SELECT id FROM t WHERE d > -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 11
+>>> e78190f4 s1 SELECT id FROM t WHERE d <= -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  7
+  rows 2
+>>> e0fb0e13 s1 SELECT id FROM t WHERE -9007199254740992e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 11
+>>> 38749629 s1 SELECT id FROM t WHERE NOT d = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 13
+>>> 2301ba00 s1 SELECT id FROM t WHERE d <=> -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 95ab3e77 s1 SELECT id FROM t WHERE d BETWEEN -9007199254740992e0 AND -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 6a19581f s1 SELECT id FROM t WHERE d IN (-9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c54f0829 s1 SELECT id FROM t WHERE d IN (-9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5d574e98 s1 SELECT id FROM t WHERE d = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 20107ac1 s1 SELECT id FROM t WHERE d > 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  rows 1
+>>> c5d68c24 s1 SELECT id FROM t WHERE d <= 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> fd23a417 s1 SELECT id FROM t WHERE 9223372036854775807e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  rows 1
+>>> cac2f921 s1 SELECT id FROM t WHERE NOT d = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 13
+>>> 8a8160c0 s1 SELECT id FROM t WHERE d <=> 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bd1ba617 s1 SELECT id FROM t WHERE d BETWEEN 9223372036854775807e0 AND 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4c0a6b0b s1 SELECT id FROM t WHERE d IN (9223372036854775807e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 160495ed s1 SELECT id FROM t WHERE d IN (9223372036854775807e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 63803f83 s1 SELECT id FROM t WHERE d = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b0c8af0c s1 SELECT id FROM t WHERE d > 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f4a8a9c7 s1 SELECT id FROM t WHERE d <= 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 13
+>>> 4446bb6a s1 SELECT id FROM t WHERE 18446744073709551615e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f0d191ec s1 SELECT id FROM t WHERE NOT d = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 13
+>>> ff64914b s1 SELECT id FROM t WHERE d <=> 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> b1536275 s1 SELECT id FROM t WHERE d BETWEEN 18446744073709551615e0 AND 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 153f47be s1 SELECT id FROM t WHERE d IN (18446744073709551615e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f822fa10 s1 SELECT id FROM t WHERE d IN (18446744073709551615e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> cba7d6a1 s1 SELECT id FROM t WHERE d = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 755d8138 s1 SELECT id FROM t WHERE d > 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  rows 1
+>>> 83fd6e95 s1 SELECT id FROM t WHERE d <= 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  21
+  rows 12
+>>> 3569386a s1 SELECT id FROM t WHERE 9223372036854775808e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  20
+  rows 1
+>>> 5c727118 s1 SELECT id FROM t WHERE NOT d = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 13
+>>> 6d92c879 s1 SELECT id FROM t WHERE d <=> 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 51f863e7 s1 SELECT id FROM t WHERE d BETWEEN 9223372036854775808e0 AND 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 68a846dc s1 SELECT id FROM t WHERE d IN (9223372036854775808e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bf0d9c96 s1 SELECT id FROM t WHERE d IN (9223372036854775808e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ee0ab55d s1 SELECT id FROM t WHERE d = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 00253e7c s1 SELECT id FROM t WHERE d > 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  rows 10
+>>> ca109ad1 s1 SELECT id FROM t WHERE d <= 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  7
+  8
+  rows 3
+>>> 4c5b2fda s1 SELECT id FROM t WHERE 0.1e0 < d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  rows 10
+>>> 2e8e55dc s1 SELECT id FROM t WHERE NOT d = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 13
+>>> f313bdc5 s1 SELECT id FROM t WHERE d <=> 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8eeb6867 s1 SELECT id FROM t WHERE d BETWEEN 0.1e0 AND 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4f3d858c s1 SELECT id FROM t WHERE d IN (0.1e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a2c41186 s1 SELECT id FROM t WHERE d IN (0.1e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 776da25d s1 SELECT id FROM t WHERE d = 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f9e0c812 s1 SELECT id FROM t WHERE d > 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  rows 10
+>>> c5331a7b s1 SELECT id FROM t WHERE d = 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a12fa656 s1 SELECT id FROM t WHERE d > 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  20
+  21
+  rows 8
+>>> 94be8a7a s1 SELECT id FROM t WHERE d = 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 6a680f95 s1 SELECT id FROM t WHERE d > 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> df2d740f s1 SELECT id FROM t WHERE d = -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 08075ed8 s1 SELECT id FROM t WHERE d > -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  rows 10
+>>> b1f4d4d0 s1 SELECT id FROM t WHERE d = POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 23b675c3 s1 SELECT id FROM t WHERE d > POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  20
+  21
+  rows 4
+>>> b8814e28 s1 SELECT id FROM t WHERE d = SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> d4246e15 s1 SELECT id FROM t WHERE d > SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  20
+  21
+  rows 8
+>>> ffd6ab30 s1 SELECT id FROM t WHERE d = 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> e192d32f s1 SELECT id FROM t WHERE d > 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  20
+  21
+  rows 4
+>>> b6091da7 s1 SELECT id FROM t WHERE d = -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 93e24572 s1 SELECT id FROM t WHERE d > -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  8
+  9
+  10
+  11
+  20
+  21
+  rows 11
+>>> c93da401 s1 SELECT id FROM t WHERE d = CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 8baaf04e s1 SELECT id FROM t WHERE d > CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  20
+  21
+  rows 4
+>>> 62c3034f s1 SELECT id FROM t WHERE d = 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5ff0d0d8 s1 SELECT id FROM t WHERE d > 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  rows 10
+>>> caceed9a s1 SELECT id FROM t WHERE d = RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 91429b91 s1 SELECT id FROM t WHERE d > RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  9
+  10
+  11
+  20
+  21
+  rows 10
+>>> 539034a4 s1 SELECT id FROM t WHERE d = ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> 9bacbff1 s1 SELECT id FROM t WHERE d > ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  11
+  20
+  21
+  rows 8
+>>> c581253f s1 SELECT id FROM t WHERE d = PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 9cb28258 s1 SELECT id FROM t WHERE d > PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  20
+  21
+  rows 7
+>>> 9a177309 s1 SELECT id FROM t WHERE d = CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 94a4388a s1 SELECT id FROM t WHERE d > CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  20
+  21
+  rows 4
+>>> a96cb954 s1 SELECT id FROM t WHERE e = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 5075f55f s1 SELECT id FROM t WHERE e > 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  rows 2
+>>> 0287c592 s1 SELECT id FROM t WHERE e <= 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 13
+>>> 99c71bef s1 SELECT id FROM t WHERE 9007199254740992e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  rows 2
+>>> da613baf s1 SELECT id FROM t WHERE NOT e = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 14
+>>> d89badd8 s1 SELECT id FROM t WHERE e <=> 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 57c314ca s1 SELECT id FROM t WHERE e BETWEEN 9007199254740992e0 AND 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 2469fd1b s1 SELECT id FROM t WHERE e IN (9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 7e7f5cbd s1 SELECT id FROM t WHERE e IN (9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 92b1caab s1 SELECT id FROM t WHERE e = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> aa0d1b28 s1 SELECT id FROM t WHERE e > 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  rows 2
+>>> c19f08d1 s1 SELECT id FROM t WHERE e <= 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 13
+>>> 7f765c50 s1 SELECT id FROM t WHERE 9007199254740993e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  rows 2
+>>> 7e9421f8 s1 SELECT id FROM t WHERE NOT e = 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 14
+>>> 3abf690f s1 SELECT id FROM t WHERE e <=> 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> b2369e84 s1 SELECT id FROM t WHERE e BETWEEN 9007199254740993e0 AND 9007199254740993e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> bb5067b2 s1 SELECT id FROM t WHERE e IN (9007199254740993e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 0accfdbc s1 SELECT id FROM t WHERE e IN (9007199254740993e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> c960ff5b s1 SELECT id FROM t WHERE e = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fb60a456 s1 SELECT id FROM t WHERE e > -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 14
+>>> 016e645d s1 SELECT id FROM t WHERE e <= -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  7
+  rows 1
+>>> 034a8ec0 s1 SELECT id FROM t WHERE -9007199254740992e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 14
+>>> 73ee2886 s1 SELECT id FROM t WHERE NOT e = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> 542a990f s1 SELECT id FROM t WHERE e <=> -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c0336168 s1 SELECT id FROM t WHERE e BETWEEN -9007199254740992e0 AND -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 49bb2c6e s1 SELECT id FROM t WHERE e IN (-9007199254740992e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 23fdcf80 s1 SELECT id FROM t WHERE e IN (-9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 2c607b0f s1 SELECT id FROM t WHERE e = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 010667d2 s1 SELECT id FROM t WHERE e > 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8903d165 s1 SELECT id FROM t WHERE e <= 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> 8962e174 s1 SELECT id FROM t WHERE 9223372036854775807e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d99b56e2 s1 SELECT id FROM t WHERE NOT e = 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> 44020ce3 s1 SELECT id FROM t WHERE e <=> 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> aa3ac9e8 s1 SELECT id FROM t WHERE e BETWEEN 9223372036854775807e0 AND 9223372036854775807e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ce0b5d26 s1 SELECT id FROM t WHERE e IN (9223372036854775807e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1a99ad28 s1 SELECT id FROM t WHERE e IN (9223372036854775807e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fd2c3422 s1 SELECT id FROM t WHERE e = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 425bdefd s1 SELECT id FROM t WHERE e > 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c5495448 s1 SELECT id FROM t WHERE e <= 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> c0dcf68d s1 SELECT id FROM t WHERE 18446744073709551615e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 95373f8d s1 SELECT id FROM t WHERE NOT e = 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> 8e9922be s1 SELECT id FROM t WHERE e <=> 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e11dab26 s1 SELECT id FROM t WHERE e BETWEEN 18446744073709551615e0 AND 18446744073709551615e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 3fe87f95 s1 SELECT id FROM t WHERE e IN (18446744073709551615e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ce1e48ef s1 SELECT id FROM t WHERE e IN (18446744073709551615e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8d9028e2 s1 SELECT id FROM t WHERE e = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bf7b097f s1 SELECT id FROM t WHERE e > 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 00bb6ab4 s1 SELECT id FROM t WHERE e <= 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> b1ff738d s1 SELECT id FROM t WHERE 9223372036854775808e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 786ba90f s1 SELECT id FROM t WHERE NOT e = 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 15
+>>> 94466e0e s1 SELECT id FROM t WHERE e <=> 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 3f347eb0 s1 SELECT id FROM t WHERE e BETWEEN 9223372036854775808e0 AND 9223372036854775808e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0ead5c71 s1 SELECT id FROM t WHERE e IN (9223372036854775808e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bda7f9e3 s1 SELECT id FROM t WHERE e IN (9223372036854775808e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bca574d2 s1 SELECT id FROM t WHERE e = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  20
+  rows 3
+>>> 4c3b8def s1 SELECT id FROM t WHERE e > 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  9
+  10
+  11
+  21
+  22
+  23
+  rows 10
+>>> c42edfc8 s1 SELECT id FROM t WHERE e <= 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  7
+  8
+  20
+  rows 5
+>>> 3b358ebd s1 SELECT id FROM t WHERE 0.1e0 < e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  9
+  10
+  11
+  21
+  22
+  23
+  rows 10
+>>> e084b51f s1 SELECT id FROM t WHERE NOT e = 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  7
+  8
+  9
+  10
+  11
+  21
+  22
+  23
+  rows 12
+>>> 3605633e s1 SELECT id FROM t WHERE e <=> 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  20
+  rows 3
+>>> a6f51d40 s1 SELECT id FROM t WHERE e BETWEEN 0.1e0 AND 0.1e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  20
+  rows 3
+>>> fb05be15 s1 SELECT id FROM t WHERE e IN (0.1e0, 77) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  20
+  rows 3
+>>> 950c9f6f s1 SELECT id FROM t WHERE e IN (0.1e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  20
+  rows 3
+>>> 7b08585c s1 SELECT id FROM t WHERE e = 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  22
+  rows 1
+>>> e636feeb s1 SELECT id FROM t WHERE e > 3e-1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  9
+  10
+  11
+  23
+  rows 8
+>>> 55210090 s1 SELECT id FROM t WHERE e = 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  23
+  rows 1
+>>> 5bf82039 s1 SELECT id FROM t WHERE e > 2.5e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  11
+  rows 5
+>>> 68cdd44f s1 SELECT id FROM t WHERE e = 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 953d5928 s1 SELECT id FROM t WHERE e > 1e30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e37e2746 s1 SELECT id FROM t WHERE e = -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 80d0daf1 s1 SELECT id FROM t WHERE e > -0e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 13
+>>> 16a8c469 s1 SELECT id FROM t WHERE e = POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> fca0aeca s1 SELECT id FROM t WHERE e > POW(2, 53) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> e78bd807 s1 SELECT id FROM t WHERE e = SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> d1cc4a96 s1 SELECT id FROM t WHERE e > SQRT(4) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  11
+  23
+  rows 6
+>>> 4220e3f9 s1 SELECT id FROM t WHERE e = 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> bfaa821e s1 SELECT id FROM t WHERE e > 9007199254740992e0 + 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> ab6f5ce4 s1 SELECT id FROM t WHERE e = -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 1b49ba05 s1 SELECT id FROM t WHERE e > -(9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  8
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 14
+>>> 91a4fd58 s1 SELECT id FROM t WHERE e = CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 4789b747 s1 SELECT id FROM t WHERE e > CAST(9007199254740992 AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 57b529ea s1 SELECT id FROM t WHERE e = 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  20
+  rows 3
+>>> f7a62215 s1 SELECT id FROM t WHERE e > 1e0 / 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  9
+  10
+  11
+  22
+  23
+  rows 9
+>>> 9233145b s1 SELECT id FROM t WHERE e = RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  8
+  rows 1
+>>> 3df39d20 s1 SELECT id FROM t WHERE e > RADIANS(0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  9
+  10
+  11
+  20
+  21
+  22
+  23
+  rows 13
+>>> f3f7f677 s1 SELECT id FROM t WHERE e = ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  10
+  rows 1
+>>> 762b767e s1 SELECT id FROM t WHERE e > ABS(-2e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  11
+  23
+  rows 6
+>>> 254beaf6 s1 SELECT id FROM t WHERE e = PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 62bf9641 s1 SELECT id FROM t WHERE e > PI() ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 7c066c8c s1 SELECT id FROM t WHERE e = CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> f27dcf9f s1 SELECT id FROM t WHERE e > CAST('9007199254740992' AS DOUBLE) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 05f41370 s1 SELECT id FROM t WHERE b + 0 = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  21
+  rows 3
+>>> 5d130993 s1 SELECT id FROM t WHERE -b = -9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  error 1690 22003 BIGINT value is out of range in '-(`test`.`t`.`b`)'
+>>> 8a514764 s1 SELECT id, b = 9007199254740992e0, IF(b = 9007199254740992e0, 1, 0), CASE b WHEN 9007199254740992e0 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b = 9007199254740992e0 longlong(1) charset 63 binary
+# IF(b = 9007199254740992e0, 1, 0) longlong(2) charset 63 not_null binary
+# CASE b WHEN 9007199254740992e0 THEN 'hit' ELSE 'no' END var_string(12,31) charset 255 not_null
+# NULLIF(b, 9007199254740992e0) longlong(20) charset 63 binary
+  = id | b = 9007199254740992e0 | IF(b = 9007199254740992e0, 1, 0) | CASE b WHEN 9007199254740992e0 THEN 'hit' ELSE 'no' END | NULLIF(b, 9007199254740992e0)
+  1 | 0 | 0 | no | 9007199254740991
+  2 | 1 | 1 | hit | \N
+  3 | 0 | 0 | hit | 9007199254740993
+  4 | 0 | 0 | no | 9007199254740994
+  5 | 0 | 0 | no | 9223372036854775807
+  6 | 0 | 0 | no | -9223372036854775808
+  7 | 0 | 0 | no | -9007199254740993
+  8 | 0 | 0 | no | 0
+  9 | 0 | 0 | no | 1
+  10 | 0 | 0 | no | 2
+  11 | 0 | 0 | no | 3
+  20 | \N | 0 | no | \N
+  21 | 1 | 1 | hit | \N
+  22 | \N | 0 | no | \N
+  23 | \N | 0 | no | \N
+  rows 15
+>>> 18eec26b s1 SELECT id, b FROM t HAVING b = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# b longlong(20) charset 63 multiple_key part_key from test.t
+  = id | b
+  2 | 9007199254740992
+  21 | 9007199254740992
+  rows 2
+>>> 2583c701 s1 SELECT x.b FROM (SELECT b FROM t) x WHERE x.b = 9007199254740992e0 ORDER BY 1
+# b longlong(20) charset 63 multiple_key part_key from test.x (t.b)
+  = b
+  9007199254740992
+  9007199254740992
+  rows 2
+>>> c5b0a949 s1 SELECT x.b FROM (SELECT DISTINCT b FROM t) x WHERE x.b = 9007199254740992e0 ORDER BY 1
+# b longlong(20) charset 63 from test.x (t.b)
+  = b
+  9007199254740992
+  rows 1
+>>> fdf36ef8 s1 SELECT MAX(b) FROM t GROUP BY b HAVING MAX(b) = 9007199254740992e0
+# MAX(b) longlong(20) charset 63 binary
+  = MAX(b)
+  9007199254740992
+  9007199254740993
+  rows 2
+>>> be1338ce s1 SELECT b, COUNT(*) FROM t GROUP BY b HAVING b = 9007199254740992e0
+# b longlong(20) charset 63 multiple_key part_key from test.t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = b | COUNT(*)
+  9007199254740992 | 2
+  rows 1
+>>> 9c8f5ff7 s1 SELECT a.id, c.id FROM t a JOIN t c ON a.b = c.b AND a.b = 9007199254740992e0 ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.a (t.id)
+# id long(11) charset 63 not_null no_default_value from test.c (t.id)
+  = id | id
+  2 | 2
+  2 | 21
+  21 | 2
+  21 | 21
+  rows 4
+>>> b42b3d62 s1 SELECT a.id, c.id FROM t a LEFT JOIN t c ON c.b = 9007199254740992e0 WHERE a.id < 3 ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.a (t.id)
+# id long(11) charset 63 no_default_value from test.c (t.id)
+  = id | id
+  1 | 2
+  1 | 21
+  2 | 2
+  2 | 21
+  rows 4
+>>> ddb13df2 s1 SELECT id FROM t WHERE (b, id) = (9007199254740992e0, 2)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 29d4ffbb s1 SELECT id FROM t WHERE (b, id) IN ((9007199254740992e0, 2), (9007199254740992e0, 3)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 3fb027da s1 SELECT id FROM t WHERE b = (SELECT 9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> b68c1c72 s1 SELECT id FROM t WHERE b IN (SELECT 9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> c06ed454 s1 SELECT id FROM t WHERE b = ANY (SELECT 9007199254740992e0 UNION SELECT 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  9
+  21
+  rows 4
+>>> b874c133 s1 SELECT id FROM t WHERE b >= ALL (SELECT 9007199254740992e0) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  5
+  21
+  rows 5
+>>> e9a459fb s1 SELECT id FROM t WHERE 9007199254740992e0 = b OR id = 9 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  21
+  rows 3
+>>> 0e3a57e7 s1 SELECT id FROM t WHERE b = 9007199254740992e0 IS TRUE ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> 2b3ef8a7 s1 SELECT FIELD(b, 9007199254740992e0), GREATEST(b, 9007199254740992e0), b < 9007199254740992e0 FROM t 
+# FIELD(b, 9007199254740992e0) longlong(3) charset 63 not_null binary
+# GREATEST(b, 9007199254740992e0) double(23,31) charset 63 binary
+# b < 9007199254740992e0 longlong(1) charset 63 binary
+  = FIELD(b, 9007199254740992e0) | GREATEST(b, 9007199254740992e0) | b < 9007199254740992e0
+  0 | 9.007199254740992e15 | 1
+  1 | 9.007199254740992e15 | 0
+  1 | 9.007199254740992e15 | 0
+  0 | 9.007199254740994e15 | 0
+  0 | 9.223372036854776e18 | 0
+  0 | 9.007199254740992e15 | 1
+  0 | 9.007199254740992e15 | 1
+  0 | 9.007199254740992e15 | 1
+  0 | 9.007199254740992e15 | 1
+  0 | 9.007199254740992e15 | 1
+  0 | 9.007199254740992e15 | 1
+  0 | \N | \N
+  1 | 9.007199254740992e15 | 0
+  0 | \N | \N
+  0 | \N | \N
+  rows 15
+>>> 6abca502 s1 SELECT id FROM t WHERE ANY_VALUE(b) = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  21
+  rows 3
+>>> 187d7043 s1 SELECT id FROM t WHERE IFNULL(b, 1) = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  21
+  rows 3
+>>> 16d79171 s1 SELECT id FROM t WHERE CAST(b AS SIGNED) = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  21
+  rows 3
+>>> 1e8fc89d s1 SET @v = 9007199254740992e0
+  ok 0
+>>> ecb74be7 s1 SELECT id FROM t WHERE b = @v ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+>>> c3604c5d s1 SELECT id FROM t WHERE d = @v ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> f5a4a5fb s1 CREATE VIEW w AS SELECT id, b, b AS x, b + 0 AS y FROM t
+  ok 0
+>>> 43b40046 s1 SELECT id FROM w WHERE x = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+  = id
+  2
+  21
+  rows 2
+>>> 37eff277 s1 SELECT id FROM w WHERE y = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+  = id
+  2
+  3
+  21
+  rows 3
+>>> 6288fa8e s1 CREATE PROCEDURE p(k DOUBLE) SELECT id FROM t WHERE b = k ORDER BY id
+  ok 0
+>>> 979a6641 s1 CALL p(9007199254740992e0)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  21
+  rows 2
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 6991985c s1 UPDATE t SET i = 7 WHERE b = 9007199254740992e0
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> a4ee7772 s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  1 | \N
+  2 | 7
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | \N
+  8 | 0
+  9 | 1
+  10 | 2
+  11 | 3
+  20 | \N
+  21 | 7
+  22 | \N
+  23 | 2
+  rows 15
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> a7627d17 s1 DELETE FROM t WHERE b = 9007199254740992e0
+  ok 2
+>>> a5ee7905 s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  1 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | \N
+  8 | 0
+  9 | 1
+  10 | 2
+  11 | 3
+  20 | \N
+  22 | \N
+  23 | 2
+  rows 13
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> eeacb484 s1 DELETE FROM t WHERE b <> 9007199254740992e0
+  ok 10
+>>> a2ee744c s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  2 | \N
+  20 | \N
+  21 | \N
+  22 | \N
+  23 | 2
+  rows 5
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 38c7ea9c s1 DELETE FROM t WHERE NOT b = 9007199254740992e0
+  ok 10
+>>> a3ee75df s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  2 | \N
+  20 | \N
+  21 | \N
+  22 | \N
+  23 | 2
+  rows 5
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 18c090a7 s1 DELETE FROM t WHERE b IN (9007199254740992e0, 1)
+  ok 3
+>>> a0ee7126 s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  1 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | \N
+  8 | 0
+  10 | 2
+  11 | 3
+  20 | \N
+  22 | \N
+  23 | 2
+  rows 12
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> d614ff31 s1 UPDATE t SET i = IF(b = 9007199254740992e0, 50, 60)
+  ok 15 Rows matched: 15  Changed: 15  Warnings: 0
+>>> a1ee72b9 s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  1 | 60
+  2 | 50
+  3 | 60
+  4 | 60
+  5 | 60
+  6 | 60
+  7 | 60
+  8 | 60
+  9 | 60
+  10 | 60
+  11 | 60
+  20 | 60
+  21 | 50
+  22 | 60
+  23 | 60
+  rows 15
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> d4d6943d s1 DELETE FROM t WHERE d BETWEEN 9007199254740992e0 AND 9007199254740992e0
+  ok 1
+>>> 9eee6e00 s1 SELECT id, i FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 multiple_key part_key from test.t
+  = id | i
+  1 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | \N
+  8 | 0
+  9 | 1
+  10 | 2
+  11 | 3
+  20 | \N
+  21 | \N
+  22 | \N
+  23 | 2
+  rows 14
+>>> e3529ce2 s1 ROLLBACK
+  ok 0

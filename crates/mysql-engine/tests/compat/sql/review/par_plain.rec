@@ -1,0 +1,157 @@
+>>> 08b4be75 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIGINT, dt DATETIME, KEY (i), KEY (b), KEY (dt))
+  ok 0
+>>> 85d1e73b s1 INSERT INTO t VALUES (1, 1, 1, '2024-01-01'), (2, 2, 2, '2024-01-02'), (5, 0, 9007199254740993, '199
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 4b8defd8 s1 SELECT id FROM t WHERE i = '' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> 3221baae s1 SELECT id FROM t WHERE i = 'abc' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 8c93c3e0 s1 DELETE FROM t WHERE i = ''
+  ok 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> ef6626fa s1 DELETE FROM t WHERE i = 'abc'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 734b2342 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> 5580f4c8 s1 UPDATE t SET dt = NULL WHERE i = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 743f5d19 s1 SELECT id FROM t WHERE dt IS NULL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 235dc222 s1 DELETE FROM t WHERE i = '2abc'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> 724b21af s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> d37cbbe0 s1 SET @e = '', @x = 'abc', @d = 9007199254740992e0
+  ok 0
+>>> 4711c8b9 s1 DELETE FROM t WHERE i = @e
+  ok 0
+>>> 714b201c s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> dd86de12 s1 DELETE FROM t WHERE i = @x
+  ok 0
+>>> 704b1e89 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> 77945be3 s1 SELECT id FROM t WHERE b = 9007199254740992e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  rows 1
+>>> ce1b1d99 s1 SELECT id FROM t WHERE b = @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  6
+  rows 1
+>>> 9247f104 s1 SELECT id FROM t WHERE dt > 'abc' ORDER BY id
+  error 1525 HY000 Incorrect DATETIME value: 'abc'
+>>> 93f1d5ac s1 SELECT id FROM t WHERE dt > @x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 2
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 3
+>>> 09ac844f s1 SELECT id FROM t WHERE dt > 2e0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+>>> 8b91cc4d s1 DELETE FROM t WHERE dt = 'abc'
+  error 1292 22007 Incorrect datetime value: 'abc' for column 'dt' at row 1
+>>> 77d6e15b s1 DELETE FROM t WHERE dt = '2'
+  error 1292 22007 Incorrect datetime value: '2' for column 'dt' at row 1
+>>> 37a4789f s1 DELETE FROM t WHERE dt = @x
+  error 1292 22007 Incorrect datetime value: 'abc' for column 'dt' at row 1
+>>> 6f4b1cf6 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 946e17be s1 SELECT id FROM t WHERE id = '2 ' FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> f07b67ef s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  6
+  rows 2
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> af36929a s1 SELECT id FROM t WHERE i = '' FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ef7b665c s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> da18a13d s1 SELECT id FROM t WHERE dt = 'abc' FOR UPDATE
+  error 1525 HY000 Incorrect DATETIME value: 'abc'
+>>> f27b6b15 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  6
+  rows 3
+>>> df529696 s1 ROLLBACK
+  ok 0

@@ -1,0 +1,806 @@
+>>> cf2e366a s1 CREATE TABLE s (id INT PRIMARY KEY, g INT, n INT)
+  ok 0
+>>> d3a887a8 s1 INSERT INTO s VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, NULL, 50)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> c9c429fb s1 CREATE TABLE t (k INT AUTO_INCREMENT PRIMARY KEY, a VARCHAR(40), b VARCHAR(40), c VARCHAR(40), KEY a
+  ok 0
+>>> 52fa73fc s1 CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW BEGIN SET @v = @v + 1; END
+  ok 0
+>>> 3078de34 s1 CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW BEGIN SET @v = @v + 1; END
+  ok 0
+>>> 33bb6843 s1 CREATE TRIGGER bd BEFORE DELETE ON t FOR EACH ROW BEGIN SET @v = @v + 1; END
+  ok 0
+>>> b64117e7 s1 CREATE FUNCTION f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM t)
+  ok 0
+>>> cf6d2091 s1 CREATE FUNCTION h(x INT) RETURNS INT NO SQL BEGIN SET @w = IFNULL(@w, 0) + x; RETURN @w; END
+  ok 0
+>>> 0e90ae11 s1 DELETE FROM t
+  ok 0
+>>> 8e663805 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0f0caaf0 s1 SET @v = 1, @w = 0
+  ok 0
+>>> b7cc454f s1 INSERT INTO t (a, b, c) SELECT g, GROUPING(g), CONCAT(@v, '-', GROUPING(g)) FROM s GROUP BY g WITH R
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> 39c26bc4 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  \N | 0 | 1-0
+  1 | 0 | 2-0
+  2 | 0 | 3-0
+  \N | 1 | 4-1
+  rows 4
+>>> 95e1464b s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  5 | 0
+  rows 1
+>>> 0d90ac7e s1 DELETE FROM t
+  ok 4
+>>> 8d663672 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 100cac83 s1 SET @v = 1, @w = 0
+  ok 0
+>>> da1bc2d8 s1 INSERT INTO t (a, b, c) SELECT g, SUM(n), CONCAT(@v, '-', IFNULL(g, 'x'), '-', SUM(n)) FROM s GROUP 
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> 3ac26d57 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  \N | 50 | 1-x-50
+  1 | 30 | 2-1-30
+  2 | 70 | 3-2-70
+  \N | 150 | 4-x-150
+  rows 4
+>>> 94e144b8 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  5 | 0
+  rows 1
+>>> 0c90aaeb s1 DELETE FROM t
+  ok 4
+>>> 8c6634df s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 110cae16 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 1e302a47 s1 INSERT INTO t (a, b, c) SELECT g, SUM(n) + @v, @v FROM s GROUP BY g HAVING SUM(n) > 20 ORDER BY SUM(
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3bc26eea s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  2 | 71 | 1
+  \N | 52 | 2
+  1 | 33 | 3
+  rows 3
+>>> 97e14971 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> 0b90a958 s1 DELETE FROM t
+  ok 3
+>>> 8b66334c s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 120cafa9 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 03921019 s1 INSERT INTO t (a, b, c) SELECT g, COUNT(*), (SELECT CONCAT(@v, '/', MAX(x.n)) FROM s x WHERE x.g = s
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3cc2707d s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  \N | 1 | \N
+  1 | 2 | 1/20
+  2 | 2 | 1/40
+  rows 3
+>>> 96e147de s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> 1290b45d s1 DELETE FROM t
+  ok 3
+>>> 8a6631b9 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 130cb13c s1 SET @v = 1, @w = 0
+  ok 0
+>>> 8ce2428b s1 INSERT INTO t (a, b, c) SELECT id, SUM(n) OVER (ORDER BY id), CONCAT(@v, '-', SUM(n) OVER (ORDER BY 
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> 35c26578 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 10 | 1-10-2
+  2 | 30 | 1-30-2
+  3 | 60 | 1-60-4
+  4 | 100 | 1-100-4
+  5 | 150 | 1-150-1
+  rows 5
+>>> 99e14c97 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> 1190b2ca s1 DELETE FROM t
+  ok 5
+>>> 89663026 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 140cb2cf s1 SET @v = 1, @w = 0
+  ok 0
+>>> 4c47bb3f s1 INSERT INTO t (a, b, c) SELECT g, SUM(SUM(n)) OVER (ORDER BY g), CONCAT(@v, ':', SUM(n), ':', ROW_NU
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 36c2670b s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  \N | 50 | 1:50:1
+  1 | 80 | 2:30:2
+  2 | 150 | 3:70:3
+  rows 3
+>>> 98e14b04 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> 1090b137 s1 DELETE FROM t
+  ok 3
+>>> 88662e93 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 150cb462 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 0b3318ea s1 INSERT INTO t (a, b, c) SELECT a.id, CONCAT(b.id, '.', @v), IFNULL(c.n, @v) FROM s a JOIN s b ON b.g
+  ok 8 id 1 Records: 8  Duplicates: 0  Warnings: 0
+>>> 37c2689e s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1.1 | 40
+  1 | 2.1 | 50
+  2 | 1.1 | 40
+  2 | 2.1 | 50
+  3 | 3.1 | 1
+  3 | 4.1 | 1
+  4 | 3.1 | 1
+  4 | 4.1 | 1
+  rows 8
+>>> 9be14fbd s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  9 | 0
+  rows 1
+>>> 0f90afa4 s1 DELETE FROM t
+  ok 8
+>>> 87662d00 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 160cb5f5 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 4e387d35 s1 INSERT INTO t (a, b, c) SELECT id, f(), @v FROM s ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> 38c26a31 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 0 | 1
+  2 | 1 | 2
+  3 | 2 | 3
+  4 | 3 | 4
+  5 | 4 | 5
+  rows 5
+>>> 9ae14e2a s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> 0690a179 s1 DELETE FROM t
+  ok 5
+>>> 9666449d s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 170cb788 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 6c30872b s1 INSERT INTO t (a, b, c) SELECT id, f() + 0, f() FROM s ORDER BY id DESC LIMIT 2, 2
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 31c25f2c s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  3 | 0 | 0
+  2 | 1 | 1
+  rows 2
+>>> 8de139b3 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  3 | 0
+  rows 1
+>>> 05909fe6 s1 DELETE FROM t
+  ok 2
+>>> 9566430a s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 180cb91b s1 SET @v = 1, @w = 0
+  ok 0
+>>> 133fabf7 s1 INSERT INTO t (a, b, c) SELECT DISTINCT g, @v, 1 FROM s ORDER BY g
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 32c260bf s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  \N | 1 | 1
+  1 | 2 | 1
+  2 | 3 | 1
+  rows 3
+>>> 8ce13820 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> a8bf3eca s1 DELETE FROM t
+  ok 3
+>>> d9e769e6 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f6f3ddc9 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 80cf882b s1 INSERT INTO t (a, b, c) SELECT DISTINCT g, @v, f() FROM s
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> e7123925 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 0
+  2 | 2 | 0
+  \N | 3 | 0
+  rows 3
+>>> e69ee218 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> a9bf405d s1 DELETE FROM t
+  ok 3
+>>> dae76b79 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f5f3dc36 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 964c525b s1 INSERT INTO t (a, b, c) SELECT id, @v, n FROM s ORDER BY @v, id DESC
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e6123792 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  5 | 1 | 50
+  4 | 2 | 40
+  3 | 3 | 30
+  2 | 4 | 20
+  1 | 5 | 10
+  rows 5
+>>> e79ee3ab s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a6bf3ba4 s1 DELETE FROM t
+  ok 5
+>>> d7e766c0 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f4f3daa3 s1 SET @v = 1, @w = 0
+  ok 0
+>>> ca3c631c s1 INSERT INTO t (a, b, c) SELECT id, @v, n FROM s ORDER BY f(), id DESC
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e51235ff s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  5 | 1 | 50
+  4 | 2 | 40
+  3 | 3 | 30
+  2 | 4 | 20
+  1 | 5 | 10
+  rows 5
+>>> e89ee53e s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a7bf3d37 s1 DELETE FROM t
+  ok 5
+>>> d8e76853 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f3f3d910 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 328dd743 s1 INSERT INTO t (a, b, c) SELECT id, h(id), @w FROM s ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e412346c s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 1
+  2 | 3 | 3
+  3 | 6 | 6
+  4 | 10 | 10
+  5 | 15 | 15
+  rows 5
+>>> e99ee6d1 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 15
+  rows 1
+>>> a4bf387e s1 DELETE FROM t
+  ok 5
+>>> dde77032 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> faf3e415 s1 SET @v = 1, @w = 0
+  ok 0
+>>> fe5e2029 s1 INSERT INTO t (a, b, c) SELECT id, h(id), n FROM s WHERE h(1) > 0 ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e31232d9 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 2 | 10
+  2 | 5 | 20
+  3 | 9 | 30
+  4 | 14 | 40
+  5 | 20 | 50
+  rows 5
+>>> ea9ee864 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 20
+  rows 1
+>>> a5bf3a11 s1 DELETE FROM t
+  ok 5
+>>> dee771c5 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f9f3e282 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 395b233a s1 INSERT INTO t (a, b, c) SELECT id, (SELECT @v), EXISTS (SELECT 1 FROM t WHERE t.a = s.id - 1) FROM s
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e2123146 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 0
+  2 | 2 | 0
+  3 | 3 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> eb9ee9f7 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a2bf3558 s1 DELETE FROM t
+  ok 5
+>>> dbe76d0c s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f8f3e0ef s1 SET @v = 1, @w = 0
+  ok 0
+>>> c44f382f s1 INSERT INTO t (a, b, c) SELECT id, @v IN (SELECT id FROM s x), n > ALL (SELECT @v * 10) FROM s ORDER
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e1122fb3 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 0
+  2 | 1 | 0
+  3 | 1 | 0
+  4 | 1 | 0
+  5 | 1 | 0
+  rows 5
+>>> ec9eeb8a s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a3bf36eb s1 DELETE FROM t
+  ok 5
+>>> dce76e9f s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f7f3df5c s1 SET @v = 1, @w = 0
+  ok 0
+>>> 02c9247b s1 INSERT INTO t (a, b, c) SELECT t.a, @v, COUNT(*) FROM t RIGHT JOIN s ON t.a = s.id GROUP BY t.a, s.i
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> e0122e20 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  \N | 1 | 1
+  \N | 2 | 1
+  \N | 3 | 1
+  \N | 4 | 1
+  \N | 5 | 1
+  rows 5
+>>> ed9eed1d s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a0bf3232 s1 DELETE FROM t
+  ok 5
+>>> e1e7767e s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fef3ea61 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 2f6723a5 s1 INSERT INTO t (a, b, c) SELECT q.x, q.x, @v FROM (SELECT @v AS x FROM s LIMIT 3) q
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> ef1245bd s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 1
+  1 | 1 | 2
+  1 | 1 | 3
+  rows 3
+>>> de9ed580 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> a1bf33c5 s1 DELETE FROM t
+  ok 3
+>>> e2e77811 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fdf3e8ce s1 SET @v = 1, @w = 0
+  ok 0
+>>> cca898ac s1 INSERT INTO t (a, b, c) WITH q AS (SELECT id, @v AS x FROM s) SELECT id, x, @v FROM q ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> ee12442a s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  4 | 4 | 4
+  5 | 5 | 5
+  rows 5
+>>> df9ed713 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a2bcf6c1 s1 DELETE FROM t
+  ok 5
+>>> f3e5543d s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fcf625d2 s1 SET @v = 1, @w = 0
+  ok 0
+>>> 65f27b2f s1 INSERT INTO t (a, b, c) SELECT id, @v, 'a' FROM s WHERE id < 3 UNION ALL SELECT id, @v, 'b' FROM s W
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> ed14812e s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | a
+  2 | 1 | a
+  4 | 1 | b
+  5 | 1 | b
+  rows 4
+>>> 58a65153 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  5 | 0
+  rows 1
+>>> a1bcf52e s1 DELETE FROM t
+  ok 4
+>>> f2e552aa s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fdf62765 s1 SET @v = 1, @w = 0
+  ok 0
+>>> dfde6f52 s1 INSERT INTO t (a, b, c) SELECT id, @v, CAST(n / 3 AS DECIMAL(10,1)) FROM s ORDER BY n / 3 DESC
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> ee1482c1 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  5 | 1 | 16.7
+  4 | 2 | 13.3
+  3 | 3 | 10.0
+  2 | 4 | 6.7
+  1 | 5 | 3.3
+  rows 5
+>>> 57a64fc0 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a0bcf39b s1 DELETE FROM t
+  ok 5
+>>> f1e55117 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> faf622ac s1 SET @v = 1, @w = 0
+  ok 0
+>>> e9e27f13 s1 INSERT INTO t (a, b, c) SELECT id, @v, n FROM s WHERE @v < 4 ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> eb147e08 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 10
+  2 | 2 | 20
+  3 | 3 | 30
+  4 | 4 | 40
+  5 | 5 | 50
+  rows 5
+>>> 5aa65479 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> 9fbcf208 s1 DELETE FROM t
+  ok 5
+>>> f0e54f84 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> fbf6243f s1 SET @v = 1, @w = 0
+  ok 0
+>>> 52898d41 s1 INSERT INTO t (a, b, c) SELECT id, @v, n FROM s HAVING @v < 4 ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 0
+>>> ec147f9b s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 10
+  2 | 2 | 20
+  3 | 3 | 30
+  4 | 4 | 40
+  5 | 5 | 50
+  rows 5
+>>> 59a652e6 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  6 | 0
+  rows 1
+>>> a6bcfd0d s1 DELETE FROM t
+  ok 5
+>>> efe54df1 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f8f61f86 s1 SET @v = 1, @w = 0
+  ok 0
+>>> f319f63d s1 INSERT INTO t (a, b, c) SELECT id, @v + g, n FROM s WHERE g IS NOT NULL ORDER BY g + @v DESC, id
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> f114877a s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  3 | 3 | 30
+  4 | 4 | 40
+  1 | 4 | 10
+  2 | 5 | 20
+  rows 4
+>>> 5ca6579f s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  5 | 0
+  rows 1
+>>> a5bcfb7a s1 DELETE FROM t
+  ok 4
+>>> eee54c5e s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f9f62119 s1 SET @v = 1, @w = 0
+  ok 0
+>>> d3d49c20 s1 INSERT INTO t (a, b, c) VALUES ROW(1, @v, 2), ROW(3, @v, 4)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> f214890d s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 1 | 2
+  3 | 2 | 4
+  rows 2
+>>> 5ba6560c s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  3 | 0
+  rows 1
+>>> a4bcf9e7 s1 DELETE FROM t
+  ok 2
+>>> ede54acb s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f6f61c60 s1 SET @v = 1, @w = 0
+  ok 0
+>>> af2a560b s1 INSERT INTO t (a, b, c) SELECT id, @v := @v + 5, @v FROM s ORDER BY id
+  ok 5 id 1 Records: 5  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> ef148454 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 6 | 6
+  2 | 12 | 12
+  3 | 18 | 18
+  4 | 24 | 24
+  5 | 30 | 30
+  rows 5
+>>> 5ea65ac5 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  31 | 0
+  rows 1
+>>> a3bcf854 s1 DELETE FROM t
+  ok 5
+>>> ece54938 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f7f61df3 s1 SET @v = 1, @w = 0
+  ok 0
+>>> d10d6b68 s1 INSERT INTO t (a, b, c) SELECT MAX(id), @v, f() FROM s
+  ok 1 id 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f01485e7 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  5 | 1 | 0
+  rows 1
+>>> 5da65932 s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  2 | 0
+  rows 1
+>>> 9abcea29 s1 DELETE FROM t
+  ok 1
+>>> ebe547a5 s1 ALTER TABLE t AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 04f6326a s1 SET @v = 1, @w = 0
+  ok 0
+>>> 73cc93d7 s1 INSERT INTO t (a, b, c) SELECT id, REPEAT(@v, 2), LAG(n) OVER (ORDER BY id) + @v FROM s ORDER BY id 
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> e5147496 s1 SELECT a, b, c FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+# c var_string(160) charset 255 from test.t
+  = a | b | c
+  1 | 11 | \N
+  2 | 22 | 11
+  3 | 33 | 21
+  rows 3
+>>> 60a65deb s1 SELECT @v, @w
+# @v longlong(21) charset 63 binary
+# @w longlong(21) charset 63 binary
+  = @v | @w
+  4 | 0
+  rows 1
+>>> 99bce896 s1 DELETE FROM t
+  ok 3
+>>> 14a6c25a s1 SET @v = 1
+  ok 0
+>>> 2d46ca43 s1 INSERT INTO t (a, b) VALUES (@v, @v), (@v, @v)
+  ok 2 id 4 Records: 2  Duplicates: 0  Warnings: 0
+>>> 82875ae3 s1 SELECT a, b FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+  = a | b
+  1 | 1
+  2 | 2
+  rows 2
+>>> 15a6c3ed s1 SET @v = 1
+  ok 0
+>>> f082e062 s1 UPDATE t SET b = @v ORDER BY k
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 81875950 s1 SELECT a, b FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+  = a | b
+  1 | 1
+  2 | 2
+  rows 2
+>>> 12a6bf34 s1 SET @v = 1
+  ok 0
+>>> c8db0eb5 s1 UPDATE t SET b = 'x' WHERE @v < 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 84875e09 s1 SELECT a, b FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+  = a | b
+  1 | x
+  2 | x
+  rows 2
+>>> 13a6c0c7 s1 SET @v = 1
+  ok 0
+>>> 2122fe73 s1 UPDATE t x, s SET x.b = CONCAT(@v, s.id) WHERE s.id = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 83875c76 s1 SELECT a, b FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+  = a | b
+  1 | 11
+  2 | 11
+  rows 2
+>>> 4fa274b1 s1 CREATE VIEW vt AS SELECT k, a, b FROM t
+  ok 0
+>>> 10a6bc0e s1 SET @v = 1
+  ok 0
+>>> 38c50da2 s1 UPDATE vt SET b = @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 8687612f s1 SELECT a, b FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+  = a | b
+  1 | 1
+  2 | 2
+  rows 2
+>>> 11a6bda1 s1 SET @v = 1
+  ok 0
+>>> be15e52c s1 DELETE FROM vt WHERE @v = 1
+  ok 2
+>>> 85875f9c s1 SELECT a, b FROM t ORDER BY k
+# a var_string(160) charset 255 multiple_key part_key from test.t
+# b var_string(160) charset 255 from test.t
+  = a | b
+  rows 0
+>>> 17ce85dc s1 CREATE TABLE p (id INT PRIMARY KEY)
+  ok 0
+>>> c8ebdbbc s1 CREATE TABLE ch (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 927e62bf s1 CREATE TRIGGER cd AFTER DELETE ON ch FOR EACH ROW SET @v = @v + 100
+  ok 0
+>>> 20d7b038 s1 INSERT INTO p VALUES (1), (2), (3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a6b50d85 s1 INSERT INTO ch VALUES (1, 1), (2, 2), (3, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0ea6b8e8 s1 SET @v = 1
+  ok 0
+>>> 9babab06 s1 DELETE FROM p WHERE id >= @v AND @v < 5 ORDER BY id
+  ok 3
+>>> 1ac92fc1 s1 SELECT @v, (SELECT COUNT(*) FROM p), (SELECT COUNT(*) FROM ch)
+# @v longlong(21) charset 63 binary
+# (SELECT COUNT(*) FROM p) longlong(21) charset 63 binary
+# (SELECT COUNT(*) FROM ch) longlong(21) charset 63 binary
+  = @v | (SELECT COUNT(*) FROM p) | (SELECT COUNT(*) FROM ch)
+  1 | 0 | 0
+  rows 1

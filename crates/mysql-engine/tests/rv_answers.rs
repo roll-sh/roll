@@ -72,14 +72,20 @@ async fn a2_a_function_moves_the_snapshot_of_its_statement() {
     let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
     all(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, k INT, v INT, KEY k (k)); CREATE TABLE u (n INT); INSERT INTO u VALUES (1);
         INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 40) SELECT n, n, n FROM q").await;
-    let made = c.run("CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC READS SQL DATA BEGIN DECLARE a INT; DO SLEEP(0.05); SELECT n INTO a FROM u; RETURN a; END").await;
+    let made = c.run("CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC READS SQL DATA BEGIN DECLARE a INT; IF x = 1 THEN DO GET_LOCK('begun', 0); END IF; DO SLEEP(0.05); SELECT n INTO a FROM u; RETURN a; END").await;
     assert!(made.starts_with("ok"), "{made}");
     all(&mut c, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").await;
+    // Only once the query runs: on a busy machine it may begin late, and then 20 rows are all there are. (The function
+    // takes the lock in its first call and keeps it.)
     let late = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        while other.run("SELECT IS_USED_LOCK('begun') IS NULL").await != "0" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
         other.run("DELETE FROM t WHERE id > 20").await
     });
     let found = c.run("SELECT id, v FROM t FORCE INDEX (k) WHERE k > 0 AND f(id) = 1").await;
+    c.run("DO RELEASE_ALL_LOCKS()").await;
     late.await.unwrap();
     let n = found.lines().count();
     assert!(n == 40, "one statement reads one snapshot, of 40 rows: {n} lines, the last {:?}", found.lines().last());

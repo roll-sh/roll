@@ -1,0 +1,2230 @@
+>>> e4253e57 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, KEY i (i), u BIGINT UNSIGNED, KEY u (u), b BIGINT, KEY b 
+  ok 0
+>>> 8bf99078 s1 INSERT INTO t VALUES (1, 1, 1, 1, 1, 1, '1', '1', '2024-01-01', '2024-01-01', '00:00:01', 2001, 'a',
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> b208cf20 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 4395dc5c s1 SET @i = 2, @t = '2', @z = '02', @s = '2abc', @d = 2.0, @h = 2.5, @e = 2e0, @n = NULL, @x = 'abc', @
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> fe801e8c s1 PREPARE p FROM 'SELECT id FROM t WHERE i = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 94443eca s1 SET @id = 0
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 62334446 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> f07b67ef s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 841e7283 s2 ROLLBACK
+  ok 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 9544405d s1 SET @id = 0
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> c1b694c5 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> 4f48e1c3 s2 BEGIN
+  ok 0
+>>> ef7b665c s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 831e70f0 s2 ROLLBACK
+  ok 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 92443ba4 s1 SET @id = 0
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 5118c6ab s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> 5048e356 s2 BEGIN
+  ok 0
+>>> f27b6b15 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 861e75a9 s2 ROLLBACK
+  ok 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 93443d37 s1 SET @id = 0
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 49681278 s1 EXECUTE p USING @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 5148e4e9 s2 BEGIN
+  ok 0
+>>> f17b6982 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 851e7416 s2 ROLLBACK
+  ok 0
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 9044387e s1 SET @id = 0
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> be48f647 s1 EXECUTE p USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5248e67c s2 BEGIN
+  ok 0
+>>> ec7b61a3 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 881e78cf s2 ROLLBACK
+  ok 0
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 91443a11 s1 SET @id = 0
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> 611992d1 s1 EXECUTE p USING @h
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5348e80f s2 BEGIN
+  ok 0
+>>> eb7b6010 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 871e773c s2 ROLLBACK
+  ok 0
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 98bad235 s1 PREPARE p FROM 'SELECT id FROM t WHERE v = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 8e443558 s1 SET @id = 0
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 633345d9 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  2
+  9
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5448e9a2 s2 BEGIN
+  ok 0
+>>> ee7b64c9 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8a1e7bf5 s2 ROLLBACK
+  ok 0
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 8f4436eb s1 SET @id = 0
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> c0b69332 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  2
+  9
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5548eb35 s2 BEGIN
+  ok 0
+>>> ed7b6336 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 891e7a62 s2 ROLLBACK
+  ok 0
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 8c443232 s1 SET @id = 0
+  ok 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 5018c518 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  2
+  9
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5648ecc8 s2 BEGIN
+  ok 0
+>>> f87b7487 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8c1e7f1b s2 ROLLBACK
+  ok 0
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> d12e3f2a s1 PREPARE p FROM 'SELECT id FROM t WHERE id = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 8d4433c5 s1 SET @id = 0
+  ok 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> 60334120 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 5748ee5b s2 BEGIN
+  ok 0
+>>> f77b72f4 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 8b1e7d88 s2 ROLLBACK
+  ok 0
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> 67716b97 s1 SET @id = 0
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> bfb6919f s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> c2bbb189 s2 BEGIN
+  ok 0
+>>> 6b423c04 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 28eb7e40 s2 ROLLBACK
+  ok 0
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> 66716a04 s1 SET @id = 0
+  ok 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> 5318c9d1 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> c1bbaff6 s2 BEGIN
+  ok 0
+>>> 6c423d97 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 29eb7fd3 s2 ROLLBACK
+  ok 0
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> 69716ebd s1 SET @id = 0
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 4a68140b s1 EXECUTE p USING @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> c0bbae63 s2 BEGIN
+  ok 0
+>>> 6d423f2a s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 2aeb8166 s2 ROLLBACK
+  ok 0
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> 68716d2a s1 SET @id = 0
+  ok 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 6019913e s1 EXECUTE p USING @h
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> bfbbacd0 s2 BEGIN
+  ok 0
+>>> 6e4240bd s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 2beb82f9 s2 ROLLBACK
+  ok 0
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> 6371654b s1 SET @id = 0
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> bd48f4b4 s1 EXECUTE p USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c6bbb7d5 s2 BEGIN
+  ok 0
+>>> 674235b8 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 2ceb848c s2 ROLLBACK
+  ok 0
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> 627163b8 s1 SET @id = 0
+  ok 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> af855ea1 s1 EXECUTE p USING @x
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> c5bbb642 s2 BEGIN
+  ok 0
+>>> 6842374b s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 2deb861f s2 ROLLBACK
+  ok 0
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> 9edfb371 s1 PREPARE p FROM 'SELECT id FROM t WHERE b = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 65716871 s1 SET @id = 0
+  ok 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> da81c693 s1 EXECUTE p USING @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> c4bbb4af s2 BEGIN
+  ok 0
+>>> 694238de s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  6
+  7
+  8
+  9
+  rows 8
+>>> 2eeb87b2 s2 ROLLBACK
+  ok 0
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> 647166de s1 SET @id = 0
+  ok 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> 6125c905 s1 EXECUTE p USING @bt
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> c3bbb31c s2 BEGIN
+  ok 0
+>>> 6a423a71 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  6
+  7
+  8
+  9
+  rows 8
+>>> 2feb8945 s2 ROLLBACK
+  ok 0
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> 5f715eff s1 SET @id = 0
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> 9464acca s1 EXECUTE p USING @e
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> cabbbe21 s2 BEGIN
+  ok 0
+>>> 63422f6c s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 30eb8ad8 s2 ROLLBACK
+  ok 0
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> 1a65e2d7 s1 PREPARE p FROM 'SELECT id FROM t WHERE dt = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 5e715d6c s1 SET @id = 0
+  ok 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 811d2c33 s1 EXECUTE p USING @dt
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  rows 2
+>>> c9bbbc8e s2 BEGIN
+  ok 0
+>>> 644230ff s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  8
+  9
+  rows 7
+>>> 31eb8c6b s2 ROLLBACK
+  ok 0
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> d569c9fc s1 SET @id = 0
+  ok 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> d61ffac1 s1 EXECUTE p USING @dn
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  rows 2
+>>> c8bdf992 s2 BEGIN
+  ok 0
+>>> dd49ab3f s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  8
+  9
+  rows 7
+>>> baf31fdb s2 ROLLBACK
+  ok 0
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> 48f6f4aa s1 PREPARE p FROM 'SELECT id FROM t WHERE en = ? FOR SHARE'
+  ok 0 Statement prepared
+>>> d669cb8f s1 SET @id = 0
+  ok 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> 422d87dc s1 EXECUTE p USING @en
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  9
+  rows 3
+>>> c9bdfb25 s2 BEGIN
+  ok 0
+>>> dc49a9ac s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> b9f31e48 s2 ROLLBACK
+  ok 0
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> d769cd22 s1 SET @id = 0
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> 613342b3 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  9
+  rows 3
+>>> c6bdf66c s2 BEGIN
+  ok 0
+>>> df49ae65 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> bcf32301 s2 ROLLBACK
+  ok 0
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> d869ceb5 s1 SET @id = 0
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> beb6900c s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  9
+  rows 3
+>>> c7bdf7ff s2 BEGIN
+  ok 0
+>>> de49acd2 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> bbf3216e s2 ROLLBACK
+  ok 0
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> 8938073f s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE i = ?'
+  ok 0 Statement prepared
+>>> d169c3b0 s1 SET @id = 0
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> 66334a92 s1 EXECUTE p USING @i
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> c4bdf346 s2 BEGIN
+  ok 0
+>>> d949a4f3 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> bef32627 s2 ROLLBACK
+  ok 0
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> d269c543 s1 SET @id = 0
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> bdb68e79 s1 EXECUTE p USING @t
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> c5bdf4d9 s2 BEGIN
+  ok 0
+>>> d849a360 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> bdf32494 s2 ROLLBACK
+  ok 0
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> d369c6d6 s1 SET @id = 0
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> 5218c83e s1 EXECUTE p USING @z
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> c2bdf020 s2 BEGIN
+  ok 0
+>>> db49a819 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> c0f3294d s2 ROLLBACK
+  ok 0
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> d469c869 s1 SET @id = 0
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> c048f96d s1 EXECUTE p USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c3bdf1b3 s2 BEGIN
+  ok 0
+>>> da49a686 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> bff327ba s2 ROLLBACK
+  ok 0
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ce3314fc s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE v = ?'
+  ok 0 Statement prepared
+>>> dd69d694 s1 SET @id = 0
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> 67334c25 s1 EXECUTE p USING @i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> d0be062a s2 BEGIN
+  ok 0
+>>> e549b7d7 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  7
+  8
+  9
+  rows 5
+>>> b2f31343 s2 ROLLBACK
+  ok 0
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> de69d827 s1 SET @id = 0
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> bcb68ce6 s1 EXECUTE p USING @t
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> d1be07bd s2 BEGIN
+  ok 0
+>>> e449b644 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  7
+  8
+  9
+  rows 5
+>>> b1f311b0 s2 ROLLBACK
+  ok 0
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> db6c1205 s1 SET @id = 0
+  ok 0
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> 5518ccf7 s1 EXECUTE p USING @z
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> cec0419b s2 BEGIN
+  ok 0
+>>> d7476336 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  7
+  8
+  9
+  rows 5
+>>> b4f0d7d2 s2 ROLLBACK
+  ok 0
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 44eacd4c s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE id = ? + 0'
+  ok 0 Statement prepared
+>>> da6c1072 s1 SET @id = 0
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 6433476c s1 EXECUTE p USING @i
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cdc04008 s2 BEGIN
+  ok 0
+>>> d84764c9 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> b5f0d965 s2 ROLLBACK
+  ok 0
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> d96c0edf s1 SET @id = 0
+  ok 0
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> bbb68b53 s1 EXECUTE p USING @t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d0c044c1 s2 BEGIN
+  ok 0
+>>> d5476010 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> b2f0d4ac s2 ROLLBACK
+  ok 0
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 2e535ed0 s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE i > ? ORDER BY i LIMIT 1'
+  ok 0 Statement prepared
+>>> d86c0d4c s1 SET @id = 0
+  ok 0
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> 653348ff s1 EXECUTE p USING @i
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cfc0432e s2 BEGIN
+  ok 0
+>>> d64761a3 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> b3f0d63f s2 ROLLBACK
+  ok 0
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> d76c0bb9 s1 SET @id = 0
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> bab689c0 s1 EXECUTE p USING @t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d2c047e7 s2 BEGIN
+  ok 0
+>>> db476982 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> b0f0d186 s2 ROLLBACK
+  ok 0
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 9cf8f98c s1 PREPARE p FROM 'DELETE FROM t WHERE id IN (?, ?)'
+  ok 0 Statement prepared
+>>> d66c0a26 s1 SET @id = 0
+  ok 0
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> daef66dd s1 EXECUTE p USING @i, @i
+  ok 1
+>>> d1c04654 s2 BEGIN
+  ok 0
+>>> dc476b15 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> b1f0d319 s2 ROLLBACK
+  ok 0
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> d56c0893 s1 SET @id = 0
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> b9f336a5 s1 EXECUTE p USING @t, @t
+  ok 1
+>>> d4c04b0d s2 BEGIN
+  ok 0
+>>> d947665c s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> aef0ce60 s2 ROLLBACK
+  ok 0
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> d46c0700 s1 SET @id = 0
+  ok 0
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> 9a934ac5 s1 EXECUTE p USING @z, @z
+  ok 1
+>>> d3c0497a s2 BEGIN
+  ok 0
+>>> da4767ef s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> aff0cff3 s2 ROLLBACK
+  ok 0
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> ea43daf1 s1 PREPARE p FROM 'DELETE FROM t WHERE i BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> e36c1e9d s1 SET @id = 0
+  ok 0
+>>> 696c7c00 s1 BEGIN
+  ok 0
+>>> d9ef654a s1 EXECUTE p USING @i, @i
+  ok 2
+>>> c6c03503 s2 BEGIN
+  ok 0
+>>> df476fce s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> bcf0e46a s2 ROLLBACK
+  ok 0
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> e26c1d0a s1 SET @id = 0
+  ok 0
+>>> 6a6c7d93 s1 BEGIN
+  ok 0
+>>> b8f33512 s1 EXECUTE p USING @t, @t
+  ok 2
+>>> c5c03370 s2 BEGIN
+  ok 0
+>>> e0477161 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> bdf0e5fd s2 ROLLBACK
+  ok 0
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> a537db09 s1 PREPARE p FROM 'DELETE FROM t WHERE vb = ?'
+  ok 0 Statement prepared
+>>> 6964a2ca s1 SET @id = 0
+  ok 0
+>>> 7b7de177 s1 BEGIN
+  ok 0
+>>> 6a3350de s1 EXECUTE p USING @i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> d4c289a4 s2 BEGIN
+  ok 0
+>>> d93a9a69 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  7
+  8
+  9
+  rows 5
+>>> 46f8796d s2 ROLLBACK
+  ok 0
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 6a64a45d s1 SET @id = 0
+  ok 0
+>>> 7a7ddfe4 s1 BEGIN
+  ok 0
+>>> c9b6a15d s1 EXECUTE p USING @t
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> d5c28b37 s2 BEGIN
+  ok 0
+>>> d83a98d6 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  7
+  8
+  9
+  rows 5
+>>> 45f877da s2 ROLLBACK
+  ok 0
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> ff80201f s1 PREPARE p FROM 'SELECT id FROM t WHERE i = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 67649fa4 s1 SET @id = 0
+  ok 0
+>>> 7d7de49d s1 BEGIN
+  ok 0
+>>> 6b335271 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> d6c28cca s2 BEGIN
+  ok 0
+>>> d73a9743 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 44f87647 s2 ROLLBACK
+  ok 0
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 6864a137 s1 SET @id = 0
+  ok 0
+>>> 7c7de30a s1 BEGIN
+  ok 0
+>>> c8b69fca s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> d7c28e5d s2 BEGIN
+  ok 0
+>>> d63a95b0 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 43f874b4 s2 ROLLBACK
+  ok 0
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 65649c7e s1 SET @id = 0
+  ok 0
+>>> 777ddb2b s1 BEGIN
+  ok 0
+>>> 5418cb64 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> d0c28358 s2 BEGIN
+  ok 0
+>>> dd3aa0b5 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 42f87321 s2 ROLLBACK
+  ok 0
+>>> 3d07b118 s1 ROLLBACK
+  ok 0
+>>> 66649e11 s1 SET @id = 0
+  ok 0
+>>> 767dd998 s1 BEGIN
+  ok 0
+>>> 4b68159e s1 EXECUTE p USING @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> d1c284eb s2 BEGIN
+  ok 0
+>>> dc3a9f22 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 41f8718e s2 ROLLBACK
+  ok 0
+>>> 3e07b2ab s1 ROLLBACK
+  ok 0
+>>> 63649958 s1 SET @id = 0
+  ok 0
+>>> 797dde51 s1 BEGIN
+  ok 0
+>>> bf48f7da s1 EXECUTE p USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d2c2867e s2 BEGIN
+  ok 0
+>>> db3a9d8f s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 40f86ffb s2 ROLLBACK
+  ok 0
+>>> 3f07b43e s1 ROLLBACK
+  ok 0
+>>> 64649aeb s1 SET @id = 0
+  ok 0
+>>> 787ddcbe s1 BEGIN
+  ok 0
+>>> 5f198fab s1 EXECUTE p USING @h
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d3c28811 s2 BEGIN
+  ok 0
+>>> da3a9bfc s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 3ff86e68 s2 ROLLBACK
+  ok 0
+>>> 4007b5d1 s1 ROLLBACK
+  ok 0
+>>> 97bad0a2 s1 PREPARE p FROM 'SELECT id FROM t WHERE v = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 61649632 s1 SET @id = 0
+  ok 0
+>>> 737dd4df s1 BEGIN
+  ok 0
+>>> 12b70dcb s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  2
+  9
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> ccc27d0c s2 BEGIN
+  ok 0
+>>> e13aa701 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  rows 5
+>>> 3ef86cd5 s2 ROLLBACK
+  ok 0
+>>> 3907aacc s1 ROLLBACK
+  ok 0
+>>> 626497c5 s1 SET @id = 0
+  ok 0
+>>> 727dd34c s1 BEGIN
+  ok 0
+>>> 61696c26 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  2
+  9
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> cdc27e9f s2 BEGIN
+  ok 0
+>>> e03aa56e s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  rows 5
+>>> 3df86b42 s2 ROLLBACK
+  ok 0
+>>> 3a07ac5f s1 ROLLBACK
+  ok 0
+>>> cf6781f3 s1 SET @id = 0
+  ok 0
+>>> 757b996e s1 BEGIN
+  ok 0
+>>> 5718d01d s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  2
+  9
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5ac59b2d s2 BEGIN
+  ok 0
+>>> d3385260 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  rows 5
+>>> c0f567e4 s2 ROLLBACK
+  ok 0
+>>> c70ac8ed s1 ROLLBACK
+  ok 0
+>>> d22e40bd s1 PREPARE p FROM 'SELECT id FROM t WHERE id = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> ce678060 s1 SET @id = 0
+  ok 0
+>>> 767b9b01 s1 BEGIN
+  ok 0
+>>> 11b70c38 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 59c5999a s2 BEGIN
+  ok 0
+>>> d43853f3 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> c1f56977 s2 ROLLBACK
+  ok 0
+>>> c60ac75a s1 ROLLBACK
+  ok 0
+>>> d1678519 s1 SET @id = 0
+  ok 0
+>>> 737b9648 s1 BEGIN
+  ok 0
+>>> 62696db9 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 58c59807 s2 BEGIN
+  ok 0
+>>> d5385586 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> c2f56b0a s2 ROLLBACK
+  ok 0
+>>> c50ac5c7 s1 ROLLBACK
+  ok 0
+>>> d0678386 s1 SET @id = 0
+  ok 0
+>>> 747b97db s1 BEGIN
+  ok 0
+>>> 5618ce8a s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 57c59674 s2 BEGIN
+  ok 0
+>>> d6385719 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> c3f56c9d s2 ROLLBACK
+  ok 0
+>>> c40ac434 s1 ROLLBACK
+  ok 0
+>>> d367883f s1 SET @id = 0
+  ok 0
+>>> 797b9fba s1 BEGIN
+  ok 0
+>>> 4c681731 s1 EXECUTE p USING @s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 56c594e1 s2 BEGIN
+  ok 0
+>>> d73858ac s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> bcf56198 s2 ROLLBACK
+  ok 0
+>>> c30ac2a1 s1 ROLLBACK
+  ok 0
+>>> d26786ac s1 SET @id = 0
+  ok 0
+>>> 7a7ba14d s1 BEGIN
+  ok 0
+>>> 5e198e18 s1 EXECUTE p USING @h
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 55c5934e s2 BEGIN
+  ok 0
+>>> d8385a3f s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> bdf5632b s2 ROLLBACK
+  ok 0
+>>> c20ac10e s1 ROLLBACK
+  ok 0
+>>> d5678b65 s1 SET @id = 0
+  ok 0
+>>> 777b9c94 s1 BEGIN
+  ok 0
+>>> ba48effb s1 EXECUTE p USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 54c591bb s2 BEGIN
+  ok 0
+>>> d9385bd2 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> bef564be s2 ROLLBACK
+  ok 0
+>>> c10abf7b s1 ROLLBACK
+  ok 0
+>>> d46789d2 s1 SET @id = 0
+  ok 0
+>>> 787b9e27 s1 BEGIN
+  ok 0
+>>> ae855d0e s1 EXECUTE p USING @x
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> 53c59028 s2 BEGIN
+  ok 0
+>>> da385d65 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> bff56651 s2 ROLLBACK
+  ok 0
+>>> c00abde8 s1 ROLLBACK
+  ok 0
+>>> 9ddfb1de s1 PREPARE p FROM 'SELECT id FROM t WHERE b = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> d7678e8b s1 SET @id = 0
+  ok 0
+>>> 6d7b8cd6 s1 BEGIN
+  ok 0
+>>> d981c500 s1 EXECUTE p USING @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> 52c58e95 s2 BEGIN
+  ok 0
+>>> db385ef8 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  6
+  7
+  8
+  9
+  rows 8
+>>> b8f55b4c s2 ROLLBACK
+  ok 0
+>>> bf0abc55 s1 ROLLBACK
+  ok 0
+>>> d6678cf8 s1 SET @id = 0
+  ok 0
+>>> 6e7b8e69 s1 BEGIN
+  ok 0
+>>> 6025c772 s1 EXECUTE p USING @bt
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> 51c58d02 s2 BEGIN
+  ok 0
+>>> dc38608b s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  6
+  7
+  8
+  9
+  rows 8
+>>> b9f55cdf s2 ROLLBACK
+  ok 0
+>>> be0abac2 s1 ROLLBACK
+  ok 0
+>>> 5d6012b8 s1 SET @id = 0
+  ok 0
+>>> 6f795165 s1 BEGIN
+  ok 0
+>>> 9564ae5d s1 EXECUTE p USING @e
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  rows 2
+>>> 40c7b0d6 s2 BEGIN
+  ok 0
+>>> 653ff3fb s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 32fcd71f s2 ROLLBACK
+  ok 0
+>>> ad0cde96 s1 ROLLBACK
+  ok 0
+>>> 1965e144 s1 PREPARE p FROM 'SELECT id FROM t WHERE dt = ? FOR UPDATE'
+  ok 0 Statement prepared
+>>> 5e60144b s1 SET @id = 0
+  ok 0
+>>> 6e794fd2 s1 BEGIN
+  ok 0
+>>> 801d2aa0 s1 EXECUTE p USING @dt
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  rows 2
+>>> 41c7b269 s2 BEGIN
+  ok 0
+>>> 643ff268 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  8
+  9
+  rows 7
+>>> 31fcd58c s2 ROLLBACK
+  ok 0
+>>> ae0ce029 s1 ROLLBACK
+  ok 0
+>>> 5f6015de s1 SET @id = 0
+  ok 0
+>>> 6d794e3f s1 BEGIN
+  ok 0
+>>> d51ff92e s1 EXECUTE p USING @dn
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  rows 2
+>>> 3ec7adb0 s2 BEGIN
+  ok 0
+>>> 673ff721 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  8
+  9
+  rows 7
+>>> 34fcda45 s2 ROLLBACK
+  ok 0
+>>> ab0cdb70 s1 ROLLBACK
+  ok 0
+>>> 49f6f63d s1 PREPARE p FROM 'SELECT id FROM t WHERE en = ? FOR SHARE'
+  ok 0 Statement prepared
+>>> 60601771 s1 SET @id = 0
+  ok 0
+>>> 6c794cac s1 BEGIN
+  ok 0
+>>> 432d896f s1 EXECUTE p USING @en
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  9
+  rows 3
+>>> 3fc7af43 s2 BEGIN
+  ok 0
+>>> 663ff58e s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 33fcd8b2 s2 ROLLBACK
+  ok 0
+>>> ac0cdd03 s1 ROLLBACK
+  ok 0
+>>> 61601904 s1 SET @id = 0
+  ok 0
+>>> 6b794b19 s1 BEGIN
+  ok 0
+>>> 14b710f1 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  9
+  rows 3
+>>> 44c7b722 s2 BEGIN
+  ok 0
+>>> 693ffa47 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 2efcd0d3 s2 ROLLBACK
+  ok 0
+>>> b10ce4e2 s1 ROLLBACK
+  ok 0
+>>> 62601a97 s1 SET @id = 0
+  ok 0
+>>> 6a794986 s1 BEGIN
+  ok 0
+>>> 5f696900 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  9
+  rows 3
+>>> 45c7b8b5 s2 BEGIN
+  ok 0
+>>> 683ff8b4 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 2dfccf40 s2 ROLLBACK
+  ok 0
+>>> b20ce675 s1 ROLLBACK
+  ok 0
+>>> 883805ac s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE i = ?'
+  ok 0 Statement prepared
+>>> 63601c2a s1 SET @id = 0
+  ok 0
+>>> 697947f3 s1 BEGIN
+  ok 0
+>>> 13b70f5e s1 EXECUTE p USING @i
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 42c7b3fc s2 BEGIN
+  ok 0
+>>> 6b3ffd6d s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 30fcd3f9 s2 ROLLBACK
+  ok 0
+>>> af0ce1bc s1 ROLLBACK
+  ok 0
+>>> 64601dbd s1 SET @id = 0
+  ok 0
+>>> 68794660 s1 BEGIN
+  ok 0
+>>> 60696a93 s1 EXECUTE p USING @t
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 43c7b58f s2 BEGIN
+  ok 0
+>>> 6a3ffbda s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 2ffcd266 s2 ROLLBACK
+  ok 0
+>>> b00ce34f s1 ROLLBACK
+  ok 0
+>>> 55600620 s1 SET @id = 0
+  ok 0
+>>> 77795dfd s1 BEGIN
+  ok 0
+>>> 4918ba13 s1 EXECUTE p USING @z
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 48c7bd6e s2 BEGIN
+  ok 0
+>>> 5d3fe763 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> 3afce3b7 s2 ROLLBACK
+  ok 0
+>>> b50ceb2e s1 ROLLBACK
+  ok 0
+>>> 566007b3 s1 SET @id = 0
+  ok 0
+>>> 76795c6a s1 BEGIN
+  ok 0
+>>> b948ee68 s1 EXECUTE p USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 49c7bf01 s2 BEGIN
+  ok 0
+>>> 5c3fe5d0 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 9
+>>> 39fce224 s2 ROLLBACK
+  ok 0
+>>> b60cecc1 s1 ROLLBACK
+  ok 0
+>>> cf33168f s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE v = ?'
+  ok 0 Statement prepared
+>>> 63625ac1 s1 SET @id = 0
+  ok 0
+>>> 6977095c s1 BEGIN
+  ok 0
+>>> 16b71417 s1 EXECUTE p USING @i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> 46c9f8df s2 BEGIN
+  ok 0
+>>> df3ce272 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  9
+  rows 6
+>>> 2cfa8f16 s2 ROLLBACK
+  ok 0
+>>> b30f269f s1 ROLLBACK
+  ok 0
+>>> 6262592e s1 SET @id = 0
+  ok 0
+>>> 6a770aef s1 BEGIN
+  ok 0
+>>> 65697272 s1 EXECUTE p USING @t
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> 45c9f74c s2 BEGIN
+  ok 0
+>>> e03ce405 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  9
+  rows 6
+>>> 2dfa90a9 s2 ROLLBACK
+  ok 0
+>>> b20f250c s1 ROLLBACK
+  ok 0
+>>> 6162579b s1 SET @id = 0
+  ok 0
+>>> 6b770c82 s1 BEGIN
+  ok 0
+>>> 4818b880 s1 EXECUTE p USING @z
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> 48c9fc05 s2 BEGIN
+  ok 0
+>>> dd3cdf4c s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  9
+  rows 6
+>>> 2afa8bf0 s2 ROLLBACK
+  ok 0
+>>> b50f29c5 s1 ROLLBACK
+  ok 0
+>>> 45eacedf s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE id = ? + 0'
+  ok 0 Statement prepared
+>>> 60625608 s1 SET @id = 0
+  ok 0
+>>> 6c770e15 s1 BEGIN
+  ok 0
+>>> 15b71284 s1 EXECUTE p USING @i
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 47c9fa72 s2 BEGIN
+  ok 0
+>>> de3ce0df s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 2bfa8d83 s2 ROLLBACK
+  ok 0
+>>> b40f2832 s1 ROLLBACK
+  ok 0
+>>> 6762610d s1 SET @id = 0
+  ok 0
+>>> 65770310 s1 BEGIN
+  ok 0
+>>> 66697405 s1 EXECUTE p USING @t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 42c9f293 s2 BEGIN
+  ok 0
+>>> db3cdc26 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 30fa9562 s2 ROLLBACK
+  ok 0
+>>> af0f2053 s1 ROLLBACK
+  ok 0
+>>> 2f536063 s1 PREPARE p FROM 'UPDATE t SET da = NULL WHERE i > ? ORDER BY i LIMIT 1'
+  ok 0 Statement prepared
+>>> 66625f7a s1 SET @id = 0
+  ok 0
+>>> 667704a3 s1 BEGIN
+  ok 0
+>>> 18b7173d s1 EXECUTE p USING @i
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 41c9f100 s2 BEGIN
+  ok 0
+>>> dc3cddb9 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 31fa96f5 s2 ROLLBACK
+  ok 0
+>>> ae0f1ec0 s1 ROLLBACK
+  ok 0
+>>> 65625de7 s1 SET @id = 0
+  ok 0
+>>> 67770636 s1 BEGIN
+  ok 0
+>>> 63696f4c s1 EXECUTE p USING @t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 44c9f5b9 s2 BEGIN
+  ok 0
+>>> d93cd900 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 2efa923c s2 ROLLBACK
+  ok 0
+>>> b10f2379 s1 ROLLBACK
+  ok 0
+>>> 9df8fb1f s1 PREPARE p FROM 'DELETE FROM t WHERE id IN (?, ?)'
+  ok 0 Statement prepared
+>>> 64625c54 s1 SET @id = 0
+  ok 0
+>>> 687707c9 s1 BEGIN
+  ok 0
+>>> d8ef63b7 s1 EXECUTE p USING @i, @i
+  ok 1
+>>> 43c9f426 s2 BEGIN
+  ok 0
+>>> da3cda93 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 2ffa93cf s2 ROLLBACK
+  ok 0
+>>> b00f21e6 s1 ROLLBACK
+  ok 0
+>>> 5b624e29 s1 SET @id = 0
+  ok 0
+>>> 717715f4 s1 BEGIN
+  ok 0
+>>> b7f3337f s1 EXECUTE p USING @t, @t
+  ok 1
+>>> 4eca0577 s2 BEGIN
+  ok 0
+>>> e73cef0a s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 34fa9bae s2 ROLLBACK
+  ok 0
+>>> bb0f3337 s1 ROLLBACK
+  ok 0
+>>> 5a624c96 s1 SET @id = 0
+  ok 0
+>>> 72771787 s1 BEGIN
+  ok 0
+>>> 99934932 s1 EXECUTE p USING @z, @z
+  ok 1
+>>> 4dca03e4 s2 BEGIN
+  ok 0
+>>> e83cf09d s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  rows 8
+>>> 35fa9d41 s2 ROLLBACK
+  ok 0
+>>> ba0f31a4 s1 ROLLBACK
+  ok 0
+>>> e943d95e s1 PREPARE p FROM 'DELETE FROM t WHERE i BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> d15ab926 s1 SET @id = 0
+  ok 0
+>>> f360894b s1 BEGIN
+  ok 0
+>>> d7ef6224 s1 EXECUTE p USING @i, @i
+  ok 2
+>>> cccd0a68 s2 BEGIN
+  ok 0
+>>> e158bc15 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> bf0230b1 s2 ROLLBACK
+  ok 0
+>>> 39123828 s1 ROLLBACK
+  ok 0
+>>> d25abab9 s1 SET @id = 0
+  ok 0
+>>> f26087b8 s1 BEGIN
+  ok 0
+>>> b6f331ec s1 EXECUTE p USING @t, @t
+  ok 2
+>>> cdcd0bfb s2 BEGIN
+  ok 0
+>>> e058ba82 s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 7
+>>> be022f1e s2 ROLLBACK
+  ok 0
+>>> 3a1239bb s1 ROLLBACK
+  ok 0
+>>> a437d976 s1 PREPARE p FROM 'DELETE FROM t WHERE vb = ?'
+  ok 0 Statement prepared
+>>> cf5ab600 s1 SET @id = 0
+  ok 0
+>>> f5608c71 s1 BEGIN
+  ok 0
+>>> 17b715aa s1 EXECUTE p USING @i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> cecd0d8e s2 BEGIN
+  ok 0
+>>> df58b8ef s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  9
+  rows 6
+>>> bd022d8b s2 ROLLBACK
+  ok 0
+>>> 3b123b4e s1 ROLLBACK
+  ok 0
+>>> d05ab793 s1 SET @id = 0
+  ok 0
+>>> f4608ade s1 BEGIN
+  ok 0
+>>> 646970df s1 EXECUTE p USING @t
+  error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
+>>> cfcd0f21 s2 BEGIN
+  ok 0
+>>> de58b75c s2 SELECT id FROM t FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  6
+  7
+  8
+  9
+  rows 6
+>>> bc022bf8 s2 ROLLBACK
+  ok 0
+>>> 3c123ce1 s1 ROLLBACK
+  ok 0

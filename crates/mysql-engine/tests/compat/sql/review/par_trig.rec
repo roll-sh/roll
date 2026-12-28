@@ -1,0 +1,2404 @@
+>>> 443d017e s1 CREATE TABLE s (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 7b83822f s1 INSERT INTO s VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 4ddb1454 s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20), KEY a (a))
+  ok 0
+>>> f1db25fa s1 CREATE TABLE seen (k INT AUTO_INCREMENT PRIMARY KEY, a INT)
+  ok 0
+>>> 8f3d61ae s1 CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW BEGIN SET @v = @v + 1; SET NEW.b = CONCAT(IFNULL
+  ok 0
+>>> 76ada5ad s1 CREATE TRIGGER t_ai AFTER INSERT ON t FOR EACH ROW BEGIN INSERT INTO seen (a) VALUES (@v); SET @v = 
+  ok 0
+>>> f94dc9f2 s1 CREATE FUNCTION up(x INT) RETURNS INT NO SQL BEGIN SET @v = @v + x; RETURN @v; END
+  ok 0
+>>> 0e90ae11 s1 DELETE FROM t
+  ok 0
+>>> db2ef1a9 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 14a6c25a s1 SET @v = 1
+  ok 0
+>>> 45abbfa2 s1 INSERT INTO t (id, a, b) SELECT id, @v, @v FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | 1:2
+  2 | 12 | 12:13
+  3 | 23 | 23:24
+  4 | 34 | 34:35
+  5 | 45 | 45:46
+  rows 5
+>>> 3008f538 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 64110c7e s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> 0d90ac7e s1 DELETE FROM t
+  ok 5
+>>> da2ef016 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 15a6c3ed s1 SET @v = 1
+  ok 0
+>>> a4e4c005 s1 REPLACE INTO t (id, a, b) SELECT id, @v, @v FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | 1:2
+  2 | 12 | 12:13
+  3 | 23 | 23:24
+  4 | 34 | 34:35
+  5 | 45 | 45:46
+  rows 5
+>>> 3108f6cb s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 65110e11 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> 0c90aaeb s1 DELETE FROM t
+  ok 5
+>>> d92eee83 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 12a6bf34 s1 SET @v = 1
+  ok 0
+>>> 57dd2d1f s1 INSERT INTO t (id, a, b) SELECT id, n + @v, 'x' FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 68dc10ce s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 2 | x:2
+  2 | 14 | x:13
+  3 | 26 | x:24
+  4 | 38 | x:35
+  5 | 50 | x:46
+  rows 5
+>>> 3208f85e s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 62110958 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> 0b90a958 s1 DELETE FROM t
+  ok 5
+>>> d82eecf0 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 13a6c0c7 s1 SET @v = 1
+  ok 0
+>>> 3599ed46 s1 REPLACE INTO t (id, a, b) SELECT id, n + @v, 'x' FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 69dc1261 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 2 | x:2
+  2 | 14 | x:13
+  3 | 26 | x:24
+  4 | 38 | x:35
+  5 | 50 | x:46
+  rows 5
+>>> 3308f9f1 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 63110aeb s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> 1290b45d s1 DELETE FROM t
+  ok 5
+>>> df2ef7f5 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 10a6bc0e s1 SET @v = 1
+  ok 0
+>>> aff4bfcb s1 INSERT INTO t (id, a, b) SELECT id, n, @v FROM s WHERE n > @v ORDER BY id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 6adc13f4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  2 | 2 | 1:2
+  3 | 3 | 12:13
+  4 | 4 | 23:24
+  5 | 5 | 34:35
+  rows 4
+>>> 3408fb84 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  rows 4
+>>> 681112ca s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  45
+  rows 1
+>>> 1190b2ca s1 DELETE FROM t
+  ok 4
+>>> de2ef662 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 11a6bda1 s1 SET @v = 1
+  ok 0
+>>> b2e4c364 s1 REPLACE INTO t (id, a, b) SELECT id, n, @v FROM s WHERE n > @v ORDER BY id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 6bdc1587 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  2 | 2 | 1:2
+  3 | 3 | 12:13
+  4 | 4 | 23:24
+  5 | 5 | 34:35
+  rows 4
+>>> 3508fd17 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  rows 4
+>>> 6911145d s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  45
+  rows 1
+>>> 1090b137 s1 DELETE FROM t
+  ok 4
+>>> dd2ef4cf s1 TRUNCATE TABLE seen
+  ok 0
+>>> 0ea6b8e8 s1 SET @v = 1
+  ok 0
+>>> 12fc7f87 s1 INSERT INTO t (id, a, b) SELECT id, n, @v FROM s ORDER BY id DESC LIMIT 3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6cdc171a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  3 | 3 | 23:24
+  4 | 4 | 12:13
+  5 | 5 | 1:2
+  rows 3
+>>> 3608feaa s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  rows 3
+>>> 66110fa4 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  34
+  rows 1
+>>> 0f90afa4 s1 DELETE FROM t
+  ok 3
+>>> dc2ef33c s1 TRUNCATE TABLE seen
+  ok 0
+>>> 0fa6ba7b s1 SET @v = 1
+  ok 0
+>>> c079f493 s1 INSERT INTO t (id, a, b) SELECT id, @v, n FROM s ORDER BY n + @v DESC
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 6ddc18ad s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 45 | 1:46
+  2 | 34 | 2:35
+  3 | 23 | 3:24
+  4 | 12 | 4:13
+  5 | 1 | 5:2
+  rows 5
+>>> 3709003d s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 67111137 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> 0690a179 s1 DELETE FROM t
+  ok 5
+>>> e32efe41 s1 TRUNCATE TABLE seen
+  ok 0
+>>> 0ca6b5c2 s1 SET @v = 1
+  ok 0
+>>> a9619923 s1 INSERT INTO t (id, a, b) SELECT MAX(id), SUM(n) + @v, @v FROM s GROUP BY n % 2 ORDER BY 1
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5edc0110 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  4 | 7 | 1:2
+  5 | 21 | 12:13
+  rows 2
+>>> 2808e8a0 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  rows 2
+>>> 5c10ffe6 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  23
+  rows 1
+>>> 05909fe6 s1 DELETE FROM t
+  ok 2
+>>> e22efcae s1 TRUNCATE TABLE seen
+  ok 0
+>>> 0da6b755 s1 SET @v = 1
+  ok 0
+>>> 3224b342 s1 INSERT INTO t (id, a, b) SELECT DISTINCT id, @v, 'd' FROM s ORDER BY 1
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 5fdc02a3 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | d:2
+  2 | 12 | d:13
+  3 | 23 | d:24
+  4 | 34 | d:35
+  5 | 45 | d:46
+  rows 5
+>>> 2908ea33 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 5d110179 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a8bf3eca s1 DELETE FROM t
+  ok 5
+>>> 9de40bd2 s1 TRUNCATE TABLE seen
+  ok 0
+>>> f28654e7 s1 SET @v = 1
+  ok 0
+>>> 868be84c s1 INSERT INTO t (id, a, b) SELECT id, (@v := @v + 100), @v FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 8a6bae51 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 101 | 101:102
+  2 | 212 | 212:213
+  3 | 323 | 323:324
+  4 | 434 | 434:435
+  5 | 545 | 545:546
+  rows 5
+>>> 2c1ccd21 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  102
+  213
+  324
+  435
+  546
+  rows 5
+>>> 3ad93df3 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  556
+  rows 1
+>>> a9bf405d s1 DELETE FROM t
+  ok 5
+>>> 9ee40d65 s1 TRUNCATE TABLE seen
+  ok 0
+>>> f1865354 s1 SET @v = 1
+  ok 0
+>>> dd137d41 s1 INSERT INTO t (id, a, b) SELECT id, up(1), @v FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 896bacbe s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 2 | 2:3
+  2 | 14 | 14:15
+  3 | 26 | 26:27
+  4 | 38 | 38:39
+  5 | 50 | 50:51
+  rows 5
+>>> 2b1ccb8e s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  3
+  15
+  27
+  39
+  51
+  rows 5
+>>> 39d93c60 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  61
+  rows 1
+>>> a6bf3ba4 s1 DELETE FROM t
+  ok 5
+>>> 9be408ac s1 TRUNCATE TABLE seen
+  ok 0
+>>> f486580d s1 SET @v = 1
+  ok 0
+>>> f79c41ac s1 INSERT INTO t (id, a, b) SELECT id, IF(@v > 5, 1, 0), n FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 886bab2b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 0 | 1:2
+  2 | 1 | 2:13
+  3 | 1 | 3:24
+  4 | 1 | 4:35
+  5 | 1 | 5:46
+  rows 5
+>>> 2a1cc9fb s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 3cd94119 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a7bf3d37 s1 DELETE FROM t
+  ok 5
+>>> 9ce40a3f s1 TRUNCATE TABLE seen
+  ok 0
+>>> f386567a s1 SET @v = 1
+  ok 0
+>>> 0fa90fb3 s1 INSERT INTO t (id, a, b) SELECT id, x, x FROM (SELECT id, @v AS x FROM s ORDER BY id) q ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 876ba998 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | 1:2
+  2 | 12 | 12:13
+  3 | 23 | 23:24
+  4 | 34 | 34:35
+  5 | 45 | 45:46
+  rows 5
+>>> 291cc868 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 3bd93f86 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a4bf387e s1 DELETE FROM t
+  ok 5
+>>> 99e40586 s1 TRUNCATE TABLE seen
+  ok 0
+>>> ee864e9b s1 SET @v = 1
+  ok 0
+>>> 727e3312 s1 INSERT INTO t (id, a, b) SELECT id, @v, (SELECT MAX(n) + @v FROM s) FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 8e6bb49d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | 6:2
+  2 | 12 | 17:13
+  3 | 23 | 28:24
+  4 | 34 | 39:35
+  5 | 45 | 50:46
+  rows 5
+>>> 301cd36d s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 3ed9443f s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a5bf3a11 s1 DELETE FROM t
+  ok 5
+>>> 9ae40719 s1 TRUNCATE TABLE seen
+  ok 0
+>>> ed864d08 s1 SET @v = 1
+  ok 0
+>>> 4d8781dd s1 INSERT INTO t (id, a, b) SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @v, @v FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 8d6bb30a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 2 | 1:2
+  2 | 3 | 12:13
+  3 | 4 | 23:24
+  4 | 5 | 34:35
+  5 | 6 | 45:46
+  rows 5
+>>> 2f1cd1da s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 3dd942ac s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a2bf3558 s1 DELETE FROM t
+  ok 5
+>>> 97e40260 s1 TRUNCATE TABLE seen
+  ok 0
+>>> f08651c1 s1 SET @v = 1
+  ok 0
+>>> 61687334 s1 INSERT INTO t (id, a, b) SELECT s.id, @v, x.n FROM s JOIN s x ON x.id = s.id ORDER BY s.id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 8c6bb177 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | 1:2
+  2 | 12 | 2:13
+  3 | 23 | 3:24
+  4 | 34 | 4:35
+  5 | 45 | 5:46
+  rows 5
+>>> 2e1cd047 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 40d94765 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a3bf36eb s1 DELETE FROM t
+  ok 5
+>>> 98e403f3 s1 TRUNCATE TABLE seen
+  ok 0
+>>> ef86502e s1 SET @v = 1
+  ok 0
+>>> bb89f2ce s1 INSERT INTO t (id, a, b) SELECT id, @v, 'u' FROM s WHERE id < 3 UNION ALL SELECT id, @v + 1, 'v' FRO
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 8b6bafe4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | u:2
+  2 | 1 | u:13
+  3 | 2 | v:24
+  4 | 2 | v:35
+  5 | 2 | v:46
+  rows 5
+>>> 2d1cceb4 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 3fd945d2 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a0bf3232 s1 DELETE FROM t
+  ok 5
+>>> a5e4186a s1 TRUNCATE TABLE seen
+  ok 0
+>>> ea86484f s1 SET @v = 1
+  ok 0
+>>> 6ef0e7e7 s1 INSERT INTO t (id, a, b) SELECT id + 100, @v, (SELECT COUNT(*) FROM t) FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 826ba1b9 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  101 | 1 | 0:2
+  102 | 12 | 0:13
+  103 | 23 | 0:24
+  104 | 34 | 0:35
+  105 | 45 | 0:46
+  rows 5
+>>> 241cc089 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 42d94a8b s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> a1bf33c5 s1 DELETE FROM t
+  ok 5
+>>> a6e419fd s1 TRUNCATE TABLE seen
+  ok 0
+>>> e98646bc s1 SET @v = 1
+  ok 0
+>>> 86602d14 s1 INSERT INTO t (id, a, b) SELECT id, @v, @@last_insert_id FROM s ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 816ba026 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 1 | 0:2
+  2 | 12 | 0:13
+  3 | 23 | 0:24
+  4 | 34 | 0:35
+  5 | 45 | 0:46
+  rows 5
+>>> 231cbef6 s1 SELECT a FROM seen ORDER BY k
+# a long(11) charset 63 from test.seen
+  = a
+  2
+  13
+  24
+  35
+  46
+  rows 5
+>>> 41d948f8 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  56
+  rows 1
+>>> 607eb34c s1 SET @v = 1
+  ok 0
+>>> 40e0e0ac s1 INSERT INTO t (id, a, b) SELECT id, @v, n FROM s ORDER BY id ON DUPLICATE KEY UPDATE a = @v, b = VAL
+  ok 10 Records: 5  Duplicates: 5  Warnings: 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 106ebfda s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 2 | 1:2
+  2 | 3 | 2:3
+  3 | 4 | 3:4
+  4 | 5 | 4:5
+  5 | 6 | 5:6
+  rows 5
+>>> c8d1ceb8 s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  6
+  rows 1
+>>> 617eb4df s1 SET @v = 1
+  ok 0
+>>> 10fe1765 s1 INSERT INTO t (id, a, b) SELECT id, @v, n FROM s ORDER BY id ON DUPLICATE KEY UPDATE a = VALUES(a) +
+  ok 10 Records: 5  Duplicates: 5  Warnings: 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 116ec16d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  1 | 3 | 1:2
+  2 | 5 | 2:3
+  3 | 7 | 3:4
+  4 | 9 | 4:5
+  5 | 11 | 5:6
+  rows 5
+>>> c9d1d04b s1 SELECT @v
+# @v longlong(21) charset 63 binary
+  = @v
+  6
+  rows 1
+>>> 627eb672 s1 SET @v = 1
+  ok 0
+>>> 194802c2 s1 PREPARE p FROM 'INSERT INTO t (id, a, b) SELECT id + ?, @v + ?, ? FROM s ORDER BY id'
+  ok 0 Statement prepared
+>>> 68ae3390 s1 SET @k = 200, @o = 1, @w = 'w'
+  ok 0
+>>> 1cab1e48 s1 EXECUTE p USING @k, @o, @w
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 25bd09dc s1 SELECT * FROM t WHERE id > 200 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  201 | 2 | w:2
+  202 | 13 | w:13
+  203 | 24 | w:24
+  204 | 35 | w:35
+  205 | 46 | w:46
+  rows 5
+>>> e1577c21 s1 SET @k = '300'
+  ok 0
+>>> ee50fd00 s1 EXECUTE p USING @k, @k, @k
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 0da3c5e7 s1 SELECT * FROM t WHERE id > 300 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 multiple_key part_key from test.t
+# b var_string(80) charset 255 from test.t
+  = id | a | b
+  301 | 356 | 300:57
+  302 | 367 | 300:68
+  303 | 378 | 300:79
+  304 | 389 | 300:90
+  305 | 400 | 300:101
+  rows 5
+>>> 5b988757 s1 CREATE TABLE e (id INT PRIMARY KEY, e ENUM('b','a','10','2'), s SET('b','a','10','2'), n INT)
+  ok 0
+>>> 6632fb81 s1 INSERT INTO e VALUES (1, 'b', 'b', 1), (2, 'a', 'b,a', 2), (3, '10', '10', 3), (4, '2', '2,a', NULL)
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> ff6a7e0d s1 SET @n = NULL, @i = 2, @a = 'a'
+  ok 0
+>>> d9d4328c s1 SELECT id, IFNULL(e, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 66536285 s1 SELECT id, IFNULL(e, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | 0
+  rows 6
+>>> 7f3fcc7b s1 SELECT id FROM e WHERE IFNULL(e, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> 0f25a69c s1 SELECT id FROM e WHERE IFNULL(e, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 1fe309fb s1 SELECT id FROM e ORDER BY IFNULL(e, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> afb30c43 s1 SELECT id, COALESCE(e, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 98187f8e s1 SELECT id, COALESCE(e, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | 0
+  rows 6
+>>> eb6ec56c s1 SELECT id FROM e WHERE COALESCE(e, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> 2ad1cfa7 s1 SELECT id FROM e WHERE COALESCE(e, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 785a7f28 s1 SELECT id FROM e ORDER BY COALESCE(e, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> 381cac85 s1 SELECT id, COALESCE(NULL, e) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 1f77823c s1 SELECT id, COALESCE(NULL, e) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | 0
+  rows 6
+>>> 7bf9bf02 s1 SELECT id FROM e WHERE COALESCE(NULL, e) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> e369d6d9 s1 SELECT id FROM e WHERE COALESCE(NULL, e) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> d471b752 s1 SELECT id FROM e ORDER BY COALESCE(NULL, e), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> d296d33c s1 SELECT id, IF(id > 0, e, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 2a12cb55 s1 SELECT id, IF(id > 0, e, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> fbf60e93 s1 SELECT id FROM e WHERE IF(id > 0, e, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 6d815054 s1 SELECT id FROM e WHERE IF(id > 0, e, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 3a984843 s1 SELECT id FROM e ORDER BY IF(id > 0, e, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> f3853d44 s1 SELECT id, IF(id < 0, NULL, e) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> ba7ea58d s1 SELECT id, IF(id < 0, NULL, e) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> 9c0fa4fb s1 SELECT id FROM e WHERE IF(id < 0, NULL, e) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 9e92731c s1 SELECT id FROM e WHERE IF(id < 0, NULL, e) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> dfc8eedf s1 SELECT id FROM e ORDER BY IF(id < 0, NULL, e), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> d580415f s1 SELECT id, CASE WHEN id > 0 THEN e END AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 4354af5a s1 SELECT id, CASE WHEN id > 0 THEN e END + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> 3118c5c8 s1 SELECT id FROM e WHERE CASE WHEN id > 0 THEN e END = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> dcc98413 s1 SELECT id FROM e WHERE CASE WHEN id > 0 THEN e END = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> db67f554 s1 SELECT id FROM e ORDER BY CASE WHEN id > 0 THEN e END, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> 6269623a s1 SELECT id, CASE WHEN id > 3 THEN e ELSE NULL END AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 77ca428f s1 SELECT id, CASE WHEN id > 3 THEN e ELSE NULL END + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> 7f566125 s1 SELECT id FROM e WHERE CASE WHEN id > 3 THEN e ELSE NULL END = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  6
+  rows 1
+>>> ae5254c2 s1 SELECT id FROM e WHERE CASE WHEN id > 3 THEN e ELSE NULL END = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  6
+  rows 1
+>>> 18d03edd s1 SELECT id FROM e ORDER BY CASE WHEN id > 3 THEN e ELSE NULL END, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  1
+  2
+  3
+  5
+  4
+  6
+  rows 6
+>>> bc104200 s1 SELECT id, NULLIF(e, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a string(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 49e66989 s1 SELECT id, NULLIF(e, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> b7a08b87 s1 SELECT id FROM e WHERE NULLIF(e, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 034b2138 s1 SELECT id FROM e WHERE NULLIF(e, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 83136e1f s1 SELECT id FROM e ORDER BY NULLIF(e, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> 97e6f68c s1 SELECT id, NULLIF(e, 'a') AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a string(8,31) charset 255
+  = id | a
+  1 | b
+  2 | \N
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | \N
+  rows 6
+>>> 53ce6685 s1 SELECT id, NULLIF(e, 'a') + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | \N
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | \N
+  rows 6
+>>> 5c013163 s1 SELECT id FROM e WHERE NULLIF(e, 'a') = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> bcd16584 s1 SELECT id FROM e WHERE NULLIF(e, 'a') = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 203a401b s1 SELECT id FROM e ORDER BY NULLIF(e, 'a'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  5
+  6
+  3
+  4
+  1
+  rows 6
+>>> a167483d s1 SELECT id, IFNULL(e, 'z') AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(8,31) charset 255 not_null
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | z
+  6 | a
+  rows 6
+>>> 9417bc24 s1 SELECT id, IFNULL(e, 'z') + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 not_null binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | 0
+  6 | 0
+  rows 6
+>>> 6341faaa s1 SELECT id FROM e WHERE IFNULL(e, 'z') = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> afbf7f41 s1 SELECT id FROM e WHERE IFNULL(e, 'z') = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> d7c3dd86 s1 SELECT id FROM e ORDER BY IFNULL(e, 'z'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  3
+  4
+  2
+  6
+  1
+  5
+  rows 6
+>>> 94e63894 s1 SELECT id, IFNULL(e, 7) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(8,31) charset 255 not_null
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | 7
+  6 | a
+  rows 6
+>>> 5dd851bd s1 SELECT id, IFNULL(e, 7) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 not_null binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | 7
+  6 | 0
+  rows 6
+>>> cad31a03 s1 SELECT id FROM e WHERE IFNULL(e, 7) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> 4594b624 s1 SELECT id FROM e WHERE IFNULL(e, 7) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 21426c8f s1 SELECT id FROM e ORDER BY IFNULL(e, 7), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  3
+  4
+  5
+  2
+  6
+  1
+  rows 6
+>>> 81416249 s1 SELECT id, IFNULL(e, n) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(44,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | 5
+  6 | a
+  rows 6
+>>> ff8bd410 s1 SELECT id, IFNULL(e, n) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | 5
+  6 | 0
+  rows 6
+>>> d32fb406 s1 SELECT id FROM e WHERE IFNULL(e, n) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> 66a8911d s1 SELECT id FROM e WHERE IFNULL(e, n) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 6da454b2 s1 SELECT id FROM e ORDER BY IFNULL(e, n), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  3
+  4
+  5
+  2
+  6
+  1
+  rows 6
+>>> f55ee142 s1 SELECT id, COALESCE(e, @n) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a medium_blob(16777215,31) charset 63 binary
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 51ffe0c7 s1 SELECT id, COALESCE(e, @n) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | 0
+  rows 6
+>>> 3b09e2c5 s1 SELECT id FROM e WHERE COALESCE(e, @n) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> d1a63fe2 s1 SELECT id FROM e WHERE COALESCE(e, @n) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 35b2edf1 s1 SELECT id FROM e ORDER BY COALESCE(e, @n), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  4
+  2
+  6
+  1
+  rows 6
+>>> 48d85f75 s1 SELECT id, GREATEST(e, 'a') AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | a
+  4 | a
+  5 | \N
+  6 | a
+  rows 6
+>>> f9ee10cc s1 SELECT id, GREATEST(e, 'a') + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> 1802bb92 s1 SELECT id FROM e WHERE GREATEST(e, 'a') = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 69c7c549 s1 SELECT id FROM e WHERE GREATEST(e, 'a') = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  3
+  4
+  6
+  rows 4
+>>> 902760c6 s1 SELECT id FROM e ORDER BY GREATEST(e, 'a'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  2
+  3
+  4
+  6
+  1
+  rows 6
+>>> 40bc342f s1 SELECT id, (SELECT e) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a string(8) charset 255 enum from test.e (e.e)
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> daac854a s1 SELECT id, (SELECT e) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> 8a6ad340 s1 SELECT id FROM e WHERE (SELECT e) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 7d768d2b s1 SELECT id FROM e WHERE (SELECT e) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  2
+  6
+  rows 2
+>>> 5ec94d3c s1 SELECT id FROM e ORDER BY (SELECT e), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  1
+  2
+  6
+  3
+  4
+  rows 6
+>>> ff576bdc s1 SELECT id, MAX(e) OVER () AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a var_string(8) charset 255
+  = id | a
+  1 | b
+  2 | b
+  3 | b
+  4 | b
+  5 | b
+  6 | b
+  rows 6
+>>> 587a08f5 s1 SELECT id, MAX(e) OVER () + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a double(23,31) charset 63
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 430174ad s1 SELECT id, a FROM (SELECT id, MAX(e) OVER () AS a FROM e) q ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.q (e.id)
+# a var_string(8) charset 255
+  = id | a
+  1 | b
+  2 | b
+  3 | b
+  4 | b
+  5 | b
+  6 | b
+  rows 6
+>>> 71fb4b36 s1 SELECT id, LAG(e) OVER (ORDER BY id) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a var_string(8) charset 255
+  = id | a
+  1 | \N
+  2 | b
+  3 | a
+  4 | 10
+  5 | 2
+  6 | \N
+  rows 6
+>>> 1d265aeb s1 SELECT id, LAG(e) OVER (ORDER BY id) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a double(23,31) charset 63
+  = id | a
+  1 | \N
+  2 | 0
+  3 | 0
+  4 | 10
+  5 | 2
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'a'
+>>> d08304b7 s1 SELECT id, a FROM (SELECT id, LAG(e) OVER (ORDER BY id) AS a FROM e) q ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.q (e.id)
+# a var_string(8) charset 255
+  = id | a
+  1 | \N
+  6 | \N
+  4 | 10
+  5 | 2
+  3 | a
+  2 | b
+  rows 6
+>>> 2951d4ce s1 SELECT id, FIRST_VALUE(e) OVER (ORDER BY id) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a var_string(8) charset 255
+  = id | a
+  1 | b
+  2 | b
+  3 | b
+  4 | b
+  5 | b
+  6 | b
+  rows 6
+>>> b67f1d33 s1 SELECT id, FIRST_VALUE(e) OVER (ORDER BY id) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a double(23,31) charset 63
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> 70d090cf s1 SELECT id, a FROM (SELECT id, FIRST_VALUE(e) OVER (ORDER BY id) AS a FROM e) q ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.q (e.id)
+# a var_string(8) charset 255
+  = id | a
+  1 | b
+  2 | b
+  3 | b
+  4 | b
+  5 | b
+  6 | b
+  rows 6
+>>> 2abf03d7 s1 SELECT id, ANY_VALUE(e) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a enum(8,31) charset 255
+  = id | a
+  1 | b
+  2 | a
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | a
+  rows 6
+>>> 1efc4842 s1 SELECT id, ANY_VALUE(e) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 2
+  5 | \N
+  6 | 0
+  rows 6
+>>> d1ad10a6 s1 SELECT id, IFNULL(s, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 601af3fb s1 SELECT id, IFNULL(s, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> 4c8dd379 s1 SELECT id FROM e WHERE IFNULL(s, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 0366c756 s1 SELECT id FROM e WHERE IFNULL(s, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> e23e6889 s1 SELECT id FROM e ORDER BY IFNULL(s, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> badff4b9 s1 SELECT id, COALESCE(s, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> f7e22aa0 s1 SELECT id, COALESCE(s, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> 51de18f6 s1 SELECT id FROM e WHERE COALESCE(s, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 5bd8c26d s1 SELECT id FROM e WHERE COALESCE(s, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 7355eaa2 s1 SELECT id FROM e ORDER BY COALESCE(s, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> da482ccf s1 SELECT id, COALESCE(NULL, s) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 59ab4bea s1 SELECT id, COALESCE(NULL, s) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> c1c702e8 s1 SELECT id FROM e WHERE COALESCE(NULL, s) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 0af33d33 s1 SELECT id FROM e WHERE COALESCE(NULL, s) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> e5e04950 s1 SELECT id FROM e ORDER BY COALESCE(NULL, s), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> f64bab76 s1 SELECT id, IF(id > 0, s, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> efefe82b s1 SELECT id, IF(id > 0, s, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 3
+  3 | 4
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> 21e241d1 s1 SELECT id FROM e WHERE IF(id > 0, s, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 572d160e s1 SELECT id FROM e WHERE IF(id > 0, s, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> e5c93491 s1 SELECT id FROM e ORDER BY IF(id > 0, s, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> e56f0dde s1 SELECT id, IF(id < 0, NULL, s) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 901ff463 s1 SELECT id, IF(id < 0, NULL, s) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 3
+  3 | 4
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> e25f69c9 s1 SELECT id FROM e WHERE IF(id < 0, NULL, s) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> d1896f06 s1 SELECT id FROM e WHERE IF(id < 0, NULL, s) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 4ffa4895 s1 SELECT id FROM e ORDER BY IF(id < 0, NULL, s), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> b2ab7251 s1 SELECT id, CASE WHEN id > 0 THEN s END AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> f9de4dc8 s1 SELECT id, CASE WHEN id > 0 THEN s END + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 3
+  3 | 4
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> 685a9756 s1 SELECT id FROM e WHERE CASE WHEN id > 0 THEN s END = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 99195dcd s1 SELECT id FROM e WHERE CASE WHEN id > 0 THEN s END = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 637b764a s1 SELECT id FROM e ORDER BY CASE WHEN id > 0 THEN s END, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> 9a44216c s1 SELECT id, CASE WHEN id > 3 THEN s ELSE NULL END AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> c0850865 s1 SELECT id, CASE WHEN id > 3 THEN s ELSE NULL END + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> e524180b s1 SELECT id FROM e WHERE CASE WHEN id > 3 THEN s ELSE NULL END = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 6508e60c s1 SELECT id FROM e WHERE CASE WHEN id > 3 THEN s ELSE NULL END = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 7d37743b s1 SELECT id FROM e ORDER BY CASE WHEN id > 3 THEN s ELSE NULL END, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  1
+  2
+  3
+  5
+  6
+  4
+  rows 6
+>>> f2471992 s1 SELECT id, NULLIF(s, NULL) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a string(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 96861a77 s1 SELECT id, NULLIF(s, NULL) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 3
+  3 | 4
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> 0251b7cd s1 SELECT id FROM e WHERE NULLIF(s, NULL) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> a436860a s1 SELECT id FROM e WHERE NULLIF(s, NULL) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 107e8685 s1 SELECT id FROM e ORDER BY NULLIF(s, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> 145e322e s1 SELECT id, NULLIF(s, 'a') AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a string(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 2e03ef93 s1 SELECT id, NULLIF(s, 'a') + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 3
+  3 | 4
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> e21542e9 s1 SELECT id FROM e WHERE NULLIF(s, 'a') = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> afb00ba6 s1 SELECT id FROM e WHERE NULLIF(s, 'a') = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 5a42c071 s1 SELECT id FROM e ORDER BY NULLIF(s, 'a'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> d2bf5ceb s1 SELECT id, IFNULL(s, 'z') AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(32,31) charset 255 not_null
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | z
+  6 | 
+  rows 6
+>>> dacccc66 s1 SELECT id, IFNULL(s, 'z') + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 not_null binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 9f83690c s1 SELECT id FROM e WHERE IFNULL(s, 'z') = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> b8f0e447 s1 SELECT id FROM e WHERE IFNULL(s, 'z') = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 79322320 s1 SELECT id FROM e ORDER BY IFNULL(s, 'z'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  6
+  3
+  4
+  1
+  2
+  5
+  rows 6
+>>> 1b46cfda s1 SELECT id, IFNULL(s, 7) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(32,31) charset 255 not_null
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | 7
+  6 | 
+  rows 6
+>>> 5112eeaf s1 SELECT id, IFNULL(s, 7) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 not_null binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | 7
+  6 | 0
+  rows 6
+>>> 92ae41b5 s1 SELECT id FROM e WHERE IFNULL(s, 7) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 0820a232 s1 SELECT id FROM e WHERE IFNULL(s, 7) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> d72cf801 s1 SELECT id FROM e ORDER BY IFNULL(s, 7), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  6
+  3
+  5
+  4
+  1
+  2
+  rows 6
+>>> f8c74b77 s1 SELECT id, IFNULL(s, n) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(44,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | 5
+  6 | 
+  rows 6
+>>> 24419b62 s1 SELECT id, IFNULL(s, n) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | 5
+  6 | 0
+  rows 6
+>>> f31551a8 s1 SELECT id FROM e WHERE IFNULL(s, n) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 1b9d5f73 s1 SELECT id FROM e WHERE IFNULL(s, n) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> dd95acbc s1 SELECT id FROM e ORDER BY IFNULL(s, n), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  6
+  3
+  5
+  4
+  1
+  2
+  rows 6
+>>> 142f3590 s1 SELECT id, COALESCE(s, @n) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a medium_blob(16777215,31) charset 63 binary
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 7d5f51b9 s1 SELECT id, COALESCE(s, @n) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> 4d1eaeaf s1 SELECT id FROM e WHERE COALESCE(s, @n) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 43d4ad00 s1 SELECT id FROM e WHERE COALESCE(s, @n) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> d32317d3 s1 SELECT id FROM e ORDER BY COALESCE(s, @n), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  3
+  4
+  1
+  2
+  rows 6
+>>> e04d15bb s1 SELECT id, GREATEST(s, 'a') AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a var_string(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | a
+  4 | a,2
+  5 | \N
+  6 | a
+  rows 6
+>>> 614c7856 s1 SELECT id, GREATEST(s, 'a') + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> 6ed7262c s1 SELECT id FROM e WHERE GREATEST(s, 'a') = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> 09dd9fe7 s1 SELECT id FROM e WHERE GREATEST(s, 'a') = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  3
+  6
+  rows 2
+>>> 73ab4c78 s1 SELECT id FROM e ORDER BY GREATEST(s, 'a'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  3
+  6
+  4
+  1
+  2
+  rows 6
+>>> 2ab518e5 s1 SELECT id, (SELECT s) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a string(32) charset 255 set from test.e (e.s)
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 3c6cba1c s1 SELECT id, (SELECT s) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 1
+  2 | 3
+  3 | 4
+  4 | 10
+  5 | \N
+  6 | 0
+  rows 6
+>>> e681c49a s1 SELECT id FROM e WHERE (SELECT s) = 2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> b6320e11 s1 SELECT id FROM e WHERE (SELECT s) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  rows 0
+>>> b9a54e06 s1 SELECT id FROM e ORDER BY (SELECT s), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  5
+  6
+  1
+  2
+  3
+  4
+  rows 6
+>>> a80519ba s1 SELECT id, MAX(s) OVER () AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a var_string(32) charset 255
+  = id | a
+  1 | b,a
+  2 | b,a
+  3 | b,a
+  4 | b,a
+  5 | b,a
+  6 | b,a
+  rows 6
+>>> f349f20f s1 SELECT id, MAX(s) OVER () + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a double(23,31) charset 63
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+>>> b37357b3 s1 SELECT id, a FROM (SELECT id, MAX(s) OVER () AS a FROM e) q ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.q (e.id)
+# a var_string(32) charset 255
+  = id | a
+  1 | b,a
+  2 | b,a
+  3 | b,a
+  4 | b,a
+  5 | b,a
+  6 | b,a
+  rows 6
+>>> a6e2012c s1 SELECT id, LAG(s) OVER (ORDER BY id) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a var_string(32) charset 255
+  = id | a
+  1 | \N
+  2 | b
+  3 | b,a
+  4 | 10
+  5 | a,2
+  6 | \N
+  rows 6
+>>> 76959a25 s1 SELECT id, LAG(s) OVER (ORDER BY id) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a double(23,31) charset 63
+  = id | a
+  1 | \N
+  2 | 0
+  3 | 0
+  4 | 10
+  5 | 0
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b,a'
+  warning 1292 Truncated incorrect DOUBLE value: 'a,2'
+>>> 59c6606d s1 SELECT id, a FROM (SELECT id, LAG(s) OVER (ORDER BY id) AS a FROM e) q ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.q (e.id)
+# a var_string(32) charset 255
+  = id | a
+  1 | \N
+  6 | \N
+  4 | 10
+  5 | a,2
+  2 | b
+  3 | b,a
+  rows 6
+>>> e543a524 s1 SELECT id, FIRST_VALUE(s) OVER (ORDER BY id) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a var_string(32) charset 255
+  = id | a
+  1 | b
+  2 | b
+  3 | b
+  4 | b
+  5 | b
+  6 | b
+  rows 6
+>>> 543e61ed s1 SELECT id, FIRST_VALUE(s) OVER (ORDER BY id) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.e
+# a double(23,31) charset 63
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+>>> b1f5aa05 s1 SELECT id, a FROM (SELECT id, FIRST_VALUE(s) OVER (ORDER BY id) AS a FROM e) q ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.q (e.id)
+# a var_string(32) charset 255
+  = id | a
+  1 | b
+  2 | b
+  3 | b
+  4 | b
+  5 | b
+  6 | b
+  rows 6
+>>> 2fba0aad s1 SELECT id, ANY_VALUE(s) AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a set(32,31) charset 255
+  = id | a
+  1 | b
+  2 | b,a
+  3 | 10
+  4 | a,2
+  5 | \N
+  6 | 
+  rows 6
+>>> 1136db74 s1 SELECT id, ANY_VALUE(s) + 0 AS a FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# a double(23,31) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 10
+  4 | 0
+  5 | \N
+  6 | 0
+  rows 6
+>>> 70846e87 s1 SELECT MAX(e), MIN(e), MAX(s), MIN(s) FROM e
+# MAX(e) string(8,31) charset 255
+# MIN(e) string(8,31) charset 255
+# MAX(s) string(32,31) charset 255
+# MIN(s) string(32,31) charset 255
+  = MAX(e) | MIN(e) | MAX(s) | MIN(s)
+  b | 10 | b,a | 
+  rows 1
+>>> 5b62a43a s1 SELECT MAX(IFNULL(e, NULL)), MIN(COALESCE(e, NULL)) FROM e
+# MAX(IFNULL(e, NULL)) enum(8,31) charset 255
+# MIN(COALESCE(e, NULL)) enum(8,31) charset 255
+  = MAX(IFNULL(e, NULL)) | MIN(COALESCE(e, NULL))
+  b | 10
+  rows 1
+>>> 161b26ea s1 SELECT e FROM e UNION SELECT NULL ORDER BY e
+# e string(8) charset 255 enum
+  = e
+  \N
+  b
+  a
+  10
+  2
+  rows 5
+>>> 29be599b s1 SELECT s FROM e UNION ALL SELECT NULL ORDER BY s
+# s string(32) charset 255 set
+  = s
+  \N
+  \N
+  
+  b
+  b,a
+  10
+  a,2
+  rows 7
+>>> 57d0f4cd s1 SELECT NULL AS e UNION SELECT e FROM e ORDER BY e
+# e string(8) charset 255 enum
+  = e
+  \N
+  b
+  a
+  10
+  2
+  rows 5
+>>> 33ab57de s1 SELECT a.id, b.id FROM e a LEFT JOIN e b ON IFNULL(a.e, NULL) = b.e AND b.id < 4 ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.a (e.id)
+# id long(11) charset 63 no_default_value from test.b (e.id)
+  = id | id
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | \N
+  5 | \N
+  6 | 2
+  rows 6
+>>> 0799bc02 s1 SELECT IFNULL(e, NULL) AS a, COUNT(*) FROM e GROUP BY a ORDER BY a
+# a var_string(8) charset 255 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  \N | 1
+  10 | 1
+  2 | 1
+  a | 2
+  b | 1
+  rows 5
+>>> cde08706 s1 SELECT DISTINCT COALESCE(s, NULL) AS a FROM e ORDER BY a
+# a var_string(32) charset 255 num
+  = a
+  \N
+  
+  10
+  a,2
+  b
+  b,a
+  rows 6
+>>> 8bb2422f s1 CREATE TABLE made AS SELECT id, IFNULL(e, NULL) AS a, COALESCE(s, NULL) AS b, IF(1, e, NULL) AS c, C
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> d5193c18 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `a` varchar(2) DEFAULT NULL,\n  `b` varchar(8) DEFAULT NULL,\n  `c` varchar(2) DEFAULT NULL,\n  `d` varchar(8) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 20109f05 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# a var_string(8) charset 255 from test.made
+# b var_string(32) charset 255 from test.made
+# c var_string(8) charset 255 from test.made
+# d var_string(32) charset 255 from test.made
+  = id | a | b | c | d
+  1 | b | b | b | b
+  2 | a | b,a | a | b,a
+  3 | 10 | 10 | 10 | 10
+  4 | 2 | a,2 | 2 | a,2
+  5 | \N | \N | \N | \N
+  6 | a |  | a | 
+  rows 6
+>>> 46b90e78 s1 UPDATE e SET n = IFNULL(e, NULL)
+  error 1366 HY000 Incorrect integer value: 'b' for column 'n' at row 1
+>>> b4b3a1e1 s1 UPDATE e SET n = IF(1, e, NULL) + 0
+  ok 3 Rows matched: 6  Changed: 3  Warnings: 0
+>>> bea79132 s1 SELECT id, n FROM e ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+# n long(11) charset 63 from test.e
+  = id | n
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  5 | \N
+  6 | 2
+  rows 6
+>>> dbd466f5 s1 PREPARE p FROM 'SELECT id FROM e WHERE IFNULL(e, ?) = ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 4dbe54d8 s1 EXECUTE p USING @n, @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  rows 1
+>>> d5ea2040 s1 EXECUTE p USING @n, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  1
+  2
+  6
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'a'
+>>> 0b53707d s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  1
+  2
+  5
+  6
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: 'a'
+>>> daef66dd s1 EXECUTE p USING @i, @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.e
+  = id
+  4
+  5
+  rows 2

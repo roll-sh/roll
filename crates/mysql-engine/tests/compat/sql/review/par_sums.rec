@@ -1,0 +1,3734 @@
+>>> 788528c9 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, b BIGINT, d DECIMAL(20,3), f DOUBLE, v
+  ok 0
+>>> 8bf99078 s1 INSERT INTO t VALUES (1, 1, 1, 1, 1, 1, '1', '1', '2024-01-01', '2024-01-01', '00:00:01', 2001, 'a',
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> 4395dc5c s1 SET @i = 2, @t = '2', @z = '02', @s = '2abc', @d = 2.0, @h = 2.5, @e = 2e0, @n = NULL, @x = 'abc', @
+  ok 0
+>>> d70b3e89 s1 PREPARE p FROM 'SELECT ? + ? AS a'
+  ok 0 Statement prepared
+>>> daef66dd s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> b9f336a5 s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> d931e826 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> c6f48c35 s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 951e5813 s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  5
+  rows 1
+>>> f1b641a5 s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> 4bedf9b5 s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> a53bf269 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 4dbe54d8 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> fb267607 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f170ebdc s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2026
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 29cdf444 s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 201c164f s1 PREPARE p FROM 'SELECT ? - ? AS a'
+  ok 0 Statement prepared
+>>> d9ef654a s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> b8f33512 s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> da31e9b9 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> c5f48aa2 s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 941e5680 s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> f0b64012 s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 4aedf822 s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> a43bf0d6 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 4ebe566b s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> fa267474 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f270ed6f s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2022
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 2acdf5d7 s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 5c6c7caa s1 PREPARE p FROM 'SELECT ? * ? AS a'
+  ok 0 Statement prepared
+>>> d8ef63b7 s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> b7f3337f s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> d731e500 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> c4f4890f s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 971e5b39 s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  6.25
+  rows 1
+>>> efb63e7f s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  8.112963841460668e31
+  rows 1
+>>> 49edf68f s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  8.112963841460668e31
+  rows 1
+>>> a33bef43 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 4fbe57fe s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> fd26792d s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f370ef02 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  4048
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 2bcdf76a s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  3.6893488147419103e19
+  rows 1
+>>> 0ab97ead s1 PREPARE p FROM 'SELECT ? / ? AS a'
+  ok 0 Statement prepared
+>>> d7ef6224 s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> b6f331ec s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> d831e693 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> c3f4877c s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 961e59a6 s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> eeb63cec s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 48edf4fc s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> a23bedb0 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 50be5991 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> fc26779a s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f470f095 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  1012
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 2ccdf8fd s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  9.223372036854776e18
+  rows 1
+>>> ff55a9c3 s1 PREPARE p FROM 'SELECT ? DIV ? AS a'
+  ok 0 Statement prepared
+>>> d6ef6091 s1 EXECUTE p USING @i, @i
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> b5f33059 s1 EXECUTE p USING @t, @t
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> dd31ee72 s1 EXECUTE p USING @t, @i
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> c2f485e9 s1 EXECUTE p USING @d, @t
+# a longlong(22) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 991e5e5f s1 EXECUTE p USING @h, @ht
+# a longlong(22) charset 63 binary
+  = a
+  1
+  rows 1
+>>> edb63b59 s1 EXECUTE p USING @bt, @bt
+# a longlong(22) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 47edf369 s1 EXECUTE p USING @b, @b
+# a longlong(22) charset 63 binary
+  = a
+  1
+  rows 1
+>>> a93bf8b5 s1 EXECUTE p USING @e, @i
+# a longlong(22) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 51be5b24 s1 EXECUTE p USING @n, @i
+# a longlong(22) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> f7266fbb s1 EXECUTE p USING @s, @i
+# a longlong(22) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2abc'
+>>> ed70e590 s1 EXECUTE p USING @dt, @i
+# a longlong(22) charset 63 binary
+  = a
+  1012
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2024-01-02'
+>>> 25cdedf8 s1 EXECUTE p USING @big, @i
+# a longlong(22) charset 63 binary
+  = a
+  9223372036854775807
+  rows 1
+>>> 3940f687 s1 PREPARE p FROM 'SELECT ? % ? AS a'
+  ok 0 Statement prepared
+>>> d5ef5efe s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> b4f32ec6 s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> de31f005 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> c1f48456 s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 981e5ccc s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> ecb639c6 s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 46edf1d6 s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> a83bf722 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 52be5cb7 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> f6266e28 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ee70e723 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 26cdef8b s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 95b3e408 s1 PREPARE p FROM 'SELECT ? < ? AS a'
+  ok 0 Statement prepared
+>>> d4ef5d6b s1 EXECUTE p USING @i, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> b3f32d33 s1 EXECUTE p USING @t, @t
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> db31eb4c s1 EXECUTE p USING @t, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> c0f482c3 s1 EXECUTE p USING @d, @t
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 9b1e6185 s1 EXECUTE p USING @h, @ht
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> ebb63833 s1 EXECUTE p USING @bt, @bt
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 45edf043 s1 EXECUTE p USING @b, @b
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> a73bf58f s1 EXECUTE p USING @e, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 53be5e4a s1 EXECUTE p USING @n, @i
+# a longlong(1) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> f92672e1 s1 EXECUTE p USING @s, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ef70e8b6 s1 EXECUTE p USING @dt, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 27cdf11e s1 EXECUTE p USING @big, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> e56e383f s1 PREPARE p FROM 'SELECT ? = ? AS a'
+  ok 0 Statement prepared
+>>> d3ef5bd8 s1 EXECUTE p USING @i, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> b2f32ba0 s1 EXECUTE p USING @t, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> dc31ecdf s1 EXECUTE p USING @t, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> bff48130 s1 EXECUTE p USING @d, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 9a1e5ff2 s1 EXECUTE p USING @h, @ht
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> eab636a0 s1 EXECUTE p USING @bt, @bt
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 44edeeb0 s1 EXECUTE p USING @b, @b
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> a63bf3fc s1 EXECUTE p USING @e, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 54be5fdd s1 EXECUTE p USING @n, @i
+# a longlong(1) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> f826714e s1 EXECUTE p USING @s, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f070ea49 s1 EXECUTE p USING @dt, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 28cdf2b1 s1 EXECUTE p USING @big, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 43dddf2f s1 PREPARE p FROM 'SELECT ? <=> ? AS a'
+  ok 0 Statement prepared
+>>> d2ef5a45 s1 EXECUTE p USING @i, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> c1f3433d s1 EXECUTE p USING @t, @t
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> e131f4be s1 EXECUTE p USING @t, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> cef498cd s1 EXECUTE p USING @d, @t
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 9d1e64ab s1 EXECUTE p USING @h, @ht
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> f9b64e3d s1 EXECUTE p USING @bt, @bt
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 53ee064d s1 EXECUTE p USING @b, @b
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> ad3bff01 s1 EXECUTE p USING @e, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 45be4840 s1 EXECUTE p USING @n, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> f326696f s1 EXECUTE p USING @s, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f970f874 s1 EXECUTE p USING @dt, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 21cde7ac s1 EXECUTE p USING @big, @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> eeef16f5 s1 PREPARE p FROM 'SELECT ? AND ? AS a'
+  ok 0 Statement prepared
+>>> d1ef58b2 s1 EXECUTE p USING @i, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> c0f341aa s1 EXECUTE p USING @t, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> e231f651 s1 EXECUTE p USING @t, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> cdf4973a s1 EXECUTE p USING @d, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 9c1e6318 s1 EXECUTE p USING @h, @ht
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> f8b64caa s1 EXECUTE p USING @bt, @bt
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 52ee04ba s1 EXECUTE p USING @b, @b
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> ac3bfd6e s1 EXECUTE p USING @e, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 46be49d3 s1 EXECUTE p USING @n, @i
+# a longlong(1) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> f22667dc s1 EXECUTE p USING @s, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> fa70fa07 s1 EXECUTE p USING @dt, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 22cde93f s1 EXECUTE p USING @big, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 4a8b6e36 s1 PREPARE p FROM 'SELECT ? & ? AS a'
+  ok 0 Statement prepared
+>>> 8ddcbf0e s1 EXECUTE p USING @i, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+>>> 48dca486 s1 EXECUTE p USING @t, @t
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+>>> 0592a2ab s1 EXECUTE p USING @t, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+>>> 31f623d6 s1 EXECUTE p USING @d, @t
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+>>> dbc27710 s1 EXECUTE p USING @h, @ht
+# a longlong(21) charset 63 unsigned binary
+  = a
+  3
+  rows 1
+>>> 10e6f586 s1 EXECUTE p USING @bt, @bt
+# a longlong(21) charset 63 unsigned binary
+  = a
+  9007199254740993
+  rows 1
+>>> 069d8456 s1 EXECUTE p USING @b, @b
+# a longlong(21) charset 63 unsigned binary
+  = a
+  9007199254740993
+  rows 1
+>>> 705c3a12 s1 EXECUTE p USING @e, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+>>> 50a1f141 s1 EXECUTE p USING @n, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  \N
+  rows 1
+>>> 0e89070c s1 EXECUTE p USING @s, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 06c5ac8d s1 EXECUTE p USING @dt, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-02'
+>>> 493a1aa5 s1 EXECUTE p USING @big, @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  2
+  rows 1
+>>> b1518214 s1 PREPARE p FROM 'SELECT IF(?, ?, 0) AS a'
+  ok 0 Statement prepared
+>>> 8edcc0a1 s1 EXECUTE p USING @i, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 49dca619 s1 EXECUTE p USING @t, @t
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0492a118 s1 EXECUTE p USING @t, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 32f62569 s1 EXECUTE p USING @d, @t
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> dcc278a3 s1 EXECUTE p USING @h, @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.5
+  rows 1
+>>> 11e6f719 s1 EXECUTE p USING @bt, @bt
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993
+  rows 1
+>>> 079d85e9 s1 EXECUTE p USING @b, @b
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993
+  rows 1
+>>> 715c3ba5 s1 EXECUTE p USING @e, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4fa1efae s1 EXECUTE p USING @n, @i
+# a longlong(21) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 0f89089f s1 EXECUTE p USING @s, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 05c5aafa s1 EXECUTE p USING @dt, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 483a1912 s1 EXECUTE p USING @big, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 39864c6a s1 PREPARE p FROM 'SELECT COALESCE(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 8bdcbbe8 s1 EXECUTE p USING @i, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 46dca160 s1 EXECUTE p USING @t, @t
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0792a5d1 s1 EXECUTE p USING @t, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 2ff620b0 s1 EXECUTE p USING @d, @t
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> ddc27a36 s1 EXECUTE p USING @h, @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.500000000000000000000000000000
+  rows 1
+>>> 0ee6f260 s1 EXECUTE p USING @bt, @bt
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 049d8130 s1 EXECUTE p USING @b, @b
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 6e5c36ec s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4ea1ee1b s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 10890a32 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 04c5a967 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 473a177f s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 6abc7ff6 s1 PREPARE p FROM 'SELECT GREATEST(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 8cdcbd7b s1 EXECUTE p USING @i, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 47dca2f3 s1 EXECUTE p USING @t, @t
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0692a43e s1 EXECUTE p USING @t, @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 30f62243 s1 EXECUTE p USING @d, @t
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> dec27bc9 s1 EXECUTE p USING @h, @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.500000000000000000000000000000
+  rows 1
+>>> 0fe6f3f3 s1 EXECUTE p USING @bt, @bt
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 059d82c3 s1 EXECUTE p USING @b, @b
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 6f5c387f s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4da1ec88 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 11890bc5 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 03c5a7d4 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 463a15ec s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 5b56ffe1 s1 PREPARE p FROM 'SELECT CONCAT(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 91dcc55a s1 EXECUTE p USING @i, @i
+# a var_string(168,31) charset 255
+  = a
+  22
+  rows 1
+>>> 4cdcaad2 s1 EXECUTE p USING @t, @t
+# a var_string(168,31) charset 255
+  = a
+  22
+  rows 1
+>>> 0992a8f7 s1 EXECUTE p USING @t, @i
+# a var_string(168,31) charset 255
+  = a
+  22
+  rows 1
+>>> 35f62a22 s1 EXECUTE p USING @d, @t
+# a var_string(352,31) charset 255
+  = a
+  2.02
+  rows 1
+>>> dfc27d5c s1 EXECUTE p USING @h, @ht
+# a var_string(536,31) charset 255
+  = a
+  2.52.5
+  rows 1
+>>> 14e6fbd2 s1 EXECUTE p USING @bt, @bt
+# a var_string(536,31) charset 255
+  = a
+  90071992547409939007199254740993
+  rows 1
+>>> 0a9d8aa2 s1 EXECUTE p USING @b, @b
+# a var_string(536,31) charset 255
+  = a
+  90071992547409939007199254740993
+  rows 1
+>>> 6c5c33c6 s1 EXECUTE p USING @e, @i
+# a var_string(172,31) charset 255
+  = a
+  22
+  rows 1
+>>> 54a1f78d s1 EXECUTE p USING @n, @i
+# a var_string(172,31) charset 255
+  = a
+  \N
+  rows 1
+>>> 0a8900c0 s1 EXECUTE p USING @s, @i
+# a var_string(172,31) charset 255
+  = a
+  2abc2
+  rows 1
+>>> 02c5a641 s1 EXECUTE p USING @dt, @i
+# a var_string(172,31) charset 255
+  = a
+  2024-01-022
+  rows 1
+>>> 453a1459 s1 EXECUTE p USING @big, @i
+# a var_string(172,31) charset 255
+  = a
+  184467440737095516152
+  rows 1
+>>> a24e6dfa s1 PREPARE p FROM 'SELECT ? || ? AS a'
+  ok 0 Statement prepared
+  warning 1287 '\|\| as a synonym for OR' is deprecated and will be removed in a future release. Please use OR instead
+>>> 92dcc6ed s1 EXECUTE p USING @i, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 4ddcac65 s1 EXECUTE p USING @t, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0892a764 s1 EXECUTE p USING @t, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 36f62bb5 s1 EXECUTE p USING @d, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> e0c27eef s1 EXECUTE p USING @h, @ht
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 15e6fd65 s1 EXECUTE p USING @bt, @bt
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0b9d8c35 s1 EXECUTE p USING @b, @b
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 6d5c3559 s1 EXECUTE p USING @e, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 53a1f5fa s1 EXECUTE p USING @n, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0b890253 s1 EXECUTE p USING @s, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 01c5a4ae s1 EXECUTE p USING @dt, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 443a12c6 s1 EXECUTE p USING @big, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 961dafea s1 PREPARE p FROM 'SELECT IFNULL(?, ?) + 0 AS a'
+  ok 0 Statement prepared
+>>> 8fdcc234 s1 EXECUTE p USING @i, @i
+# a longlong(22) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4adca7ac s1 EXECUTE p USING @t, @t
+# a longlong(22) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0b92ac1d s1 EXECUTE p USING @t, @i
+# a longlong(22) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 33f626fc s1 EXECUTE p USING @d, @t
+# a newdecimal(68,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> e1c28082 s1 EXECUTE p USING @h, @ht
+# a newdecimal(68,30) charset 63 binary
+  = a
+  2.500000000000000000000000000000
+  rows 1
+>>> 12e6f8ac s1 EXECUTE p USING @bt, @bt
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 089d877c s1 EXECUTE p USING @b, @b
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 6a5c30a0 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 52a1f467 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0c8903e6 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 00c5a31b s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 433a1133 s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 88a24507 s1 PREPARE p FROM 'SELECT NULLIF(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 90dcc3c7 s1 EXECUTE p USING @i, @i
+# a longlong(21) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 4bdca93f s1 EXECUTE p USING @t, @t
+# a longlong(21) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 0a92aa8a s1 EXECUTE p USING @t, @i
+# a longlong(21) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 34f6288f s1 EXECUTE p USING @d, @t
+# a newdecimal(67,30) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> e2c28215 s1 EXECUTE p USING @h, @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 13e6fa3f s1 EXECUTE p USING @bt, @bt
+# a newdecimal(67,30) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 099d890f s1 EXECUTE p USING @b, @b
+# a newdecimal(67,30) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 6b5c3233 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 51a1f2d4 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 0d890579 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ffc5a188 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 423a0fa0 s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 792af56f s1 PREPARE p FROM 'SELECT ? IN (?, 1) AS a'
+  ok 0 Statement prepared
+>>> 85dcb276 s1 EXECUTE p USING @i, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 50dcb11e s1 EXECUTE p USING @t, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> fd929613 s1 EXECUTE p USING @t, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 39f6306e s1 EXECUTE p USING @d, @t
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> e3c283a8 s1 EXECUTE p USING @h, @ht
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 18e7021e s1 EXECUTE p USING @bt, @bt
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0e9d90ee s1 EXECUTE p USING @b, @b
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 785c46aa s1 EXECUTE p USING @e, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 48a1e4a9 s1 EXECUTE p USING @n, @i
+# a longlong(1) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 168913a4 s1 EXECUTE p USING @s, @i
+# a longlong(1) charset 63 binary
+  = a
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> fec59ff5 s1 EXECUTE p USING @dt, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 513a273d s1 EXECUTE p USING @big, @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 3823a317 s1 PREPARE p FROM 'SELECT POW(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 86dcb409 s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 51dcb2b1 s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> fc929480 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 3af63201 s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> e4c2853b s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  9.882117688026186
+  rows 1
+>>> 19e703b1 s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  error 1690 22003 DOUBLE value is out of range in 'pow(?,?)'
+>>> 0f9d9281 s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  error 1690 22003 DOUBLE value is out of range in 'pow(?,?)'
+>>> 795c483d s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+>>> 47a1e316 s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 17891537 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> fdc59e62 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  4096576
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 503a25aa s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  3.402823669209385e38
+  rows 1
+>>> 608ff15d s1 PREPARE p FROM 'SELECT MOD(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 07d9ad85 s1 EXECUTE p USING @i, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> e2d9c55d s1 EXECUTE p USING @t, @t
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> f38bca90 s1 EXECUTE p USING @t, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 4bf40e2d s1 EXECUTE p USING @d, @t
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> edc94f2b s1 EXECUTE p USING @h, @ht
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> aae4165d s1 EXECUTE p USING @bt, @bt
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 209b6ead s1 EXECUTE p USING @b, @b
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 6a59f209 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 56a4394a s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> a090a8a7 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 6cc88bb6 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 4f3c62ae s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 97f449a3 s1 PREPARE p FROM 'SELECT TRUNCATE(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 06d9abf2 s1 EXECUTE p USING @i, @i
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> e1d9c3ca s1 EXECUTE p USING @t, @t
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> f48bcc23 s1 EXECUTE p USING @t, @i
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> 4af40c9a s1 EXECUTE p USING @d, @t
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.000000000000000000000000000000
+  rows 1
+>>> ecc94d98 s1 EXECUTE p USING @h, @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.500000000000000000000000000000
+  rows 1
+>>> a9e414ca s1 EXECUTE p USING @bt, @bt
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 1f9b6d1a s1 EXECUTE p USING @b, @b
+# a newdecimal(67,30) charset 63 binary
+  = a
+  9007199254740993.000000000000000000000000000000
+  rows 1
+>>> 6959f076 s1 EXECUTE p USING @e, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 57a43add s1 EXECUTE p USING @n, @i
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 9f90a714 s1 EXECUTE p USING @s, @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 6dc88d49 s1 EXECUTE p USING @dt, @i
+# a double(23,31) charset 63 binary
+  = a
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 503c6441 s1 EXECUTE p USING @big, @i
+# a double(23,31) charset 63 binary
+  = a
+  1.8446744073709552e19
+  rows 1
+>>> 53f09710 s1 PREPARE p FROM 'SELECT LEFT(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 05d9aa5f s1 EXECUTE p USING @i, @i
+# a var_string(84,31) charset 255
+  = a
+  2
+  rows 1
+>>> e0d9c237 s1 EXECUTE p USING @t, @t
+# a var_string(84,31) charset 255
+  = a
+  2
+  rows 1
+>>> f58bcdb6 s1 EXECUTE p USING @t, @i
+# a var_string(84,31) charset 255
+  = a
+  2
+  rows 1
+>>> 49f40b07 s1 EXECUTE p USING @d, @t
+# a var_string(268,31) charset 255
+  = a
+  2.
+  rows 1
+>>> efc95251 s1 EXECUTE p USING @h, @ht
+# a var_string(268,31) charset 255
+  = a
+  2.5
+  rows 1
+>>> 6859eee3 s1 EXECUTE p USING @e, @i
+# a var_string(88,31) charset 255
+  = a
+  2
+  rows 1
+>>> 54a43624 s1 EXECUTE p USING @n, @i
+# a var_string(88,31) charset 255
+  = a
+  \N
+  rows 1
+>>> a290abcd s1 EXECUTE p USING @s, @i
+# a var_string(88,31) charset 255
+  = a
+  2a
+  rows 1
+>>> 6ac88890 s1 EXECUTE p USING @dt, @i
+# a var_string(88,31) charset 255
+  = a
+  20
+  rows 1
+>>> 4d3c5f88 s1 EXECUTE p USING @big, @i
+# a var_string(88,31) charset 255
+  = a
+  18
+  rows 1
+>>> ff23d23e s1 PREPARE p FROM 'SELECT REPEAT(?, ?) AS a'
+  ok 0 Statement prepared
+>>> 04d9a8cc s1 EXECUTE p USING @i, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  22
+  rows 1
+>>> dfd9c0a4 s1 EXECUTE p USING @t, @t
+# a long_blob(268435456,31) charset 255
+  = a
+  22
+  rows 1
+>>> f68bcf49 s1 EXECUTE p USING @t, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  22
+  rows 1
+>>> 48f40974 s1 EXECUTE p USING @d, @t
+# a long_blob(268435456,31) charset 255
+  = a
+  2.02.0
+  rows 1
+>>> eec950be s1 EXECUTE p USING @h, @ht
+# a long_blob(268435456,31) charset 255
+  = a
+  2.52.52.5
+  rows 1
+>>> 6759ed50 s1 EXECUTE p USING @e, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  22
+  rows 1
+>>> 55a437b7 s1 EXECUTE p USING @n, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  \N
+  rows 1
+>>> a190aa3a s1 EXECUTE p USING @s, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  2abc2abc
+  rows 1
+>>> 6bc88a23 s1 EXECUTE p USING @dt, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  2024-01-022024-01-02
+  rows 1
+>>> 4e3c611b s1 EXECUTE p USING @big, @i
+# a long_blob(268435456,31) charset 255
+  = a
+  1844674407370955161518446744073709551615
+  rows 1
+>>> de879254 s1 PREPARE p FROM 'SELECT i + ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 62334446 s1 EXECUTE p USING @i
+# a longlong(22) charset 63 binary
+  = a
+  2147483649
+  rows 1
+>>> c1b694c5 s1 EXECUTE p USING @t
+# a longlong(22) charset 63 binary
+  = a
+  2147483649
+  rows 1
+>>> 611992d1 s1 EXECUTE p USING @h
+# a newdecimal(68,30) charset 63 binary
+  = a
+  2147483649.500000000000000000000000000000
+  rows 1
+>>> 63e4e43f s1 EXECUTE p USING @ht
+# a newdecimal(68,30) charset 63 binary
+  = a
+  2147483649.500000000000000000000000000000
+  rows 1
+>>> 9464acca s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2147483649
+  rows 1
+>>> be48f647 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 6125c905 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.00720140222464e15
+  rows 1
+>>> 750524ef s1 PREPARE p FROM 'SELECT d + ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 633345d9 s1 EXECUTE p USING @i
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740994.000000000000000000000000000000
+  rows 1
+>>> c0b69332 s1 EXECUTE p USING @t
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740994.000000000000000000000000000000
+  rows 1
+>>> 6019913e s1 EXECUTE p USING @h
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740994.500000000000000000000000000000
+  rows 1
+>>> 62e4e2ac s1 EXECUTE p USING @ht
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740994.500000000000000000000000000000
+  rows 1
+>>> 9564ae5d s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> bd48f4b4 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 6025c772 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> 800dcb21 s1 PREPARE p FROM 'SELECT b + ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 60334120 s1 EXECUTE p USING @i
+# a longlong(22) charset 63 binary
+  = a
+  9007199254740994
+  rows 1
+>>> bfb6919f s1 EXECUTE p USING @t
+# a longlong(22) charset 63 binary
+  = a
+  9007199254740994
+  rows 1
+>>> 5f198fab s1 EXECUTE p USING @h
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740994.500000000000000000000000000000
+  rows 1
+>>> 65e4e765 s1 EXECUTE p USING @ht
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740994.500000000000000000000000000000
+  rows 1
+>>> 9264a9a4 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> c048f96d s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 5f25c5df s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> 9c711d22 s1 PREPARE p FROM 'SELECT b * ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 613342b3 s1 EXECUTE p USING @i
+# a longlong(40) charset 63 binary
+  = a
+  18014398509481984
+  rows 1
+>>> beb6900c s1 EXECUTE p USING @t
+# a longlong(40) charset 63 binary
+  = a
+  18014398509481984
+  rows 1
+>>> 5e198e18 s1 EXECUTE p USING @h
+# a newdecimal(67,30) charset 63 binary
+  = a
+  22517998136852480.000000000000000000000000000000
+  rows 1
+>>> 64e4e5d2 s1 EXECUTE p USING @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  22517998136852480.000000000000000000000000000000
+  rows 1
+>>> 9364ab37 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> bf48f7da s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 5e25c44c s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  8.112963841460668e31
+  rows 1
+>>> aab41a60 s1 PREPARE p FROM 'SELECT d * ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 66334a92 s1 EXECUTE p USING @i
+# a newdecimal(67,30) charset 63 binary
+  = a
+  18014398509481984.000000000000000000000000000000
+  rows 1
+>>> bdb68e79 s1 EXECUTE p USING @t
+# a newdecimal(67,30) charset 63 binary
+  = a
+  18014398509481984.000000000000000000000000000000
+  rows 1
+>>> 6519991d s1 EXECUTE p USING @h
+# a newdecimal(67,30) charset 63 binary
+  = a
+  22517998136852480.000000000000000000000000000000
+  rows 1
+>>> 5fe4ddf3 s1 EXECUTE p USING @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  22517998136852480.000000000000000000000000000000
+  rows 1
+>>> 9064a67e s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> ba48effb s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 5d25c2b9 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  8.112963841460668e31
+  rows 1
+>>> 161faa5d s1 PREPARE p FROM 'SELECT f + ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 67334c25 s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  1.000000000000002e15
+  rows 1
+>>> bcb68ce6 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  1.000000000000002e15
+  rows 1
+>>> 6419978a s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  1000000000000002.5
+  rows 1
+>>> 5ee4dc60 s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  1000000000000002.5
+  rows 1
+>>> 9164a811 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  1.000000000000002e15
+  rows 1
+>>> b948ee68 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 5c25c126 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  1.0007199254740992e16
+  rows 1
+>>> 9c7c62ed s1 PREPARE p FROM 'SELECT v + ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 6433476c s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> bbb68b53 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> 631995f7 s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> 61e4e119 s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> 8e64a358 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740994e15
+  rows 1
+>>> bc48f321 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 5b25bf93 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  1.8014398509481984e16
+  rows 1
+>>> bb37542a s1 PREPARE p FROM 'SELECT u - ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 653348ff s1 EXECUTE p USING @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  9007199254740990
+  rows 1
+>>> bab689c0 s1 EXECUTE p USING @t
+# a longlong(21) charset 63 unsigned binary
+  = a
+  9007199254740990
+  rows 1
+>>> 62199464 s1 EXECUTE p USING @h
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740989.500000000000000000000000000000
+  rows 1
+>>> 60e4df86 s1 EXECUTE p USING @ht
+# a newdecimal(68,30) charset 63 binary
+  = a
+  9007199254740989.500000000000000000000000000000
+  rows 1
+>>> 8f64a4eb s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  9.00719925474099e15
+  rows 1
+>>> bb48f18e s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 5a25be00 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  0
+  rows 1
+>>> e90b01b0 s1 PREPARE p FROM 'SELECT i / ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 6a3350de s1 EXECUTE p USING @i
+# a newdecimal(16,4) charset 63 binary
+  = a
+  1073741823.5000
+  rows 1
+>>> c9b6a15d s1 EXECUTE p USING @t
+# a newdecimal(16,4) charset 63 binary
+  = a
+  1073741823.5000
+  rows 1
+>>> 59198639 s1 EXECUTE p USING @h
+# a newdecimal(46,4) charset 63 binary
+  = a
+  858993458.8000
+  rows 1
+>>> 6be4f0d7 s1 EXECUTE p USING @ht
+# a newdecimal(46,4) charset 63 binary
+  = a
+  858993458.8000
+  rows 1
+>>> 8c64a032 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  1073741823.5
+  rows 1
+>>> b648e9af s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 6925d59d s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  0.0000002384185789905402
+  rows 1
+>>> 8a464f17 s1 PREPARE p FROM 'SELECT SUM(i + ?) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 6b335271 s1 EXECUTE p USING @i
+# a newdecimal(44) charset 63 binary
+  = a
+  2167723768
+  rows 1
+>>> c8b69fca s1 EXECUTE p USING @t
+# a newdecimal(44) charset 63 binary
+  = a
+  2167723768
+  rows 1
+>>> 581984a6 s1 EXECUTE p USING @h
+# a newdecimal(89,30) charset 63 binary
+  = a
+  2167723771.500000000000000000000000000000
+  rows 1
+>>> 6ae4ef44 s1 EXECUTE p USING @ht
+# a newdecimal(89,30) charset 63 binary
+  = a
+  2167723771.500000000000000000000000000000
+  rows 1
+>>> 8d64a1c5 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2167723768
+  rows 1
+>>> b548e81c s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 6825d40a s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  6.3050396950910696e16
+  rows 1
+>>> d882ff5d s1 PREPARE p FROM 'SELECT SUM(?) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 12b70dcb s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  14
+  rows 1
+>>> 61696c26 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  14
+  rows 1
+>>> 563f590a s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  17.5
+  rows 1
+>>> 4a50bb94 s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  17.5
+  rows 1
+>>> 9a7e9597 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  14
+  rows 1
+>>> 7dd8ebcc s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 9d78ace6 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  6.305039478318694e16
+  rows 1
+>>> 6f005f88 s1 PREPARE p FROM 'SELECT AVG(?) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 11b70c38 s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 62696db9 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 573f5a9d s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  2.5
+  rows 1
+>>> 4b50bd27 s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  2.5
+  rows 1
+>>> 997e9404 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 7ed8ed5f s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 9e78ae79 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740992e15
+  rows 1
+>>> 745091c2 s1 PREPARE p FROM 'SELECT MAX(?) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 14b710f1 s1 EXECUTE p USING @i
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 5f696900 s1 EXECUTE p USING @t
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 543f55e4 s1 EXECUTE p USING @h
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.500000000000000000000000000000
+  rows 1
+>>> 4c50beba s1 EXECUTE p USING @ht
+# a newdecimal(67,30) charset 63 binary
+  = a
+  2.500000000000000000000000000000
+  rows 1
+>>> 9c7e98bd s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 7fd8eef2 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 9b78a9c0 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740992e15
+  rows 1
+>>> 0a8365d3 s1 PREPARE p FROM 'SELECT COUNT(DISTINCT ?) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 13b70f5e s1 EXECUTE p USING @i
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 60696a93 s1 EXECUTE p USING @t
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 553f5777 s1 EXECUTE p USING @h
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 4d50c04d s1 EXECUTE p USING @ht
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 9b7e972a s1 EXECUTE p USING @e
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 80d8f085 s1 EXECUTE p USING @n
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 9c78ab53 s1 EXECUTE p USING @bt
+# a longlong(21) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> ec876d66 s1 PREPARE p FROM 'SELECT GROUP_CONCAT(? ORDER BY id) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 16b71417 s1 EXECUTE p USING @i
+# a long_blob(65536,31) charset 255
+  = a
+  2,2,2,2,2,2,2
+  rows 1
+>>> 65697272 s1 EXECUTE p USING @t
+# a long_blob(65536,31) charset 255
+  = a
+  2,2,2,2,2,2,2
+  rows 1
+>>> 523f52be s1 EXECUTE p USING @h
+# a long_blob(65536,31) charset 255
+  = a
+  2.5,2.5,2.5,2.5,2.5,2.5,2.5
+  rows 1
+>>> 4650b548 s1 EXECUTE p USING @ht
+# a long_blob(65536,31) charset 255
+  = a
+  2.5,2.5,2.5,2.5,2.5,2.5,2.5
+  rows 1
+>>> 967e8f4b s1 EXECUTE p USING @e
+# a long_blob(65536,31) charset 255
+  = a
+  2,2,2,2,2,2,2
+  rows 1
+>>> 79d8e580 s1 EXECUTE p USING @n
+# a long_blob(65536,31) charset 255
+  = a
+  \N
+  rows 1
+>>> a178b332 s1 EXECUTE p USING @bt
+# a long_blob(65536,31) charset 255
+  = a
+  9.007199254740992e15,9.007199254740992e15,9.007199254740992e15,9.007199254740992e15,9.007199254740992e15,9.007199254740992e15,9.007199254740992e15
+  rows 1
+>>> 4365f593 s1 PREPARE p FROM 'SELECT SUM(d * ?) AS a FROM t WHERE id < 8'
+  ok 0 Statement prepared
+>>> 15b71284 s1 EXECUTE p USING @i
+# a newdecimal(89,30) charset 63 binary
+  = a
+  36028797059444183.000000000000000000000000000000
+  rows 1
+>>> 66697405 s1 EXECUTE p USING @t
+# a newdecimal(89,30) charset 63 binary
+  = a
+  36028797059444183.000000000000000000000000000000
+  rows 1
+>>> 533f5451 s1 EXECUTE p USING @h
+# a newdecimal(89,30) charset 63 binary
+  = a
+  45035996324305228.750000000000000000000000000000
+  rows 1
+>>> 4750b6db s1 EXECUTE p USING @ht
+# a newdecimal(89,30) charset 63 binary
+  = a
+  45035996324305228.750000000000000000000000000000
+  rows 1
+>>> 957e8db8 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  3.602879705944418e16
+  rows 1
+>>> 7ad8e713 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> a278b4c5 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  1.6225927701152e32
+  rows 1
+>>> db7f7cbf s1 PREPARE p FROM 'SELECT -? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 18b7173d s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  -2
+  rows 1
+>>> 63696f4c s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  -2
+  rows 1
+>>> 503f4f98 s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  -2.5
+  rows 1
+>>> 4850b86e s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  -2.5
+  rows 1
+>>> 987e9271 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  -2
+  rows 1
+>>> 7bd8e8a6 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 9f78b00c s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  -9.007199254740992e15
+  rows 1
+>>> 009483e3 s1 PREPARE p FROM 'SELECT NOT ? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 17b715aa s1 EXECUTE p USING @i
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 646970df s1 EXECUTE p USING @t
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 513f512b s1 EXECUTE p USING @h
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 4950ba01 s1 EXECUTE p USING @ht
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 977e90de s1 EXECUTE p USING @e
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> 7cd8ea39 s1 EXECUTE p USING @n
+# a longlong(1) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> a078b19f s1 EXECUTE p USING @bt
+# a longlong(1) charset 63 binary
+  = a
+  0
+  rows 1
+>>> be5578a4 s1 PREPARE p FROM 'SELECT ~? AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 0ab70133 s1 EXECUTE p USING @i
+# a longlong(21) charset 63 unsigned binary
+  = a
+  18446744073709551613
+  rows 1
+>>> 696978be s1 EXECUTE p USING @t
+# a longlong(21) charset 63 unsigned binary
+  = a
+  18446744073709551613
+  rows 1
+>>> 4e3f4c72 s1 EXECUTE p USING @h
+# a longlong(21) charset 63 unsigned binary
+  = a
+  18446744073709551612
+  rows 1
+>>> 4250aefc s1 EXECUTE p USING @ht
+# a longlong(21) charset 63 unsigned binary
+  = a
+  18446744073709551612
+  rows 1
+>>> 927e88ff s1 EXECUTE p USING @e
+# a longlong(21) charset 63 unsigned binary
+  = a
+  18446744073709551613
+  rows 1
+>>> 85d8f864 s1 EXECUTE p USING @n
+# a longlong(21) charset 63 unsigned binary
+  = a
+  \N
+  rows 1
+>>> a578b97e s1 EXECUTE p USING @bt
+# a longlong(21) charset 63 unsigned binary
+  = a
+  18437736874454810623
+  rows 1
+>>> 8ea38f83 s1 PREPARE p FROM 'SELECT ABS(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 09b6ffa0 s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 6a697a51 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4f3f4e05 s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  2.5
+  rows 1
+>>> 4350b08f s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  2.5
+  rows 1
+>>> 917e876c s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 86d8f9f7 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> a678bb11 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740992e15
+  rows 1
+>>> 179f117b s1 PREPARE p FROM 'SELECT ROUND(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 80af6c30 s1 EXECUTE p USING @i
+# a newdecimal(37) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 7b67567d s1 EXECUTE p USING @t
+# a newdecimal(37) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 503d1101 s1 EXECUTE p USING @h
+# a newdecimal(37) charset 63 binary
+  = a
+  3
+  rows 1
+>>> bc582acf s1 EXECUTE p USING @ht
+# a newdecimal(37) charset 63 binary
+  = a
+  3
+  rows 1
+>>> 0876f3fc s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0fe08d67 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b776973d s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740992e15
+  rows 1
+>>> 089d0399 s1 PREPARE p FROM 'SELECT FLOOR(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 81af6dc3 s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 7a6754ea s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4f3d0f6e s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> bb58293c s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0976f58f s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 0ee08bd4 s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b67695aa s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740992e15
+  rows 1
+>>> c873c624 s1 PREPARE p FROM 'SELECT CEIL(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 82af6f56 s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 79675357 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 4e3d0ddb s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  3
+  rows 1
+>>> be582df5 s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  3
+  rows 1
+>>> 0a76f722 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 11e0908d s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b5769417 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  9.007199254740992e15
+  rows 1
+>>> b754e344 s1 PREPARE p FROM 'SELECT SIGN(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 83af70e9 s1 EXECUTE p USING @i
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 786751c4 s1 EXECUTE p USING @t
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 4d3d0c48 s1 EXECUTE p USING @h
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> bd582c62 s1 EXECUTE p USING @ht
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0b76f8b5 s1 EXECUTE p USING @e
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 10e08efa s1 EXECUTE p USING @n
+# a longlong(21) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b4769284 s1 EXECUTE p USING @bt
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 6b22c9c1 s1 PREPARE p FROM 'SELECT SQRT(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 84af727c s1 EXECUTE p USING @i
+# a double(23,31) charset 63 binary
+  = a
+  1.4142135623730951
+  rows 1
+>>> 77675031 s1 EXECUTE p USING @t
+# a double(23,31) charset 63 binary
+  = a
+  1.4142135623730951
+  rows 1
+>>> 543d174d s1 EXECUTE p USING @h
+# a double(23,31) charset 63 binary
+  = a
+  1.5811388300841898
+  rows 1
+>>> b8582483 s1 EXECUTE p USING @ht
+# a double(23,31) charset 63 binary
+  = a
+  1.5811388300841898
+  rows 1
+>>> 0476edb0 s1 EXECUTE p USING @e
+# a double(23,31) charset 63 binary
+  = a
+  1.4142135623730951
+  rows 1
+>>> 0be0871b s1 EXECUTE p USING @n
+# a double(23,31) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b37690f1 s1 EXECUTE p USING @bt
+# a double(23,31) charset 63 binary
+  = a
+  94906265.62425156
+  rows 1
+>>> 2ca1d568 s1 PREPARE p FROM 'SELECT HEX(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 85af740f s1 EXECUTE p USING @i
+# a var_string(64,31) charset 255
+  = a
+  2
+  rows 1
+>>> 76674e9e s1 EXECUTE p USING @t
+# a var_string(64,31) charset 255
+  = a
+  2
+  rows 1
+>>> 533d15ba s1 EXECUTE p USING @h
+# a var_string(64,31) charset 255
+  = a
+  3
+  rows 1
+>>> b75822f0 s1 EXECUTE p USING @ht
+# a var_string(64,31) charset 255
+  = a
+  3
+  rows 1
+>>> 0576ef43 s1 EXECUTE p USING @e
+# a var_string(64,31) charset 255
+  = a
+  2
+  rows 1
+>>> 0ae08588 s1 EXECUTE p USING @n
+# a var_string(64,31) charset 255
+  = a
+  \N
+  rows 1
+>>> b2768f5e s1 EXECUTE p USING @bt
+# a var_string(64,31) charset 255
+  = a
+  20000000000000
+  rows 1
+>>> 71a77f47 s1 PREPARE p FROM 'SELECT LENGTH(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 86af75a2 s1 EXECUTE p USING @i
+# a longlong(10) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 75674d0b s1 EXECUTE p USING @t
+# a longlong(10) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 523d1427 s1 EXECUTE p USING @h
+# a longlong(10) charset 63 binary
+  = a
+  3
+  rows 1
+>>> ba5827a9 s1 EXECUTE p USING @ht
+# a longlong(10) charset 63 binary
+  = a
+  3
+  rows 1
+>>> 0676f0d6 s1 EXECUTE p USING @e
+# a longlong(10) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0de08a41 s1 EXECUTE p USING @n
+# a longlong(10) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b1768dcb s1 EXECUTE p USING @bt
+# a longlong(10) charset 63 binary
+  = a
+  20
+  rows 1
+>>> 0fb84ab4 s1 PREPARE p FROM 'SELECT CHAR_LENGTH(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 87af7735 s1 EXECUTE p USING @i
+# a longlong(10) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 74674b78 s1 EXECUTE p USING @t
+# a longlong(10) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 513d1294 s1 EXECUTE p USING @h
+# a longlong(10) charset 63 binary
+  = a
+  3
+  rows 1
+>>> b9582616 s1 EXECUTE p USING @ht
+# a longlong(10) charset 63 binary
+  = a
+  3
+  rows 1
+>>> 0776f269 s1 EXECUTE p USING @e
+# a longlong(10) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0ce088ae s1 EXECUTE p USING @n
+# a longlong(10) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> b0768c38 s1 EXECUTE p USING @bt
+# a longlong(10) charset 63 binary
+  = a
+  20
+  rows 1
+>>> 323a3d0f s1 PREPARE p FROM 'SELECT CHARSET(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 88af78c8 s1 EXECUTE p USING @i
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 736749e5 s1 EXECUTE p USING @t
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 483d0469 s1 EXECUTE p USING @h
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> c4583767 s1 EXECUTE p USING @ht
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 10770094 s1 EXECUTE p USING @e
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 07e080cf s1 EXECUTE p USING @n
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> af768aa5 s1 EXECUTE p USING @bt
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> ec15fece s1 PREPARE p FROM 'SELECT COLLATION(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 89af7a5b s1 EXECUTE p USING @i
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 72674852 s1 EXECUTE p USING @t
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 473d02d6 s1 EXECUTE p USING @h
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> c35835d4 s1 EXECUTE p USING @ht
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 11770227 s1 EXECUTE p USING @e
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 06e07f3c s1 EXECUTE p USING @n
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> ae768912 s1 EXECUTE p USING @bt
+# a var_string(256,31) charset 255
+  = a
+  binary
+  rows 1
+>>> 2956d493 s1 PREPARE p FROM 'SELECT COERCIBILITY(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 86b1b439 s1 EXECUTE p USING @i
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> 75650e74 s1 EXECUTE p USING @t
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> 4a3ac8f8 s1 EXECUTE p USING @h
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> b655e2c6 s1 EXECUTE p USING @ht
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> 0e793c05 s1 EXECUTE p USING @e
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> 09de455e s1 EXECUTE p USING @n
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> b1744f34 s1 EXECUTE p USING @bt
+# a longlong(10) charset 63 not_null binary
+  = a
+  5
+  rows 1
+>>> c76a6aa7 s1 PREPARE p FROM 'SELECT UPPER(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 85b1b2a6 s1 EXECUTE p USING @i
+# a var_string(84,31) charset 255
+  = a
+  2
+  rows 1
+>>> 76651007 s1 EXECUTE p USING @t
+# a var_string(84,31) charset 255
+  = a
+  2
+  rows 1
+>>> 4b3aca8b s1 EXECUTE p USING @h
+# a var_string(268,31) charset 255
+  = a
+  2.5
+  rows 1
+>>> b755e459 s1 EXECUTE p USING @ht
+# a var_string(268,31) charset 255
+  = a
+  2.5
+  rows 1
+>>> 0d793a72 s1 EXECUTE p USING @e
+# a var_string(88,31) charset 255
+  = a
+  2
+  rows 1
+>>> 0ade46f1 s1 EXECUTE p USING @n
+# a var_string(88,31) charset 255
+  = a
+  \N
+  rows 1
+>>> b27450c7 s1 EXECUTE p USING @bt
+# a var_string(88,31) charset 255
+  = a
+  9.007199254740992E15
+  rows 1
+>>> b2673e0c s1 PREPARE p FROM 'SELECT BIN(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 84b1b113 s1 EXECUTE p USING @i
+# a var_string(260,31) charset 255
+  = a
+  10
+  rows 1
+>>> 7765119a s1 EXECUTE p USING @t
+# a var_string(260,31) charset 255 unsigned
+  = a
+  10
+  rows 1
+>>> 4c3acc1e s1 EXECUTE p USING @h
+# a var_string(260,31) charset 255
+  = a
+  10
+  rows 1
+>>> b455dfa0 s1 EXECUTE p USING @ht
+# a var_string(260,31) charset 255 unsigned
+  = a
+  10
+  rows 1
+>>> 0c7938df s1 EXECUTE p USING @e
+# a var_string(260,31) charset 255
+  = a
+  10
+  rows 1
+>>> 07de4238 s1 EXECUTE p USING @n
+# a var_string(260,31) charset 255 unsigned
+  = a
+  \N
+  rows 1
+>>> b374525a s1 EXECUTE p USING @bt
+# a var_string(260,31) charset 255 unsigned
+  = a
+  1001
+  rows 1
+>>> 4ac5388f s1 PREPARE p FROM 'SELECT MD5(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 83b1af80 s1 EXECUTE p USING @i
+# a var_string(128,31) charset 255
+  = a
+  c81e728d9d4c2f636f067f89cc14862c
+  rows 1
+>>> 7865132d s1 EXECUTE p USING @t
+# a var_string(128,31) charset 255
+  = a
+  c81e728d9d4c2f636f067f89cc14862c
+  rows 1
+>>> 4d3acdb1 s1 EXECUTE p USING @h
+# a var_string(128,31) charset 255
+  = a
+  8221435bcce913b5c2dc22eaf6cb6590
+  rows 1
+>>> b555e133 s1 EXECUTE p USING @ht
+# a var_string(128,31) charset 255
+  = a
+  8221435bcce913b5c2dc22eaf6cb6590
+  rows 1
+>>> 0b79374c s1 EXECUTE p USING @e
+# a var_string(128,31) charset 255
+  = a
+  c81e728d9d4c2f636f067f89cc14862c
+  rows 1
+>>> 08de43cb s1 EXECUTE p USING @n
+# a var_string(128,31) charset 255
+  = a
+  \N
+  rows 1
+>>> b47453ed s1 EXECUTE p USING @bt
+# a var_string(128,31) charset 255
+  = a
+  bf5d6d029bfbb0e3b6c0a0c4b282e123
+  rows 1
+>>> fa745a6e s1 PREPARE p FROM 'SELECT CAST(? AS DECIMAL(20,2)) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 8ab1ba85 s1 EXECUTE p USING @i
+# a newdecimal(22,2) charset 63 binary
+  = a
+  2.00
+  rows 1
+>>> 71650828 s1 EXECUTE p USING @t
+# a newdecimal(22,2) charset 63 binary
+  = a
+  2.00
+  rows 1
+>>> 4e3acf44 s1 EXECUTE p USING @h
+# a newdecimal(22,2) charset 63 binary
+  = a
+  2.50
+  rows 1
+>>> ba55e912 s1 EXECUTE p USING @ht
+# a newdecimal(22,2) charset 63 binary
+  = a
+  2.50
+  rows 1
+>>> 0a7935b9 s1 EXECUTE p USING @e
+# a newdecimal(22,2) charset 63 binary
+  = a
+  2.00
+  rows 1
+>>> 0dde4baa s1 EXECUTE p USING @n
+# a newdecimal(22,2) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> ad7448e8 s1 EXECUTE p USING @bt
+# a newdecimal(22,2) charset 63 binary
+  = a
+  9007199254740993.00
+  rows 1
+>>> ea8775a4 s1 PREPARE p FROM 'SELECT CAST(? AS JSON) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 89b1b8f2 s1 EXECUTE p USING @i
+# a json(4294967292,31) charset 255 binary
+  = a
+  2
+  rows 1
+>>> 726509bb s1 EXECUTE p USING @t
+# a json(4294967292,31) charset 255 binary
+  = a
+  2
+  rows 1
+>>> 4f3ad0d7 s1 EXECUTE p USING @h
+# a json(4294967292,31) charset 255 binary
+  = a
+  2.5
+  rows 1
+>>> bb55eaa5 s1 EXECUTE p USING @ht
+# a json(4294967292,31) charset 255 binary
+  = a
+  2.5
+  rows 1
+>>> 09793426 s1 EXECUTE p USING @e
+# a json(4294967292,31) charset 255 binary
+  = a
+  2.0
+  rows 1
+>>> 0ede4d3d s1 EXECUTE p USING @n
+# a json(4294967292,31) charset 255 binary
+  = a
+  \N
+  rows 1
+>>> ae744a7b s1 EXECUTE p USING @bt
+# a json(4294967292,31) charset 255 binary
+  = a
+  9007199254740993
+  rows 1
+>>> d73afd4f s1 PREPARE p FROM 'SELECT JSON_ARRAY(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 88b1b75f s1 EXECUTE p USING @i
+# a json(4294967292,31) charset 255 binary
+  = a
+  [2]
+  rows 1
+>>> 73650b4e s1 EXECUTE p USING @t
+# a json(4294967292,31) charset 255 binary
+  = a
+  [2]
+  rows 1
+>>> 503ad26a s1 EXECUTE p USING @h
+# a json(4294967292,31) charset 255 binary
+  = a
+  [2.5]
+  rows 1
+>>> b855e5ec s1 EXECUTE p USING @ht
+# a json(4294967292,31) charset 255 binary
+  = a
+  [2.5]
+  rows 1
+>>> 08793293 s1 EXECUTE p USING @e
+# a json(4294967292,31) charset 255 binary
+  = a
+  [2.0]
+  rows 1
+>>> 0bde4884 s1 EXECUTE p USING @n
+# a json(4294967292,31) charset 255 binary
+  = a
+  [null]
+  rows 1
+>>> af744c0e s1 EXECUTE p USING @bt
+# a json(4294967292,31) charset 255 binary
+  = a
+  [9.007199254740992e15]
+  rows 1
+>>> e49be6d4 s1 PREPARE p FROM 'SELECT JSON_OBJECT(''a'', ?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 87b1b5cc s1 EXECUTE p USING @i
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": 2}
+  rows 1
+>>> 74650ce1 s1 EXECUTE p USING @t
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": 2}
+  rows 1
+>>> 513ad3fd s1 EXECUTE p USING @h
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": 2.5}
+  rows 1
+>>> b955e77f s1 EXECUTE p USING @ht
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": 2.5}
+  rows 1
+>>> 07793100 s1 EXECUTE p USING @e
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": 2.0}
+  rows 1
+>>> 0cde4a17 s1 EXECUTE p USING @n
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": null}
+  rows 1
+>>> b0744da1 s1 EXECUTE p USING @bt
+# a json(4294967292,31) charset 255 binary
+  = a
+  {"a": 9.007199254740992e15}
+  rows 1
+>>> 68f9ffef s1 PREPARE p FROM 'SELECT DATE(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 811d2c33 s1 EXECUTE p USING @dt
+# a date(10) charset 63 binary
+  = a
+  2024-01-02
+  rows 1
+>>> d61ffac1 s1 EXECUTE p USING @dn
+# a date(10) charset 63 binary
+  = a
+  2024-01-02
+  rows 1
+>>> 8eb1c0d1 s1 EXECUTE p USING @i
+# a date(10) charset 63 binary
+  = a
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> 01de38c6 s1 EXECUTE p USING @n
+# a date(10) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 7ac8f500 s1 PREPARE p FROM 'SELECT UNIX_TIMESTAMP(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 8db1bf3e s1 EXECUTE p USING @i
+# a newdecimal(19,6) charset 63 binary
+  = a
+  0.000000
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> 6d6501dc s1 EXECUTE p USING @t
+# a newdecimal(19,6) charset 63 binary
+  = a
+  0.000000
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> be55ef5e s1 EXECUTE p USING @ht
+# a newdecimal(19,6) charset 63 binary
+  = a
+  0.000000
+  rows 1
+  warning 1292 Incorrect datetime value: '2.5'
+>>> 02de3a59 s1 EXECUTE p USING @n
+# a newdecimal(19,6) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> f0d0dd42 s1 PREPARE p FROM 'SELECT DATEDIFF(?, ''2024-01-01'') AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 801d2aa0 s1 EXECUTE p USING @dt
+# a longlong(9) charset 63 binary
+  = a
+  1
+  rows 1
+>>> d51ff92e s1 EXECUTE p USING @dn
+# a longlong(9) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 84be7d06 s1 EXECUTE p USING @i
+# a longlong(9) charset 63 binary
+  = a
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2'
+>>> 0bd17c91 s1 EXECUTE p USING @n
+# a longlong(9) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 9a51ef50 s1 PREPARE p FROM 'SELECT SEC_TO_TIME(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 85be7e99 s1 EXECUTE p USING @i
+# a time(17,6) charset 63 binary
+  = a
+  00:00:02.000000
+  rows 1
+>>> 6e65036f s1 EXECUTE p USING @t
+# a time(17,6) charset 63 binary
+  = a
+  00:00:02.000000
+  rows 1
+>>> bf55f0f1 s1 EXECUTE p USING @ht
+# a time(17,6) charset 63 binary
+  = a
+  00:00:02.500000
+  rows 1
+>>> 0ad17afe s1 EXECUTE p USING @n
+# a time(17,6) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> bbc99d1d s1 PREPARE p FROM 'SELECT FROM_UNIXTIME(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 82be79e0 s1 EXECUTE p USING @i
+# a datetime(26,6) charset 63 binary
+  = a
+  1970-01-01 00:00:02.000000
+  rows 1
+>>> ef61fceb s1 EXECUTE p USING @t
+# a datetime(26,6) charset 63 binary
+  = a
+  1970-01-01 00:00:02.000000
+  rows 1
+>>> b84919f9 s1 EXECUTE p USING @ht
+# a datetime(26,6) charset 63 binary
+  = a
+  1970-01-01 00:00:02.500000
+  rows 1
+>>> 09d1796b s1 EXECUTE p USING @n
+# a datetime(26,6) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 6df5f844 s1 PREPARE p FROM 'SELECT FORMAT(?, 2) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 83be7b73 s1 EXECUTE p USING @i
+# a var_string(484,31) charset 255
+  = a
+  2.00
+  rows 1
+>>> ee61fb58 s1 EXECUTE p USING @t
+# a var_string(484,31) charset 255
+  = a
+  2.00
+  rows 1
+>>> 423abc60 s1 EXECUTE p USING @h
+# a var_string(484,31) charset 255
+  = a
+  2.50
+  rows 1
+>>> b7491866 s1 EXECUTE p USING @ht
+# a var_string(484,31) charset 255
+  = a
+  2.50
+  rows 1
+>>> 1679489d s1 EXECUTE p USING @e
+# a var_string(244,31) charset 255
+  = a
+  2.00
+  rows 1
+>>> 08d177d8 s1 EXECUTE p USING @n
+# a var_string(244,31) charset 255
+  = a
+  \N
+  rows 1
+>>> a974429c s1 EXECUTE p USING @bt
+# a var_string(244,31) charset 255
+  = a
+  9,007,199,254,740,992.00
+  rows 1
+>>> 08c72d8e s1 PREPARE p FROM 'SELECT ? IS TRUE AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 88be8352 s1 EXECUTE p USING @i
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> f1620011 s1 EXECUTE p USING @t
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 433abdf3 s1 EXECUTE p USING @h
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> b64916d3 s1 EXECUTE p USING @ht
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 1579470a s1 EXECUTE p USING @e
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 0fd182dd s1 EXECUTE p USING @n
+# a longlong(1) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> aa74442f s1 EXECUTE p USING @bt
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 3c943b3c s1 PREPARE p FROM 'SELECT INET_NTOA(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 89be84e5 s1 EXECUTE p USING @i
+# a var_string(124,31) charset 255
+  = a
+  0.0.0.2
+  rows 1
+>>> f061fe7e s1 EXECUTE p USING @t
+# a var_string(124,31) charset 255
+  = a
+  0.0.0.2
+  rows 1
+>>> 544c21d7 s1 EXECUTE p USING @h
+# a var_string(124,31) charset 255
+  = a
+  0.0.0.3
+  rows 1
+>>> b5491540 s1 EXECUTE p USING @ht
+# a var_string(124,31) charset 255
+  = a
+  0.0.0.3
+  rows 1
+>>> 9c71ccca s1 EXECUTE p USING @e
+# a var_string(124,31) charset 255
+  = a
+  0.0.0.2
+  rows 1
+>>> 0ed1814a s1 EXECUTE p USING @n
+# a var_string(124,31) charset 255
+  = a
+  \N
+  rows 1
+>>> 2b713dab s1 EXECUTE p USING @bt
+# a var_string(124,31) charset 255
+  = a
+  \N
+  rows 1
+  warning 1411 Incorrect integer value: '?' for function inet_ntoa
+>>> be9fb78e s1 PREPARE p FROM 'SELECT BIT_COUNT(?) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 86be802c s1 EXECUTE p USING @i
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> f3620337 s1 EXECUTE p USING @t
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 534c2044 s1 EXECUTE p USING @h
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> bc492045 s1 EXECUTE p USING @ht
+# a longlong(21) charset 63 binary
+  = a
+  2
+  rows 1
+>>> 9d71ce5d s1 EXECUTE p USING @e
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 0dd17fb7 s1 EXECUTE p USING @n
+# a longlong(21) charset 63 binary
+  = a
+  \N
+  rows 1
+>>> 2a713c18 s1 EXECUTE p USING @bt
+# a longlong(21) charset 63 binary
+  = a
+  1
+  rows 1
+>>> c7237e7f s1 PREPARE p FROM 'SELECT ELT(?, ''x'', ''y'') AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 87be81bf s1 EXECUTE p USING @i
+# a var_string(4,31) charset 255
+  = a
+  y
+  rows 1
+>>> f26201a4 s1 EXECUTE p USING @t
+# a var_string(4,31) charset 255
+  = a
+  y
+  rows 1
+>>> 564c24fd s1 EXECUTE p USING @h
+# a var_string(4,31) charset 255
+  = a
+  \N
+  rows 1
+>>> bb491eb2 s1 EXECUTE p USING @ht
+# a var_string(4,31) charset 255
+  = a
+  \N
+  rows 1
+>>> 9a71c9a4 s1 EXECUTE p USING @e
+# a var_string(4,31) charset 255
+  = a
+  y
+  rows 1
+>>> 0cd17e24 s1 EXECUTE p USING @n
+# a var_string(4,31) charset 255
+  = a
+  \N
+  rows 1
+>>> 2d7140d1 s1 EXECUTE p USING @bt
+# a var_string(4,31) charset 255
+  = a
+  \N
+  rows 1
+>>> 2178cfde s1 PREPARE p FROM 'SELECT FIELD(?, 1, ''2'') AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 8cbe899e s1 EXECUTE p USING @i
+# a longlong(3) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> f562065d s1 EXECUTE p USING @t
+# a longlong(3) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> 554c236a s1 EXECUTE p USING @h
+# a longlong(3) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> ba491d1f s1 EXECUTE p USING @ht
+# a longlong(3) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> 9b71cb37 s1 EXECUTE p USING @e
+# a longlong(3) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> 03d16ff9 s1 EXECUTE p USING @n
+# a longlong(3) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> 2c713f3e s1 EXECUTE p USING @bt
+# a longlong(3) charset 63 not_null binary
+  = a
+  0
+  rows 1
+>>> 7159fa48 s1 PREPARE p FROM 'SELECT INTERVAL(?, 1, 2, 3) AS a FROM t WHERE id = 6'
+  ok 0 Statement prepared
+>>> 8dbe8b31 s1 EXECUTE p USING @i
+# a longlong(2) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> f46204ca s1 EXECUTE p USING @t
+# a longlong(2) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> 504c1b8b s1 EXECUTE p USING @h
+# a longlong(2) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> b9491b8c s1 EXECUTE p USING @ht
+# a longlong(2) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> 9871c67e s1 EXECUTE p USING @e
+# a longlong(2) charset 63 not_null binary
+  = a
+  2
+  rows 1
+>>> 02d16e66 s1 EXECUTE p USING @n
+# a longlong(2) charset 63 not_null binary
+  = a
+  -1
+  rows 1
+>>> 2f7143f7 s1 EXECUTE p USING @bt
+# a longlong(2) charset 63 not_null binary
+  = a
+  3
+  rows 1
+>>> 179f65d5 s1 PREPARE p FROM 'SELECT i, COUNT(*) FROM t GROUP BY i > ?, i ORDER BY i'
+  ok 0 Statement prepared
+>>> 8ac0c50f s1 EXECUTE p USING @i
+# i long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = i | COUNT(*)
+  \N | 1
+  -1 | 1
+  0 | 1
+  1 | 1
+  2 | 2
+  3 | 1
+  20240102 | 1
+  2147483647 | 1
+  rows 8
+>>> e761f053 s1 EXECUTE p USING @t
+# i long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = i | COUNT(*)
+  \N | 1
+  -1 | 1
+  0 | 1
+  1 | 1
+  2 | 2
+  3 | 1
+  20240102 | 1
+  2147483647 | 1
+  rows 8
+>>> 4f4c19f8 s1 EXECUTE p USING @h
+# i long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = i | COUNT(*)
+  \N | 1
+  -1 | 1
+  0 | 1
+  1 | 1
+  2 | 2
+  3 | 1
+  20240102 | 1
+  2147483647 | 1
+  rows 8
+>>> 5e5f5c94 s1 PREPARE p FROM 'SELECT id FROM t ORDER BY i = ? DESC, id'
+  ok 0 Statement prepared
+>>> 89c0c37c s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 9
+>>> e661eec0 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 9
+>>> 5118c6ab s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  9
+  1
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 9
+>>> 0ef64e85 s1 PREPARE p FROM 'SELECT id FROM t ORDER BY v = ? DESC, id'
+  ok 0 Statement prepared
+>>> 8cc0c835 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  9
+  1
+  5
+  6
+  7
+  8
+  rows 9
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> e95fb4e2 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  9
+  1
+  5
+  6
+  7
+  8
+  rows 9
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 5018c518 s1 EXECUTE p USING @z
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  9
+  1
+  5
+  6
+  7
+  8
+  rows 9
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-02'
+>>> 790f1d03 s1 PREPARE p FROM 'SELECT DISTINCT i > ? FROM t ORDER BY 1'
+  ok 0 Statement prepared
+>>> 8bc0c6a2 s1 EXECUTE p USING @i
+# i > ? long(1) charset 63 num
+  = i > ?
+  \N
+  0
+  1
+  rows 3
+>>> ea5fb675 s1 EXECUTE p USING @t
+# i > ? long(1) charset 63 num
+  = i > ?
+  \N
+  0
+  1
+  rows 3
+>>> a34cbecd s1 PREPARE p FROM 'SELECT v, COUNT(*) AS c FROM t GROUP BY v HAVING c = ? ORDER BY v'
+  ok 0 Statement prepared
+>>> 86c0bec3 s1 EXECUTE p USING @i
+# v var_string(120) charset 255 num from test.t
+# c longlong(21) charset 63 not_null
+  = v | c
+  rows 0
+>>> e75fb1bc s1 EXECUTE p USING @t
+# v var_string(120) charset 255 num from test.t
+# c longlong(21) charset 63 not_null
+  = v | c
+  rows 0
+>>> 9971c811 s1 EXECUTE p USING @e
+# v var_string(120) charset 255 num from test.t
+# c longlong(21) charset 63 not_null
+  = v | c
+  rows 0
+>>> 9eb391b1 s1 PREPARE p FROM 'SELECT id, i FROM t UNION SELECT ?, 0 ORDER BY 1, 2'
+  ok 0 Statement prepared
+>>> 85c0bd30 s1 EXECUTE p USING @i
+# id longlong(21) charset 63
+# i longlong(11) charset 63
+  = id | i
+  1 | 1
+  2 | 0
+  2 | 2
+  3 | 3
+  4 | -1
+  5 | 0
+  6 | 2147483647
+  7 | 20240102
+  8 | \N
+  9 | 2
+  rows 10
+>>> e85fb34f s1 EXECUTE p USING @t
+# id longlong(21) charset 63
+# i longlong(11) charset 63
+  = id | i
+  1 | 1
+  2 | 0
+  2 | 2
+  3 | 3
+  4 | -1
+  5 | 0
+  6 | 2147483647
+  7 | 20240102
+  8 | \N
+  9 | 2
+  rows 10
+>>> 5318c9d1 s1 EXECUTE p USING @z
+# id longlong(21) charset 63
+# i longlong(11) charset 63
+  = id | i
+  1 | 1
+  2 | 0
+  2 | 2
+  3 | 3
+  4 | -1
+  5 | 0
+  6 | 2147483647
+  7 | 20240102
+  8 | \N
+  9 | 2
+  rows 10
+>>> af855ea1 s1 EXECUTE p USING @x
+# id longlong(21) charset 63
+# i longlong(11) charset 63
+  = id | i
+  0 | 0
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | -1
+  5 | 0
+  6 | 2147483647
+  7 | 20240102
+  8 | \N
+  9 | 2
+  rows 10
+>>> 6158c5a6 s1 PREPARE p FROM 'SELECT v FROM t WHERE id < 3 UNION SELECT ? ORDER BY 1'
+  ok 0 Statement prepared
+>>> 88c0c1e9 s1 EXECUTE p USING @i
+# v var_string(120) charset 255
+  = v
+  1
+  2
+  rows 2
+>>> e55fae96 s1 EXECUTE p USING @t
+# v var_string(120) charset 255
+  = v
+  1
+  2
+  rows 2
+>>> 5218c83e s1 EXECUTE p USING @z
+# v var_string(120) charset 255
+  = v
+  1
+  2
+  rows 2
+>>> f34b9275 s1 EXECUTE p USING @d
+# v var_string(268) charset 255
+  = v
+  1
+  2
+  2.0
+  rows 3
+>>> c3023a86 s1 PREPARE p FROM 'SELECT id, LAG(i, 1, ?) OVER (ORDER BY id) AS a FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 87c0c056 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(21) charset 63
+  = id | a
+  1 | 2
+  2 | 1
+  3 | 2
+  4 | 3
+  5 | -1
+  6 | 0
+  7 | 2147483647
+  8 | 20240102
+  9 | \N
+  rows 9
+>>> e65fb029 s1 EXECUTE p USING @t
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(21) charset 63
+  = id | a
+  1 | 2
+  2 | 1
+  3 | 2
+  4 | 3
+  5 | -1
+  6 | 0
+  7 | 2147483647
+  8 | 20240102
+  9 | \N
+  rows 9
+>>> ae855d0e s1 EXECUTE p USING @x
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(21) charset 63
+  = id | a
+  1 | 0
+  2 | 1
+  3 | 2
+  4 | 3
+  5 | -1
+  6 | 0
+  7 | 2147483647
+  8 | 20240102
+  9 | \N
+  rows 9
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> f5d76993 s1 PREPARE p FROM 'SELECT ? AS a UNION ALL SELECT id FROM t WHERE id < 3 ORDER BY a'
+  ok 0 Statement prepared
+>>> 92c0d1a7 s1 EXECUTE p USING @i
+# a longlong(21) charset 63
+  = a
+  1
+  2
+  2
+  rows 3
+>>> e35fab70 s1 EXECUTE p USING @t
+# a longlong(21) charset 63
+  = a
+  1
+  2
+  2
+  rows 3
+>>> ad855b7b s1 EXECUTE p USING @x
+# a longlong(21) charset 63
+  = a
+  0
+  1
+  2
+  rows 3
+>>> 44a343f3 s1 PREPARE p FROM 'WITH RECURSIVE r AS (SELECT ? AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT
+  ok 0 Statement prepared
+>>> 91c0d014 s1 EXECUTE p USING @i
+# n longlong(21) charset 63
+  = n
+  2
+  3
+  4
+  5
+  rows 4
+>>> e45fad03 s1 EXECUTE p USING @t
+# n longlong(21) charset 63
+  = n
+  2
+  3
+  4
+  5
+  rows 4
+>>> 524c1eb1 s1 EXECUTE p USING @h
+# n newdecimal(67,30) charset 63
+  = n
+  2.500000000000000000000000000000
+  3.500000000000000000000000000000
+  4.500000000000000000000000000000
+  5.500000000000000000000000000000
+  rows 4
+>>> 15a60a4d s1 PREPARE p FROM 'SELECT * FROM (SELECT ? AS a) x WHERE a = 2'
+  ok 0 Statement prepared
+>>> 18b955d4 s1 EXECUTE p USING @i
+# a longlong(21) charset 63
+  = a
+  2
+  rows 1
+>>> f15fc17a s1 EXECUTE p USING @t
+# a longlong(21) charset 63
+  = a
+  2
+  rows 1
+>>> 5518ccf7 s1 EXECUTE p USING @z
+# a longlong(21) charset 63
+  = a
+  2
+  rows 1
+>>> 9671c358 s1 EXECUTE p USING @e
+# a double(23,31) charset 63
+  = a
+  2
+  rows 1
+>>> 4cb18d51 s1 PREPARE p FROM 'SELECT * FROM (SELECT ? AS a) x WHERE a = ''2'''
+  ok 0 Statement prepared
+>>> 19b95767 s1 EXECUTE p USING @i
+# a longlong(21) charset 63
+  = a
+  2
+  rows 1
+>>> f25fc30d s1 EXECUTE p USING @t
+# a longlong(21) charset 63
+  = a
+  2
+  rows 1
+>>> 5418cb64 s1 EXECUTE p USING @z
+# a longlong(21) charset 63
+  = a
+  2
+  rows 1
+>>> 9771c4eb s1 EXECUTE p USING @e
+# a double(23,31) charset 63
+  = a
+  2
+  rows 1
+>>> 268d8742 s1 PREPARE p FROM 'SELECT id FROM t LIMIT ?'
+  ok 0 Statement prepared
+>>> 1ab958fa s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 61a640f6 s1 PREPARE p FROM 'SELECT id FROM t ORDER BY id LIMIT 1 OFFSET ?'
+  ok 0 Statement prepared
+>>> 1bb95a8d s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  rows 1
+>>> 602b16a0 s1 PREPARE p FROM 'SELECT id FROM t ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+>>> e35d6cd9 s1 EXECUTE p USING @t
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 514c1d1e s1 EXECUTE p USING @h
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 9471c032 s1 EXECUTE p USING @e
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 05cf3488 s1 EXECUTE p USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e8cf78f3 s1 EXECUTE p USING @neg
+  error 1690 22003 unsigned integer value is out of range in 'EXECUTE'
+>>> ac8559e8 s1 EXECUTE p USING @x
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 14b94f88 s1 EXECUTE p USING @i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
