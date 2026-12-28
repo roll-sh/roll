@@ -495,6 +495,8 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
                 println!("  queries       {:>14}", n("queries"));
                 println!("  rows read     {:>14}{}", n("rows_read"), usd("rows_read_usd"));
                 println!("  rows written  {:>14}{}", n("rows_written"), usd("rows_written_usd"));
+                // (It has no price.)
+                println!("  working time  {:>14}", format!("{:.1} s", n("work_ms") / 1000.0));
                 println!("  storage       {:>14}{}", bytes(n("storage_bytes")), usd("storage_usd"));
                 if u["cost"].is_object() {
                     println!("  total                       {}", usd("total_usd"));

@@ -53,8 +53,6 @@ const PARAM: usize = 80;
 struct Conn<E: Engine> {
     // Before `entry` and the lease in it: a session must go before its database.
     life: Life<E>,
-    /// What it computes, while its session is awake or it has a command.
-    runs: Option<Arc<Runs>>,
     node: Arc<Node<E>>,
     entry: Entry,
     db: String,
@@ -248,13 +246,13 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, runs: None, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
     }
 }
 
 impl<E: Engine> Conn<E> {
     fn runs(&mut self) -> Arc<Runs> {
-        self.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
+        self.wire.output.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
     }
 
     async fn begin(&mut self) -> Next {
@@ -467,7 +465,7 @@ impl<E: Engine> Conn<E> {
                     let asleep = Arc::new(Asleep::new(state, types_size(&self.statements), &self.entry.of));
                     *self.entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                     self.life = Life::Asleep(asleep);
-                    self.runs = None;
+                    self.wire.output.runs = None;
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
                     drop(lease);
                     self.wire.output.tenure = None;
@@ -601,7 +599,7 @@ impl<E: Engine> Conn<E> {
         match &mut self.life {
             Life::Awake { session, .. } => session.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
             // (One that was answered asleep.)
-            _ => (self.wire.output.tenure, self.runs) = (None, None),
+            _ => (self.wire.output.tenure, self.wire.output.runs) = (None, None),
         }
         self.wire.shrink(false);
         if !asks_nothing {

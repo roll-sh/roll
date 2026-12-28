@@ -19,6 +19,10 @@ pub struct Used {
     pub commits: i64,
     /// Times it was opened from object storage.
     pub wakes: i64,
+    /// Processor time that its clients' statements had, in microseconds: from the command as it was read to its answer's rows, also
+    /// for one that failed, was stopped, or whose client left. No waiting is in it (for a lock, storage, the client, a turn), and
+    /// nothing that roll does by itself: opening and closing, merges, uploads.
+    pub work_us: i64,
     /// Its data now, when it's known.
     pub size_bytes: Option<i64>,
     /// What it stores that no other database shares (its history too), when it's known.
@@ -42,6 +46,7 @@ impl Used {
             (&mut self.rows_written, o.rows_written),
             (&mut self.commits, o.commits),
             (&mut self.wakes, o.wakes),
+            (&mut self.work_us, o.work_us),
         ] {
             *mine = mine.saturating_add(more).clamp(0, MOST);
         }
@@ -165,6 +170,7 @@ pub struct Day {
     pub rows_written: i64,
     pub commits: i64,
     pub wakes: i64,
+    pub work_us: i64,
     /// At its end, and until the next day it was used. What it pays for others' branches is in it
     /// ([`Catalog::keep`](crate::Catalog::keep)).
     pub stored_bytes: i64,
@@ -179,6 +185,8 @@ pub struct Totals {
     pub rows_written: i64,
     pub commits: i64,
     pub wakes: i64,
+    /// [`Used::work_us`] in milliseconds. (Of all days together, rounded once.)
+    pub work_ms: i64,
     pub storage_bytes: i64,
     pub by_day: Vec<DayView>,
     /// `None` while there are no prices.
@@ -193,6 +201,12 @@ pub struct DayView {
     pub rows_written: i64,
     pub commits: i64,
     pub wakes: i64,
+    pub work_ms: i64,
+}
+
+/// Microseconds as whole milliseconds.
+fn ms(us: i64) -> i64 {
+    us.saturating_add(500).div_euclid(1000)
 }
 
 #[derive(Debug, Serialize)]
@@ -238,8 +252,9 @@ fn totals(id: &str, days: i64, used: &[Day], now_ms: i64, prices: Option<Prices>
         rows_written,
         commits: sum(|d| d.commits),
         wakes: sum(|d| d.wakes),
+        work_ms: ms(sum(|d| d.work_us)),
         storage_bytes: used.last().map_or(0, |d| d.stored_bytes),
-        by_day: within.iter().map(|d| DayView { day: date(d.day), queries: d.queries, rows_read: d.rows_read, rows_written: d.rows_written, commits: d.commits, wakes: d.wakes }).collect(),
+        by_day: within.iter().map(|d| DayView { day: date(d.day), queries: d.queries, rows_read: d.rows_read, rows_written: d.rows_written, commits: d.commits, wakes: d.wakes, work_ms: ms(d.work_us) }).collect(),
         cost,
     }
 }
@@ -281,10 +296,13 @@ mod tests {
     fn storage_is_paid_between_days_of_use_and_only_within_the_window() {
         assert_eq!((date(0), date(11_016), date(20_813)), ("1970-01-01".into(), "2000-02-29".into(), "2026-12-26".into()));
         let p = Prices { usd_per_gb_month: 0.25, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1.0 };
-        let day = |day, stored_bytes| Day { day, queries: 1, rows_read: 2_000_000, rows_written: 1_000_000, commits: 3, wakes: 1, stored_bytes };
+        let day = |day, stored_bytes| Day { day, queries: 1, rows_read: 2_000_000, rows_written: 1_000_000, commits: 3, wakes: 1, work_us: 1_400, stored_bytes };
         // Now is the end of day 99, the window its last 10 days. Used before it with 3 GB, on day 95 with 1 GB.
         let t = totals("sq-a", 10, &[day(50, 3_000_000_000), day(95, 1_000_000_000)], 100 * DAY_MS - 1, Some(p));
         assert_eq!((t.queries, t.rows_written, t.by_day.len(), t.storage_bytes), (1, 1_000_000, 1, 1_000_000_000));
+        // Days of many small statements add up as they were: 1.4 ms each of three days are 4 ms, not 3.
+        let t3 = totals("sq-a", 10, &[day(95, 1), day(96, 1), day(97, 1)], 100 * DAY_MS - 1, Some(p));
+        assert_eq!((t3.work_ms, t3.by_day.iter().map(|d| d.work_ms).collect::<Vec<_>>()), (4, vec![1, 1, 1]));
         // 5 days of 3 GB and 5 of 1 GB: 20 GB-days, two thirds of a GB-month.
         let cost = t.cost.unwrap();
         assert!((cost.storage_usd - 20.0 / 30.0 * 0.25).abs() < 1e-6, "{cost:?}");

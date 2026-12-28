@@ -125,6 +125,7 @@ impl Catalog {
         db.add_column("usage_days", "kept_bytes", "BIGINT NOT NULL DEFAULT 0")?;
         db.add_column("usage_days", "growing_bytes", "BIGINT NOT NULL DEFAULT 0")?;
         db.add_column("usage_days", "account", "TEXT")?;
+        db.add_column("usage_days", "work_us", "BIGINT NOT NULL DEFAULT 0")?;
         Self::add_accounts(&db)?;
         Self::add_history(&db)?;
         Self::add_notices(&db)?;
@@ -316,9 +317,9 @@ impl Catalog {
                 }
                 let day = stores(c, id, u.stored_bytes)?;
                 c.execute(
-                    "UPDATE usage_days SET queries = queries + ?3, rows_read = rows_read + ?4, rows_written = rows_written + ?5, commits = commits + ?6, wakes = wakes + ?7
+                    "UPDATE usage_days SET queries = queries + ?3, rows_read = rows_read + ?4, rows_written = rows_written + ?5, commits = commits + ?6, wakes = wakes + ?7, work_us = work_us + ?8
                      WHERE id = ?1 AND day = ?2",
-                    params![id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes],
+                    params![id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes, u.work_us],
                 )?;
             }
             Ok::<_, code_sql::Error>(())
@@ -385,10 +386,10 @@ impl Catalog {
     /// it was, which says what it stored when the first began.
     pub(crate) fn days(&self, id: &str, from: i64) -> Result<Vec<Day>> {
         Ok(self.db.query(
-            "SELECT day, queries, rows_read, rows_written, commits, wakes, stored_bytes + growing_bytes + kept_bytes FROM usage_days
+            "SELECT day, queries, rows_read, rows_written, commits, wakes, work_us, stored_bytes + growing_bytes + kept_bytes FROM usage_days
              WHERE id = ?1 AND day >= COALESCE((SELECT MAX(b.day) FROM usage_days b WHERE b.id = ?1 AND b.day < ?2), ?2) ORDER BY day",
             params![id, from],
-            |r| Ok(Day { day: r.get(0)?, queries: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, commits: r.get(4)?, wakes: r.get(5)?, stored_bytes: r.get(6)? }),
+            |r| Ok(Day { day: r.get(0)?, queries: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, commits: r.get(4)?, wakes: r.get(5)?, work_us: r.get(6)?, stored_bytes: r.get(7)? }),
         )?)
     }
 

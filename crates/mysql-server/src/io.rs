@@ -6,8 +6,9 @@ use mysql_proto::{Error, MAX_PAYLOAD, Packets, Writer};
 use crate::node::Tenure;
 use crate::peers::Counted;
 use crate::socket::Link;
+use budget::cores::Runs;
 use budget::{Full, Hold};
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
@@ -321,6 +322,8 @@ pub(crate) struct Output {
     /// node's still. `lost`: it wasn't, and nothing was sent since.
     pub tenure: Option<Weak<dyn Tenure>>,
     pub lost: bool,
+    /// What its connection computes, while its session is awake or it has a command: sending isn't work.
+    pub runs: Option<Arc<Runs>>,
     /// The number of the first packet that isn't sent yet.
     unsent: u8,
     /// The rows it is made of, which whoever sends them has until all are sent.
@@ -333,6 +336,13 @@ impl Output {
     /// Send everything collected. A statement that is stopped drops this wherever it waits for the client: what went
     /// by then is kept count of with each write, and the next flush goes on from there.
     pub async fn flush(&mut self) -> Result<(), crate::Gone> {
+        match self.runs.clone() {
+            Some(runs) => runs.apart(self.send()).await,
+            None => self.send().await,
+        }
+    }
+
+    async fn send(&mut self) -> Result<(), crate::Gone> {
         if self.gone || self.lost {
             return Err(crate::Gone);
         }
@@ -456,7 +466,7 @@ impl Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
             input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], place: None, lapses: None, quiet: QUIET, came: 0 }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), sent: 0, patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), sent: 0, patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, runs: None, unsent: 0, beside: 0, went: 0 },
         }
     }
 
