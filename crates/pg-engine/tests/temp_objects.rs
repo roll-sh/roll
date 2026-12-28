@@ -605,6 +605,8 @@ fn another_sessions_temporary_tables_are_not_read_or_changed() {
              ALTER TABLE T.none RENAME TO none2; DROP TABLE T.none2; SELECT pg_relation_size('T.rows'), pg_get_viewdef('T.v'::regclass)",
         ),
     );
+    // (18.6 renames it, and its session goes on with it.)
+    assert!(ask(&mut s, &here("ALTER SCHEMA T. RENAME TO zz").replace(". RENAME", " RENAME")).contains("ERROR 0A000: cannot rename temporary schema"));
     assert_eq!(column(&mut s, "SELECT * FROM par"), ["0"]);
     assert_eq!(column(&mut s, "SELECT i FROM mine"), ["5"], "its own are read");
     assert_eq!(column(&mut s, "SELECT count(*) FROM pg_sequences"), ["0"]);
