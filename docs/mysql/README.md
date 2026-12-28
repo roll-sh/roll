@@ -423,9 +423,10 @@ counts for both, down to 32 MB, which any database has.
   locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
   locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
   procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
-  stored function, or fires triggers) waits a third as long where it is, for its rows and for what its triggers bind. For
-  the latter it waits only if those who don't wait hold enough of what it lacks: who would close the circle is refused at
-  once, and the others get on. `SHOW PROCESSLIST` says `Waiting for memory`.
+  stored function, or fires triggers) waits a third as long where it is, for its rows and for what its triggers bind, and
+  only as long as those who don't wait hold enough of what it lacks: who would close the circle is refused at once, and
+  the others get on. (A row lock isn't seen: if who has the memory waits for a row that one of these has locked, only the
+  time ends it.) `SHOW PROCESSLIST` says `Waiting for memory`.
   **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
   all answered, in 7 s, but of eight with 185,000 (about 89 MB each) two were, and the rest got 1041 after 30 to 60 s. What
   waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never be free: that is

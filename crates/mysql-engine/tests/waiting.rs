@@ -226,6 +226,28 @@ async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
         assert!(answered > 0 && took < Duration::from_secs(most), "{answered} of {connections} after {took:?}");
         assert_eq!(run(&mut s, "SELECT COUNT(*), SUM(s) FROM fires; DELETE FROM fires").await, format!("{}\tDecimal({})\n", 2 * answered, 2 * answered));
     }
+    // Who could help both of them goes, and it turns out that they lack more than that was.
+    assert_eq!(run(&mut s, &format!("DROP TRIGGER fires_i; CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(95_000))).await, "");
+    let (own, helps) = (list(60_000), list(40_000));
+    for _ in 0..3 {
+        let (said, took) = n.at_once(3, |i| match i {
+            2 => format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(2) = 0 AND n IN ({helps})"),
+            i => format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND SLEEP(0.4) = 0", i * 10),
+        }).await;
+        println!("two that fire triggers beside one that goes: {:?} after {took:.1?}", said.iter().map(|s| s.chars().take(4).collect::<String>()).collect::<Vec<_>>());
+        assert!(said[..2].iter().any(String::is_empty) && said[2] == "1\n" && took < Duration::from_secs(9), "{said:?} after {took:?}");
+        run(&mut s, "DELETE FROM fires").await;
+    }
+    // One that waits for what it binds beside one that waits for a value.
+    for sql in ["CREATE TABLE values_of (id INT PRIMARY KEY, n INT, s INT)", "CREATE TRIGGER values_i BEFORE INSERT ON values_of FOR EACH ROW SET NEW.s = LENGTH(REPEAT(CHAR(64 + NEW.n), 30000000))"] {
+        assert_eq!(run(&mut s, sql).await, "");
+    }
+    for _ in 0..3 {
+        let (said, took) = n.at_once(2, |i| format!("INSERT INTO {} SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.2) = 0", ["fires", "values_of"][i], list(78_000))).await;
+        println!("one for its binding and one for a value: {:?} after {took:.1?}", said.iter().map(|s| s.chars().take(4).collect::<String>()).collect::<Vec<_>>());
+        assert!(said.iter().any(String::is_empty) && took < Duration::from_secs(9), "{said:?} after {took:?}");
+        run(&mut s, "DELETE FROM fires; DELETE FROM values_of").await;
+    }
     assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
 }
 
