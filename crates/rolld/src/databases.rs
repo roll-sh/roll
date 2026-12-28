@@ -519,6 +519,12 @@ pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> 
 mod tests {
     use super::*;
 
+    /// What a statement of roll mysql builds while it is bound is bounded by what the allocator counted.
+    #[test]
+    fn the_allocator_counts_what_a_thread_holds() {
+        assert!(thread_heap::counts());
+    }
+
     #[test]
     fn a_network_has_so_many_connections_nobody_knows() {
         let all = Arc::new(Strangers::default());
