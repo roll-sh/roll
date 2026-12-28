@@ -82,6 +82,9 @@ impl Stuck {
 impl Waits<'_> {
     /// Whether `place` may wait (on) for `lacks` bytes more, of which `free` are there, beside all `statements`.
     pub fn may(&mut self, place: &Place, lacks: usize, free: usize, statements: &All) -> bool {
+        if self.1 > 0 {
+            return true;
+        }
         let mut waiting = self.0.0.lock().unwrap();
         *waiting -= std::mem::take(&mut self.1);
         let has = place.has();
