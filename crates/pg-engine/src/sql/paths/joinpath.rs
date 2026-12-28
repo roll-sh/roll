@@ -900,6 +900,8 @@ struct XMember {
     /// Its FROM item (em_relids).
     leaf: usize,
     ec: usize,
+    /// The collation its clauses compare under (`clause_ident`).
+    coll: Option<String>,
 }
 
 /// The columns each of the group's clauses and PlaceHolderVars reads (`width_of`).
@@ -1091,6 +1093,27 @@ fn clause_collation(colls: &[Option<String>], a: &Expr, b: &Expr) -> Option<Stri
         }
     }
     Some(implicit.unwrap_or_else(|| a.ty().default_collation().unwrap_or("default").to_string()))
+}
+
+/// The collation equality `c` compares under, by name: as `clause_collation` finds it, else the operator's own (an expression's
+/// implicit one).
+fn clause_ident(colls: &[Option<String>], c: &Clause) -> Option<String> {
+    let (a, b, _, _) = c.eq.as_ref()?;
+    let ident = clause_collation(colls, a, b);
+    match &c.expr {
+        Expr::Call(d, ..) if ident.as_deref() == Some("default") => match &d.coll {
+            Some(k) => Some(k.name.clone()),
+            None => ident,
+        },
+        _ => ident,
+    }
+}
+
+/// The `<` of `ty` under collation `coll`: what a sort by it compares with.
+fn order_under(cat: &crate::catalog::Catalog, ty: &DataType, coll: &str) -> Option<Arc<FuncDef>> {
+    let c = crate::types::collation::by_name(cat, coll)?;
+    let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+    Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 
 /// A plan's output column `c`'s collation by name when it is a table's column, through
@@ -1609,6 +1632,21 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         (!(0..self.ec.len()).any(|h| self.ec[h] == ec && (1u32 << self.leaf_of[h]) & mine != 0)).then_some(ec)
     }
 
+    /// What a merge clause's side `e`, an expression, is sorted by when that isn't its own collation's `<`: the clause
+    /// compares under the other side's.
+    fn expr_order(&self, e: &Expr) -> Option<Arc<FuncDef>> {
+        if !e.ty().collatable() {
+            return None;
+        }
+        let c = self.clauses.iter().filter(|c| c.mergeable).find(|c| {
+            let side = |x: &&Expr| key_col(x).is_none() && uncollated(key_operand(x)).same_as(uncollated(key_operand(e)));
+            c.eq.as_ref().is_some_and(|(a, b, _, _)| [a, b].iter().any(side))
+        })?;
+        let under = self.clause_coll(c)?;
+        let plain = under == "default" && !e.columns().iter().any(|&g| self.col_coll.get(g).cloned().flatten().is_some_and(|c| c != "default"));
+        if plain { None } else { order_under(&self.pl.cat, &e.ty(), &under) }
+    }
+
     /// An expression member of class `ec` computable over the columns `layout` has: the
     /// expression side of a mergeable clause whose column side is in the class.
     fn ec_expr_in(&self, ec: usize, layout: &[usize]) -> Option<Expr> {
@@ -1720,15 +1758,37 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         }
         let (a, b, _, _) = c.eq.as_ref()?;
         let (x, y) = (self.mem_id(a)?, self.mem_id(b)?);
-        (self.m_ec(x) == self.m_ec(y)).then_some(self.m_ec(x))
+        let ec = self.m_ec(x);
+        // (`a.x = b.x COLLATE ci` beside `a.x = b.x`: the class is the other one's, and doesn't imply this.)
+        (ec == self.m_ec(y) && (c.derived || !self.other_collation(c, ec))).then_some(ec)
     }
 
-    /// Whether clause `c` is an equality between members `x` and `y` (either way round).
+    /// The collation class `ec`'s clauses compare under, by name (None: not known).
+    fn class_coll(&self, ec: usize) -> Option<&String> {
+        match self.ec_coll.get(ec) {
+            Some(c) => c.as_ref(),
+            None => self.xm.iter().find(|m| m.ec == ec).and_then(|m| m.coll.as_ref()),
+        }
+    }
+
+    /// The collation clause `c` compares under: its class's when it was derived from it.
+    fn clause_coll(&self, c: &Clause) -> Option<String> {
+        let of_class = c.eq.as_ref().filter(|_| c.derived).and_then(|(a, _, _, _)| self.class_coll(self.m_ec(self.mem_id(a)?)));
+        of_class.cloned().or_else(|| clause_ident(&self.col_coll, c))
+    }
+
+    /// Whether clause `c` compares under another collation than class `ec`'s clauses do (process_equivalence keeps such
+    /// classes apart).
+    fn other_collation(&self, c: &Clause, ec: usize) -> bool {
+        self.class_coll(ec).is_some_and(|k| clause_ident(&self.col_coll, c).is_some_and(|c| c != *k))
+    }
+
+    /// Whether clause `c` is an equality between members `x` and `y` (either way round), of their class when they share one.
     fn equates(&self, c: &Clause, x: usize, y: usize) -> bool {
         c.eq.as_ref().is_some_and(|(p, q, _, _)| {
             let (p, q) = (self.mem_id(p), self.mem_id(q));
             (p == Some(x) && q == Some(y)) || (p == Some(y) && q == Some(x))
-        })
+        }) && (c.derived || self.m_ec(x) != self.m_ec(y) || !self.other_collation(c, self.m_ec(x)))
     }
 
     /// The equivalence class members (group columns, then expression members by their
@@ -1987,10 +2047,17 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                             .then(|| (c, r.def.clone(), DataType::Bool, int(&tx) && int(&ty)))
                     }),
                 };
-                let Some((template, def, rt, sorts)) = found else {
+                let Some((template, mut def, rt, sorts)) = found else {
                     broken.push(self.m_ec(x));
                     continue;
                 };
+                // (The operator found for two other types compares under the class's collation too.)
+                if let Expr::Call(d, ..) = &template.expr
+                    && def.coll.is_none()
+                    && d.coll.is_some()
+                {
+                    def = Arc::new(crate::sql::func::FuncDef { coll: d.coll.clone(), ..(*def).clone() });
+                }
                 let (ex, ey) = (self.m_expr(x, tx.clone()), self.m_expr(y, ty.clone()));
                 let (lx, ly) = (1u32 << self.m_leaf(x), 1u32 << self.m_leaf(y));
                 let expr = Expr::Call(def, vec![ex.clone(), ey.clone()], rt);
@@ -8153,26 +8220,33 @@ impl Search<'_, '_, '_> {
                             let Some(g) = member(true).or_else(|| member(false)) else {
                                 // (Sorted by an expression of the class: a merge clause's.)
                                 let e = self.ec_expr_in(k.ec, layout)?;
+                                let using = self.expr_order(&e);
+                                // (Its COLLATE is what `using` says.)
+                                let e = match e {
+                                    Expr::Collate(x, ..) if using.is_some() => *x,
+                                    e => e,
+                                };
                                 return Some(SortKey {
+                                    using,
                                     expr: e.remap_cols(&|g| pos(layout, g).unwrap_or_else(|| self.misplaced(g))),
                                     desc: k.desc,
                                     nulls_first: k.nulls_first,
-                                    using: None,
                                 });
                             };
                             let ty = self.col_type(g);
                             // (A text member of a `name = text` class: sorted under the
                             // class's C collation, `Sort Key: tx.i COLLATE "C"`.)
                             let using = if self.ec_name_text(k.ec) && !self.c_ordered(g) {
-                                crate::types::collation::by_name(&self.pl.cat, "C").and_then(|c| {
-                                    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
-                                    Some(Arc::new(FuncDef {
-                                        coll: Some(c),
-                                        ..(*lt).clone()
-                                    }))
-                                })
+                                order_under(&self.pl.cat, &ty, "C")
                             } else {
-                                made_type_order(&self.pl.cat, &ty)
+                                // (Under the class's collation by name, which the merge compares by: the member's own too, unless
+                                // that is the order of its bytes.)
+                                let own = self.col_coll.get(g).cloned().flatten().unwrap_or_else(|| "default".into());
+                                let class = self.class_coll(k.ec).filter(|c| !self.ec_name_text(k.ec) && ty.collatable() && (*c != "default" || own != "default"));
+                                class
+                                    .and_then(|c| order_under(&self.pl.cat, &ty, c))
+                                    .filter(|lt| Some(&own) != class || lt.coll.as_ref().is_some_and(|c| c.order_oid().is_some()))
+                                    .or_else(|| made_type_order(&self.pl.cat, &ty))
                             };
                             Some(SortKey {
                                 using,
@@ -8342,7 +8416,11 @@ impl Search<'_, '_, '_> {
                                     .iter()
                                     .find(|k| k.ec == ec)
                             });
-                            merge_dirs.push(ok.map_or((false, false), |k| (k.desc, k.nulls_first)));
+                            // (A nondeterministic collation's keys are its sort keys, `hash_key`, whose order is their bytes'.)
+                            let under = self.clause_coll(&self.clauses[c]).filter(|n| n != "default");
+                            let under = under.and_then(|n| order_under(&self.pl.cat, &oe.ty(), &n));
+                            let under = under.filter(|d| d.coll.as_ref().is_some_and(|c| c.deterministic && c.order_oid().is_some()));
+                            merge_dirs.push(ok.map_or((false, false, under.clone()), |k| (k.desc, k.nulls_first, under)));
                         }
                         let (le, re) = if swapped { (ie, oe) } else { (oe, ie) };
                         // Keys without a collation fail as they're hashed.
@@ -10491,7 +10569,7 @@ impl Planner<'_, '_> {
                 }
                 // (By identity: `a.t = b.t` and `a.t COLLATE "C" = b.t COLLATE "C"` are
                 // classes of their own, though both compare bytes in a C database.)
-                let ident = clause_collation(&s.col_coll, a, b);
+                let ident = clause_ident(&s.col_coll, c);
                 if ident.is_some() && [ex, ey].iter().any(|&e| s.ec_coll[e].is_some() && s.ec_coll[e] != ident) {
                     continue;
                 }
@@ -10523,6 +10601,11 @@ impl Planner<'_, '_> {
             if outer_join || s.sjs.iter().any(|j| j.kind != JoinKind::Semi) {
                 continue;
             }
+            // (Classes of a nondeterministic collation stay apart.)
+            if matches!(&c.expr, Expr::Call(d, ..) if d.coll.as_ref().is_some_and(|k| !k.deterministic)) {
+                continue;
+            }
+            let ident = clause_ident(&s.col_coll, c);
             // Two expressions, each of one FROM item's columns: members of one class
             // (process_equivalence with neither side a Var), each sorting its side.
             let usable = |s: &Search, x: &Expr| {
@@ -10538,6 +10621,9 @@ impl Planner<'_, '_> {
                 let find = |s: &Search, e: &Expr| s.xm.iter().position(|m| m.expr.same_as(e));
                 let fresh = usize::MAX / 2 + s.xm.len();
                 let ec = find(&s, &x).or_else(|| find(&s, &y)).map_or(fresh, |k| s.xm[k].ec);
+                if [&x, &y].iter().any(|e| find(&s, e).is_some_and(|k| s.other_collation(c, s.xm[k].ec))) {
+                    continue;
+                }
                 for e in [&x, &y] {
                     match find(&s, e) {
                         Some(k) if s.xm[k].ec != ec => {
@@ -10556,7 +10642,7 @@ impl Planner<'_, '_> {
                         Some(_) => {}
                         None => {
                             let leaf = s.leaves_of(e).trailing_zeros() as usize;
-                            s.xm.push(XMember { expr: e.clone(), leaf, ec });
+                            s.xm.push(XMember { expr: e.clone(), leaf, ec, coll: ident.clone() });
                         }
                     }
                 }
@@ -10578,10 +10664,17 @@ impl Planner<'_, '_> {
                 }
                 let eg = s.ec[g];
                 // (Classes of a nondeterministic collation stay apart.)
-                if ec_coll.get(&eg).is_some_and(|k| k.is_some()) {
+                if ec_coll.get(&eg).is_some_and(|k| k.is_some()) || s.other_collation(c, eg) {
                     continue;
                 }
-                match s.xm.iter().position(|m| m.expr.same_as(x)) {
+                let k = s.xm.iter().position(|m| m.expr.same_as(x));
+                if k.is_some_and(|k| s.other_collation(c, s.xm[k].ec)) {
+                    continue;
+                }
+                if let Some(of_class @ None) = s.ec_coll.get_mut(eg) {
+                    *of_class = ident.clone();
+                }
+                match k {
                     Some(k) => {
                         let ek = s.xm[k].ec;
                         if ek != eg && !ec_coll.get(&ek).is_some_and(|k| k.is_some()) {
@@ -10601,8 +10694,43 @@ impl Planner<'_, '_> {
                         expr: x.clone(),
                         leaf: xl.trailing_zeros() as usize,
                         ec: eg,
+                        coll: ident.clone(),
                     }),
                 }
+            }
+        }
+        // (Each side of an outer join's clause is sorted under the clause's collation, initialize_mergeclause_eclasses.)
+        for i in 0..s.clauses.len() {
+            let c = &s.clauses[i];
+            let Some((a, b, _, _)) = c.eq.as_ref().filter(|_| c.mergeable && !c.name_text) else { continue };
+            let ident = clause_ident(&s.col_coll, c);
+            for ec in [a, b].map(|x| key_col(x).map(|g| s.ec[g])).into_iter().flatten() {
+                if let Some(of_class @ None) = s.ec_coll.get_mut(ec) {
+                    *of_class = ident.clone();
+                }
+            }
+        }
+        // (A class number stands for an order under its collation: a clause of another one isn't merged by it.)
+        let apart: Vec<usize> = (0..s.clauses.len())
+            .filter(|&i| match &s.clauses[i].eq {
+                Some((a, b, _, _)) => [a, b].iter().any(|x| s.mem_id(x).is_some_and(|m| s.other_collation(&s.clauses[i], s.m_ec(m)))),
+                None => false,
+            })
+            .collect();
+        for i in apart {
+            s.clauses[i].mergeable = false;
+        }
+        // (Nor is an expression's order the one of two such clauses: the first one's.)
+        let mut sides: Vec<(Expr, Option<String>)> = Vec::new();
+        for i in 0..s.clauses.len() {
+            let c = &s.clauses[i];
+            let Some((a, b, _, _)) = c.eq.as_ref().filter(|_| c.mergeable) else { continue };
+            let ident = clause_ident(&s.col_coll, c);
+            let exprs: Vec<Expr> = [a, b].into_iter().filter(|x| key_col(x).is_none()).map(|x| key_operand(x).clone()).collect();
+            if exprs.iter().any(|x| sides.iter().any(|(y, k)| *k != ident && y.same_as(x))) {
+                s.clauses[i].mergeable = false;
+            } else {
+                sides.extend(exprs.into_iter().map(|x| (x, ident.clone())));
             }
         }
         // A FROM item listing one of its values twice (a sub-select's `x, x`): one member

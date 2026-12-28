@@ -50542,3 +50542,10 @@ the scan asks every condition of the rows again.
   asked for `c = 'a '` with constraint_exclusion on, and a CHECK under a nondeterministic collation. A table partitioned by `x` was pruned for `x::varchar(1) = 'a'`, `ts::timestamp(0) = ..`, `f::float4 = ..` or `x::bpchar = ..` as if it said `x`.
 - `DataType::cast_keeps` says which casts leave a value and its comparison as they are; `partprune::strip` and `key_match` and `refute::same_operand` ask it. Two constants are compared by `refute::const_equal`: a bpchar's without its trailing spaces.
 - Not compared with 18.6: which of two failing conditions raises its error first (`f::int = 1.1 AND f::numeric(5,1) = 2`).
+
+### Two equalities of the same columns under different collations (a371-40)
+
+- **Wrong rows**: `a.x = b.x AND a.x = b.x COLLATE ci` checked one of the two, as did three tables joined under two collations, and an expression equated under `ci` in a class that compares exactly. A class keeps one collation (`ec_coll`, for a
+  class of expressions `XMember::coll`; `class_coll` reads both): a clause of another one is in no class (`other_collation`), is checked as written and isn't merged by the class's order.
+- A merge join sorts each side under its clause's collation (`order_under`, `expr_order`), an outer join's too. A column or expression merged under two collations is merged by the first; the other clause is a join filter (18.6 can plan both).
+- 18.6 itself gives wrong rows or "mergejoin input data is out of order" for a few of these; `~/.cache/a371/a371-40/colljoin.py` works the right rows out by itself.
