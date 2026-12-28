@@ -483,9 +483,12 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
   subscription buys a plan through Checkout; one with a subscription switches or cancels in the
   portal.
 - **This month**: included usage used and left as a meter (the cap's room hatched, a tick where the
-  month is heading), the overage so far and the month's end at this rate, spend by product and by
-  resource (machines first), and the spend cap, with what happens at it: machines sleep, nothing is
-  deleted.
+  month is heading), the overage so far and the month's end at this rate, and the spend cap, with
+  what happens at it: machines sleep, nothing is deleted.
+- **The last 30 days**: what each day cost, as a chart.
+- **Where it went**: each product, dearest first, and under it what it was spent on, by name (a
+  computer's, a repository's). What's no longer in the account's lists is one line with its sum,
+  never an id.
 - **Statements**: past months, each opening to its lines and totals as the API gives them (shown to
   the cent, exact in the title), and a CSV of the same.
 - **States**: past due with what's left of its 7 days, held at the cap, and billing not set up (503
