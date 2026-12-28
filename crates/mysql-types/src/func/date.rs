@@ -710,7 +710,10 @@ fn addtime(c: &Call, a: &[Value], env: &mut Env, sign: i64) -> Result<Value> {
     let Some(by) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
     if c.arg(0).has_date() || dated(&a[0], c.arg(0)) {
         let Some(d) = day_of(c, a, 0, env, Zeros::Refused)? else { return Ok(Value::Null) };
-        let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else { return overflowed(env, "add_time") };
+        let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else {
+            // (Before the first day it is just nothing.)
+            return if by.0 * sign < 0 { Ok(Value::Null) } else { overflowed(env, "add_time") };
+        };
         return Ok(if c.ty.is_string() { made(c, &r.text(if r.micros == 0 { 0 } else { 6 })) } else { Value::DateTime(r) });
     }
     let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };

@@ -908,7 +908,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             }
             if to.unsigned { Value::UInt(c as u64) } else { Value::Int(c as i64) }
         }
-        Kind::Bit if matches!(v, Value::Json(_)) => {
+        Kind::Year | Kind::Bit if matches!(v, Value::Json(j) if to.kind == Kind::Bit || matches!(***j, Json::Array(_) | Json::Object(_))) => {
             return store(&Value::Bytes(text_of(v, from, env)?), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env);
         }
         Kind::Year => {
