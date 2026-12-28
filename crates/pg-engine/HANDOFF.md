@@ -51018,3 +51018,8 @@ RETURN body have their types' own, a domain's: that body was parsed when the fun
 **Rows were missing**: `SELECT DISTINCT p FROM t WHERE p = 'A' COLLATE ci` gave one of `A` and `a`, and `WHERE p::d = 'A' ORDER BY p` (d a domain declared with ci, or a SQL function's body that compares so) came unsorted: the column was taken for
 a constant wherever no COLLATE stood in the clause, in DISTINCT always. `fixes_order` asks the comparison's own collation: one that takes other strings for equal leaves one value only to an order under the same one (`fixed_columns`, `expr_fixed`, `distinct_keys_fixed`, mergeappend.rs).
 Golden a371_constant_collation.
+
+### An exclusion constraint whose rows conflict after the upgrade (a371-64)
+
+A build before could let rows into an EXCLUDE constraint that conflict under its keys now. It refused every new row then (55000), and the log spoke of a search_path. It is built over them like a unique index (`building_unchecked`, which
+`check_exclusion` minds): INVALID, no query reads it, new rows are taken and further conflicts refused. The log names the constraint and says to delete the rows and REINDEX. Test index_key_format::an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones.
