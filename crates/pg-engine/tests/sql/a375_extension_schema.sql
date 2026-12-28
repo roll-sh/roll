@@ -1,0 +1,81 @@
+-- ALTER EXTENSION ... SET SCHEMA moves the extension's objects, and what uses them follows.
+set client_min_messages = warning;
+create schema a375es_a;
+create schema a375es_b;
+create extension hstore schema a375es_a;
+create table a375es_u (h a375es_a.hstore default 'x=>1'::a375es_a.hstore, g text generated always as (a375es_a.fetchval(h, 'x')) stored, check (a375es_a.exist(h, 'x')));
+insert into a375es_u default values;
+create index on a375es_u using gin (h);
+create view a375es_v as select h operator(a375es_a.->) 'x' as x, a375es_a.akeys(h) as k from a375es_u;
+create function a375es_f(a375es_a.hstore) returns text language sql begin atomic select a375es_a.fetchval($1, 'x'); end;
+create domain a375es_d as a375es_a.hstore;
+-- Members of other kinds, and of a table all that goes with it.
+create table a375es_a.t (i serial primary key, h a375es_a.hstore);
+create type a375es_a.en as enum ('x');
+create collation a375es_a.cl from "C";
+create aggregate a375es_a.ag(int) (sfunc = int4pl, stype = int);
+create text search dictionary a375es_a.td (template = simple);
+create cast (a375es_a.en as int) with inout;
+alter extension hstore add table a375es_a.t;
+alter extension hstore add type a375es_a.en;
+alter extension hstore add collation a375es_a.cl;
+alter extension hstore add aggregate a375es_a.ag(int);
+alter extension hstore add text search dictionary a375es_a.td;
+alter extension hstore add cast (a375es_a.en as int);
+alter extension hstore set schema a375es_b;
+select extnamespace::regnamespace from pg_extension where extname = 'hstore';
+select (select count(*) from pg_proc where pronamespace = n.oid) > 50 as procs, (select count(*) from pg_operator where oprnamespace = n.oid) > 10 as operators,
+  (select string_agg(typname, ' ' order by typname collate "C") from pg_type where typnamespace = n.oid) as types,
+  (select string_agg(relname, ' ' order by relname collate "C") from pg_class where relnamespace = n.oid) as relations,
+  (select string_agg(opcname, ' ' order by opcname collate "C") from pg_opclass where opcnamespace = n.oid) as opclasses,
+  (select count(*) from pg_collation where collnamespace = n.oid) as collations, (select count(*) from pg_ts_dict where dictnamespace = n.oid) as dictionaries
+from pg_namespace n where nspname like 'a375es%' order by nspname;
+insert into a375es_u (h) values ('x=>2'), (default);
+insert into a375es_u (h) values ('y=>2');
+select * from a375es_u order by g;
+select * from a375es_v order by x;
+select a375es_f('x=>7'), 'z=>1'::a375es_d;
+select pg_get_viewdef('a375es_v'::regclass);
+select pg_get_functiondef('a375es_f'::regproc);
+select a375es_a.akeys('x=>1');
+-- All of it or nothing.
+create type a375es_a.hstore as enum ('mine');
+alter extension hstore set schema a375es_a;
+drop type a375es_a.hstore;
+create function a375es_a.akeys(a375es_b.hstore) returns int language sql as 'select 1';
+alter extension hstore set schema a375es_a;
+drop function a375es_a.akeys;
+create table public.a375es_elsewhere (i int);
+alter extension hstore add table public.a375es_elsewhere;
+alter extension hstore set schema a375es_a;
+alter extension hstore drop table public.a375es_elsewhere;
+select distinct n.nspname from pg_depend d join pg_proc p on p.oid = d.objid and d.classid = 'pg_proc'::regclass join pg_namespace n on n.oid = pronamespace
+  where refclassid = 'pg_extension'::regclass and refobjid = (select oid from pg_extension where extname = 'hstore');
+-- What refuses it.
+alter extension hstore set schema a375es_b;
+alter extension nosuch set schema a375es_a;
+alter extension hstore set schema nosuch;
+alter extension hstore set schema pg_temp;
+alter extension plpgsql set schema a375es_a;
+alter extension hstore add schema a375es_a;
+alter extension hstore set schema a375es_a;
+alter extension hstore drop schema a375es_a;
+create role a375es_other;
+grant all on schema a375es_a, a375es_b to a375es_other;
+set role a375es_other;
+alter extension hstore set schema a375es_a;
+reset role;
+-- An added row type stays with its table.
+create table a375es_b.lone (i int);
+alter extension hstore add type a375es_b.lone;
+begin;
+alter extension hstore set schema a375es_a;
+select relnamespace::regnamespace from pg_class where relname = 'lone';
+rollback;
+select a375es_b.akeys('x=>1');
+alter extension hstore drop type a375es_b.lone;
+drop extension hstore cascade;
+select count(*) from pg_type where typnamespace in ('a375es_a'::regnamespace, 'a375es_b'::regnamespace) and typname like '%hstore';
+drop table a375es_u, public.a375es_elsewhere;
+drop schema a375es_a, a375es_b cascade;
+drop role a375es_other;
