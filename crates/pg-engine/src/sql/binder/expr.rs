@@ -8604,7 +8604,7 @@ impl Binder<'_, '_> {
             }
             let mut def = (*func::display_def(&fdef)).clone();
             def.arg_names = arg_names;
-            return Ok(Some(Expr::Call(Arc::new(def), args, fdef.ret.clone())));
+            return Ok(Some(Expr::Call(Arc::new(def), args, stored_result(&fdef))));
         }
         self.user_call(fdef, coerced, f.location).map(Some)
     }
@@ -8839,11 +8839,8 @@ impl Binder<'_, '_> {
             });
         }
         if self.deparse {
-            return Ok(Expr::Call(
-                func::display_def(&fdef),
-                coerced,
-                fdef.ret.clone(),
-            ));
+            let ret = stored_result(&fdef);
+            return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
         }
         if fdef.returns_set {
             return self.user_srf_call(&fdef, coerced, loc);
@@ -10013,6 +10010,15 @@ fn resolve_polymorphic(
         c.1 = subst(&c.1);
     }
     Ok(Arc::new(g))
+}
+
+/// The type of a call of `f` in a stored definition: a record of its OUT parameters has them as its columns
+/// (get_expr_result_type), for `(f(x)).*` and `(f(x)).a`.
+fn stored_result(f: &crate::catalog::Function) -> DataType {
+    match f.ret {
+        DataType::Record if f.out_cols.len() > 1 => DataType::row(out_fields(f)),
+        _ => f.ret.clone(),
+    }
 }
 
 /// A function's OUT parameters as its record result's fields (an unnamed one is `columnN`).
