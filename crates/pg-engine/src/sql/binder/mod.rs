@@ -3287,6 +3287,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             {
                 return self.declared_domain_at(p, depth - 1);
             }
+            // (A SQL function's parameter: its number is no column's of the query that calls it. Nothing is known of it, as when the
+            // body was stored.)
+            Expr::Outer(1, ..) if self.levels.get(depth.checked_sub(1)?)?.fn_args.is_some() => return None,
             Expr::Outer(up, i, _) => (depth.checked_sub(1 + *up)?, *i),
             Expr::Call(f, _, _) if f.oid >= crate::catalog::FIRST_USER_OID => {
                 return self.cat.functions.get(&f.oid)?.ret_domain;
