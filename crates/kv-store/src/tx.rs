@@ -327,7 +327,11 @@ impl TxInner {
             }
             (st.writes.runs.clone(), st.writes.undone.clone())
         };
-        writes::get_on_disk(&runs, &undone, key).await
+        Ok(match writes::get_on_disk(&runs, &undone, key).await? {
+            // Now, while `runs` keep its file: whose transaction it is may end at any moment.
+            Some(Value::Large(l)) => Some(Value::Put(read_large(&self.db.store.cache, &l).await?)),
+            v => v,
+        })
     }
 
     fn own_heads(self: &Arc<Self>, from: &Bytes, to: &Bytes, backward: bool, rows: usize, window: usize, out: &mut Vec<Head>) {
@@ -392,7 +396,7 @@ impl TxInner {
     async fn write(&self, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
-        let (rows, n) = {
+        let (rows, n, bytes) = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
             let bytes = st.writes.bytes();
@@ -406,15 +410,15 @@ impl TxInner {
             if bytes <= options.tx_memory && !spills {
                 return Ok(());
             }
-            (st.writes.sorted(), st.writes.n)
+            (st.writes.sorted(), st.writes.n, bytes as u64)
         };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
-        if self.db.spilled() > options.spill_bytes {
+        if self.db.spilled() + bytes > options.spill_bytes {
             return Err(Error::TooLarge(options.spill_bytes));
         }
-        if self.db.store.cache.spilled.load(Relaxed) > options.spill_bytes_all {
+        if self.db.store.cache.spilled.load(Relaxed) + bytes > options.spill_bytes_all {
             return Err(Error::NoRoom);
         }
         let keys = rows.iter().map(|r| r.0.clone()).collect();
@@ -816,8 +820,8 @@ impl Tx {
                     tx.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
                     heads
                 };
-                let bytes = tx.state.lock().writes.disk_bytes() as usize;
-                let tables = tx.db.write_unversioned(heads, bytes, &drops).await?;
+                let (bytes, largest) = tx.state.lock().writes.table_bytes();
+                let tables = tx.db.write_unversioned(heads, bytes, largest, &drops).await?;
                 let lsn = tx.db.commit_tables(tables, ranges, &counters).await?;
                 drop((call, me));
                 tx.db.stored(lsn).await?;
@@ -831,7 +835,7 @@ impl Tx {
         let lsn = {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-            let body = commit.encode()?;
+            let body = commit.pieces()?;
             db.append(&body, commit.rows, commit.drops, &counters)?
         };
         // The log has them in memory until they are stored.

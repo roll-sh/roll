@@ -86,7 +86,7 @@ impl Store {
             }
         }
         Ok(Arc::new(Store {
-            cache: Cache::new(log.objects().clone(), options.cache_bytes, options.disk_cache.clone())?,
+            cache: Cache::new(log.objects().clone(), options.cache_bytes, options.disk_cache.clone(), options.spill_dir.clone())?,
             log,
             merging: Semaphore::new(options.merges.max(1)),
             all_merges: Semaphore::new(options.merges.max(1) * MERGES_A_TURN),
@@ -186,9 +186,10 @@ impl Store {
         self.started.elapsed().as_millis() as u64
     }
 
-    pub(crate) fn spill_file(&self) -> Option<std::path::PathBuf> {
+    /// A new file for a transaction: its number and path.
+    pub(crate) fn spill_file(&self) -> Option<(u64, std::path::PathBuf)> {
         let n = self.spill_files.fetch_add(1, Relaxed);
-        Some(self.options.spill_dir.as_ref()?.join(format!("{n}.kvspill")))
+        Some((n, self.cache.spill_file(n)?))
     }
 
     /// `db` is no more. Opened again meanwhile, the name is another's.
@@ -666,10 +667,10 @@ impl DbInner {
         self.tenant()?.ready().await.map_err(|e| self.fail(&e.to_string()))
     }
 
-    /// Commit `body` (an encoded [`Commit`]), whose rows and drops are `rows` and `drops`: it is in
+    /// Commit `body` (a [`Commit`]'s pieces), whose rows and drops are `rows` and `drops`: it is in
     /// the log's queue and in memory when this returns, and stored after [`DbInner::stored`].
     /// `counters`: of tables that go with it.
-    pub fn append(self: &Arc<Self>, body: &[u8], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
+    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
         let order = self.order.lock();
         let lsn = self.append_in_order(body, rows, drops, counters)?;
         drop(order);
@@ -678,7 +679,7 @@ impl DbInner {
     }
 
     /// With `order` held.
-    fn append_in_order(&self, body: &[u8], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, gone: &[u64]) -> Result<u64> {
+    fn append_in_order(&self, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, gone: &[u64]) -> Result<u64> {
         let tenant = self.tenant()?;
         // Now, and not before: until here the commit may still fail, and its tables stay.
         self.forget_counters(gone);
@@ -689,7 +690,8 @@ impl DbInner {
             put_bytes(&mut more, k);
             put_bytes(&mut more, &v.payload());
         }
-        let lsn = tenant.append(&[body, &more]).map_err(|e| self.fail(&e.to_string()))?;
+        let parts: Vec<&[u8]> = body.iter().map(|b| &b[..]).chain([&more[..]]).collect();
+        let lsn = tenant.append(&parts).map_err(|e| self.fail(&e.to_string()))?;
         self.apply(lsn, rows.into_iter().chain(counters), drops);
         self.committed.store(lsn, Release);
         Ok(lsn)
@@ -736,7 +738,7 @@ impl DbInner {
     /// it, the manifest refers to them first, and until its tables have the commit.
     pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
         let c = Commit { rows: Vec::new(), drops, tables: tables.iter().map(|t| t.meta.clone()).collect() };
-        let (body, names) = (c.encode()?, named(&c.tables));
+        let (body, names) = (c.pieces()?, named(&c.tables));
         self.ahead.lock().push((NEWEST, names.clone()));
         self.publish(true).await?;
         let lsn = {
@@ -908,11 +910,12 @@ impl DbInner {
         Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, bytes, sizes: large_sizes(input), own: None }
     }
 
-    /// A transaction's own changes as tables, without a version yet.
-    pub async fn write_unversioned(&self, heads: Vec<Head>, bytes: usize, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
+    /// A transaction's own changes as tables, without a version yet. `bytes`: of its files but for large values, of which
+    /// the `largest` takes so much.
+    pub async fn write_unversioned(&self, heads: Vec<Head>, bytes: usize, largest: usize, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
         let tenant = self.tenant()?;
-        // (Its files don't say whether a value is a large one: those are found on the way.)
-        let turn = self.store.work.files(heads.len(), true).await;
+        // (What of it is in memory still may have large values too.)
+        let turn = self.store.work.files(heads.len(), largest.max(self.store.options.table_bytes)).await;
         let window = self.store.work.window(heads.len());
         let heads = heads.into_iter().map(|h| h.for_all_of_it(window)).collect();
         Ok(turn.run(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, bytes, std::iter::empty(), HashSet::new()) })).await?)

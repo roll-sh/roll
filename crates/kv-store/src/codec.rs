@@ -139,23 +139,49 @@ impl Value {
 
 /// `body`, zstd if that is smaller, and a checksum of what is stored.
 pub fn seal(body: &[u8]) -> Result<Vec<u8>> {
-    let packed = zstd::bulk::compress(body, 1)?;
-    let mut out = if packed.len() < body.len() { packed } else { body.to_vec() };
-    let crc = crc32c::crc32c(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
+    let mut out = Vec::new();
+    seal_to(&mut out, body)?;
     Ok(out)
+}
+
+/// The same at the end of `out`, with no copy on the way. How many bytes it is.
+pub fn seal_to(out: &mut Vec<u8>, body: &[u8]) -> Result<usize> {
+    let mut zstd = zstd::bulk::Compressor::new(1)?;
+    let at = out.len();
+    // No more room than for `body` itself: what gets no smaller fails there, or comes out as large.
+    out.reserve(body.len() + 4);
+    let mut to = std::io::Cursor::new(std::mem::take(out));
+    to.set_position(at as u64);
+    let packed = zstd.compress_to_buffer(body, &mut to);
+    *out = to.into_inner();
+    match packed {
+        Ok(n) if n < body.len() => out.truncate(at + n),
+        _ => {
+            out.truncate(at);
+            out.extend_from_slice(body);
+        }
+    }
+    let crc = crc32c::crc32c(&out[at..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out.len() - at)
+}
+
+/// The bytes in front of the checksum of what [`seal`] made, if that is right.
+pub fn intact(stored: &[u8]) -> Result<&[u8]> {
+    let Some((body, crc)) = stored.split_last_chunk::<4>() else { bail!("corrupt object: a piece is too short") };
+    if crc32c::crc32c(body).to_le_bytes() != *crc {
+        bail!("corrupt object: a checksum doesn't match");
+    }
+    Ok(body)
 }
 
 /// What [`seal`] made of `raw` bytes.
 pub fn unseal(stored: &Bytes, raw: usize) -> Result<Bytes> {
-    let Some(n) = stored.len().checked_sub(4) else { bail!("corrupt object: a piece is too short") };
-    if crc32c::crc32c(&stored[..n]).to_le_bytes() != stored[n..] {
-        bail!("corrupt object: a checksum doesn't match");
+    let body = intact(stored)?;
+    if body.len() == raw {
+        return Ok(stored.slice(..raw));
     }
-    if n == raw {
-        return Ok(stored.slice(..n));
-    }
-    let out = zstd::bulk::decompress(&stored[..n], raw)?;
+    let out = zstd::bulk::decompress(body, raw)?;
     if out.len() != raw {
         bail!("corrupt object: a piece has {} bytes, not {raw}", out.len());
     }

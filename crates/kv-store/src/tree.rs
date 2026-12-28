@@ -7,7 +7,7 @@
 //! levels 1..          one run each, about ten times the one before
 //! ```
 
-use crate::codec::{Reader, Value, put_bytes, seal, unseal};
+use crate::codec::{Large, Reader, Value, intact, put_bytes, put_uvarint, seal_to, unseal};
 use crate::cache::Cache;
 use crate::mem::Mem;
 use crate::merge::*;
@@ -466,6 +466,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
             let version = if out.own.is_some() { 0 } else { version };
             let value = match value {
                 Value::Put(b) if b.len() >= out.options.large_value => Value::Large(large.add(&b).await?),
+                Value::Large(l) if Cache::is_local(&l.object) => Value::Large(large.bring(&l).await?),
                 Value::Large(l) if out.sparse.contains(&*l.object) => Value::Large(large.add(&read_large(out.cache, &l).await?).await?),
                 v => v,
             };
@@ -488,6 +489,9 @@ async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Ta
     let (bytes, mut meta) = table.finish()?;
     meta.dropped = dropped;
     for (o, l) in &mut meta.large {
+        if Cache::is_local(o) {
+            bail!("a table would name {o}, a file of this machine");
+        }
         // A new one is all this table's.
         l.size = out.sizes.get(o).copied().unwrap_or(l.used);
     }
@@ -513,11 +517,31 @@ struct LargeWriter<'a> {
 }
 
 impl LargeWriter<'_> {
-    async fn add(&mut self, value: &[u8]) -> Result<crate::codec::Large> {
+    async fn add(&mut self, value: &[u8]) -> Result<Large> {
+        self.room(value.len()).await?;
+        let stored = seal_to(&mut self.bytes, value)?;
+        self.added(stored, value.len().try_into()?).await
+    }
+
+    /// One that is sealed already, in a file of its transaction.
+    async fn bring(&mut self, l: &Large) -> Result<Large> {
+        self.room(l.stored as usize).await?;
+        let sealed = self.out.cache.read_large(&l.object, l.offset..l.offset + u64::from(l.stored)).await?;
+        intact(&sealed).with_context(|| format!("a large value in {}", l.object))?;
+        // (Nobody else has it: the first of an object is where it is to go.)
+        if self.bytes.is_empty() { self.bytes = sealed.into() } else { self.bytes.extend_from_slice(&sealed) }
+        self.added(l.stored as usize, l.raw).await
+    }
+
+    /// What is here goes first if so much more would be too much together.
+    async fn room(&mut self, more: usize) -> Result<()> {
+        if !self.bytes.is_empty() && self.bytes.len() + more > self.out.options.table_bytes { self.flush().await } else { Ok(()) }
+    }
+
+    /// The last `stored` bytes are a value.
+    async fn added(&mut self, stored: usize, raw: u32) -> Result<Large> {
         let object = self.object.get_or_insert_with(|| self.out.tenant.new_key("large").into()).clone();
-        let stored = seal(value)?;
-        let l = crate::codec::Large { object, offset: self.bytes.len() as u64, stored: stored.len().try_into()?, raw: value.len().try_into()? };
-        self.bytes.extend_from_slice(&stored);
+        let l = Large { object, offset: (self.bytes.len() - stored) as u64, stored: stored.try_into()?, raw };
         if self.bytes.len() >= self.out.options.table_bytes {
             self.flush().await?;
         }
@@ -532,7 +556,7 @@ impl LargeWriter<'_> {
     }
 }
 
-pub async fn read_large(cache: &Cache, l: &crate::codec::Large) -> Result<Bytes> {
+pub async fn read_large(cache: &Cache, l: &Large) -> Result<Bytes> {
     let stored = cache.read_large(&l.object, l.offset..l.offset + u64::from(l.stored)).await?;
     unseal(&stored, l.raw as usize).with_context(|| format!("a large value in {}", l.object))
 }
@@ -550,15 +574,25 @@ pub struct Commit {
     pub tables: Vec<TableRef>,
 }
 
+/// A value from this size is a piece of its own.
+const PIECE: usize = 64 << 10;
+
 impl Commit {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let size: usize = self.rows.iter().map(|(k, v)| k.len() + v.size() + 12).sum();
-        let mut out = Vec::with_capacity(size);
+    /// Its encoding, in pieces that follow each other: large values as they are, not copied.
+    pub fn pieces(&self) -> Result<Vec<Bytes>> {
+        let size = self.rows.iter().map(|(k, v)| k.len() + 12 + if v.size() < PIECE { v.size() } else { 0 }).sum();
+        let (mut all, mut out) = (Vec::new(), Vec::with_capacity(size));
         for (k, v) in &self.rows {
             out.push(v.kind());
             put_bytes(&mut out, k);
-            if *v != Value::Delete {
-                put_bytes(&mut out, &v.payload());
+            match v {
+                Value::Delete => {}
+                Value::Put(b) if b.len() >= PIECE => {
+                    put_uvarint(&mut out, b.len() as u64);
+                    all.extend([Bytes::copy_from_slice(&out), b.clone()]);
+                    out.clear();
+                }
+                v => put_bytes(&mut out, &v.payload()),
             }
         }
         for (from, to) in &self.drops {
@@ -570,7 +604,8 @@ impl Commit {
             out.push(TABLES);
             put_bytes(&mut out, &serde_json::to_vec(&self.tables)?);
         }
-        Ok(out)
+        all.push(out.into());
+        Ok(all)
     }
 
     pub fn decode(frame: &Bytes) -> Result<Self> {

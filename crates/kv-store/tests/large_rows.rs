@@ -54,13 +54,14 @@ fn value(n: u64, size: usize, noise: bool) -> bytes::Bytes {
     v.into()
 }
 
-/// What `f` takes at most, beside what was there before.
-async fn most<T>(what: &str, size: usize, f: impl Future<Output = T>) -> T {
+/// What `f` takes, beside what was there before: no more than `size`, `times` so often, and some MB that don't grow with it.
+async fn most<T>(what: &str, size: usize, times: usize, f: impl Future<Output = T>) -> T {
     let before = NOW.load(Relaxed);
     MOST.store(before, Relaxed);
     let r = f.await;
     let most = MOST.load(Relaxed) - before;
     println!("{what}: {} MB at most, {:.1} times {} MB; {} MB stay", most / MB, most as f64 / size as f64, size / MB, NOW.load(Relaxed).saturating_sub(before) / MB);
+    assert!(most <= size * times + 8 * MB, "{what}: {} MB", most / MB);
     r
 }
 
@@ -81,16 +82,48 @@ fn large_rows() {
             let tx = db.begin(TxOptions::default()).unwrap();
             for n in 0..rows {
                 let v = value(n, size, noise);
-                most("write, beside the row", size, tx.load(key(n as u32), Some(v))).await.unwrap();
+                most("write, beside the row", size, 0, tx.load(key(n as u32), Some(v))).await.unwrap();
             }
-            most("commit", size, tx.commit()).await.unwrap();
-            most("flush", size, db.flush()).await.unwrap();
+            most("commit", size, if size > 8 * MB - 1 { 1 } else { 4 }, tx.commit()).await.unwrap();
+            most("flush", size, 2, db.flush()).await.unwrap();
             let tx = db.begin(TxOptions::default()).unwrap();
-            let v = most("read", size, tx.get(&key(0))).await.unwrap().unwrap();
+            let v = most("read", size, 2, tx.get(&key(0))).await.unwrap().unwrap();
             assert!(v == value(0, size, noise));
             drop((v, tx));
             db.close().await.unwrap();
             drop((db, Arc::clone(&store)));
+        }
+    });
+}
+
+/// How fast rows of some sizes are written and committed. (Not a test: it says what it measured. `--ignored`.)
+#[test]
+#[ignore]
+fn how_fast() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    rt.block_on(async {
+        // (Transactions that stay in memory, and those that don't.)
+        for (size, rows) in [(100, 20_000), (100, 400_000), (10 << 10, 500), (10 << 10, 20_000), (100 << 10, 2000), (MB, 200), (20 * MB, 10)] {
+            let values: Vec<_> = (0..16).map(|n| value(n, size, n % 2 == 0)).collect();
+            let mut took = Vec::new();
+            for _ in 0..5 {
+                let dir = tempfile::tempdir().unwrap();
+                let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Memory).unwrap();
+                let options = StoreOptions { spill_dir: Some(dir.path().join("spill")), ..Default::default() };
+                let store = Store::new(Log::start("test", objects, LogConfig::default()).await.unwrap(), options).unwrap();
+                store.create("mysql/a", Duration::ZERO).await.unwrap();
+                let db = store.open("mysql/a").await.unwrap();
+                let began = std::time::Instant::now();
+                let tx = db.begin(TxOptions::default()).unwrap();
+                for n in 0..rows as u32 {
+                    tx.load(key(n), Some(values[n as usize % 16].clone())).await.unwrap();
+                }
+                tx.commit().await.unwrap();
+                db.flush().await.unwrap();
+                took.push(began.elapsed().as_millis());
+            }
+            took.sort_unstable();
+            println!("SPEED {rows} rows of {size} bytes: {took:?} ms");
         }
     });
 }

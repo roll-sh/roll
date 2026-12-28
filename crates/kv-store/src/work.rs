@@ -94,18 +94,19 @@ impl Work {
         self.files.take(&self.slow, bytes).await
     }
 
-    /// To make tables of `runs` of a transaction's files. `large`: with values of their own objects.
-    pub async fn files(&self, runs: usize, large: bool) -> Turn<'_> {
+    /// To make tables of `runs` of a transaction's files. `large`: so many bytes for values of their own objects. They go
+    /// one after the other, so that is the largest there is, or as many smaller ones as an object has.
+    pub async fn files(&self, runs: usize, large: usize) -> Turn<'_> {
         self.files.take(&self.slow, self.merging(runs, large)).await
     }
 
     pub async fn merge(&self, runs: usize, large: bool) -> Turn<'_> {
-        self.merges.take(&self.slow, self.merging(runs, large)).await
+        self.merges.take(&self.slow, self.merging(runs, if large { self.table } else { 0 })).await
     }
 
-    fn merging(&self, runs: usize, large: bool) -> usize {
+    fn merging(&self, runs: usize, large: usize) -> usize {
         // (Each reads a few blocks at the least.)
-        self.table * (1 + usize::from(large)) + 2 * AHEAD.max(runs * LEAST * self.block)
+        self.table + large + 2 * AHEAD.max(runs * LEAST * self.block)
     }
 
     /// How many blocks one of `runs` reads at a time.
