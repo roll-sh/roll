@@ -86,7 +86,7 @@ export function MoveActions({ repo, state, onChange }: { repo: string; state: Re
         <ul className="py-1" aria-label="Jobs that move">
           {moves.map((m) => (
             <li key={`${m.workflow} ${m.job}`} className="flex min-h-11 flex-wrap items-center gap-x-3 px-3 py-1.5 text-[12.5px] text-muted">
-              <span className="min-w-0 flex-1 truncate" title={`${m.workflow}, line ${m.line}`}>
+              <span className="min-w-0 flex-1 truncate max-sm:basis-full" title={`${m.workflow}, line ${m.line}`}>
                 <span className="text-[13.5px] font-medium text-fg">{m.job}</span> <span className="text-subtle">{m.workflow.split("/").pop()}</span>
               </span>
               <span className="flex min-w-0 items-center gap-1.5 font-mono text-[12px]">
@@ -97,7 +97,7 @@ export function MoveActions({ repo, state, onChange }: { repo: string; state: Re
               <span className="w-28 text-right max-sm:hidden">
                 {m.vcpus} vCPU, {m.memory_gb} GB
               </span>
-              <span className="w-24 text-right tabular-nums">{price(m.nanos_per_minute)}/min</span>
+              <span className="w-24 text-right tabular-nums max-sm:ml-auto">{price(m.nanos_per_minute)}/min</span>
             </li>
           ))}
         </ul>
@@ -115,14 +115,14 @@ export function MoveActions({ repo, state, onChange }: { repo: string; state: Re
                 Approve on GitHub <ExternalLink className="size-3.5" strokeWidth={1.5} />
               </a>
             )}
-            <p className="min-w-0 flex-1 text-[12.5px] text-muted">Not yet: {state.needs_because}.</p>
+            <p className="min-w-60 flex-1 text-[12.5px] text-muted">Not yet: {state.needs_because}.</p>
           </>
         ) : (
           <>
             <button type="button" className={primary} disabled={busy} onClick={() => void open()}>
               <GitPullRequest className="size-3.5" strokeWidth={1.5} /> {busy ? "Opening…" : "Open the pull request"}
             </button>
-            <p className="min-w-0 flex-1 text-[12px] text-subtle">
+            <p className="min-w-60 flex-1 text-[12px] text-subtle">
               {later === 0
                 ? "They run here on that pull request first, so you see them work before you merge."
                 : later === moves.length
