@@ -238,7 +238,8 @@ async fn turns(mut looked_after: LookedAfter, awaken: Arc<Notify>, seats: Arc<Se
     let (mut before, mut began) = (worker.upgrade().map_or(0, |w| w.had()), Instant::now());
     let (mut who, mut asked, mut exact) = (payer(), began, false);
     loop {
-        // (Another place counts as soon as it's there.)
+        // (Another place counts as soon as it's there. While it has one it waits for more no longer than a slice, and works meanwhile:
+        // if several waited for each other's, nobody would go on.)
         while let Some(p) = places.as_mut().filter(|p| !p.asks.is_empty())
             && tokio::time::timeout_at(began + SLICE, p.take(p.has.len() + 1)).await.is_ok()
         {
