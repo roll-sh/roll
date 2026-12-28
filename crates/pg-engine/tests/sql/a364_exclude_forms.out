@@ -1,0 +1,154 @@
+> CREATE TYPE ct AS (x int, y int)
+-- CREATE TYPE
+
+> CREATE TABLE forms (n int, ty text, e text, good text, bad text)
+-- CREATE TABLE
+
+> INSERT INTO forms VALUES
+>   (1, 'int', 'a>0', '1', '-5'),
+>   (2, 'int', '(ARRAY[a])[1]>0', '1', '-5'),
+>   (3, 'int', '(ARRAY[1,1])[abs(a)]>0', '1', '-5'),
+>   (4, 'int', '(ROW(a,2)).f1>0', '1', '-5'),
+>   (5, 'int', 'CASE a WHEN 1 THEN true ELSE false END', '1', '-5'),
+>   (6, 'int', 'CASE WHEN a=1 THEN true ELSE false END', '1', '-5'),
+>   (7, 'int', 'CASE WHEN b=1 THEN a>0 ELSE false END', '1', '-5'),
+>   (8, 'int', 'COALESCE(a,0)>0', '1', '-5'),
+>   (9, 'int', 'GREATEST(a,0)>0', '1', '-5'),
+>   (10, 'int', 'NULLIF(a,-5) IS NOT NULL', '1', '-5'),
+>   (11, 'int', 'a IN(1,2)', '1', '-5'),
+>   (12, 'int', 'a BETWEEN 0 AND 9', '1', '-5'),
+>   (13, 'int', 'a=ANY(ARRAY[1,2])', '1', '-5'),
+>   (14, 'int', '1=ANY(ARRAY[a])', '1', '-5'),
+>   (15, 'int', '(a>0) IS TRUE', '1', '-5'),
+>   (16, 'int', 'NOT(a<0)', '1', '-5'),
+>   (17, 'int', 'a IS DISTINCT FROM -5', '1', '-5'),
+>   (18, 'int', '(a)::text=''1''', '1', '-5'),
+>   (19, 'int', 'CAST(a AS text)=''1''', '1', '-5'),
+>   (20, 'int', 'abs(a)=a', '1', '-5'),
+>   (21, 'int', 'ROW(a,b)=ROW(1,1)', '1', '-5'),
+>   (22, 'int', '(a,b)>(0,0)', '1', '-5'),
+>   (23, 'int', 'format(''%s'',VARIADIC ARRAY[a])=''1''', '1', '-5'),
+>   (24, 'int', 'make_interval(days=>a)>interval ''0''', '1', '-5'),
+>   (25, 'int', '(jsonb_build_object(''k'',a))->>''k''=''1''', '1', '-5'),
+>   (26, 'int', '(jsonb_build_object(''k'',a))[''k'']=''1''', '1', '-5'),
+>   (27, 'int', 'xmlserialize(content xmlelement(name x,a) as text)=''<x>1</x>''', '1', '-5'),
+>   (30, 'int', 'JSON_VALUE(jsonb ''{"k":1}'',''$.k?(@==$v)'' PASSING a AS v) IS NOT NULL', '1', '-5'),
+>   (31, 'int', 'JSON_EXISTS(jsonb ''[1]'',''$[*]?(@==$v)'' PASSING a AS v)', '1', '-5'),
+>   (33, 'int', '(a::text COLLATE "C")=''1''', '1', '-5'),
+>   (34, 'int', 'timestamptz ''2020-01-01'' AT TIME ZONE make_interval(hours=>a)>''2020-01-01''', '1', '-5'),
+>   (35, 'int', 'a::text LIKE ''1%''', '1', '-5'),
+>   (36, 'int', 'a::text SIMILAR TO ''1''', '1', '-5'),
+>   (37, 'int', '(SELECT true) IS NULL OR a>0', '1', '-5'),
+>   (38, 'int[]', 'a[1]>0', '''{1}''', '''{-5}'''),
+>   (39, 'int[]', 'a[1:1]=ARRAY[1]', '''{1}''', '''{-5}'''),
+>   (40, 'int[]', 'a[b]>0', '''{1}''', '''{-5}'''),
+>   (41, 'int[]', '0<ALL(a)', '''{1}''', '''{-5}'''),
+>   (42, 'int[]', 'cardinality(a)=1 AND a[1]=1', '''{1}''', '''{-5}'''),
+>   (43, 'int[]', '(a||2)[1]>0', '''{1}''', '''{-5}'''),
+>   (44, 'ct', '(a).x>0', 'ROW(1,2)::ct', 'ROW(-5,2)::ct'),
+>   (45, 'ct', '(a).x IS NOT NULL AND ((a).x)>0', 'ROW(1,2)::ct', 'ROW(-5,2)::ct'),
+>   (46, 'ct', '((a)::text)=''(1,2)''', 'ROW(1,2)::ct', 'ROW(-5,2)::ct'),
+>   (47, 'jsonb', '(a->''k'')::int>0', '''{"k":1}''', '''{"k":-5}'''),
+>   (48, 'jsonb', '(a[''k''])::int>0', '''{"k":1}''', '''{"k":-5}'''),
+>   (49, 'jsonb', 'a@>''{"k":1}''', '''{"k":1}''', '''{"k":-5}'''),
+>   (51, 'ct[]', '(a[1]).x>0', 'ARRAY[ROW(1,2)::ct]', 'ARRAY[ROW(-5,2)::ct]'),
+>   (52, 'text', 'a=''1''', '''1''', '''-5'''),
+>   (53, 'text', 'substring(a from 1 for 1)=''1''', '''1''', '''-5'''),
+>   (54, 'text', 'position(''1'' in a)=1', '''1''', '''-5'''),
+>   (55, 'text', 'trim(a)=''1''', '''1''', '''-5'''),
+>   (56, 'text', 'overlay(a placing ''x'' from 1)=''x'' AND a<>''-5''', '''1''', '''-5'''),
+>   (58, 'text', '(a COLLATE "C")=''1''', '''1''', '''-5'''),
+>   (59, 'text', 'extract(year from date ''2020-01-01'')>0 AND a>''0''', '''1''', '''-5''')
+-- INSERT 0 54
+
+> CREATE FUNCTION form(ty text, e text, good text, bad text, pred bool) RETURNS text LANGUAGE plpgsql AS $$
+> BEGIN
+>   EXECUTE format('CREATE TABLE f1 (a %s, b int)', ty);
+>   IF pred THEN
+>     EXECUTE format('ALTER TABLE f1 ADD CONSTRAINT w EXCLUDE USING btree ((b / 10) WITH =) WHERE (%s)', e);
+>     EXECUTE format('INSERT INTO f1 VALUES (%s, 1), (%s, 2)', good, bad);
+>     bad := good;
+>   ELSE
+>     EXECUTE format('ALTER TABLE f1 ADD CONSTRAINT w EXCLUDE USING btree ((%s) WITH =)', e);
+>     EXECUTE format('INSERT INTO f1 VALUES (%s, 1), (%s, 1)', good, bad);
+>   END IF;
+>   BEGIN
+>     EXECUTE format('ALTER TABLE f1 ALTER a TYPE %s USING %s', ty, bad);
+>     DROP TABLE f1;
+>     RETURN 'went through';
+>   EXCEPTION WHEN exclusion_violation THEN
+>     DROP TABLE f1;
+>     RETURN 'refused';
+>   END;
+> EXCEPTION WHEN OTHERS THEN
+>   RETURN SQLSTATE;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT n, ty, e, form(ty, e, good, bad, false) AS key, form(ty, e, good, bad, true) AS predicate FROM forms ORDER BY n
+n:int4 | ty:text | e:text | key:text | predicate:text
+1 | int | a>0 | refused | refused
+2 | int | (ARRAY[a])[1]>0 | refused | refused
+3 | int | (ARRAY[1,1])[abs(a)]>0 | went through | refused
+4 | int | (ROW(a,2)).f1>0 | refused | refused
+5 | int | CASE a WHEN 1 THEN true ELSE false END | refused | refused
+6 | int | CASE WHEN a=1 THEN true ELSE false END | refused | refused
+7 | int | CASE WHEN b=1 THEN a>0 ELSE false END | refused | went through
+8 | int | COALESCE(a,0)>0 | refused | refused
+9 | int | GREATEST(a,0)>0 | refused | refused
+10 | int | NULLIF(a,-5) IS NOT NULL | refused | refused
+11 | int | a IN(1,2) | refused | refused
+12 | int | a BETWEEN 0 AND 9 | refused | refused
+13 | int | a=ANY(ARRAY[1,2]) | refused | refused
+14 | int | 1=ANY(ARRAY[a]) | refused | refused
+15 | int | (a>0) IS TRUE | refused | refused
+16 | int | NOT(a<0) | refused | refused
+17 | int | a IS DISTINCT FROM -5 | refused | refused
+18 | int | (a)::text='1' | refused | refused
+19 | int | CAST(a AS text)='1' | refused | refused
+20 | int | abs(a)=a | refused | refused
+21 | int | ROW(a,b)=ROW(1,1) | refused | went through
+22 | int | (a,b)>(0,0) | refused | refused
+23 | int | format('%s',VARIADIC ARRAY[a])='1' | 42P17 | 42P17
+24 | int | make_interval(days=>a)>interval '0' | refused | refused
+25 | int | (jsonb_build_object('k',a))->>'k'='1' | 42P17 | 42P17
+26 | int | (jsonb_build_object('k',a))['k']='1' | 42P17 | 42P17
+27 | int | xmlserialize(content xmlelement(name x,a) as text)='<x>1</x>' | refused | refused
+30 | int | JSON_VALUE(jsonb '{"k":1}','$.k?(@==$v)' PASSING a AS v) IS NOT NULL | refused | refused
+31 | int | JSON_EXISTS(jsonb '[1]','$[*]?(@==$v)' PASSING a AS v) | refused | refused
+33 | int | (a::text COLLATE "C")='1' | refused | refused
+34 | int | timestamptz '2020-01-01' AT TIME ZONE make_interval(hours=>a)>'2020-01-01' | refused | refused
+35 | int | a::text LIKE '1%' | refused | refused
+36 | int | a::text SIMILAR TO '1' | refused | refused
+37 | int | (SELECT true) IS NULL OR a>0 | 0A000 | 0A000
+38 | int[] | a[1]>0 | refused | refused
+39 | int[] | a[1:1]=ARRAY[1] | refused | refused
+40 | int[] | a[b]>0 | refused | went through
+41 | int[] | 0<ALL(a) | refused | refused
+42 | int[] | cardinality(a)=1 AND a[1]=1 | refused | refused
+43 | int[] | (a||2)[1]>0 | refused | refused
+44 | ct | (a).x>0 | refused | refused
+45 | ct | (a).x IS NOT NULL AND ((a).x)>0 | refused | refused
+46 | ct | ((a)::text)='(1,2)' | 42P17 | 42P17
+47 | jsonb | (a->'k')::int>0 | refused | refused
+48 | jsonb | (a['k'])::int>0 | refused | refused
+49 | jsonb | a@>'{"k":1}' | refused | refused
+51 | ct[] | (a[1]).x>0 | refused | refused
+52 | text | a='1' | refused | refused
+53 | text | substring(a from 1 for 1)='1' | refused | refused
+54 | text | position('1' in a)=1 | refused | refused
+55 | text | trim(a)='1' | refused | refused
+56 | text | overlay(a placing 'x' from 1)='x' AND a<>'-5' | refused | refused
+58 | text | (a COLLATE "C")='1' | refused | refused
+59 | text | extract(year from date '2020-01-01')>0 AND a>'0' | refused | refused
+-- SELECT 54
+
+> DROP FUNCTION form
+-- DROP FUNCTION
+
+> DROP TABLE forms
+-- DROP TABLE
+
+> DROP TYPE ct
+-- DROP TYPE
+
