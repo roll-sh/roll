@@ -1,0 +1,920 @@
+>>> 19ea831d s1 CREATE TABLE t (id INT PRIMARY KEY, y YEAR, da DATE, dt DATETIME, ts TIMESTAMP NULL, ti TIME, k INT,
+  ok 0
+>>> 5cfbd754 s1 INSERT INTO t VALUES (1,2024,'2024-01-01','2024-01-01 00:00:00','2024-01-01 00:00:00','00:20:24',0,1
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 432d328a s1 CREATE TABLE i LIKE t
+  ok 0
+>>> 984571c0 s1 ALTER TABLE i ADD KEY (y), ADD KEY (da), ADD KEY (dt)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> bdb33b50 s1 INSERT INTO i SELECT * FROM t
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 36ba69ac s1 SET @d = '2024-01-01', @dd = DATE'2024-01-01'
+  ok 0
+>>> b4e67b40 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 47958f33 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <> da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> abecbfdd s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y < da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2
+  rows 1
+>>> e8df2782 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y >= da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  4
+  rows 1
+>>> 4e683d84 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 408b12e5 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (da)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 9a15368a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (da, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> bd1bb9cf s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (SELECT da FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 2d29772f s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE da IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 8db43337 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y BETWEEN da AND da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 9c42e1c9 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE da BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> a19b93a7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 73537804 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <> dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> bfd70b36 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y < dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> ddbf41d1 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y >= dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 22aa54b3 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> f0388eb4 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> b3089f19 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (dt, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 497e0928 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (SELECT dt FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 41d78caa s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> fb2b3fa1 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y BETWEEN dt AND dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> a19556fe s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE dt BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 91289376 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> a82bdd69 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <> ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> 682d3fc7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y < ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2
+  rows 1
+>>> 6f99f50c s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y >= ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  4
+  rows 1
+>>> 901fa2ba s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 7c98f563 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (ts)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 5e6a3bf8 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (ts, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 7da2ce11 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (SELECT ts FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 1ab24581 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ts IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> fac19893 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y BETWEEN ts AND ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> e7f21ea7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ts BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> dc252dc8 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 4194438b s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <> ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  2,4
+  rows 1
+>>> 6b9ade45 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y < ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  2,4
+  rows 1
+>>> 7593270a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y >= ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> ed506c1c s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> edc27bcd s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (ti)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 14c6adf2 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (ti, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 6266d1f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y IN (SELECT ti FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 9efc2aa7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ti IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 9c4d54d7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y BETWEEN ti AND ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 9b4a6cd1 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE ti BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> b7caf9cd s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> d2945475 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 16ae877a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> f711cb09 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 4441ea67 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 4c1b9d5f s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 4a800250 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 10ea1663 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> f464f0f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 3384923b s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> fd257a58 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 56daf8e7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 8b133990 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> e1987a98 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> a2d614a3 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 60725184 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 4d08e563 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 1b17c80b s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> d517b658 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 7bbf1817 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 99c787e5 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5640aebd s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5261d414 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 7fb2d9a9 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 3ff422d9 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> fc34ab21 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 855f4f86 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 89b9390d s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> c1ea1ba2 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y = DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> a876ce0a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <= DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 37da4c55 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y > DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 345a6a76 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y <=> DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 96af3f1e s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE YEAR(da) = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> c627f109 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE y+0 = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> c6c9a8de s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE MAKEDATE(y,1) = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> ef07f234 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE CASE y WHEN da THEN 1 END
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 488ee5a5 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE NULLIF(y, da) IS NULL
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 6b80fce5 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE da = 2024
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+>>> a38b2675 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE da = n
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 92cba665 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 83872384 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <> da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> 0924cf28 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y < da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2
+  rows 1
+>>> 13307469 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y >= da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  4
+  rows 1
+>>> 4ca40595 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 792c87e2 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (da)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 9287174f s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (da, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> e04841d8 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (SELECT da FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 4c0c06e4 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE da IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2001' for column 'da' at row 1
+>>> ea71b0fc s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y BETWEEN da AND da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 2c0a995c s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE da BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> a93ff23e s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 57c93ab3 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <> dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> 72afb9cf s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y < dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> 3db128ba s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y >= dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 7fef1f8e s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 50f91063 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 0b7324f8 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (dt, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 747041df s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (SELECT dt FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 2b9356f1 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE dt IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2001' for column 'dt' at row 1
+>>> c7908f52 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y BETWEEN dt AND dt
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> a25dfd97 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE dt BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 18e8a32f s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> c53e88ba s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <> ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> 69bb1d5e s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y < ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2
+  rows 1
+>>> d00ec513 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y >= ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  4
+  rows 1
+>>> 7061ed5f s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 9edc6e94 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (ts)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 5cc63879 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (ts, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> f9a82672 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (SELECT ts FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> f135f55a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE ts IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> b2d8fc14 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y BETWEEN ts AND ts
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> ed032fee s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE ts BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> d1b33ddd s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 226f521c s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <> ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  2,4
+  rows 1
+>>> e3235120 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y < ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  2,4
+  rows 1
+>>> a5125d21 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y >= ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 4565856d s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> e8fd39aa s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (ti)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 9d09e8f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (ti, 7)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 271be100 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y IN (SELECT ti FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> fe193c1c s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE ti IN (SELECT y FROM t)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 816a470c s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y BETWEEN ti AND ti
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> 20866be4 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE ti BETWEEN y AND y
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> a0623c74 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 8cdbbcd6 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 35ec8023 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 4a4ef884 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> DATE'2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 273e2bd6 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 17e6bfbc s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> e304a9c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 7c90d3c6 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> TIMESTAMP'2024-01-01 00:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> e690b1fa s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 1ca973dc s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 03b41011 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 648aad4a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> TIME'10:00:00'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 784ca7d5 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 88e8ff37 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,4
+  rows 1
+>>> 1dc91c3e s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 89242d45 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> DATE(dt)
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 0912442a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> 184ecbec s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> c51bbc59 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 7c97761a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> @d
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 6338094a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> aaeabf98 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 35bf07e7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4e358a5a s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> @dd
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5173fcd0 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> b798deda s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 26049f07 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 36f9f980 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> '2024-01-01'
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,4
+  rows 1
+>>> e3b19627 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y = DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 8ad75509 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <= DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1,2,3,4
+  rows 1
+>>> 486bb490 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y > DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 7f2569f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y <=> DATE(CONCAT(y,'-01-01'))
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> b98a7e79 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE YEAR(da) = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> db431444 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE y+0 = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 661defab s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE MAKEDATE(y,1) = da
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  1
+  rows 1
+>>> ba1de94b s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE CASE y WHEN da THEN 1 END
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 0a0ad3a6 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE NULLIF(y, da) IS NULL
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> 76ca5c52 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE da = 2024
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+>>> 4aef4b18 s1 SELECT GROUP_CONCAT(id ORDER BY id) FROM i WHERE da = n
+# GROUP_CONCAT(id ORDER BY id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY id)
+  \N
+  rows 1
+>>> f9b4d614 s1 UPDATE t SET k = k WHERE y = da
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b12e9af7 s1 UPDATE t SET k = k WHERE y <> da
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b334604f s1 UPDATE t SET k = k WHERE y <=> dt
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0d27b45b s1 UPDATE t SET k = k WHERE y < ts
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6c6172cc s1 UPDATE t SET k = k WHERE y = ti
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9f4d7bbf s1 UPDATE t SET k = k WHERE y <> ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1293f61f s1 UPDATE t SET k = k WHERE y <= @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 3f6069a7 s1 UPDATE t SET k = k WHERE y = @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> d9b0ca19 s1 UPDATE t SET k = k WHERE y = @dd
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> db58bab9 s1 UPDATE t SET k = k WHERE y = DATE'2024-01-01'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0553d35d s1 UPDATE t SET k = k WHERE y = '2024-01-01'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d9a09e31 s1 UPDATE t SET k = k WHERE y NOT BETWEEN da AND @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4b27aa7e s1 UPDATE t SET k = k WHERE y IN (da, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8501ccb2 s1 UPDATE t SET k = k WHERE da IN (SELECT y FROM i)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1902a392 s1 UPDATE t SET k = k WHERE EXISTS (SELECT 1 FROM i q WHERE q.da = t.y)
+  error 1292 22007 Incorrect date value: '2024' for column 'da' at row 1
+>>> dea32e0f s1 UPDATE t SET k = k WHERE y = 2024
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b7f700a5 s1 UPDATE t SET k = k WHERE y = '2024'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 081c6997 s1 UPDATE t SET k = k WHERE y = '24'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f898abf3 s1 UPDATE t SET k = k WHERE n = da
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5acb144 s1 UPDATE t SET k = k WHERE da <> n
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 0cc2f869 s1 UPDATE t SET k = k WHERE NULLIF(da, 2) <> 'x'
+  error 1292 22007 Incorrect date value: '2' for column 'da' at row 1
+>>> d7ea0fd1 s1 DELETE FROM t WHERE da IN (SELECT y FROM i)
+  ok 0
+>>> d70d14fc s1 DELETE FROM i WHERE y = da
+  ok 0
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> bf798c94 s1 DROP TABLE t, i
+  ok 0

@@ -1024,5 +1024,177 @@
   ok 0 Rows matched: 0  Changed: 0  Warnings: 0
 >>> 46ece895 s1 UPDATE me SET k = k WHERE n >= 0b110010
   ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d4ddb2a2 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> be2ef362 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 820a7815 s1 UPDATE m SET k = k WHERE IFNULL(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7691e9a5 s1 UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e85fed0e s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a0e0e1de s1 UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 327ca501 s1 UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0d734f49 s1 UPDATE m SET k = k WHERE NULLIF(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 3f5955ea s1 UPDATE m SET k = k WHERE GREATEST(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 430a6f95 s1 UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> f3492606 s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(n, ?) = n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 394d8bde s1 UPDATE m SET k = k WHERE id = 9 AND CASE n WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> efceda48 s1 UPDATE m SET n = COALESCE(n, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f8eb67a7 s1 UPDATE m SET n = IF(1, n, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0922c13e s1 UPDATE m SET k = k WHERE COALESCE(y, ?) = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6a102fa1 s1 UPDATE m SET k = k WHERE COALESCE(y, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c39ae701 s1 UPDATE m SET k = k WHERE IFNULL(y, ?) = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 94d858d1 s1 UPDATE m SET k = k WHERE IF(id > 0, y, ?) = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7667093c s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN y ELSE ? END = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bd33a023 s1 UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> a0b88c42 s1 UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0ef8dc95 s1 UPDATE m SET k = k WHERE NULLIF(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2f1148a6 s1 UPDATE m SET k = k WHERE GREATEST(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> ab9b0712 s1 UPDATE m SET k = k WHERE LEAST(y, ?) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 9dc041b2 s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(y, ?) = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d3d7d6f5 s1 UPDATE m SET k = k WHERE id = 9 AND CASE y WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 62115a66 s1 UPDATE m SET y = COALESCE(y, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 14844c63 s1 UPDATE m SET y = IF(1, y, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 75ff47de s1 UPDATE m SET k = k WHERE COALESCE(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1cd6a0bc s1 UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4673e421 s1 UPDATE m SET k = k WHERE IFNULL(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b476bc71 s1 UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 152c023a s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3b51bf10 s1 UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 363e943f s1 UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> a3a9f935 s1 UPDATE m SET k = k WHERE NULLIF(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> f1ac7b46 s1 UPDATE m SET k = k WHERE GREATEST(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 41596ceb s1 UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> b5d84cb2 s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(d, ?) = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d1603650 s1 UPDATE m SET k = k WHERE id = 9 AND CASE d WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4cda1960 s1 UPDATE m SET d = COALESCE(d, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 78055603 s1 UPDATE m SET d = IF(1, d, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fc534c2a s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 34168a1b s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f46dcd81 s1 UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> adb4fe91 s1 UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 904ddc22 s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 70206df3 s1 UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> bce4e72e s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> cd2dc525 s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 980e4532 s1 UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 43927fb8 s1 UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> a465ec1e s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(ti, ?) = ti
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8125a0c5 s1 UPDATE m SET k = k WHERE id = 9 AND CASE ti WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0d156e0 s1 UPDATE m SET ti = COALESCE(ti, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> aca35463 s1 UPDATE m SET ti = IF(1, ti, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9ae50bb4 s1 UPDATE m SET k = k WHERE COALESCE(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 532ccfe6 s1 UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 20c5c16d s1 UPDATE m SET k = k WHERE IFNULL(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 74280a7d s1 UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7577ef20 s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 33d31aca s1 UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> debb4c37 s1 UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5d03eb71 s1 UPDATE m SET k = k WHERE NULLIF(d, ?) = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9e5aebfc s1 UPDATE m SET k = k WHERE GREATEST(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0891ceb3 s1 UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6a0604c3 s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ca8deb6c s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 364c75be s1 UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ebaf1d8e s1 UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 84d2ac5b s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b747c704 s1 UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9c77d6af s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2571b50a s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a87ff52b s1 UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 281c6cf5 s1 UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ad1dbf01 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5c082d41 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1127f436 s1 UPDATE m SET k = k WHERE IFNULL(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b5e34c06 s1 UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e8b91f85 s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 081d2bd5 s1 UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 82fc17da s1 UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 61d62352 s1 UPDATE m SET k = k WHERE NULLIF(n, ?) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 817ca279 s1 UPDATE m SET k = k WHERE GREATEST(n, ?) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af1e3fb6 s1 UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
 >>> d144a7ba s1 DROP TABLE t, e, c, ce, m, me
   ok 0

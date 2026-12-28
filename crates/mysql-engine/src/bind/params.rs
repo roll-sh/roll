@@ -35,7 +35,7 @@ pub(super) enum Sits {
     One,
     /// In a list or between two: that is no date there.
     Several,
-    /// It is one of what COALESCE, IF or CASE answer, in a strict change: a date or a time has to be one there too.
+    /// In COALESCE, CASE, NULLIF and their like, in a strict change: whichever row needs it finds out what is wrong with it.
     Among,
 }
 
@@ -150,7 +150,7 @@ impl Binder<'_> {
         if want.kind == Kind::Time && sits != Sits::Free {
             return self.time(at, sent());
         }
-        if matches!(want.kind, Kind::Year | Kind::Bit) && !matches!(sits, Sits::Free | Sits::Among) {
+        if matches!(want.kind, Kind::Year | Kind::Bit) && sits != Sits::Free {
             return self.counted(at, sent(), want, sits);
         }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
@@ -200,14 +200,14 @@ impl Binder<'_> {
         if sent.ty.is_string() && (digits.is_empty() || !digits.iter().all(u8::is_ascii_digit)) {
             let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(&text));
             if self.types.env.writing && self.types.env.mode.strict {
-                if want.kind == Kind::Bit && sits == Sits::One {
+                if want.kind == Kind::Bit && sits == Sits::One || sits == Sits::Among {
                     return Ok(refused(message, whole(true)));
                 }
                 return Err(Error::new(1292, message).into());
             }
             self.note_sent(at, 1292, message);
         }
-        if want.kind == Kind::Bit || !self.types.env.writing {
+        if want.kind == Kind::Bit || !self.types.env.writing || sits == Sits::Among {
             return Ok(sent);
         }
         let n = cast::to_f64(v, &sent.ty, &mut env)?;
@@ -385,7 +385,10 @@ impl Binder<'_> {
         let text = self.text_type();
         match (name, &all[..]) {
             ("coalesce" | "ifnull", _) => self.looking_later(|b| { b.sits = b.judged(Sits::Among); b.open_operands(&all, wanted, text, By::Together) }),
-            ("greatest" | "least" | "nullif", _) => { self.sits = self.judged(Sits::Several); self.open_operands(&all, wanted, text, By::Together) }
+            ("greatest" | "least" | "nullif", _) if self.judged(Sits::Among) == Sits::Among => {
+                self.looking_later(|b| { b.sits = Sits::Among; b.open_operands(&all, wanted, text, By::Together) })
+            }
+            ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
                 two.insert(0, self.truth(c)?);

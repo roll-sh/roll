@@ -307,6 +307,14 @@ impl Typing<'_> {
             if x.ty.kind == Kind::Decimal && [&low, &high].iter().all(|e| text(e) && is_const(e)) && [&low, &high].iter().any(|e| empty(e)) {
                 return Err(Error::new(1292, "Truncated incorrect DECIMAL value: ''"));
             }
+            // (Blanks are as empty there.)
+            if x.ty.is_numeric() && x.ty.kind != Kind::Year {
+                for e in [&mut low, &mut high] {
+                    if empty(e) {
+                        e.kind = ExprKind::Const(Value::bytes(vec![]));
+                    }
+                }
+            }
             if (text(&x) || matches!(x.ty.kind, Kind::Year | Kind::Time)) && [&low, &high].iter().any(|e| e.ty.is_numeric()) {
                 for e in [&mut low, &mut high] {
                     if empty(e) {

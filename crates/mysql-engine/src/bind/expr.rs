@@ -452,7 +452,7 @@ impl Binder<'_> {
         let (of, asked) = match operand {
             None => (None, whens.iter().map(|(a, _)| self.truth(a)).collect::<Bound<Vec<_>>>()?),
             Some(o) => {
-                self.sits = self.judged(Sits::Several);
+                self.sits = self.judged(Sits::Among);
                 let mut all = self.operands(&std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect::<Vec<_>>(), text, By::First)?;
                 (Some(all.remove(0)), all)
             }
@@ -674,10 +674,6 @@ impl Binder<'_> {
         let args = self.arguments(&builtin, written, wanted);
         self.settings.only_full_group_by = strict;
         let mut args = args?;
-        // These look at all of what they are given, also at what they don't answer.
-        if matches!(&*builtin, "coalesce" | "ifnull") && let Some(at) = args.iter().position(|e| matches!(e.kind, ExprKind::Refused(_))) {
-            return Ok(args.swap_remove(at));
-        }
         if any {
             args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
         }

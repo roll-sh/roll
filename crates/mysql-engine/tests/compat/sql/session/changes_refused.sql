@@ -890,4 +890,93 @@ UPDATE m SET k = k WHERE NULLIF(n, ?) = n;
 UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
 -- with: 5
 UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL;
+INSERT INTO m (id, k) VALUES (3, 0);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN n ELSE ? END = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(n, ?) = n;
+-- with: 'x'
+UPDATE m SET n = COALESCE(n, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET n = COALESCE(n, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN y ELSE ? END = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(y, ?) = y;
+-- with: 'x'
+UPDATE m SET y = COALESCE(y, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET y = COALESCE(y, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN d ELSE ? END = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(d, ?) = d;
+-- with: 'x'
+UPDATE m SET d = COALESCE(d, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET d = COALESCE(d, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN ti ELSE ? END = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET ti = COALESCE(ti, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET ti = COALESCE(ti, ?);
 DROP TABLE t, e, c, ce, m, me;
