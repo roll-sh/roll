@@ -1,0 +1,146 @@
+> CREATE DATABASE locale_cio LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_cio
+
+> create extension citext
+-- CREATE EXTENSION
+
+> create table t (c citext collate "en-US-x-icu", k citext, x text collate "en-US-x-icu", n int)
+-- CREATE TABLE
+
+> insert into t select w, w, w, g from (select (array['ä','b','A','Z','_x','a-b','ab','Ä'])[g % 8 + 1] || (g * 7 % 60) w, g from generate_series(1, 2000) g) q
+-- INSERT 0 2000
+
+> create index tc on t (c)
+-- CREATE INDEX
+
+> create index tk on t (k)
+-- CREATE INDEX
+
+> create index tx on t (x)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select n from t where c < 'b' order by c, n
+QUERY PLAN:text
+Incremental Sort
+  Sort Key: c COLLATE "en-US-x-icu", n
+  Presorted Key: c
+  ->  Index Scan using tc on t
+        Index Cond: (c < 'b'::citext)
+-- EXPLAIN
+
+> select md5(string_agg(n::text, ',')) from (select n from t where c < 'b' order by c, n offset 0) q
+md5:text
+a825dcb2cb5b879db3d71d4106afe795
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select n from t where k < 'b' order by k, n offset 0) q
+md5:text
+8674dec74a6524cb4ff177cea8ea29f4
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select n from t where x < 'b' order by x, n offset 0) q
+md5:text
+a825dcb2cb5b879db3d71d4106afe795
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select n from t where c is not null order by c, n desc limit 700) q
+md5:text
+5c2520bedb68e7149c794d3a59ea3727
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select n from t where c > 'a' order by c desc, n limit 700) q
+md5:text
+998a6ffa2d761287dac94ef43ea359e5
+-- SELECT 1
+
+> select string_agg(c, ' ') from (select distinct c from t where c > 'a' order by c limit 30) q
+string_agg:text
+a-b11 a-b15 a-b19 a-b23 a-b27 a-b3 a-b31 a-b35 a-b39 a-b43 a-b47 a-b51 a-b55 a-b59 a-b7 ä0 Ä1 A10 ä12 Ä13 A14 ä16 Ä17 A18 A2 ä20 Ä21 A22 ä24 Ä25
+-- SELECT 1
+
+> select sum(r * n) from (select n, rank() over (order by c, n) r from t where c < 'b') q
+sum:numeric
+1131095555
+-- SELECT 1
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select count(*) from (select c from t where c < 'b' order by c limit 900) a join (select c from t where c > '_' order by c limit 300) b using (c)
+count:int8
+5020
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select a.n from t a join t b on a.c = b.c and b.n < 90 where a.c < 'b' order by a.c, a.n, b.n offset 0) q
+md5:text
+6de484b0c88ce48e5efa950a0fa71b3e
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> \c postgres
+
+> DROP DATABASE locale_cio
+-- DROP DATABASE
+
+> CREATE DATABASE locale_ciu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_ciu
+
+> create extension citext
+-- CREATE EXTENSION
+
+> create table t (c citext collate "C", k citext, n int)
+-- CREATE TABLE
+
+> insert into t select w, w, g from (select (array['ä','b','A','Z','_x','a-b','ab','Ä'])[g % 8 + 1] || (g * 7 % 60) w, g from generate_series(1, 2000) g) q
+-- INSERT 0 2000
+
+> create index tc on t (c)
+-- CREATE INDEX
+
+> create index tk on t (k)
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> select md5(string_agg(n::text, ',')) from (select n from t where c < 'b' order by c, n offset 0) q
+md5:text
+8674dec74a6524cb4ff177cea8ea29f4
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select n from t where k < 'b' order by k, n offset 0) q
+md5:text
+a825dcb2cb5b879db3d71d4106afe795
+-- SELECT 1
+
+> select md5(string_agg(n::text, ',')) from (select n from t where c is not null order by c, n desc limit 700) q
+md5:text
+ce61bb901f708e269d4f3b1d016130ef
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> \c postgres
+
+> DROP DATABASE locale_ciu
+-- DROP DATABASE
+
