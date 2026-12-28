@@ -1,0 +1,4369 @@
+>>> 31976d5c s1 CREATE DATABASE stored_as_numbers
+  ok 1
+>>> 27908efe s1 USE stored_as_numbers
+  ok 0
+>>> 53372696 s1 CREATE TABLE x (id INT PRIMARY KEY, t TIME(6), d DATETIME(6), a DATE, j JSON, b BIT(16), y YEAR)
+  ok 0
+>>> 29b37080 s1 INSERT INTO x VALUES (1, '23:59:59.999999', '2024-02-28 23:59:59.999999', '2024-02-28', '2.5', 9, 20
+  ok 1
+>>> e7512b2d s1 INSERT INTO x VALUES (2, '23:59:59.5', '2024-12-31 23:59:59.5', '2024-12-31', '3.5', 10, 2002)
+  ok 1
+>>> a53750e4 s1 INSERT INTO x VALUES (3, '23:59:59.4', '2023-12-31 23:59:59.4', '2023-12-31', '-2.5', 11, 2003)
+  ok 1
+>>> 7604173b s1 INSERT INTO x VALUES (4, '10:59:59.6', '2024-01-01 10:59:59.6', '2024-01-01', '2.4', 12, 2004)
+  ok 1
+>>> f862a81e s1 INSERT INTO x VALUES (5, '-23:59:59.6', '2024-01-01 00:00:00.5', '2024-01-01', '1e3', 13, 2005)
+  ok 1
+>>> 2269ac0e s1 INSERT INTO x VALUES (6, '838:59:59', '9999-12-31 23:59:59.4', '9999-12-31', '"25"', 14, 2006)
+  ok 1
+>>> eacbd725 s1 INSERT INTO x VALUES (7, '00:00:00.5', '2024-01-01 09:59:59.5', '2024-01-01', 'true', 15, 2007)
+  ok 1
+>>> af3d8708 s1 INSERT INTO x VALUES (8, '01:02:03', '2024-01-01 01:02:03', '2024-01-01', '-3.5', 16, 2008)
+  ok 1
+>>> 085e47d8 s1 CREATE TABLE c0 (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> ef25ce21 s1 INSERT INTO c0 SELECT 1, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 757c1d43 s1 INSERT INTO c0 SELECT 2, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ab0fedb5 s1 INSERT INTO c0 SELECT 3, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b400ab4b s1 INSERT INTO c0 SELECT 4, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1f3457a9 s1 INSERT INTO c0 SELECT 5, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 47d4af1b s1 INSERT INTO c0 SELECT 6, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d7fe13b5 s1 INSERT INTO c0 SELECT 7, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c512c303 s1 INSERT INTO c0 SELECT 8, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e71fbf03 s1 CREATE TABLE c1 (id INT PRIMARY KEY, v BIGINT)
+  ok 0
+>>> a67a70ee s1 INSERT INTO c1 SELECT 9, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5e5fe29f s1 INSERT INTO c1 SELECT 10, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 15094181 s1 INSERT INTO c1 SELECT 11, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ef64c463 s1 INSERT INTO c1 SELECT 12, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2892e901 s1 INSERT INTO c1 SELECT 13, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fe41a5a7 s1 INSERT INTO c1 SELECT 14, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ed695a81 s1 INSERT INTO c1 SELECT 15, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 48565923 s1 INSERT INTO c1 SELECT 16, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2bba0153 s1 CREATE TABLE c2 (id INT PRIMARY KEY, v BIGINT UNSIGNED)
+  ok 0
+>>> 894c3b7e s1 INSERT INTO c2 SELECT 17, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 005d203c s1 INSERT INTO c2 SELECT 18, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f15f65aa s1 INSERT INTO c2 SELECT 19, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f3da80b3 s1 INSERT INTO c2 SELECT 20, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8705c591 s1 INSERT INTO c2 SELECT 21, t FROM x WHERE id = 5
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 75e5e203 s1 INSERT INTO c2 SELECT 22, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7e195cfd s1 INSERT INTO c2 SELECT 23, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 62c8e433 s1 INSERT INTO c2 SELECT 24, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7986a5ec s1 CREATE TABLE c3 (id INT PRIMARY KEY, v DECIMAL(20,0))
+  ok 0
+>>> a39e63cc s1 INSERT INTO c3 SELECT 25, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 1a77d1be s1 INSERT INTO c3 SELECT 26, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> bbe815dc s1 INSERT INTO c3 SELECT 27, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 04b0527a s1 INSERT INTO c3 SELECT 28, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 15d59f8c s1 INSERT INTO c3 SELECT 29, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 9a6b3013 s1 INSERT INTO c3 SELECT 30, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8b09f8cd s1 INSERT INTO c3 SELECT 31, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 06051b37 s1 INSERT INTO c3 SELECT 32, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9410c4d0 s1 CREATE TABLE c4 (id INT PRIMARY KEY, v DECIMAL(20,3))
+  ok 0
+>>> f519e0ba s1 INSERT INTO c4 SELECT 33, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 53d92428 s1 INSERT INTO c4 SELECT 34, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2fcab0e6 s1 INSERT INTO c4 SELECT 35, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3469aad0 s1 INSERT INTO c4 SELECT 36, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1ab12ba2 s1 INSERT INTO c4 SELECT 37, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5a0c2338 s1 INSERT INTO c4 SELECT 38, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 51ae88a6 s1 INSERT INTO c4 SELECT 39, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 85ab59b3 s1 INSERT INTO c4 SELECT 40, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d7cdc24d s1 CREATE TABLE c5 (id INT PRIMARY KEY, v DOUBLE)
+  ok 0
+>>> 3c7959c0 s1 INSERT INTO c5 SELECT 41, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4c4fcf42 s1 INSERT INTO c5 SELECT 42, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 86fd3a90 s1 INSERT INTO c5 SELECT 43, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c7b78d16 s1 INSERT INTO c5 SELECT 44, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 324b1298 s1 INSERT INTO c5 SELECT 45, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fbb587c2 s1 INSERT INTO c5 SELECT 46, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> aa785728 s1 INSERT INTO c5 SELECT 47, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b596016e s1 INSERT INTO c5 SELECT 48, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d20b33df s1 CREATE TABLE c6 (id INT PRIMARY KEY, v FLOAT)
+  ok 0
+>>> effd7b27 s1 INSERT INTO c6 SELECT 49, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b52840b4 s1 INSERT INTO c6 SELECT 50, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b6207f62 s1 INSERT INTO c6 SELECT 51, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3b0e7054 s1 INSERT INTO c6 SELECT 52, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ae210446 s1 INSERT INTO c6 SELECT 53, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3825668c s1 INSERT INTO c6 SELECT 54, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9ff1614a s1 INSERT INTO c6 SELECT 55, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e2c584bc s1 INSERT INTO c6 SELECT 56, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cf2d1a68 s1 CREATE TABLE c7 (id INT PRIMARY KEY, v BIT(64))
+  ok 0
+>>> 17b90fc3 s1 INSERT INTO c7 SELECT 57, t FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5ea3ef1 s1 INSERT INTO c7 SELECT 58, t FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ea965093 s1 INSERT INTO c7 SELECT 59, t FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 981548da s1 INSERT INTO c7 SELECT 60, t FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 30ff4b6c s1 INSERT INTO c7 SELECT 61, t FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1e2638d6 s1 INSERT INTO c7 SELECT 62, t FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a716f4bc s1 INSERT INTO c7 SELECT 63, t FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c48f9c5a s1 INSERT INTO c7 SELECT 64, t FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c3b7c943 s1 INSERT INTO c0 SELECT 65, d FROM x WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 392602fd s1 INSERT INTO c0 SELECT 66, d FROM x WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 0b5cb9ef s1 INSERT INTO c0 SELECT 67, d FROM x WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 412764cd s1 INSERT INTO c0 SELECT 68, d FROM x WHERE id = 4
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2d1573bb s1 INSERT INTO c0 SELECT 69, d FROM x WHERE id = 5
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 9f9c07e8 s1 INSERT INTO c0 SELECT 70, d FROM x WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 04269656 s1 INSERT INTO c0 SELECT 71, d FROM x WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 89b62390 s1 INSERT INTO c0 SELECT 72, d FROM x WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> ae39a5d3 s1 INSERT INTO c1 SELECT 73, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 81de0629 s1 INSERT INTO c1 SELECT 74, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f168256b s1 INSERT INTO c1 SELECT 75, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0ab62ba5 s1 INSERT INTO c1 SELECT 76, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 747ae013 s1 INSERT INTO c1 SELECT 77, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> de974e19 s1 INSERT INTO c1 SELECT 78, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 64b2b0ab s1 INSERT INTO c1 SELECT 79, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d5d2df66 s1 INSERT INTO c1 SELECT 80, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> eef70db7 s1 INSERT INTO c2 SELECT 81, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 06b2d9c1 s1 INSERT INTO c2 SELECT 82, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 37a2e723 s1 INSERT INTO c2 SELECT 83, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8a313189 s1 INSERT INTO c2 SELECT 84, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 65480d57 s1 INSERT INTO c2 SELECT 85, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a4669259 s1 INSERT INTO c2 SELECT 86, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1e8aceb s1 INSERT INTO c2 SELECT 87, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 38c24ac1 s1 INSERT INTO c2 SELECT 88, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63e9f2b6 s1 INSERT INTO c3 SELECT 89, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 4bd89b69 s1 INSERT INTO c3 SELECT 90, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 9088e3ab s1 INSERT INTO c3 SELECT 91, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 34c775e5 s1 INSERT INTO c3 SELECT 92, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 9215cf53 s1 INSERT INTO c3 SELECT 93, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 77e52a61 s1 INSERT INTO c3 SELECT 94, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 48ab6013 s1 INSERT INTO c3 SELECT 95, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 1a86c855 s1 INSERT INTO c3 SELECT 96, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b2efea80 s1 INSERT INTO c4 SELECT 97, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 1a4a8b1e s1 INSERT INTO c4 SELECT 98, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 86f87a1c s1 INSERT INTO c4 SELECT 99, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6b44714e s1 INSERT INTO c4 SELECT 100, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 22924390 s1 INSERT INTO c4 SELECT 101, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 39f35fba s1 INSERT INTO c4 SELECT 102, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2980efe0 s1 INSERT INTO c4 SELECT 103, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8522bb1e s1 INSERT INTO c4 SELECT 104, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1d7d011f s1 INSERT INTO c5 SELECT 105, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8f025c49 s1 INSERT INTO c5 SELECT 106, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b2c4ca8b s1 INSERT INTO c5 SELECT 107, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 642547e9 s1 INSERT INTO c5 SELECT 108, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 30b49737 s1 INSERT INTO c5 SELECT 109, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9d0f6154 s1 INSERT INTO c5 SELECT 110, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9e766252 s1 INSERT INTO c5 SELECT 111, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 74d87234 s1 INSERT INTO c5 SELECT 112, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 67884237 s1 INSERT INTO c6 SELECT 113, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d8922f45 s1 INSERT INTO c6 SELECT 114, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 66151357 s1 INSERT INTO c6 SELECT 115, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 02c26609 s1 INSERT INTO c6 SELECT 116, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ddd941d7 s1 INSERT INTO c6 SELECT 117, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 976f0ad5 s1 INSERT INTO c6 SELECT 118, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dc1f5317 s1 INSERT INTO c6 SELECT 119, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ef511aae s1 INSERT INTO c6 SELECT 120, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 936ae887 s1 INSERT INTO c7 SELECT 121, d FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 68008ad1 s1 INSERT INTO c7 SELECT 122, d FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9c842673 s1 INSERT INTO c7 SELECT 123, d FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 52ed4359 s1 INSERT INTO c7 SELECT 124, d FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d67167e7 s1 INSERT INTO c7 SELECT 125, d FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5fc989e9 s1 INSERT INTO c7 SELECT 126, d FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5dff3c3b s1 INSERT INTO c7 SELECT 127, d FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 16beb691 s1 INSERT INTO c7 SELECT 128, d FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 54a43150 s1 INSERT INTO c3 SELECT 129, a FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d78b82db s1 INSERT INTO c3 SELECT 130, a FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8f05ebc1 s1 INSERT INTO c3 SELECT 131, a FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3283a063 s1 INSERT INTO c3 SELECT 132, a FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 96ad8775 s1 INSERT INTO c3 SELECT 133, a FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f51a700b s1 INSERT INTO c3 SELECT 134, a FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 795f2cd1 s1 INSERT INTO c3 SELECT 135, a FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5bd785f3 s1 INSERT INTO c3 SELECT 136, a FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> adfb4ddc s1 INSERT INTO c4 SELECT 137, a FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6ab1c7f2 s1 INSERT INTO c4 SELECT 138, a FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fafbc4ec s1 INSERT INTO c4 SELECT 139, a FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 70ef9545 s1 INSERT INTO c4 SELECT 140, a FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 57df55df s1 INSERT INTO c4 SELECT 141, a FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 878dc6a1 s1 INSERT INTO c4 SELECT 142, a FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 597a6407 s1 INSERT INTO c4 SELECT 143, a FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8905db9d s1 INSERT INTO c4 SELECT 144, a FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 185b0730 s1 INSERT INTO c5 SELECT 145, a FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c814adb2 s1 INSERT INTO c5 SELECT 146, a FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c33156ac s1 INSERT INTO c5 SELECT 147, a FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f00039c2 s1 INSERT INTO c5 SELECT 148, a FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 651e64b0 s1 INSERT INTO c5 SELECT 149, a FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6654195b s1 INSERT INTO c5 SELECT 150, a FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 75c128e1 s1 INSERT INTO c5 SELECT 151, a FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5b6489c3 s1 INSERT INTO c5 SELECT 152, a FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c724c050 s1 INSERT INTO c6 SELECT 153, a FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d9ea1b16 s1 INSERT INTO c6 SELECT 154, a FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f7fe02f0 s1 INSERT INTO c6 SELECT 155, a FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a268d16a s1 INSERT INTO c6 SELECT 156, a FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7c7c87d8 s1 INSERT INTO c6 SELECT 157, a FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1b6e5fde s1 INSERT INTO c6 SELECT 158, a FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3dde5b38 s1 INSERT INTO c6 SELECT 159, a FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6b1cd5bd s1 INSERT INTO c6 SELECT 160, a FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 67c53664 s1 INSERT INTO c0 SELECT 161, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 20c86d7a s1 INSERT INTO c0 SELECT 162, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f1c2cef4 s1 INSERT INTO c0 SELECT 163, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 57bb356e s1 INSERT INTO c0 SELECT 164, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 239c3704 s1 INSERT INTO c0 SELECT 165, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0700427a s1 INSERT INTO c0 SELECT 166, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1cecdf4 s1 INSERT INTO c0 SELECT 167, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 18807b46 s1 INSERT INTO c0 SELECT 168, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 66d27b5b s1 INSERT INTO c1 SELECT 169, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 95898df4 s1 INSERT INTO c1 SELECT 170, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> afd202de s1 INSERT INTO c1 SELECT 171, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 43b17114 s1 INSERT INTO c1 SELECT 172, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1a7d26ba s1 INSERT INTO c1 SELECT 173, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a8eac24c s1 INSERT INTO c1 SELECT 174, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ac26e6be s1 INSERT INTO c1 SELECT 175, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fe5e917c s1 INSERT INTO c1 SELECT 176, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c33a289b s1 INSERT INTO c2 SELECT 177, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dcce7b85 s1 INSERT INTO c2 SELECT 178, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> af4f391b s1 INSERT INTO c2 SELECT 179, j FROM x WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a3c5b41a s1 INSERT INTO c2 SELECT 180, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ac0a69c0 s1 INSERT INTO c2 SELECT 181, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 92e2bcd6 s1 INSERT INTO c2 SELECT 182, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7ce66810 s1 INSERT INTO c2 SELECT 183, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3d36a29a s1 INSERT INTO c2 SELECT 184, j FROM x WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 11e2b5b7 s1 INSERT INTO c3 SELECT 185, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> e283130d s1 INSERT INTO c3 SELECT 186, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 38c51283 s1 INSERT INTO c3 SELECT 187, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 7dabd8c5 s1 INSERT INTO c3 SELECT 188, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 9f421f5f s1 INSERT INTO c3 SELECT 189, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 15e59390 s1 INSERT INTO c3 SELECT 190, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 26f94412 s1 INSERT INTO c3 SELECT 191, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 758bada8 s1 INSERT INTO c3 SELECT 192, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> f4bbff83 s1 INSERT INTO c4 SELECT 193, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2e84f985 s1 INSERT INTO c4 SELECT 194, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0105b71b s1 INSERT INTO c4 SELECT 195, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c73c2269 s1 INSERT INTO c4 SELECT 196, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3fb75783 s1 INSERT INTO c4 SELECT 197, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9366429d s1 INSERT INTO c4 SELECT 198, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a83a0ddb s1 INSERT INTO c4 SELECT 199, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 068777d7 s1 INSERT INTO c4 SELECT 200, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ba482aaa s1 INSERT INTO c5 SELECT 201, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 18772490 s1 INSERT INTO c5 SELECT 202, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e695339a s1 INSERT INTO c5 SELECT 203, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e7c807c4 s1 INSERT INTO c5 SELECT 204, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0ba626aa s1 INSERT INTO c5 SELECT 205, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c2ff9038 s1 INSERT INTO c5 SELECT 206, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 246b713a s1 INSERT INTO c5 SELECT 207, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 253ab294 s1 INSERT INTO c5 SELECT 208, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0b4e9c93 s1 INSERT INTO c6 SELECT 209, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f147ed1c s1 INSERT INTO c6 SELECT 210, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7de378c6 s1 INSERT INTO c6 SELECT 211, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> da79305c s1 INSERT INTO c6 SELECT 212, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 357bbe42 s1 INSERT INTO c6 SELECT 213, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7ae0ce74 s1 INSERT INTO c6 SELECT 214, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6118df46 s1 INSERT INTO c6 SELECT 215, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9d4ea374 s1 INSERT INTO c6 SELECT 216, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9947a9a5 s1 INSERT INTO c7 SELECT 217, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e36745d7 s1 INSERT INTO c7 SELECT 218, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e2ab075d s1 INSERT INTO c7 SELECT 219, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5c4368f0 s1 INSERT INTO c7 SELECT 220, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a36e28d6 s1 INSERT INTO c7 SELECT 221, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ec07c5f4 s1 INSERT INTO c7 SELECT 222, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d23fd6c6 s1 INSERT INTO c7 SELECT 223, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 073a9048 s1 INSERT INTO c7 SELECT 224, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d4b951a8 s1 CREATE TABLE c8 (id INT PRIMARY KEY, v YEAR)
+  ok 0
+>>> 65f1263b s1 INSERT INTO c8 SELECT 225, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6a85d111 s1 INSERT INTO c8 SELECT 226, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 41144067 s1 INSERT INTO c8 SELECT 227, j FROM x WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5fca0f09 s1 INSERT INTO c8 SELECT 228, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b754f8a3 s1 INSERT INTO c8 SELECT 229, j FROM x WHERE id = 5
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 00fbd484 s1 INSERT INTO c8 SELECT 230, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 37254c16 s1 INSERT INTO c8 SELECT 231, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8a019f44 s1 INSERT INTO c8 SELECT 232, j FROM x WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 72dc7952 s1 CREATE TABLE c9 (id INT PRIMARY KEY, v VARCHAR(40))
+  ok 0
+>>> 11b0beed s1 INSERT INTO c9 SELECT 233, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1dda3227 s1 INSERT INTO c9 SELECT 234, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 71eba72d s1 INSERT INTO c9 SELECT 235, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cb55a0ab s1 INSERT INTO c9 SELECT 236, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d50706a5 s1 INSERT INTO c9 SELECT 237, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a356cccf s1 INSERT INTO c9 SELECT 238, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 00884555 s1 INSERT INTO c9 SELECT 239, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> af7a3284 s1 INSERT INTO c9 SELECT 240, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 877e4a9b s1 CREATE TABLE c10 (id INT PRIMARY KEY, v TEXT)
+  ok 0
+>>> b3b71354 s1 INSERT INTO c10 SELECT 241, j FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f7788b6a s1 INSERT INTO c10 SELECT 242, j FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fd6c7624 s1 INSERT INTO c10 SELECT 243, j FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9237a81e s1 INSERT INTO c10 SELECT 244, j FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 89058a74 s1 INSERT INTO c10 SELECT 245, j FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a273ea6a s1 INSERT INTO c10 SELECT 246, j FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e62df6a4 s1 INSERT INTO c10 SELECT 247, j FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0f1596f6 s1 INSERT INTO c10 SELECT 248, j FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c76db2a9 s1 INSERT INTO c0 SELECT 249, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b2945136 s1 INSERT INTO c0 SELECT 250, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7907a800 s1 INSERT INTO c0 SELECT 251, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 466f95e6 s1 INSERT INTO c0 SELECT 252, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 239e7b1c s1 INSERT INTO c0 SELECT 253, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2bada3a6 s1 INSERT INTO c0 SELECT 254, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f2148390 s1 INSERT INTO c0 SELECT 255, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ffe969f6 s1 INSERT INTO c0 SELECT 256, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bdad3f17 s1 INSERT INTO c1 SELECT 257, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4a2cab09 s1 INSERT INTO c1 SELECT 258, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e2be7a7f s1 INSERT INTO c1 SELECT 259, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1f71b582 s1 INSERT INTO c1 SELECT 260, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f26f44f8 s1 INSERT INTO c1 SELECT 261, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f267bf6e s1 INSERT INTO c1 SELECT 262, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 60a1cdb8 s1 INSERT INTO c1 SELECT 263, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0a40c1e2 s1 INSERT INTO c1 SELECT 264, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b64fbbbd s1 INSERT INTO c2 SELECT 265, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b7840f6b s1 INSERT INTO c2 SELECT 266, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a6e9b421 s1 INSERT INTO c2 SELECT 267, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f0d4f623 s1 INSERT INTO c2 SELECT 268, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bdd6cf8d s1 INSERT INTO c2 SELECT 269, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1afd3aa s1 INSERT INTO c2 SELECT 270, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b96d7394 s1 INSERT INTO c2 SELECT 271, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7bb8b142 s1 INSERT INTO c2 SELECT 272, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 095e1423 s1 INSERT INTO c3 SELECT 273, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> eb3b35d5 s1 INSERT INTO c3 SELECT 274, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 211a887b s1 INSERT INTO c3 SELECT 275, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 751c98a9 s1 INSERT INTO c3 SELECT 276, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 33a38533 s1 INSERT INTO c3 SELECT 277, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2a54ee4d s1 INSERT INTO c3 SELECT 278, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f1bd0eeb s1 INSERT INTO c3 SELECT 279, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4de131ca s1 INSERT INTO c3 SELECT 280, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 047f7f01 s1 INSERT INTO c4 SELECT 281, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 32a6feef s1 INSERT INTO c4 SELECT 282, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b4abc8a5 s1 INSERT INTO c4 SELECT 283, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9be861cf s1 INSERT INTO c4 SELECT 284, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 44e7f919 s1 INSERT INTO c4 SELECT 285, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 47a0ed3f s1 INSERT INTO c4 SELECT 286, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3fe34d55 s1 INSERT INTO c4 SELECT 287, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e6f9a7df s1 INSERT INTO c4 SELECT 288, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cbd63572 s1 INSERT INTO c5 SELECT 289, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 775e7e89 s1 INSERT INTO c5 SELECT 290, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0ff04dff s1 INSERT INTO c5 SELECT 291, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9a5dece5 s1 INSERT INTO c5 SELECT 292, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fa0267cf s1 INSERT INTO c5 SELECT 293, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 640b54e9 s1 INSERT INTO c5 SELECT 294, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 912041e7 s1 INSERT INTO c5 SELECT 295, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0decea1d s1 INSERT INTO c5 SELECT 296, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 22715ab2 s1 INSERT INTO c6 SELECT 297, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f4652564 s1 INSERT INTO c6 SELECT 298, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 31052aae s1 INSERT INTO c6 SELECT 299, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 45db788c s1 INSERT INTO c6 SELECT 300, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a4f21682 s1 INSERT INTO c6 SELECT 301, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5e0af050 s1 INSERT INTO c6 SELECT 302, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6392f172 s1 INSERT INTO c6 SELECT 303, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ae4c0114 s1 INSERT INTO c6 SELECT 304, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a28ebc85 s1 INSERT INTO c7 SELECT 305, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ae121653 s1 INSERT INTO c7 SELECT 306, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a6547669 s1 INSERT INTO c7 SELECT 307, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 76d4ccbb s1 INSERT INTO c7 SELECT 308, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ea1586e5 s1 INSERT INTO c7 SELECT 309, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6d19d672 s1 INSERT INTO c7 SELECT 310, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4547863c s1 INSERT INTO c7 SELECT 311, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ee8744fa s1 INSERT INTO c7 SELECT 312, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d3816735 s1 INSERT INTO c8 SELECT 313, b FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 042b5fdf s1 INSERT INTO c8 SELECT 314, b FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 690c48d5 s1 INSERT INTO c8 SELECT 315, b FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 85ae83b3 s1 INSERT INTO c8 SELECT 316, b FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63de625d s1 INSERT INTO c8 SELECT 317, b FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 42133b27 s1 INSERT INTO c8 SELECT 318, b FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 748be09d s1 INSERT INTO c8 SELECT 319, b FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bbdf64f8 s1 INSERT INTO c8 SELECT 320, b FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bad78e03 s1 INSERT INTO c0 SELECT 321, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8a9c2d9d s1 INSERT INTO c0 SELECT 322, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 204f7f4b s1 INSERT INTO c0 SELECT 323, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2e4d8259 s1 INSERT INTO c0 SELECT 324, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> deff17a3 s1 INSERT INTO c0 SELECT 325, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 94a425c5 s1 INSERT INTO c0 SELECT 326, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c849f59b s1 INSERT INTO c0 SELECT 327, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7cd673f9 s1 INSERT INTO c0 SELECT 328, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2ae24198 s1 INSERT INTO c1 SELECT 329, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fb0c1663 s1 INSERT INTO c1 SELECT 330, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8c5daeb9 s1 INSERT INTO c1 SELECT 331, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e4ed7d7b s1 INSERT INTO c1 SELECT 332, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> acd237ad s1 INSERT INTO c1 SELECT 333, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 44393aa3 s1 INSERT INTO c1 SELECT 334, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b0853859 s1 INSERT INTO c1 SELECT 335, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 97bf442b s1 INSERT INTO c1 SELECT 336, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 01a680ec s1 INSERT INTO c2 SELECT 337, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2e69b0f2 s1 INSERT INTO c2 SELECT 338, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9b96b55c s1 INSERT INTO c2 SELECT 339, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 08edbd25 s1 INSERT INTO c2 SELECT 340, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4a95514f s1 INSERT INTO c2 SELECT 341, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c9260e91 s1 INSERT INTO c2 SELECT 342, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 59acbd57 s1 INSERT INTO c2 SELECT 343, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d8c7e3ad s1 INSERT INTO c2 SELECT 344, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e9712a04 s1 INSERT INTO c3 SELECT 345, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 74736c16 s1 INSERT INTO c3 SELECT 346, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 02846660 s1 INSERT INTO c3 SELECT 347, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0c2ab4e6 s1 INSERT INTO c3 SELECT 348, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b29a7c44 s1 INSERT INTO c3 SELECT 349, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 55c31ecf s1 INSERT INTO c3 SELECT 350, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 992d6565 s1 INSERT INTO c3 SELECT 351, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6b6fd75f s1 INSERT INTO c3 SELECT 352, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 21a99dd4 s1 INSERT INTO c4 SELECT 353, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fea14212 s1 INSERT INTO c4 SELECT 354, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6a5fb7fc s1 INSERT INTO c4 SELECT 355, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f929121e s1 INSERT INTO c4 SELECT 356, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 15c05f7c s1 INSERT INTO c4 SELECT 357, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8e71d46a s1 INSERT INTO c4 SELECT 358, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 542afe54 s1 INSERT INTO c4 SELECT 359, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e3ec5c91 s1 INSERT INTO c4 SELECT 360, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7eabef70 s1 INSERT INTO c5 SELECT 361, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c4aea6f2 s1 INSERT INTO c5 SELECT 362, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 31dbab5c s1 INSERT INTO c5 SELECT 363, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0dfd6dfa s1 INSERT INTO c5 SELECT 364, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4662a388 s1 INSERT INTO c5 SELECT 365, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b74ec532 s1 INSERT INTO c5 SELECT 366, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9c4b3dfc s1 INSERT INTO c5 SELECT 367, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 24a7215a s1 INSERT INTO c5 SELECT 368, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ab916ead s1 INSERT INTO c6 SELECT 369, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 95a61d22 s1 INSERT INTO c6 SELECT 370, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2b638acc s1 INSERT INTO c6 SELECT 371, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 43d4092e s1 INSERT INTO c6 SELECT 372, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ef0f4a0c s1 INSERT INTO c6 SELECT 373, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3f0c4322 s1 INSERT INTO c6 SELECT 374, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fd748cac s1 INSERT INTO c6 SELECT 375, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 697cd5e6 s1 INSERT INTO c6 SELECT 376, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d187a44b s1 INSERT INTO c7 SELECT 377, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3c174099 s1 INSERT INTO c7 SELECT 378, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7b5f65c7 s1 INSERT INTO c7 SELECT 379, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7730e9ce s1 INSERT INTO c7 SELECT 380, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 059ce32c s1 INSERT INTO c7 SELECT 381, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d70b2596 s1 INSERT INTO c7 SELECT 382, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 616a4e00 s1 INSERT INTO c7 SELECT 383, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1f4d206 s1 INSERT INTO c7 SELECT 384, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d56762e5 s1 INSERT INTO c8 SELECT 385, y FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b8780277 s1 INSERT INTO c8 SELECT 386, y FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ea71100d s1 INSERT INTO c8 SELECT 387, y FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bb4d859b s1 INSERT INTO c8 SELECT 388, y FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 08abd14d s1 INSERT INTO c8 SELECT 389, y FROM x WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6f255052 s1 INSERT INTO c8 SELECT 390, y FROM x WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1e05101c s1 INSERT INTO c8 SELECT 391, y FROM x WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 636fcf96 s1 INSERT INTO c8 SELECT 392, y FROM x WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 661b16b8 s1 INSERT INTO c0 VALUES (393, TIME'23:59:59.999999')
+  ok 1
+>>> 858039da s1 INSERT INTO c1 VALUES (394, TIME'23:59:59.999999')
+  ok 1
+>>> 4ccf4f1f s1 INSERT INTO c3 VALUES (395, TIME'23:59:59.999999')
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 4c75d6a8 s1 INSERT INTO c9 VALUES (396, TIME'23:59:59.999999')
+  ok 1
+>>> 03ad8095 s1 INSERT INTO c0 VALUES (397, TIMESTAMP'2024-02-28 23:59:59.999999')
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f78d944b s1 INSERT INTO c1 VALUES (398, TIMESTAMP'2024-02-28 23:59:59.999999')
+  ok 1
+>>> 77564d7e s1 INSERT INTO c3 VALUES (399, TIMESTAMP'2024-02-28 23:59:59.999999')
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 923cee4f s1 INSERT INTO c9 VALUES (400, TIMESTAMP'2024-02-28 23:59:59.999999')
+  ok 1
+>>> db268764 s1 INSERT INTO c0 VALUES (401, TIMESTAMP'2024-02-28 23:59:59.5')
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 86d551c2 s1 INSERT INTO c1 VALUES (402, TIMESTAMP'2024-02-28 23:59:59.5')
+  ok 1
+>>> cfd00451 s1 INSERT INTO c3 VALUES (403, TIMESTAMP'2024-02-28 23:59:59.5')
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 29f13a50 s1 INSERT INTO c9 VALUES (404, TIMESTAMP'2024-02-28 23:59:59.5')
+  ok 1
+>>> 84a6dcb3 s1 INSERT INTO c0 VALUES (405, CAST('2.5' AS JSON))
+  ok 1
+>>> 518b31b9 s1 INSERT INTO c1 VALUES (406, CAST('2.5' AS JSON))
+  ok 1
+>>> 8d20adfc s1 INSERT INTO c3 VALUES (407, CAST('2.5' AS JSON))
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> b345575f s1 INSERT INTO c9 VALUES (408, CAST('2.5' AS JSON))
+  ok 1
+>>> 01989246 s1 INSERT INTO c0 VALUES (409, CAST('3.5' AS JSON))
+  ok 1
+>>> 3e4d9ae3 s1 INSERT INTO c1 VALUES (410, CAST('3.5' AS JSON))
+  ok 1
+>>> 09e65efe s1 INSERT INTO c3 VALUES (411, CAST('3.5' AS JSON))
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 53cb79ed s1 INSERT INTO c9 VALUES (412, CAST('3.5' AS JSON))
+  ok 1
+>>> 86b8fc76 s1 INSERT INTO c0 VALUES (413, CAST(2.5 AS JSON))
+  ok 1
+>>> 31c2038c s1 INSERT INTO c1 VALUES (414, CAST(2.5 AS JSON))
+  ok 1
+>>> 4c244fe5 s1 INSERT INTO c3 VALUES (415, CAST(2.5 AS JSON))
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> e8d6e866 s1 INSERT INTO c9 VALUES (416, CAST(2.5 AS JSON))
+  ok 1
+>>> 2a1fb7c4 s1 SELECT id, CAST(t AS SIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(t AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(t AS SIGNED)
+  1 | 240000
+  2 | 240000
+  3 | 235959
+  4 | 110000
+  rows 4
+>>> ae6bda0d s1 SELECT id, CAST(t AS UNSIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(t AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(t AS UNSIGNED)
+  1 | 240000
+  2 | 240000
+  3 | 235959
+  4 | 110000
+  rows 4
+>>> dfb5c97a s1 SELECT id, CAST(t AS DECIMAL(20,0)) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(t AS DECIMAL(20,0)) newdecimal(21) charset 63 binary
+  = id | CAST(t AS DECIMAL(20,0))
+  1 | 235960
+  2 | 235960
+  3 | 235959
+  4 | 105960
+  rows 4
+>>> 6ccd78fb s1 SELECT id, t + 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# t + 0 newdecimal(16,6) charset 63 binary
+  = id | t + 0
+  1 | 235959.999999
+  2 | 235959.500000
+  3 | 235959.400000
+  4 | 105959.600000
+  rows 4
+>>> 4098cea7 s1 SELECT id, ROUND(t) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(t) double(23,31) charset 63 binary
+  = id | ROUND(t)
+  1 | 235960
+  2 | 235960
+  3 | 235959
+  4 | 105960
+  rows 4
+>>> 097da70e s1 SELECT id, t DIV 1 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# t DIV 1 longlong(8) charset 63 binary
+  = id | t DIV 1
+  1 | 235959
+  2 | 235959
+  3 | 235959
+  4 | 105959
+  rows 4
+>>> f7e22f7e s1 SELECT id, t | 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# t \| 0 longlong(21) charset 63 unsigned binary
+  = id | t \| 0
+  1 | 240000
+  2 | 240000
+  3 | 235959
+  4 | 110000
+  rows 4
+>>> 35ca1ff4 s1 SELECT id, CAST(d AS SIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(d AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(d AS SIGNED)
+  1 | 20240229000000
+  2 | 20250101000000
+  3 | 20231231235959
+  4 | 20240101110000
+  rows 4
+>>> 515f799d s1 SELECT id, CAST(d AS UNSIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(d AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(d AS UNSIGNED)
+  1 | 20240229000000
+  2 | 20250101000000
+  3 | 20231231235959
+  4 | 20240101110000
+  rows 4
+>>> 2ae6cbca s1 SELECT id, CAST(d AS DECIMAL(20,0)) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(d AS DECIMAL(20,0)) newdecimal(21) charset 63 binary
+  = id | CAST(d AS DECIMAL(20,0))
+  1 | 20240228235960
+  2 | 20241231235960
+  3 | 20231231235959
+  4 | 20240101105960
+  rows 4
+>>> a537f3cb s1 SELECT id, d + 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# d + 0 newdecimal(23,6) charset 63 binary
+  = id | d + 0
+  1 | 20240228235959.999999
+  2 | 20241231235959.500000
+  3 | 20231231235959.400000
+  4 | 20240101105959.600000
+  rows 4
+>>> 640207f7 s1 SELECT id, ROUND(d) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(d) double(23,31) charset 63 binary
+  = id | ROUND(d)
+  1 | 20240228235960
+  2 | 20241231235960
+  3 | 20231231235959
+  4 | 20240101105960
+  rows 4
+>>> e61c387e s1 SELECT id, d DIV 1 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# d DIV 1 longlong(15) charset 63 binary
+  = id | d DIV 1
+  1 | 20240228235959
+  2 | 20241231235959
+  3 | 20231231235959
+  4 | 20240101105959
+  rows 4
+>>> 345601ee s1 SELECT id, d | 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# d \| 0 longlong(21) charset 63 unsigned binary
+  = id | d \| 0
+  1 | 20240229000000
+  2 | 20250101000000
+  3 | 20231231235959
+  4 | 20240101110000
+  rows 4
+>>> 69c5264a s1 SELECT id, CAST(j AS SIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(j AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(j AS SIGNED)
+  1 | 2
+  2 | 4
+  3 | -2
+  4 | 2
+  rows 4
+>>> 1148ae07 s1 SELECT id, CAST(j AS UNSIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(j AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(j AS UNSIGNED)
+  1 | 2
+  2 | 4
+  3 | 18446744073709551614
+  4 | 2
+  rows 4
+>>> 5273fb18 s1 SELECT id, CAST(j AS DECIMAL(20,0)) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(j AS DECIMAL(20,0)) newdecimal(21) charset 63 binary
+  = id | CAST(j AS DECIMAL(20,0))
+  1 | 3
+  2 | 4
+  3 | -3
+  4 | 2
+  rows 4
+>>> 3350bf0d s1 SELECT id, j + 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# j + 0 double(23,31) charset 63 binary
+  = id | j + 0
+  1 | 2.5
+  2 | 3.5
+  3 | -2.5
+  4 | 2.4
+  rows 4
+>>> 36dc7921 s1 SELECT id, ROUND(j) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(j) double(23,31) charset 63 binary
+  = id | ROUND(j)
+  1 | 2
+  2 | 4
+  3 | -2
+  4 | 2
+  rows 4
+>>> ec2c2fe0 s1 SELECT id, j DIV 1 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# j DIV 1 longlong(22) charset 63 binary
+  = id | j DIV 1
+  1 | 2
+  2 | 3
+  3 | -2
+  4 | 2
+  rows 4
+>>> f932389c s1 SELECT id, j | 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# j \| 0 longlong(21) charset 63 unsigned binary
+  = id | j \| 0
+  1 | 2
+  2 | 4
+  3 | 18446744073709551614
+  4 | 2
+  rows 4
+>>> 4adb5b92 s1 SELECT id, CAST(b AS SIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(b AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(b AS SIGNED)
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> b8305f1f s1 SELECT id, CAST(b AS UNSIGNED) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(b AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(b AS UNSIGNED)
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> 0161c170 s1 SELECT id, CAST(b AS DECIMAL(20,0)) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CAST(b AS DECIMAL(20,0)) newdecimal(21) charset 63 binary
+  = id | CAST(b AS DECIMAL(20,0))
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> cb62d9c5 s1 SELECT id, b + 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# b + 0 longlong(17) charset 63 unsigned binary
+  = id | b + 0
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> c518e6f9 s1 SELECT id, ROUND(b) FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(b) longlong(21) charset 63 unsigned binary
+  = id | ROUND(b)
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> 2f10d638 s1 SELECT id, b DIV 1 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# b DIV 1 longlong(16) charset 63 unsigned binary
+  = id | b DIV 1
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> 44b0d374 s1 SELECT id, b | 0 FROM x WHERE id < 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# b \| 0 longlong(21) charset 63 unsigned binary
+  = id | b \| 0
+  1 | 9
+  2 | 10
+  3 | 11
+  4 | 12
+  rows 4
+>>> fa850ab7 s1 SELECT id, LEAST(t, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5) var_string(68,31) charset 255
+  = id | LEAST(t, 5)
+  1 | 23:59:59.999999
+  8 | 01:02:03.000000
+  rows 2
+>>> 27957b52 s1 SELECT id, LEAST(t, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5) + 0 double(23,31) charset 63 binary
+  = id | LEAST(t, 5) + 0
+  1 | 5
+  8 | 5
+  rows 2
+>>> b57dba7f s1 SELECT id, LEAST(t, 5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5) * 2 double(23,31) charset 63 binary
+  = id | LEAST(t, 5) * 2
+  1 | 10
+  8 | 10
+  rows 2
+>>> 12d96842 s1 SELECT id, CONCAT(LEAST(t, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(t, 5)) var_string(68,31) charset 255
+  = id | CONCAT(LEAST(t, 5))
+  1 | 23:59:59.999999
+  8 | 01:02:03.000000
+  rows 2
+>>> a16051f8 s1 SELECT id, -LEAST(t, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(t, 5) double(23,31) charset 63 binary
+  = id | -LEAST(t, 5)
+  1 | -5
+  8 | -5
+  rows 2
+>>> 0f251df7 s1 SELECT id, LEAST(t, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5) = 5 longlong(1) charset 63 binary
+  = id | LEAST(t, 5) = 5
+  1 | 1
+  8 | 1
+  rows 2
+>>> 00f881f8 s1 SELECT id, ABS(LEAST(t, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(t, 5)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(t, 5))
+  1 | 5
+  8 | 5
+  rows 2
+>>> fdaaaca5 s1 SELECT id, ROUND(LEAST(t, 5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(t, 5), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(t, 5), 1)
+  1 | 5
+  8 | 5
+  rows 2
+>>> d0b459d7 s1 SELECT id, GREATEST(t, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5) var_string(68,31) charset 255
+  = id | GREATEST(t, 5)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 8344be72 s1 SELECT id, GREATEST(t, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(t, 5) + 0
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> f0c9f99f s1 SELECT id, GREATEST(t, 5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(t, 5) * 2
+  1 | 471919.999998
+  8 | 20406
+  rows 2
+>>> cdaf544e s1 SELECT id, CONCAT(GREATEST(t, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(t, 5)) var_string(68,31) charset 255
+  = id | CONCAT(GREATEST(t, 5))
+  1 | 5
+  8 | 5
+  rows 2
+>>> c0fbb19e s1 SELECT id, -GREATEST(t, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(t, 5) double(23,31) charset 63 binary
+  = id | -GREATEST(t, 5)
+  1 | -235959.999999
+  8 | -10203
+  rows 2
+>>> d3e3f817 s1 SELECT id, GREATEST(t, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(t, 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 83f322d0 s1 SELECT id, ABS(GREATEST(t, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(t, 5)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(t, 5))
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> 3701e59d s1 SELECT id, ROUND(GREATEST(t, 5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(t, 5), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(t, 5), 1)
+  1 | 235960
+  8 | 10203
+  rows 2
+>>> ec9a5b10 s1 SELECT id, LEAST(t, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 200000) var_string(68,31) charset 255
+  = id | LEAST(t, 200000)
+  1 | 200000
+  8 | 01:02:03.000000
+  rows 2
+>>> 0ed8dba9 s1 SELECT id, LEAST(t, 200000) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 200000) + 0 double(23,31) charset 63 binary
+  = id | LEAST(t, 200000) + 0
+  1 | 200000
+  8 | 10203
+  rows 2
+>>> ca54e708 s1 SELECT id, LEAST(t, 200000) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 200000) * 2 double(23,31) charset 63 binary
+  = id | LEAST(t, 200000) * 2
+  1 | 400000
+  8 | 20406
+  rows 2
+>>> 6d1aef97 s1 SELECT id, CONCAT(LEAST(t, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(t, 200000)) var_string(68,31) charset 255
+  = id | CONCAT(LEAST(t, 200000))
+  1 | 200000
+  8 | 01:02:03.000000
+  rows 2
+>>> 72cc898d s1 SELECT id, -LEAST(t, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(t, 200000) double(23,31) charset 63 binary
+  = id | -LEAST(t, 200000)
+  1 | -200000
+  8 | -10203
+  rows 2
+>>> 182bf2d0 s1 SELECT id, LEAST(t, 200000) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 200000) = 5 longlong(1) charset 63 binary
+  = id | LEAST(t, 200000) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 01d47645 s1 SELECT id, ABS(LEAST(t, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(t, 200000)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(t, 200000))
+  1 | 200000
+  8 | 10203
+  rows 2
+>>> 57a3d33a s1 SELECT id, ROUND(LEAST(t, 200000), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(t, 200000), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(t, 200000), 1)
+  1 | 200000
+  8 | 10203
+  rows 2
+>>> bfb7cd30 s1 SELECT id, GREATEST(t, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 200000) var_string(68,31) charset 255
+  = id | GREATEST(t, 200000)
+  1 | 23:59:59.999999
+  8 | 200000
+  rows 2
+>>> 8cb2aac9 s1 SELECT id, GREATEST(t, 200000) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 200000) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(t, 200000) + 0
+  1 | 235959.999999
+  8 | 200000
+  rows 2
+>>> b8b127a8 s1 SELECT id, GREATEST(t, 200000) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 200000) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(t, 200000) * 2
+  1 | 471919.999998
+  8 | 400000
+  rows 2
+>>> a95f63e3 s1 SELECT id, CONCAT(GREATEST(t, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(t, 200000)) var_string(68,31) charset 255
+  = id | CONCAT(GREATEST(t, 200000))
+  1 | 23:59:59.999999
+  8 | 200000
+  rows 2
+>>> 52707a1b s1 SELECT id, -GREATEST(t, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(t, 200000) double(23,31) charset 63 binary
+  = id | -GREATEST(t, 200000)
+  1 | -235959.999999
+  8 | -200000
+  rows 2
+>>> 117ece70 s1 SELECT id, GREATEST(t, 200000) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 200000) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(t, 200000) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 48073fad s1 SELECT id, ABS(GREATEST(t, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(t, 200000)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(t, 200000))
+  1 | 235959.999999
+  8 | 200000
+  rows 2
+>>> 34f8eea2 s1 SELECT id, ROUND(GREATEST(t, 200000), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(t, 200000), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(t, 200000), 1)
+  1 | 235960
+  8 | 200000
+  rows 2
+>>> 4b9c4abc s1 SELECT id, LEAST(t, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5.5) var_string(68,31) charset 255
+  = id | LEAST(t, 5.5)
+  1 | 23:59:59.999999
+  8 | 01:02:03.000000
+  rows 2
+>>> 79865295 s1 SELECT id, LEAST(t, 5.5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5.5) + 0 double(23,31) charset 63 binary
+  = id | LEAST(t, 5.5) + 0
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> a6f00bf4 s1 SELECT id, LEAST(t, 5.5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5.5) * 2 double(23,31) charset 63 binary
+  = id | LEAST(t, 5.5) * 2
+  1 | 11
+  8 | 11
+  rows 2
+>>> 441a4557 s1 SELECT id, CONCAT(LEAST(t, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(t, 5.5)) var_string(68,31) charset 255
+  = id | CONCAT(LEAST(t, 5.5))
+  1 | 23:59:59.999999
+  8 | 01:02:03.000000
+  rows 2
+>>> 46e03377 s1 SELECT id, -LEAST(t, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(t, 5.5) double(23,31) charset 63 binary
+  = id | -LEAST(t, 5.5)
+  1 | -5.5
+  8 | -5.5
+  rows 2
+>>> 23c0bb3c s1 SELECT id, LEAST(t, 5.5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 5.5) = 5 longlong(1) charset 63 binary
+  = id | LEAST(t, 5.5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> a6d411a9 s1 SELECT id, ABS(LEAST(t, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(t, 5.5)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(t, 5.5))
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 00d7febe s1 SELECT id, ROUND(LEAST(t, 5.5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(t, 5.5), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(t, 5.5), 1)
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> cf5621dc s1 SELECT id, GREATEST(t, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5.5) var_string(68,31) charset 255
+  = id | GREATEST(t, 5.5)
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 57bca335 s1 SELECT id, GREATEST(t, 5.5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5.5) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(t, 5.5) + 0
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> 6954b594 s1 SELECT id, GREATEST(t, 5.5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5.5) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(t, 5.5) * 2
+  1 | 471919.999998
+  8 | 20406
+  rows 2
+>>> 1584f7d3 s1 SELECT id, CONCAT(GREATEST(t, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(t, 5.5)) var_string(68,31) charset 255
+  = id | CONCAT(GREATEST(t, 5.5))
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 48c204d9 s1 SELECT id, -GREATEST(t, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(t, 5.5) double(23,31) charset 63 binary
+  = id | -GREATEST(t, 5.5)
+  1 | -235959.999999
+  8 | -10203
+  rows 2
+>>> 8f36445c s1 SELECT id, GREATEST(t, 5.5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 5.5) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(t, 5.5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> fd2b7591 s1 SELECT id, ABS(GREATEST(t, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(t, 5.5)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(t, 5.5))
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> 5b327406 s1 SELECT id, ROUND(GREATEST(t, 5.5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(t, 5.5), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(t, 5.5), 1)
+  1 | 235960
+  8 | 10203
+  rows 2
+>>> d491e9bc s1 SELECT id, LEAST(t, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 1e0) var_string(88,31) charset 255
+  = id | LEAST(t, 1e0)
+  1 | 1
+  8 | 01:02:03.000000
+  rows 2
+>>> 57f6e195 s1 SELECT id, LEAST(t, 1e0) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 1e0) + 0 double(23,31) charset 63 binary
+  = id | LEAST(t, 1e0) + 0
+  1 | 1
+  8 | 1
+  rows 2
+>>> 85609af4 s1 SELECT id, LEAST(t, 1e0) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 1e0) * 2 double(23,31) charset 63 binary
+  = id | LEAST(t, 1e0) * 2
+  1 | 2
+  8 | 2
+  rows 2
+>>> ff5e0643 s1 SELECT id, CONCAT(LEAST(t, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(t, 1e0)) var_string(88,31) charset 255
+  = id | CONCAT(LEAST(t, 1e0))
+  1 | 1
+  8 | 01:02:03.000000
+  rows 2
+>>> 296fec2b s1 SELECT id, -LEAST(t, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(t, 1e0) double(23,31) charset 63 binary
+  = id | -LEAST(t, 1e0)
+  1 | -1
+  8 | -1
+  rows 2
+>>> 02314a3c s1 SELECT id, LEAST(t, 1e0) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, 1e0) = 5 longlong(1) charset 63 binary
+  = id | LEAST(t, 1e0) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 5cf1aa89 s1 SELECT id, ABS(LEAST(t, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(t, 1e0)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(t, 1e0))
+  1 | 1
+  8 | 1
+  rows 2
+>>> 7a515c9e s1 SELECT id, ROUND(LEAST(t, 1e0), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(t, 1e0), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(t, 1e0), 1)
+  1 | 1
+  8 | 1
+  rows 2
+>>> c7dd565c s1 SELECT id, GREATEST(t, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 1e0) var_string(88,31) charset 255
+  = id | GREATEST(t, 1e0)
+  1 | 23:59:59.999999
+  8 | 1
+  rows 2
+>>> 24a29fb5 s1 SELECT id, GREATEST(t, 1e0) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 1e0) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(t, 1e0) + 0
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> 363ab214 s1 SELECT id, GREATEST(t, 1e0) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 1e0) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(t, 1e0) * 2
+  1 | 471919.999998
+  8 | 20406
+  rows 2
+>>> 075e387f s1 SELECT id, CONCAT(GREATEST(t, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(t, 1e0)) var_string(88,31) charset 255
+  = id | CONCAT(GREATEST(t, 1e0))
+  1 | 23:59:59.999999
+  8 | 1
+  rows 2
+>>> 26862cf1 s1 SELECT id, -GREATEST(t, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(t, 1e0) double(23,31) charset 63 binary
+  = id | -GREATEST(t, 1e0)
+  1 | -235959.999999
+  8 | -10203
+  rows 2
+>>> 5c1c40dc s1 SELECT id, GREATEST(t, 1e0) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, 1e0) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(t, 1e0) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 95666aa1 s1 SELECT id, ABS(GREATEST(t, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(t, 1e0)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(t, 1e0))
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> 4f052d96 s1 SELECT id, ROUND(GREATEST(t, 1e0), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(t, 1e0), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(t, 1e0), 1)
+  1 | 235960
+  8 | 10203
+  rows 2
+>>> 43d07581 s1 SELECT id, LEAST(t, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, '5') var_string(68,31) charset 255
+  = id | LEAST(t, '5')
+  1 | 23:59:59.999999
+  8 | 01:02:03.000000
+  rows 2
+>>> ccd0c1e8 s1 SELECT id, LEAST(t, '5') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, '5') + 0 double(23,31) charset 63 binary
+  = id | LEAST(t, '5') + 0
+  1 | 5
+  8 | 5
+  rows 2
+>>> 3fe33409 s1 SELECT id, LEAST(t, '5') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, '5') * 2 double(23,31) charset 63 binary
+  = id | LEAST(t, '5') * 2
+  1 | 10
+  8 | 10
+  rows 2
+>>> 35d0cad8 s1 SELECT id, CONCAT(LEAST(t, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(t, '5')) var_string(68,31) charset 255
+  = id | CONCAT(LEAST(t, '5'))
+  1 | 23:59:59.999999
+  8 | 01:02:03.000000
+  rows 2
+>>> c7ef327e s1 SELECT id, -LEAST(t, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(t, '5') double(23,31) charset 63 binary
+  = id | -LEAST(t, '5')
+  1 | -5
+  8 | -5
+  rows 2
+>>> 427d4a81 s1 SELECT id, LEAST(t, '5') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, '5') = 5 longlong(1) charset 63 binary
+  = id | LEAST(t, '5') = 5
+  1 | 1
+  8 | 1
+  rows 2
+>>> c15434b6 s1 SELECT id, ABS(LEAST(t, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(t, '5')) double(23,31) charset 63 binary
+  = id | ABS(LEAST(t, '5'))
+  1 | 5
+  8 | 5
+  rows 2
+>>> 1f975b77 s1 SELECT id, ROUND(LEAST(t, '5'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(t, '5'), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(t, '5'), 1)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 518ff821 s1 SELECT id, GREATEST(t, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, '5') var_string(68,31) charset 255
+  = id | GREATEST(t, '5')
+  1 | 5
+  8 | 5
+  rows 2
+>>> 0c69ce88 s1 SELECT id, GREATEST(t, '5') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, '5') + 0 double(23,31) charset 63 binary
+  = id | GREATEST(t, '5') + 0
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> 50edc329 s1 SELECT id, GREATEST(t, '5') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, '5') * 2 double(23,31) charset 63 binary
+  = id | GREATEST(t, '5') * 2
+  1 | 471919.999998
+  8 | 20406
+  rows 2
+>>> 3958e844 s1 SELECT id, CONCAT(GREATEST(t, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(t, '5')) var_string(68,31) charset 255
+  = id | CONCAT(GREATEST(t, '5'))
+  1 | 5
+  8 | 5
+  rows 2
+>>> b7b14084 s1 SELECT id, -GREATEST(t, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(t, '5') double(23,31) charset 63 binary
+  = id | -GREATEST(t, '5')
+  1 | -235959.999999
+  8 | -10203
+  rows 2
+>>> fbdf43a1 s1 SELECT id, GREATEST(t, '5') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, '5') = 5 longlong(1) charset 63 binary
+  = id | GREATEST(t, '5') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> ad8969ce s1 SELECT id, ABS(GREATEST(t, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(t, '5')) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(t, '5'))
+  1 | 235959.999999
+  8 | 10203
+  rows 2
+>>> f3f6e20f s1 SELECT id, ROUND(GREATEST(t, '5'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(t, '5'), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(t, '5'), 1)
+  1 | 235960
+  8 | 10203
+  rows 2
+>>> 453abde9 s1 SELECT id, LEAST(t, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, NULL) time(68,6) charset 255
+  = id | LEAST(t, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> ee9a65a0 s1 SELECT id, LEAST(t, NULL) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, NULL) + 0 newdecimal(16,6) charset 63 binary
+  = id | LEAST(t, NULL) + 0
+  1 | \N
+  8 | \N
+  rows 2
+>>> 8370b261 s1 SELECT id, LEAST(t, NULL) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, NULL) * 2 newdecimal(16,6) charset 63 binary
+  = id | LEAST(t, NULL) * 2
+  1 | \N
+  8 | \N
+  rows 2
+>>> d64be4d0 s1 SELECT id, CONCAT(LEAST(t, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(t, NULL)) var_string(68,31) charset 255
+  = id | CONCAT(LEAST(t, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> b16f9cec s1 SELECT id, -LEAST(t, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(t, NULL) double(23,6) charset 63 binary
+  = id | -LEAST(t, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> e22102f9 s1 SELECT id, LEAST(t, NULL) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(t, NULL) = 5 longlong(1) charset 63 binary
+  = id | LEAST(t, NULL) = 5
+  1 | \N
+  8 | \N
+  rows 2
+>>> a5aef19e s1 SELECT id, ABS(LEAST(t, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(t, NULL)) double(23,6) charset 63 binary
+  = id | ABS(LEAST(t, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 894bea9f s1 SELECT id, ROUND(LEAST(t, NULL), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(t, NULL), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(t, NULL), 1)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 095d7b89 s1 SELECT id, GREATEST(t, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, NULL) time(68,6) charset 255
+  = id | GREATEST(t, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 8e085840 s1 SELECT id, GREATEST(t, NULL) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, NULL) + 0 newdecimal(16,6) charset 63 binary
+  = id | GREATEST(t, NULL) + 0
+  1 | \N
+  8 | \N
+  rows 2
+>>> b6ff9d81 s1 SELECT id, GREATEST(t, NULL) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, NULL) * 2 newdecimal(16,6) charset 63 binary
+  = id | GREATEST(t, NULL) * 2
+  1 | \N
+  8 | \N
+  rows 2
+>>> 5a8869fc s1 SELECT id, CONCAT(GREATEST(t, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(t, NULL)) var_string(68,31) charset 255
+  = id | CONCAT(GREATEST(t, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 91914482 s1 SELECT id, -GREATEST(t, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(t, NULL) double(23,6) charset 63 binary
+  = id | -GREATEST(t, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 54770919 s1 SELECT id, GREATEST(t, NULL) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(t, NULL) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(t, NULL) = 5
+  1 | \N
+  8 | \N
+  rows 2
+>>> 531ee076 s1 SELECT id, ABS(GREATEST(t, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(t, NULL)) double(23,6) charset 63 binary
+  = id | ABS(GREATEST(t, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 4efab277 s1 SELECT id, ROUND(GREATEST(t, NULL), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(t, NULL), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(t, NULL), 1)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 06282683 s1 SELECT id, LEAST(TIME'10:00:00', 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5) var_string(40,31) charset 255 not_null
+  = id | LEAST(TIME'10:00:00', 5)
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 95293ace s1 SELECT id, LEAST(TIME'10:00:00', 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5) + 0 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 5) + 0
+  1 | 5
+  8 | 5
+  rows 2
+>>> 142132fb s1 SELECT id, LEAST(TIME'10:00:00', 5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5) * 2 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 5) * 2
+  1 | 10
+  8 | 10
+  rows 2
+>>> a00c5022 s1 SELECT id, CONCAT(LEAST(TIME'10:00:00', 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(TIME'10:00:00', 5)) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(TIME'10:00:00', 5))
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 96125a8a s1 SELECT id, -LEAST(TIME'10:00:00', 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(TIME'10:00:00', 5) double(23,31) charset 63 not_null binary
+  = id | -LEAST(TIME'10:00:00', 5)
+  1 | -5
+  8 | -5
+  rows 2
+>>> 56067193 s1 SELECT id, LEAST(TIME'10:00:00', 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5) = 5 longlong(1) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 5) = 5
+  1 | 1
+  8 | 1
+  rows 2
+>>> 4d446414 s1 SELECT id, ABS(LEAST(TIME'10:00:00', 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(TIME'10:00:00', 5)) double(23,31) charset 63 not_null binary
+  = id | ABS(LEAST(TIME'10:00:00', 5))
+  1 | 5
+  8 | 5
+  rows 2
+>>> cca04a91 s1 SELECT id, ROUND(LEAST(TIME'10:00:00', 5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(TIME'10:00:00', 5), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(LEAST(TIME'10:00:00', 5), 1)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 380b3e23 s1 SELECT id, GREATEST(TIME'10:00:00', 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5) var_string(40,31) charset 255 not_null
+  = id | GREATEST(TIME'10:00:00', 5)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 87f4436e s1 SELECT id, GREATEST(TIME'10:00:00', 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5) + 0 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 5) + 0
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 055d2a1b s1 SELECT id, GREATEST(TIME'10:00:00', 5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5) * 2 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 5) * 2
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 6f8fe566 s1 SELECT id, CONCAT(GREATEST(TIME'10:00:00', 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(TIME'10:00:00', 5)) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(TIME'10:00:00', 5))
+  1 | 5
+  8 | 5
+  rows 2
+>>> 7813f034 s1 SELECT id, -GREATEST(TIME'10:00:00', 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(TIME'10:00:00', 5) double(23,31) charset 63 not_null binary
+  = id | -GREATEST(TIME'10:00:00', 5)
+  1 | -100000
+  8 | -100000
+  rows 2
+>>> 34bff1b3 s1 SELECT id, GREATEST(TIME'10:00:00', 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5) = 5 longlong(1) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 2aa3005c s1 SELECT id, ABS(GREATEST(TIME'10:00:00', 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(TIME'10:00:00', 5)) double(23,31) charset 63 not_null binary
+  = id | ABS(GREATEST(TIME'10:00:00', 5))
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 037e32d9 s1 SELECT id, ROUND(GREATEST(TIME'10:00:00', 5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(TIME'10:00:00', 5), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(GREATEST(TIME'10:00:00', 5), 1)
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 437706dc s1 SELECT id, LEAST(TIME'10:00:00', 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 200000) var_string(40,31) charset 255 not_null
+  = id | LEAST(TIME'10:00:00', 200000)
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 8246d835 s1 SELECT id, LEAST(TIME'10:00:00', 200000) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 200000) + 0 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 200000) + 0
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 93deea94 s1 SELECT id, LEAST(TIME'10:00:00', 200000) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 200000) * 2 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 200000) * 2
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 0be742f7 s1 SELECT id, CONCAT(LEAST(TIME'10:00:00', 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(TIME'10:00:00', 200000)) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(TIME'10:00:00', 200000))
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 41ef2337 s1 SELECT id, -LEAST(TIME'10:00:00', 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(TIME'10:00:00', 200000) double(23,31) charset 63 not_null binary
+  = id | -LEAST(TIME'10:00:00', 200000)
+  1 | -100000
+  8 | -100000
+  rows 2
+>>> b9c0795c s1 SELECT id, LEAST(TIME'10:00:00', 200000) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 200000) = 5 longlong(1) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 200000) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> ae65dea1 s1 SELECT id, ABS(LEAST(TIME'10:00:00', 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(TIME'10:00:00', 200000)) double(23,31) charset 63 not_null binary
+  = id | ABS(LEAST(TIME'10:00:00', 200000))
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 2ecdc056 s1 SELECT id, ROUND(LEAST(TIME'10:00:00', 200000), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(TIME'10:00:00', 200000), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(LEAST(TIME'10:00:00', 200000), 1)
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> d45d8d7c s1 SELECT id, GREATEST(TIME'10:00:00', 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 200000) var_string(40,31) charset 255 not_null
+  = id | GREATEST(TIME'10:00:00', 200000)
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 63204b55 s1 SELECT id, GREATEST(TIME'10:00:00', 200000) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 200000) + 0 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 200000) + 0
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 8df573b4 s1 SELECT id, GREATEST(TIME'10:00:00', 200000) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 200000) * 2 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 200000) * 2
+  1 | 400000
+  8 | 400000
+  rows 2
+>>> af91074b s1 SELECT id, CONCAT(GREATEST(TIME'10:00:00', 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(TIME'10:00:00', 200000)) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(TIME'10:00:00', 200000))
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> a92393c9 s1 SELECT id, -GREATEST(TIME'10:00:00', 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(TIME'10:00:00', 200000) double(23,31) charset 63 not_null binary
+  = id | -GREATEST(TIME'10:00:00', 200000)
+  1 | -200000
+  8 | -200000
+  rows 2
+>>> 200bf1fc s1 SELECT id, GREATEST(TIME'10:00:00', 200000) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 200000) = 5 longlong(1) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 200000) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 535ae319 s1 SELECT id, ABS(GREATEST(TIME'10:00:00', 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(TIME'10:00:00', 200000)) double(23,31) charset 63 not_null binary
+  = id | ABS(GREATEST(TIME'10:00:00', 200000))
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 38bb7b6e s1 SELECT id, ROUND(GREATEST(TIME'10:00:00', 200000), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(TIME'10:00:00', 200000), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(GREATEST(TIME'10:00:00', 200000), 1)
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> afe874f8 s1 SELECT id, LEAST(TIME'10:00:00', 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5.5) var_string(48,31) charset 255 not_null
+  = id | LEAST(TIME'10:00:00', 5.5)
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 3a15a9c1 s1 SELECT id, LEAST(TIME'10:00:00', 5.5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5.5) + 0 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 5.5) + 0
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 8be53740 s1 SELECT id, LEAST(TIME'10:00:00', 5.5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5.5) * 2 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 5.5) * 2
+  1 | 11
+  8 | 11
+  rows 2
+>>> d27574b7 s1 SELECT id, CONCAT(LEAST(TIME'10:00:00', 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(TIME'10:00:00', 5.5)) var_string(48,31) charset 255
+  = id | CONCAT(LEAST(TIME'10:00:00', 5.5))
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> df01d7a5 s1 SELECT id, -LEAST(TIME'10:00:00', 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(TIME'10:00:00', 5.5) double(23,31) charset 63 not_null binary
+  = id | -LEAST(TIME'10:00:00', 5.5)
+  1 | -5.5
+  8 | -5.5
+  rows 2
+>>> 6ad5c728 s1 SELECT id, LEAST(TIME'10:00:00', 5.5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 5.5) = 5 longlong(1) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 5.5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> cf359385 s1 SELECT id, ABS(LEAST(TIME'10:00:00', 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(TIME'10:00:00', 5.5)) double(23,31) charset 63 not_null binary
+  = id | ABS(LEAST(TIME'10:00:00', 5.5))
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 9c8d54fa s1 SELECT id, ROUND(LEAST(TIME'10:00:00', 5.5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(TIME'10:00:00', 5.5), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(LEAST(TIME'10:00:00', 5.5), 1)
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 505a3c18 s1 SELECT id, GREATEST(TIME'10:00:00', 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5.5) var_string(48,31) charset 255 not_null
+  = id | GREATEST(TIME'10:00:00', 5.5)
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 8c4797e1 s1 SELECT id, GREATEST(TIME'10:00:00', 5.5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5.5) + 0 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 5.5) + 0
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> f2610e60 s1 SELECT id, GREATEST(TIME'10:00:00', 5.5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5.5) * 2 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 5.5) * 2
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> f770cd7b s1 SELECT id, CONCAT(GREATEST(TIME'10:00:00', 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(TIME'10:00:00', 5.5)) var_string(48,31) charset 255
+  = id | CONCAT(GREATEST(TIME'10:00:00', 5.5))
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 555061c3 s1 SELECT id, -GREATEST(TIME'10:00:00', 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(TIME'10:00:00', 5.5) double(23,31) charset 63 not_null binary
+  = id | -GREATEST(TIME'10:00:00', 5.5)
+  1 | -100000
+  8 | -100000
+  rows 2
+>>> 4b369c48 s1 SELECT id, GREATEST(TIME'10:00:00', 5.5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 5.5) = 5 longlong(1) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 5.5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> b0aba15d s1 SELECT id, ABS(GREATEST(TIME'10:00:00', 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(TIME'10:00:00', 5.5)) double(23,31) charset 63 not_null binary
+  = id | ABS(GREATEST(TIME'10:00:00', 5.5))
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> ab4be6d2 s1 SELECT id, ROUND(GREATEST(TIME'10:00:00', 5.5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(TIME'10:00:00', 5.5), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(GREATEST(TIME'10:00:00', 5.5), 1)
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> e8af0ba8 s1 SELECT id, LEAST(TIME'10:00:00', 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 1e0) var_string(88,31) charset 255 not_null
+  = id | LEAST(TIME'10:00:00', 1e0)
+  1 | 1
+  8 | 1
+  rows 2
+>>> 91ea41d1 s1 SELECT id, LEAST(TIME'10:00:00', 1e0) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 1e0) + 0 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 1e0) + 0
+  1 | 1
+  8 | 1
+  rows 2
+>>> 05076e10 s1 SELECT id, LEAST(TIME'10:00:00', 1e0) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 1e0) * 2 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 1e0) * 2
+  1 | 2
+  8 | 2
+  rows 2
+>>> 703d15a3 s1 SELECT id, CONCAT(LEAST(TIME'10:00:00', 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(TIME'10:00:00', 1e0)) var_string(88,31) charset 255
+  = id | CONCAT(LEAST(TIME'10:00:00', 1e0))
+  1 | 1
+  8 | 1
+  rows 2
+>>> 006d34ed s1 SELECT id, -LEAST(TIME'10:00:00', 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(TIME'10:00:00', 1e0) double(23,31) charset 63 not_null binary
+  = id | -LEAST(TIME'10:00:00', 1e0)
+  1 | -1
+  8 | -1
+  rows 2
+>>> fa9d1318 s1 SELECT id, LEAST(TIME'10:00:00', 1e0) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', 1e0) = 5 longlong(1) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', 1e0) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 24f32975 s1 SELECT id, ABS(LEAST(TIME'10:00:00', 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(TIME'10:00:00', 1e0)) double(23,31) charset 63 not_null binary
+  = id | ABS(LEAST(TIME'10:00:00', 1e0))
+  1 | 1
+  8 | 1
+  rows 2
+>>> d9f57aea s1 SELECT id, ROUND(LEAST(TIME'10:00:00', 1e0), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(TIME'10:00:00', 1e0), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(LEAST(TIME'10:00:00', 1e0), 1)
+  1 | 1
+  8 | 1
+  rows 2
+>>> b2a3fcc8 s1 SELECT id, GREATEST(TIME'10:00:00', 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 1e0) var_string(88,31) charset 255 not_null
+  = id | GREATEST(TIME'10:00:00', 1e0)
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 5bfccf71 s1 SELECT id, GREATEST(TIME'10:00:00', 1e0) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 1e0) + 0 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 1e0) + 0
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 9b129b30 s1 SELECT id, GREATEST(TIME'10:00:00', 1e0) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 1e0) * 2 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 1e0) * 2
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 4711b837 s1 SELECT id, CONCAT(GREATEST(TIME'10:00:00', 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(TIME'10:00:00', 1e0)) var_string(88,31) charset 255
+  = id | CONCAT(GREATEST(TIME'10:00:00', 1e0))
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 2a3bf0c7 s1 SELECT id, -GREATEST(TIME'10:00:00', 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(TIME'10:00:00', 1e0) double(23,31) charset 63 not_null binary
+  = id | -GREATEST(TIME'10:00:00', 1e0)
+  1 | -100000
+  8 | -100000
+  rows 2
+>>> c1010c38 s1 SELECT id, GREATEST(TIME'10:00:00', 1e0) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', 1e0) = 5 longlong(1) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', 1e0) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 4b54ee5d s1 SELECT id, ABS(GREATEST(TIME'10:00:00', 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(TIME'10:00:00', 1e0)) double(23,31) charset 63 not_null binary
+  = id | ABS(GREATEST(TIME'10:00:00', 1e0))
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 89bc75d2 s1 SELECT id, ROUND(GREATEST(TIME'10:00:00', 1e0), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(TIME'10:00:00', 1e0), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(GREATEST(TIME'10:00:00', 1e0), 1)
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 6a19065d s1 SELECT id, LEAST(TIME'10:00:00', '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', '5') var_string(40,31) charset 255 not_null
+  = id | LEAST(TIME'10:00:00', '5')
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> a610f5a4 s1 SELECT id, LEAST(TIME'10:00:00', '5') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', '5') + 0 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', '5') + 0
+  1 | 5
+  8 | 5
+  rows 2
+>>> 558829c5 s1 SELECT id, LEAST(TIME'10:00:00', '5') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', '5') * 2 double(23,31) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', '5') * 2
+  1 | 10
+  8 | 10
+  rows 2
+>>> d5e92038 s1 SELECT id, CONCAT(LEAST(TIME'10:00:00', '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(TIME'10:00:00', '5')) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(TIME'10:00:00', '5'))
+  1 | 10:00:00
+  8 | 10:00:00
+  rows 2
+>>> 60ce9c70 s1 SELECT id, -LEAST(TIME'10:00:00', '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(TIME'10:00:00', '5') double(23,31) charset 63 not_null binary
+  = id | -LEAST(TIME'10:00:00', '5')
+  1 | -5
+  8 | -5
+  rows 2
+>>> fe27135d s1 SELECT id, LEAST(TIME'10:00:00', '5') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', '5') = 5 longlong(1) charset 63 not_null binary
+  = id | LEAST(TIME'10:00:00', '5') = 5
+  1 | 1
+  8 | 1
+  rows 2
+>>> 869f9b32 s1 SELECT id, ABS(LEAST(TIME'10:00:00', '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(TIME'10:00:00', '5')) double(23,31) charset 63 not_null binary
+  = id | ABS(LEAST(TIME'10:00:00', '5'))
+  1 | 5
+  8 | 5
+  rows 2
+>>> 43d78de3 s1 SELECT id, ROUND(LEAST(TIME'10:00:00', '5'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(TIME'10:00:00', '5'), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(LEAST(TIME'10:00:00', '5'), 1)
+  1 | 5
+  8 | 5
+  rows 2
+>>> c96b3efd s1 SELECT id, GREATEST(TIME'10:00:00', '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', '5') var_string(40,31) charset 255 not_null
+  = id | GREATEST(TIME'10:00:00', '5')
+  1 | 5
+  8 | 5
+  rows 2
+>>> 176e9744 s1 SELECT id, GREATEST(TIME'10:00:00', '5') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', '5') + 0 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', '5') + 0
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> a57082e5 s1 SELECT id, GREATEST(TIME'10:00:00', '5') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', '5') * 2 double(23,31) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', '5') * 2
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> d696fa9c s1 SELECT id, CONCAT(GREATEST(TIME'10:00:00', '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(TIME'10:00:00', '5')) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(TIME'10:00:00', '5'))
+  1 | 5
+  8 | 5
+  rows 2
+>>> ae8cee5a s1 SELECT id, -GREATEST(TIME'10:00:00', '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(TIME'10:00:00', '5') double(23,31) charset 63 not_null binary
+  = id | -GREATEST(TIME'10:00:00', '5')
+  1 | -100000
+  8 | -100000
+  rows 2
+>>> c7dcdc7d s1 SELECT id, GREATEST(TIME'10:00:00', '5') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', '5') = 5 longlong(1) charset 63 not_null binary
+  = id | GREATEST(TIME'10:00:00', '5') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 0cbfe05a s1 SELECT id, ABS(GREATEST(TIME'10:00:00', '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(TIME'10:00:00', '5')) double(23,31) charset 63 not_null binary
+  = id | ABS(GREATEST(TIME'10:00:00', '5'))
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 0bb5bd0b s1 SELECT id, ROUND(GREATEST(TIME'10:00:00', '5'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(TIME'10:00:00', '5'), 1) double(23,31) charset 63 not_null binary
+  = id | ROUND(GREATEST(TIME'10:00:00', '5'), 1)
+  1 | 100000
+  8 | 100000
+  rows 2
+>>> 1eed51e5 s1 SELECT id, LEAST(TIME'10:00:00', NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', NULL) time(40) charset 255
+  = id | LEAST(TIME'10:00:00', NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> ae369ebc s1 SELECT id, LEAST(TIME'10:00:00', NULL) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', NULL) + 0 longlong(9) charset 63 binary
+  = id | LEAST(TIME'10:00:00', NULL) + 0
+  1 | \N
+  8 | \N
+  rows 2
+>>> 4b0282bd s1 SELECT id, LEAST(TIME'10:00:00', NULL) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', NULL) * 2 longlong(9) charset 63 binary
+  = id | LEAST(TIME'10:00:00', NULL) * 2
+  1 | \N
+  8 | \N
+  rows 2
+>>> cba56f30 s1 SELECT id, CONCAT(LEAST(TIME'10:00:00', NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(TIME'10:00:00', NULL)) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(TIME'10:00:00', NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 55002b4e s1 SELECT id, -LEAST(TIME'10:00:00', NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(TIME'10:00:00', NULL) double(17) charset 63 binary
+  = id | -LEAST(TIME'10:00:00', NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> eaf10335 s1 SELECT id, LEAST(TIME'10:00:00', NULL) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(TIME'10:00:00', NULL) = 5 longlong(1) charset 63 binary
+  = id | LEAST(TIME'10:00:00', NULL) = 5
+  1 | \N
+  8 | \N
+  rows 2
+>>> 0e7c853a s1 SELECT id, ABS(LEAST(TIME'10:00:00', NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(TIME'10:00:00', NULL)) double(17) charset 63 binary
+  = id | ABS(LEAST(TIME'10:00:00', NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> ae65f2ab s1 SELECT id, ROUND(LEAST(TIME'10:00:00', NULL), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(TIME'10:00:00', NULL), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(TIME'10:00:00', NULL), 1)
+  1 | \N
+  8 | \N
+  rows 2
+>>> cd1fe185 s1 SELECT id, GREATEST(TIME'10:00:00', NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', NULL) time(40) charset 255
+  = id | GREATEST(TIME'10:00:00', NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> ec7182dc s1 SELECT id, GREATEST(TIME'10:00:00', NULL) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', NULL) + 0 longlong(9) charset 63 binary
+  = id | GREATEST(TIME'10:00:00', NULL) + 0
+  1 | \N
+  8 | \N
+  rows 2
+>>> 284dfe5d s1 SELECT id, GREATEST(TIME'10:00:00', NULL) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', NULL) * 2 longlong(9) charset 63 binary
+  = id | GREATEST(TIME'10:00:00', NULL) * 2
+  1 | \N
+  8 | \N
+  rows 2
+>>> 8f6a1014 s1 SELECT id, CONCAT(GREATEST(TIME'10:00:00', NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(TIME'10:00:00', NULL)) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(TIME'10:00:00', NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 753d1968 s1 SELECT id, -GREATEST(TIME'10:00:00', NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(TIME'10:00:00', NULL) double(17) charset 63 binary
+  = id | -GREATEST(TIME'10:00:00', NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 7bb046d5 s1 SELECT id, GREATEST(TIME'10:00:00', NULL) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(TIME'10:00:00', NULL) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(TIME'10:00:00', NULL) = 5
+  1 | \N
+  8 | \N
+  rows 2
+>>> f7560222 s1 SELECT id, ABS(GREATEST(TIME'10:00:00', NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(TIME'10:00:00', NULL)) double(17) charset 63 binary
+  = id | ABS(GREATEST(TIME'10:00:00', NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 6522c0d3 s1 SELECT id, ROUND(GREATEST(TIME'10:00:00', NULL), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(TIME'10:00:00', NULL), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(TIME'10:00:00', NULL), 1)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 45d076cd s1 SELECT id, LEAST(d, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20230101) var_string(104,31) charset 255
+  = id | LEAST(d, 20230101)
+  1 | 2023-01-01 00:00:00.000000
+  8 | 2023-01-01 00:00:00.000000
+  rows 2
+>>> 15093df4 s1 SELECT id, LEAST(d, 20230101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20230101) + 0 double(23,31) charset 63 binary
+  = id | LEAST(d, 20230101) + 0
+  1 | 20230101000000
+  8 | 20230101000000
+  rows 2
+>>> cf947855 s1 SELECT id, LEAST(d, 20230101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20230101) * 2 double(23,31) charset 63 binary
+  = id | LEAST(d, 20230101) * 2
+  1 | 40460202000000
+  8 | 40460202000000
+  rows 2
+>>> f9fdcfec s1 SELECT id, CONCAT(LEAST(d, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(d, 20230101)) var_string(104,31) charset 255
+  = id | CONCAT(LEAST(d, 20230101))
+  1 | 2023-01-01 00:00:00.000000
+  8 | 2023-01-01 00:00:00.000000
+  rows 2
+>>> bf772bfc s1 SELECT id, -LEAST(d, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(d, 20230101) double(23,31) charset 63 binary
+  = id | -LEAST(d, 20230101)
+  1 | -20230101000000
+  8 | -20230101000000
+  rows 2
+>>> bdd5a7cd s1 SELECT id, LEAST(d, 20230101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20230101) = 5 longlong(1) charset 63 binary
+  = id | LEAST(d, 20230101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 07015c3a s1 SELECT id, ABS(LEAST(d, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(d, 20230101)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(d, 20230101))
+  1 | 20230101000000
+  8 | 20230101000000
+  rows 2
+>>> b5b55bab s1 SELECT id, ROUND(LEAST(d, 20230101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(d, 20230101), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(d, 20230101), 1)
+  1 | 20230101000000
+  8 | 20230101000000
+  rows 2
+>>> aa56536d s1 SELECT id, GREATEST(d, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20230101) var_string(104,31) charset 255
+  = id | GREATEST(d, 20230101)
+  1 | 2024-02-28 23:59:59.999999
+  8 | 2024-01-01 01:02:03.000000
+  rows 2
+>>> e363ce14 s1 SELECT id, GREATEST(d, 20230101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20230101) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(d, 20230101) + 0
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 92aecff5 s1 SELECT id, GREATEST(d, 20230101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20230101) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(d, 20230101) * 2
+  1 | 40480456471920
+  8 | 40480202020406
+  rows 2
+>>> 6a958928 s1 SELECT id, CONCAT(GREATEST(d, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(d, 20230101)) var_string(104,31) charset 255
+  = id | CONCAT(GREATEST(d, 20230101))
+  1 | 2024-02-28 23:59:59.999999
+  8 | 2024-01-01 01:02:03.000000
+  rows 2
+>>> 5c881d2a s1 SELECT id, -GREATEST(d, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(d, 20230101) double(23,31) charset 63 binary
+  = id | -GREATEST(d, 20230101)
+  1 | -20240228235960
+  8 | -20240101010203
+  rows 2
+>>> 31a0a26d s1 SELECT id, GREATEST(d, 20230101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20230101) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(d, 20230101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> f68cac42 s1 SELECT id, ABS(GREATEST(d, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(d, 20230101)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(d, 20230101))
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> b18a1573 s1 SELECT id, ROUND(GREATEST(d, 20230101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(d, 20230101), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(d, 20230101), 1)
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> fa447165 s1 SELECT id, LEAST(d, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, '2023-01-01') var_string(104,31) charset 255
+  = id | LEAST(d, '2023-01-01')
+  1 | 2023-01-01 00:00:00.000000
+  8 | 2023-01-01 00:00:00.000000
+  rows 2
+>>> 19c0363c s1 SELECT id, LEAST(d, '2023-01-01') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, '2023-01-01') + 0 double(23,31) charset 63 binary
+  = id | LEAST(d, '2023-01-01') + 0
+  1 | 20230101000000
+  8 | 20230101000000
+  rows 2
+>>> b68c1a3d s1 SELECT id, LEAST(d, '2023-01-01') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, '2023-01-01') * 2 double(23,31) charset 63 binary
+  = id | LEAST(d, '2023-01-01') * 2
+  1 | 40460202000000
+  8 | 40460202000000
+  rows 2
+>>> 875b71b4 s1 SELECT id, CONCAT(LEAST(d, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(d, '2023-01-01')) var_string(104,31) charset 255
+  = id | CONCAT(LEAST(d, '2023-01-01'))
+  1 | 2023-01-01 00:00:00.000000
+  8 | 2023-01-01 00:00:00.000000
+  rows 2
+>>> f8fc6964 s1 SELECT id, -LEAST(d, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(d, '2023-01-01') double(23,31) charset 63 binary
+  = id | -LEAST(d, '2023-01-01')
+  1 | -20230101000000
+  8 | -20230101000000
+  rows 2
+>>> 567a9ab5 s1 SELECT id, LEAST(d, '2023-01-01') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, '2023-01-01') = 5 longlong(1) charset 63 binary
+  = id | LEAST(d, '2023-01-01') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 4d330c32 s1 SELECT id, ABS(LEAST(d, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(d, '2023-01-01')) double(23,31) charset 63 binary
+  = id | ABS(LEAST(d, '2023-01-01'))
+  1 | 20230101000000
+  8 | 20230101000000
+  rows 2
+>>> b8ba3563 s1 SELECT id, ROUND(LEAST(d, '2023-01-01'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(d, '2023-01-01'), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(d, '2023-01-01'), 1)
+  1 | 20230101000000
+  8 | 20230101000000
+  rows 2
+>>> 0882b105 s1 SELECT id, GREATEST(d, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, '2023-01-01') var_string(104,31) charset 255
+  = id | GREATEST(d, '2023-01-01')
+  1 | 2024-02-28 23:59:59.999999
+  8 | 2024-01-01 01:02:03.000000
+  rows 2
+>>> d911ca5c s1 SELECT id, GREATEST(d, '2023-01-01') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, '2023-01-01') + 0 double(23,31) charset 63 binary
+  = id | GREATEST(d, '2023-01-01') + 0
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 14ee45dd s1 SELECT id, GREATEST(d, '2023-01-01') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, '2023-01-01') * 2 double(23,31) charset 63 binary
+  = id | GREATEST(d, '2023-01-01') * 2
+  1 | 40480456471920
+  8 | 40480202020406
+  rows 2
+>>> a3922080 s1 SELECT id, CONCAT(GREATEST(d, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(d, '2023-01-01')) var_string(104,31) charset 255
+  = id | CONCAT(GREATEST(d, '2023-01-01'))
+  1 | 2024-02-28 23:59:59.999999
+  8 | 2024-01-01 01:02:03.000000
+  rows 2
+>>> fe47d472 s1 SELECT id, -GREATEST(d, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(d, '2023-01-01') double(23,31) charset 63 binary
+  = id | -GREATEST(d, '2023-01-01')
+  1 | -20240228235960
+  8 | -20240101010203
+  rows 2
+>>> 68508e55 s1 SELECT id, GREATEST(d, '2023-01-01') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, '2023-01-01') = 5 longlong(1) charset 63 binary
+  = id | GREATEST(d, '2023-01-01') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 7097f77a s1 SELECT id, ABS(GREATEST(d, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(d, '2023-01-01')) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(d, '2023-01-01'))
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 64ce242b s1 SELECT id, ROUND(GREATEST(d, '2023-01-01'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(d, '2023-01-01'), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(d, '2023-01-01'), 1)
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 59a0cc6b s1 SELECT id, LEAST(d, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20250101) var_string(104,31) charset 255
+  = id | LEAST(d, 20250101)
+  1 | 2024-02-28 23:59:59.999999
+  8 | 2024-01-01 01:02:03.000000
+  rows 2
+>>> 4054cf06 s1 SELECT id, LEAST(d, 20250101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20250101) + 0 double(23,31) charset 63 binary
+  = id | LEAST(d, 20250101) + 0
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 4abbbb13 s1 SELECT id, LEAST(d, 20250101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20250101) * 2 double(23,31) charset 63 binary
+  = id | LEAST(d, 20250101) * 2
+  1 | 40480456471920
+  8 | 40480202020406
+  rows 2
+>>> dcd33aea s1 SELECT id, CONCAT(LEAST(d, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(d, 20250101)) var_string(104,31) charset 255
+  = id | CONCAT(LEAST(d, 20250101))
+  1 | 2024-02-28 23:59:59.999999
+  8 | 2024-01-01 01:02:03.000000
+  rows 2
+>>> 8380517a s1 SELECT id, -LEAST(d, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(d, 20250101) double(23,31) charset 63 binary
+  = id | -LEAST(d, 20250101)
+  1 | -20240228235960
+  8 | -20240101010203
+  rows 2
+>>> 728faa6b s1 SELECT id, LEAST(d, 20250101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 20250101) = 5 longlong(1) charset 63 binary
+  = id | LEAST(d, 20250101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 76fe99fc s1 SELECT id, ABS(LEAST(d, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(d, 20250101)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(d, 20250101))
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 8c24c7b9 s1 SELECT id, ROUND(LEAST(d, 20250101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(d, 20250101), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(d, 20250101), 1)
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+>>> 2df7a18b s1 SELECT id, GREATEST(d, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20250101) var_string(104,31) charset 255
+  = id | GREATEST(d, 20250101)
+  1 | 2025-01-01 00:00:00.000000
+  8 | 2025-01-01 00:00:00.000000
+  rows 2
+>>> 3da8eb26 s1 SELECT id, GREATEST(d, 20250101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20250101) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(d, 20250101) + 0
+  1 | 20250101000000
+  8 | 20250101000000
+  rows 2
+>>> 61237533 s1 SELECT id, GREATEST(d, 20250101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20250101) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(d, 20250101) * 2
+  1 | 40500202000000
+  8 | 40500202000000
+  rows 2
+>>> 5d7e42ae s1 SELECT id, CONCAT(GREATEST(d, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(d, 20250101)) var_string(104,31) charset 255
+  = id | CONCAT(GREATEST(d, 20250101))
+  1 | 2025-01-01 00:00:00.000000
+  8 | 2025-01-01 00:00:00.000000
+  rows 2
+>>> ef942bec s1 SELECT id, -GREATEST(d, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(d, 20250101) double(23,31) charset 63 binary
+  = id | -GREATEST(d, 20250101)
+  1 | -20250101000000
+  8 | -20250101000000
+  rows 2
+>>> 1f16f20b s1 SELECT id, GREATEST(d, 20250101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 20250101) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(d, 20250101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 60c45b64 s1 SELECT id, ABS(GREATEST(d, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(d, 20250101)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(d, 20250101))
+  1 | 20250101000000
+  8 | 20250101000000
+  rows 2
+>>> 546446e1 s1 SELECT id, ROUND(GREATEST(d, 20250101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(d, 20250101), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(d, 20250101), 1)
+  1 | 20250101000000
+  8 | 20250101000000
+  rows 2
+>>> 4b289742 s1 SELECT id, LEAST(d, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 5) + 0 double(23,31) charset 63 binary
+  = id | LEAST(d, 5) + 0
+  1 | 0
+  8 | 0
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 2
+>>> cebdc507 s1 SELECT id, LEAST(d, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(d, 5) = 5 longlong(1) charset 63 binary
+  = id | LEAST(d, 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 2
+>>> c64d8c62 s1 SELECT id, GREATEST(d, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 5) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(d, 5) + 0
+  1 | 20240228235960
+  8 | 20240101010203
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 2
+>>> f4724027 s1 SELECT id, GREATEST(d, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(d, 5) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(d, 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 'd' at row 2
+>>> 8c83c030 s1 SELECT id, LEAST(a, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20230101) var_string(40,31) charset 255
+  = id | LEAST(a, 20230101)
+  1 | 2023-01-01
+  8 | 2023-01-01
+  rows 2
+>>> 1b0acdc9 s1 SELECT id, LEAST(a, 20230101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20230101) + 0 double(23,31) charset 63 binary
+  = id | LEAST(a, 20230101) + 0
+  1 | 20230101
+  8 | 20230101
+  rows 2
+>>> 47094aa8 s1 SELECT id, LEAST(a, 20230101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20230101) * 2 double(23,31) charset 63 binary
+  = id | LEAST(a, 20230101) * 2
+  1 | 40460202
+  8 | 40460202
+  rows 2
+>>> bd38ec77 s1 SELECT id, CONCAT(LEAST(a, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(a, 20230101)) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(a, 20230101))
+  1 | 2023-01-01
+  8 | 2023-01-01
+  rows 2
+>>> 62055eb1 s1 SELECT id, -LEAST(a, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(a, 20230101) double(23,31) charset 63 binary
+  = id | -LEAST(a, 20230101)
+  1 | -20230101
+  8 | -20230101
+  rows 2
+>>> 9fd6f170 s1 SELECT id, LEAST(a, 20230101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20230101) = 5 longlong(1) charset 63 binary
+  = id | LEAST(a, 20230101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> bbddc72d s1 SELECT id, ABS(LEAST(a, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(a, 20230101)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(a, 20230101))
+  1 | 20230101
+  8 | 20230101
+  rows 2
+>>> d76f88e2 s1 SELECT id, ROUND(LEAST(a, 20230101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(a, 20230101), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(a, 20230101), 1)
+  1 | 20230101
+  8 | 20230101
+  rows 2
+>>> 8d5cbed0 s1 SELECT id, GREATEST(a, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20230101) var_string(40,31) charset 255
+  = id | GREATEST(a, 20230101)
+  1 | 2024-02-28
+  8 | 2024-01-01
+  rows 2
+>>> f2cd9469 s1 SELECT id, GREATEST(a, 20230101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20230101) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(a, 20230101) + 0
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> a6f5b7c8 s1 SELECT id, GREATEST(a, 20230101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20230101) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(a, 20230101) * 2
+  1 | 40480456
+  8 | 40480202
+  rows 2
+>>> 1e8c334b s1 SELECT id, CONCAT(GREATEST(a, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(a, 20230101)) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(a, 20230101))
+  1 | 2024-02-28
+  8 | 2024-01-01
+  rows 2
+>>> 04d51c0f s1 SELECT id, -GREATEST(a, 20230101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(a, 20230101) double(23,31) charset 63 binary
+  = id | -GREATEST(a, 20230101)
+  1 | -20240228
+  8 | -20240101
+  rows 2
+>>> 8cde0b90 s1 SELECT id, GREATEST(a, 20230101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20230101) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(a, 20230101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> fa6ae0d5 s1 SELECT id, ABS(GREATEST(a, 20230101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(a, 20230101)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(a, 20230101))
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> 478e070a s1 SELECT id, ROUND(GREATEST(a, 20230101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(a, 20230101), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(a, 20230101), 1)
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> 6915b4c8 s1 SELECT id, LEAST(a, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, '2023-01-01') var_string(40,31) charset 255
+  = id | LEAST(a, '2023-01-01')
+  1 | 2023-01-01
+  8 | 2023-01-01
+  rows 2
+>>> 15d20771 s1 SELECT id, LEAST(a, '2023-01-01') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, '2023-01-01') + 0 double(23,31) charset 63 binary
+  = id | LEAST(a, '2023-01-01') + 0
+  1 | 20230101
+  8 | 20230101
+  rows 2
+>>> 54e7d330 s1 SELECT id, LEAST(a, '2023-01-01') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, '2023-01-01') * 2 double(23,31) charset 63 binary
+  = id | LEAST(a, '2023-01-01') * 2
+  1 | 40460202
+  8 | 40460202
+  rows 2
+>>> 21545e3f s1 SELECT id, CONCAT(LEAST(a, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(a, '2023-01-01')) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(a, '2023-01-01'))
+  1 | 2023-01-01
+  8 | 2023-01-01
+  rows 2
+>>> 5d417f69 s1 SELECT id, -LEAST(a, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(a, '2023-01-01') double(23,31) charset 63 binary
+  = id | -LEAST(a, '2023-01-01')
+  1 | -20230101
+  8 | -20230101
+  rows 2
+>>> 7ad64438 s1 SELECT id, LEAST(a, '2023-01-01') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, '2023-01-01') = 5 longlong(1) charset 63 binary
+  = id | LEAST(a, '2023-01-01') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> e9c99ef5 s1 SELECT id, ABS(LEAST(a, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(a, '2023-01-01')) double(23,31) charset 63 binary
+  = id | ABS(LEAST(a, '2023-01-01'))
+  1 | 20230101
+  8 | 20230101
+  rows 2
+>>> 7fc46f6a s1 SELECT id, ROUND(LEAST(a, '2023-01-01'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(a, '2023-01-01'), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(a, '2023-01-01'), 1)
+  1 | 20230101
+  8 | 20230101
+  rows 2
+>>> ddba91e8 s1 SELECT id, GREATEST(a, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, '2023-01-01') var_string(40,31) charset 255
+  = id | GREATEST(a, '2023-01-01')
+  1 | 2024-02-28
+  8 | 2024-01-01
+  rows 2
+>>> 57a16c11 s1 SELECT id, GREATEST(a, '2023-01-01') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, '2023-01-01') + 0 double(23,31) charset 63 binary
+  = id | GREATEST(a, '2023-01-01') + 0
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> 17321550 s1 SELECT id, GREATEST(a, '2023-01-01') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, '2023-01-01') * 2 double(23,31) charset 63 binary
+  = id | GREATEST(a, '2023-01-01') * 2
+  1 | 40480456
+  8 | 40480202
+  rows 2
+>>> ed268243 s1 SELECT id, CONCAT(GREATEST(a, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(a, '2023-01-01')) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(a, '2023-01-01'))
+  1 | 2024-02-28
+  8 | 2024-01-01
+  rows 2
+>>> 844c4d57 s1 SELECT id, -GREATEST(a, '2023-01-01') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(a, '2023-01-01') double(23,31) charset 63 binary
+  = id | -GREATEST(a, '2023-01-01')
+  1 | -20240228
+  8 | -20240101
+  rows 2
+>>> 6a0b4d58 s1 SELECT id, GREATEST(a, '2023-01-01') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, '2023-01-01') = 5 longlong(1) charset 63 binary
+  = id | GREATEST(a, '2023-01-01') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 075e663d s1 SELECT id, ABS(GREATEST(a, '2023-01-01')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(a, '2023-01-01')) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(a, '2023-01-01'))
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> c86f92b2 s1 SELECT id, ROUND(GREATEST(a, '2023-01-01'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(a, '2023-01-01'), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(a, '2023-01-01'), 1)
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> 78d53c06 s1 SELECT id, LEAST(a, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20250101) var_string(40,31) charset 255
+  = id | LEAST(a, 20250101)
+  1 | 2024-02-28
+  8 | 2024-01-01
+  rows 2
+>>> 11f0f6bb s1 SELECT id, LEAST(a, 20250101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20250101) + 0 double(23,31) charset 63 binary
+  = id | LEAST(a, 20250101) + 0
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> 93488e4e s1 SELECT id, LEAST(a, 20250101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20250101) * 2 double(23,31) charset 63 binary
+  = id | LEAST(a, 20250101) * 2
+  1 | 40480456
+  8 | 40480202
+  rows 2
+>>> 2c2264c5 s1 SELECT id, CONCAT(LEAST(a, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(a, 20250101)) var_string(40,31) charset 255
+  = id | CONCAT(LEAST(a, 20250101))
+  1 | 2024-02-28
+  8 | 2024-01-01
+  rows 2
+>>> 5b3110a7 s1 SELECT id, -LEAST(a, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(a, 20250101) double(23,31) charset 63 binary
+  = id | -LEAST(a, 20250101)
+  1 | -20240228
+  8 | -20240101
+  rows 2
+>>> ebc36b76 s1 SELECT id, LEAST(a, 20250101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 20250101) = 5 longlong(1) charset 63 binary
+  = id | LEAST(a, 20250101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> ad087a5f s1 SELECT id, ABS(LEAST(a, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(a, 20250101)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(a, 20250101))
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> f1387e38 s1 SELECT id, ROUND(LEAST(a, 20250101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(a, 20250101), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(a, 20250101), 1)
+  1 | 20240228
+  8 | 20240101
+  rows 2
+>>> 8d7c5226 s1 SELECT id, GREATEST(a, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20250101) var_string(40,31) charset 255
+  = id | GREATEST(a, 20250101)
+  1 | 2025-01-01
+  8 | 2025-01-01
+  rows 2
+>>> dcb4d1db s1 SELECT id, GREATEST(a, 20250101) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20250101) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(a, 20250101) + 0
+  1 | 20250101
+  8 | 20250101
+  rows 2
+>>> c3cbc96e s1 SELECT id, GREATEST(a, 20250101) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20250101) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(a, 20250101) * 2
+  1 | 40500202
+  8 | 40500202
+  rows 2
+>>> 44edf1a1 s1 SELECT id, CONCAT(GREATEST(a, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(a, 20250101)) var_string(40,31) charset 255
+  = id | CONCAT(GREATEST(a, 20250101))
+  1 | 2025-01-01
+  8 | 2025-01-01
+  rows 2
+>>> d4e2b1b9 s1 SELECT id, -GREATEST(a, 20250101) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(a, 20250101) double(23,31) charset 63 binary
+  = id | -GREATEST(a, 20250101)
+  1 | -20250101
+  8 | -20250101
+  rows 2
+>>> ce2f7016 s1 SELECT id, GREATEST(a, 20250101) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 20250101) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(a, 20250101) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 7995e187 s1 SELECT id, ABS(GREATEST(a, 20250101)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(a, 20250101)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(a, 20250101))
+  1 | 20250101
+  8 | 20250101
+  rows 2
+>>> c3a4fa40 s1 SELECT id, ROUND(GREATEST(a, 20250101), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(a, 20250101), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(a, 20250101), 1)
+  1 | 20250101
+  8 | 20250101
+  rows 2
+>>> 0b9e4685 s1 SELECT id, LEAST(a, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 5) + 0 double(23,31) charset 63 binary
+  = id | LEAST(a, 5) + 0
+  1 | 0
+  8 | 0
+  rows 2
+  warning 1292 Incorrect date value: '5' for column 'a' at row 1
+  warning 1292 Incorrect date value: '5' for column 'a' at row 2
+>>> f57896cc s1 SELECT id, LEAST(a, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(a, 5) = 5 longlong(1) charset 63 binary
+  = id | LEAST(a, 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+  warning 1292 Incorrect date value: '5' for column 'a' at row 1
+  warning 1292 Incorrect date value: '5' for column 'a' at row 2
+>>> 0d542c25 s1 SELECT id, GREATEST(a, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 5) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(a, 5) + 0
+  1 | 20240228
+  8 | 20240101
+  rows 2
+  warning 1292 Incorrect date value: '5' for column 'a' at row 1
+  warning 1292 Incorrect date value: '5' for column 'a' at row 2
+>>> 1d385bec s1 SELECT id, GREATEST(a, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(a, 5) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(a, 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+  warning 1292 Incorrect date value: '5' for column 'a' at row 1
+  warning 1292 Incorrect date value: '5' for column 'a' at row 2
+>>> 05df3a74 s1 SELECT id, LEAST(y, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5) longlong(4) charset 63 binary
+  = id | LEAST(y, 5)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 5e469b9d s1 SELECT id, LEAST(y, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5) + 0 longlong(5) charset 63 binary
+  = id | LEAST(y, 5) + 0
+  1 | 5
+  8 | 5
+  rows 2
+>>> 5750985c s1 SELECT id, LEAST(y, 5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5) * 2 longlong(5) charset 63 binary
+  = id | LEAST(y, 5) * 2
+  1 | 10
+  8 | 10
+  rows 2
+>>> fa0916fb s1 SELECT id, CONCAT(LEAST(y, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(y, 5)) var_string(16,31) charset 255
+  = id | CONCAT(LEAST(y, 5))
+  1 | 5
+  8 | 5
+  rows 2
+>>> 72f0a433 s1 SELECT id, -LEAST(y, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(y, 5) longlong(4) charset 63 binary
+  = id | -LEAST(y, 5)
+  1 | -5
+  8 | -5
+  rows 2
+>>> d3374f64 s1 SELECT id, LEAST(y, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5) = 5 longlong(1) charset 63 binary
+  = id | LEAST(y, 5) = 5
+  1 | 1
+  8 | 1
+  rows 2
+>>> fd67ce39 s1 SELECT id, ABS(LEAST(y, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(y, 5)) longlong(4) charset 63 binary
+  = id | ABS(LEAST(y, 5))
+  1 | 5
+  8 | 5
+  rows 2
+>>> 7d1becce s1 SELECT id, ROUND(LEAST(y, 5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(y, 5), 1) longlong(21) charset 63 binary
+  = id | ROUND(LEAST(y, 5), 1)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 9c0b6514 s1 SELECT id, GREATEST(y, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5) longlong(4) charset 63 binary
+  = id | GREATEST(y, 5)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> c52f563d s1 SELECT id, GREATEST(y, 5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5) + 0 longlong(5) charset 63 binary
+  = id | GREATEST(y, 5) + 0
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 2309a3fc s1 SELECT id, GREATEST(y, 5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5) * 2 longlong(5) charset 63 binary
+  = id | GREATEST(y, 5) * 2
+  1 | 4002
+  8 | 4016
+  rows 2
+>>> 80738bbf s1 SELECT id, CONCAT(GREATEST(y, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(y, 5)) var_string(16,31) charset 255
+  = id | CONCAT(GREATEST(y, 5))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> a9377289 s1 SELECT id, -GREATEST(y, 5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(y, 5) longlong(4) charset 63 binary
+  = id | -GREATEST(y, 5)
+  1 | -2001
+  8 | -2008
+  rows 2
+>>> 5f86e604 s1 SELECT id, GREATEST(y, 5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(y, 5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 9f26b161 s1 SELECT id, ABS(GREATEST(y, 5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(y, 5)) longlong(4) charset 63 binary
+  = id | ABS(GREATEST(y, 5))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 740592d6 s1 SELECT id, ROUND(GREATEST(y, 5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(y, 5), 1) longlong(21) charset 63 binary
+  = id | ROUND(GREATEST(y, 5), 1)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 5140d589 s1 SELECT id, LEAST(y, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 200000) longlong(7) charset 63 binary
+  = id | LEAST(y, 200000)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> bf475240 s1 SELECT id, LEAST(y, 200000) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 200000) + 0 longlong(8) charset 63 binary
+  = id | LEAST(y, 200000) + 0
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> e83e9781 s1 SELECT id, LEAST(y, 200000) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 200000) * 2 longlong(8) charset 63 binary
+  = id | LEAST(y, 200000) * 2
+  1 | 4002
+  8 | 4016
+  rows 2
+>>> 51494cb8 s1 SELECT id, CONCAT(LEAST(y, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(y, 200000)) var_string(28,31) charset 255
+  = id | CONCAT(LEAST(y, 200000))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 5c1f93cc s1 SELECT id, -LEAST(y, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(y, 200000) longlong(7) charset 63 binary
+  = id | -LEAST(y, 200000)
+  1 | -2001
+  8 | -2008
+  rows 2
+>>> 85b60319 s1 SELECT id, LEAST(y, 200000) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 200000) = 5 longlong(1) charset 63 binary
+  = id | LEAST(y, 200000) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 7408c836 s1 SELECT id, ABS(LEAST(y, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(y, 200000)) longlong(7) charset 63 binary
+  = id | ABS(LEAST(y, 200000))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 337a85f7 s1 SELECT id, ROUND(LEAST(y, 200000), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(y, 200000), 1) longlong(21) charset 63 binary
+  = id | ROUND(LEAST(y, 200000), 1)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 42eee8a9 s1 SELECT id, GREATEST(y, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 200000) longlong(7) charset 63 binary
+  = id | GREATEST(y, 200000)
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 39b3c260 s1 SELECT id, GREATEST(y, 200000) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 200000) + 0 longlong(8) charset 63 binary
+  = id | GREATEST(y, 200000) + 0
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 43e1d621 s1 SELECT id, GREATEST(y, 200000) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 200000) * 2 longlong(8) charset 63 binary
+  = id | GREATEST(y, 200000) * 2
+  1 | 400000
+  8 | 400000
+  rows 2
+>>> 9557b31c s1 SELECT id, CONCAT(GREATEST(y, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(y, 200000)) var_string(28,31) charset 255
+  = id | CONCAT(GREATEST(y, 200000))
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> fccb4262 s1 SELECT id, -GREATEST(y, 200000) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(y, 200000) longlong(7) charset 63 binary
+  = id | -GREATEST(y, 200000)
+  1 | -200000
+  8 | -200000
+  rows 2
+>>> 417be8b9 s1 SELECT id, GREATEST(y, 200000) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 200000) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(y, 200000) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> d51fb08e s1 SELECT id, ABS(GREATEST(y, 200000)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(y, 200000)) longlong(7) charset 63 binary
+  = id | ABS(GREATEST(y, 200000))
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> 65a26ccf s1 SELECT id, ROUND(GREATEST(y, 200000), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(y, 200000), 1) longlong(21) charset 63 binary
+  = id | ROUND(GREATEST(y, 200000), 1)
+  1 | 200000
+  8 | 200000
+  rows 2
+>>> e99c2f03 s1 SELECT id, LEAST(y, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5.5) newdecimal(7,1) charset 63 binary
+  = id | LEAST(y, 5.5)
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> b3f54b4e s1 SELECT id, LEAST(y, 5.5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5.5) + 0 newdecimal(8,1) charset 63 binary
+  = id | LEAST(y, 5.5) + 0
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> 32ed437b s1 SELECT id, LEAST(y, 5.5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5.5) * 2 newdecimal(8,1) charset 63 binary
+  = id | LEAST(y, 5.5) * 2
+  1 | 11.0
+  8 | 11.0
+  rows 2
+>>> 39bab3b2 s1 SELECT id, CONCAT(LEAST(y, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(y, 5.5)) var_string(28,31) charset 255
+  = id | CONCAT(LEAST(y, 5.5))
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> b87c92c8 s1 SELECT id, -LEAST(y, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(y, 5.5) newdecimal(7,1) charset 63 binary
+  = id | -LEAST(y, 5.5)
+  1 | -5.5
+  8 | -5.5
+  rows 2
+>>> 74d28213 s1 SELECT id, LEAST(y, 5.5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 5.5) = 5 longlong(1) charset 63 binary
+  = id | LEAST(y, 5.5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 2fbd4704 s1 SELECT id, ABS(LEAST(y, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(y, 5.5)) newdecimal(7,1) charset 63 binary
+  = id | ABS(LEAST(y, 5.5))
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> fb0f42c1 s1 SELECT id, ROUND(LEAST(y, 5.5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(y, 5.5), 1) newdecimal(7,1) charset 63 binary
+  = id | ROUND(LEAST(y, 5.5), 1)
+  1 | 5.5
+  8 | 5.5
+  rows 2
+>>> ed319aa3 s1 SELECT id, GREATEST(y, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5.5) newdecimal(7,1) charset 63 binary
+  = id | GREATEST(y, 5.5)
+  1 | 2001.0
+  8 | 2008.0
+  rows 2
+>>> e643e7ee s1 SELECT id, GREATEST(y, 5.5) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5.5) + 0 newdecimal(8,1) charset 63 binary
+  = id | GREATEST(y, 5.5) + 0
+  1 | 2001.0
+  8 | 2008.0
+  rows 2
+>>> 63acce9b s1 SELECT id, GREATEST(y, 5.5) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5.5) * 2 newdecimal(8,1) charset 63 binary
+  = id | GREATEST(y, 5.5) * 2
+  1 | 4002.0
+  8 | 4016.0
+  rows 2
+>>> 8c038026 s1 SELECT id, CONCAT(GREATEST(y, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(y, 5.5)) var_string(28,31) charset 255
+  = id | CONCAT(GREATEST(y, 5.5))
+  1 | 2001.0
+  8 | 2008.0
+  rows 2
+>>> b6bfc7a2 s1 SELECT id, -GREATEST(y, 5.5) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(y, 5.5) newdecimal(7,1) charset 63 binary
+  = id | -GREATEST(y, 5.5)
+  1 | -2001.0
+  8 | -2008.0
+  rows 2
+>>> 930f9633 s1 SELECT id, GREATEST(y, 5.5) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 5.5) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(y, 5.5) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 1712a77c s1 SELECT id, ABS(GREATEST(y, 5.5)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(y, 5.5)) newdecimal(7,1) charset 63 binary
+  = id | ABS(GREATEST(y, 5.5))
+  1 | 2001.0
+  8 | 2008.0
+  rows 2
+>>> 9549eff9 s1 SELECT id, ROUND(GREATEST(y, 5.5), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(y, 5.5), 1) newdecimal(7,1) charset 63 binary
+  = id | ROUND(GREATEST(y, 5.5), 1)
+  1 | 2001.0
+  8 | 2008.0
+  rows 2
+>>> 444a6487 s1 SELECT id, LEAST(y, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 1e0) double(23,31) charset 63 binary
+  = id | LEAST(y, 1e0)
+  1 | 1
+  8 | 1
+  rows 2
+>>> b753d802 s1 SELECT id, LEAST(y, 1e0) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 1e0) + 0 double(23,31) charset 63 binary
+  = id | LEAST(y, 1e0) + 0
+  1 | 1
+  8 | 1
+  rows 2
+>>> c0ea6a6f s1 SELECT id, LEAST(y, 1e0) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 1e0) * 2 double(23,31) charset 63 binary
+  = id | LEAST(y, 1e0) * 2
+  1 | 2
+  8 | 2
+  rows 2
+>>> 96baa42a s1 SELECT id, CONCAT(LEAST(y, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(y, 1e0)) var_string(88,31) charset 255
+  = id | CONCAT(LEAST(y, 1e0))
+  1 | 1
+  8 | 1
+  rows 2
+>>> 09de7038 s1 SELECT id, -LEAST(y, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(y, 1e0) double(23,31) charset 63 binary
+  = id | -LEAST(y, 1e0)
+  1 | -1
+  8 | -1
+  rows 2
+>>> 5fba88c7 s1 SELECT id, LEAST(y, 1e0) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, 1e0) = 5 longlong(1) charset 63 binary
+  = id | LEAST(y, 1e0) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> f44a3b60 s1 SELECT id, ABS(LEAST(y, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(y, 1e0)) double(23,31) charset 63 binary
+  = id | ABS(LEAST(y, 1e0))
+  1 | 1
+  8 | 1
+  rows 2
+>>> 94b989ed s1 SELECT id, ROUND(LEAST(y, 1e0), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(y, 1e0), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(y, 1e0), 1)
+  1 | 1
+  8 | 1
+  rows 2
+>>> 8f10b127 s1 SELECT id, GREATEST(y, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 1e0) double(23,31) charset 63 binary
+  = id | GREATEST(y, 1e0)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 4d9f79a2 s1 SELECT id, GREATEST(y, 1e0) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 1e0) + 0 double(23,31) charset 63 binary
+  = id | GREATEST(y, 1e0) + 0
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 64ed2b8f s1 SELECT id, GREATEST(y, 1e0) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 1e0) * 2 double(23,31) charset 63 binary
+  = id | GREATEST(y, 1e0) * 2
+  1 | 4002
+  8 | 4016
+  rows 2
+>>> e04faf4e s1 SELECT id, CONCAT(GREATEST(y, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(y, 1e0)) var_string(88,31) charset 255
+  = id | CONCAT(GREATEST(y, 1e0))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> e25a8f86 s1 SELECT id, -GREATEST(y, 1e0) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(y, 1e0) double(23,31) charset 63 binary
+  = id | -GREATEST(y, 1e0)
+  1 | -2001
+  8 | -2008
+  rows 2
+>>> 8458b467 s1 SELECT id, GREATEST(y, 1e0) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, 1e0) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(y, 1e0) = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 68c63f08 s1 SELECT id, ABS(GREATEST(y, 1e0)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(y, 1e0)) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(y, 1e0))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> a1cf5475 s1 SELECT id, ROUND(GREATEST(y, 1e0), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(y, 1e0), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(y, 1e0), 1)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 3efedd9a s1 SELECT id, LEAST(y, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, '5') var_string(16,31) charset 255
+  = id | LEAST(y, '5')
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 1da82d1f s1 SELECT id, LEAST(y, '5') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, '5') + 0 double(23,31) charset 63 binary
+  = id | LEAST(y, '5') + 0
+  1 | 5
+  8 | 5
+  rows 2
+>>> c18ba232 s1 SELECT id, LEAST(y, '5') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, '5') * 2 double(23,31) charset 63 binary
+  = id | LEAST(y, '5') * 2
+  1 | 10
+  8 | 10
+  rows 2
+>>> 61cc18c5 s1 SELECT id, CONCAT(LEAST(y, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(y, '5')) var_string(16,31) charset 255
+  = id | CONCAT(LEAST(y, '5'))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 08ef294d s1 SELECT id, -LEAST(y, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(y, '5') double(23,31) charset 63 binary
+  = id | -LEAST(y, '5')
+  1 | -5
+  8 | -5
+  rows 2
+>>> 44198b1a s1 SELECT id, LEAST(y, '5') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, '5') = 5 longlong(1) charset 63 binary
+  = id | LEAST(y, '5') = 5
+  1 | 1
+  8 | 1
+  rows 2
+>>> 10501833 s1 SELECT id, ABS(LEAST(y, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(y, '5')) double(23,31) charset 63 binary
+  = id | ABS(LEAST(y, '5'))
+  1 | 5
+  8 | 5
+  rows 2
+>>> eda1550c s1 SELECT id, ROUND(LEAST(y, '5'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(y, '5'), 1) double(23,31) charset 63 binary
+  = id | ROUND(LEAST(y, '5'), 1)
+  1 | 5
+  8 | 5
+  rows 2
+>>> 6213ac3a s1 SELECT id, GREATEST(y, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, '5') var_string(16,31) charset 255
+  = id | GREATEST(y, '5')
+  1 | 5
+  8 | 5
+  rows 2
+>>> 3763efbf s1 SELECT id, GREATEST(y, '5') + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, '5') + 0 double(23,31) charset 63 binary
+  = id | GREATEST(y, '5') + 0
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 880d3b52 s1 SELECT id, GREATEST(y, '5') * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, '5') * 2 double(23,31) charset 63 binary
+  = id | GREATEST(y, '5') * 2
+  1 | 4002
+  8 | 4016
+  rows 2
+>>> 2ac5f3b9 s1 SELECT id, CONCAT(GREATEST(y, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(y, '5')) var_string(16,31) charset 255
+  = id | CONCAT(GREATEST(y, '5'))
+  1 | 5
+  8 | 5
+  rows 2
+>>> adb0513b s1 SELECT id, -GREATEST(y, '5') FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(y, '5') double(23,31) charset 63 binary
+  = id | -GREATEST(y, '5')
+  1 | -2001
+  8 | -2008
+  rows 2
+>>> fc84e7ba s1 SELECT id, GREATEST(y, '5') = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, '5') = 5 longlong(1) charset 63 binary
+  = id | GREATEST(y, '5') = 5
+  1 | 0
+  8 | 0
+  rows 2
+>>> 52d8b2bb s1 SELECT id, ABS(GREATEST(y, '5')) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(y, '5')) double(23,31) charset 63 binary
+  = id | ABS(GREATEST(y, '5'))
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 2ace2c54 s1 SELECT id, ROUND(GREATEST(y, '5'), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(y, '5'), 1) double(23,31) charset 63 binary
+  = id | ROUND(GREATEST(y, '5'), 1)
+  1 | 2001
+  8 | 2008
+  rows 2
+>>> 27a42228 s1 SELECT id, LEAST(y, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, NULL) year(4) charset 63 unsigned binary
+  = id | LEAST(y, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> eeba4051 s1 SELECT id, LEAST(y, NULL) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, NULL) + 0 longlong(5) charset 63 unsigned binary
+  = id | LEAST(y, NULL) + 0
+  1 | \N
+  8 | \N
+  rows 2
+>>> 61d76c90 s1 SELECT id, LEAST(y, NULL) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, NULL) * 2 longlong(5) charset 63 unsigned binary
+  = id | LEAST(y, NULL) * 2
+  1 | \N
+  8 | \N
+  rows 2
+>>> 683eff37 s1 SELECT id, CONCAT(LEAST(y, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(LEAST(y, NULL)) var_string(16,31) charset 255
+  = id | CONCAT(LEAST(y, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> a53a83f5 s1 SELECT id, -LEAST(y, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -LEAST(y, NULL) longlong(5) charset 63 binary
+  = id | -LEAST(y, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 576d1198 s1 SELECT id, LEAST(y, NULL) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# LEAST(y, NULL) = 5 longlong(1) charset 63 binary
+  = id | LEAST(y, NULL) = 5
+  1 | \N
+  8 | \N
+  rows 2
+>>> 59d066c5 s1 SELECT id, ABS(LEAST(y, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(LEAST(y, NULL)) longlong(4) charset 63 unsigned binary
+  = id | ABS(LEAST(y, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> e837bb3a s1 SELECT id, ROUND(LEAST(y, NULL), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(LEAST(y, NULL), 1) longlong(21) charset 63 unsigned binary
+  = id | ROUND(LEAST(y, NULL), 1)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 07e54c48 s1 SELECT id, GREATEST(y, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, NULL) year(4) charset 63 unsigned binary
+  = id | GREATEST(y, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> c1e396f1 s1 SELECT id, GREATEST(y, NULL) + 0 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, NULL) + 0 longlong(5) charset 63 unsigned binary
+  = id | GREATEST(y, NULL) + 0
+  1 | \N
+  8 | \N
+  rows 2
+>>> 00f962b0 s1 SELECT id, GREATEST(y, NULL) * 2 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, NULL) * 2 longlong(5) charset 63 unsigned binary
+  = id | GREATEST(y, NULL) * 2
+  1 | \N
+  8 | \N
+  rows 2
+>>> 712fb20b s1 SELECT id, CONCAT(GREATEST(y, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# CONCAT(GREATEST(y, NULL)) var_string(16,31) charset 255
+  = id | CONCAT(GREATEST(y, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> 2cabe413 s1 SELECT id, -GREATEST(y, NULL) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# -GREATEST(y, NULL) longlong(5) charset 63 binary
+  = id | -GREATEST(y, NULL)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 26e7d3b8 s1 SELECT id, GREATEST(y, NULL) = 5 FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# GREATEST(y, NULL) = 5 longlong(1) charset 63 binary
+  = id | GREATEST(y, NULL) = 5
+  1 | \N
+  8 | \N
+  rows 2
+>>> eec015cd s1 SELECT id, ABS(GREATEST(y, NULL)) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ABS(GREATEST(y, NULL)) longlong(4) charset 63 unsigned binary
+  = id | ABS(GREATEST(y, NULL))
+  1 | \N
+  8 | \N
+  rows 2
+>>> b4f910c2 s1 SELECT id, ROUND(GREATEST(y, NULL), 1) FROM x WHERE id IN (1, 8) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.x
+# ROUND(GREATEST(y, NULL), 1) longlong(21) charset 63 unsigned binary
+  = id | ROUND(GREATEST(y, NULL), 1)
+  1 | \N
+  8 | \N
+  rows 2
+>>> 9fd264cf s1 SELECT * FROM c0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c0
+# v long(11) charset 63 from stored_as_numbers.c0
+  = id | v
+  1 | 240000
+  2 | 240000
+  3 | 235959
+  4 | 110000
+  5 | -240000
+  6 | 8385959
+  7 | 1
+  8 | 10203
+  161 | 2
+  162 | 4
+  163 | -2
+  164 | 2
+  165 | 1000
+  166 | 25
+  167 | 1
+  168 | -4
+  249 | 9
+  250 | 10
+  251 | 11
+  252 | 12
+  253 | 13
+  254 | 14
+  255 | 15
+  256 | 16
+  321 | 2001
+  322 | 2002
+  323 | 2003
+  324 | 2004
+  325 | 2005
+  326 | 2006
+  327 | 2007
+  328 | 2008
+  393 | 240000
+  405 | 2
+  409 | 4
+  413 | 3
+  rows 36
+>>> 5412fe6c s1 SELECT * FROM c1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c1
+# v longlong(20) charset 63 from stored_as_numbers.c1
+  = id | v
+  9 | 240000
+  10 | 240000
+  11 | 235959
+  12 | 110000
+  13 | -240000
+  14 | 8385959
+  15 | 1
+  16 | 10203
+  73 | 20240229000000
+  74 | 20250101000000
+  75 | 20231231235959
+  76 | 20240101110000
+  77 | 20240101000001
+  78 | 99991231235959
+  79 | 20240101100000
+  80 | 20240101010203
+  169 | 2
+  170 | 4
+  171 | -2
+  172 | 2
+  173 | 1000
+  174 | 25
+  175 | 1
+  176 | -4
+  257 | 9
+  258 | 10
+  259 | 11
+  260 | 12
+  261 | 13
+  262 | 14
+  263 | 15
+  264 | 16
+  329 | 2001
+  330 | 2002
+  331 | 2003
+  332 | 2004
+  333 | 2005
+  334 | 2006
+  335 | 2007
+  336 | 2008
+  394 | 240000
+  398 | 20240229000000
+  402 | 20240229000000
+  406 | 2
+  410 | 4
+  414 | 3
+  rows 46
+>>> b1b1eab1 s1 SELECT * FROM c2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c2
+# v longlong(20) charset 63 unsigned from stored_as_numbers.c2
+  = id | v
+  17 | 240000
+  18 | 240000
+  19 | 235959
+  20 | 110000
+  22 | 8385959
+  23 | 1
+  24 | 10203
+  81 | 20240229000000
+  82 | 20250101000000
+  83 | 20231231235959
+  84 | 20240101110000
+  85 | 20240101000001
+  86 | 99991231235959
+  87 | 20240101100000
+  88 | 20240101010203
+  177 | 2
+  178 | 4
+  180 | 2
+  181 | 1000
+  182 | 25
+  183 | 1
+  265 | 9
+  266 | 10
+  267 | 11
+  268 | 12
+  269 | 13
+  270 | 14
+  271 | 15
+  272 | 16
+  337 | 2001
+  338 | 2002
+  339 | 2003
+  340 | 2004
+  341 | 2005
+  342 | 2006
+  343 | 2007
+  344 | 2008
+  rows 37
+>>> 342b5aee s1 SELECT * FROM c3 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c3
+# v newdecimal(21) charset 63 from stored_as_numbers.c3
+  = id | v
+  25 | 235960
+  26 | 235960
+  27 | 235959
+  28 | 105960
+  29 | -235960
+  30 | 8385959
+  31 | 1
+  32 | 10203
+  89 | 20240228235960
+  90 | 20241231235960
+  91 | 20231231235959
+  92 | 20240101105960
+  93 | 20240101000001
+  94 | 99991231235959
+  95 | 20240101095960
+  96 | 20240101010203
+  129 | 20240228
+  130 | 20241231
+  131 | 20231231
+  132 | 20240101
+  133 | 20240101
+  134 | 99991231
+  135 | 20240101
+  136 | 20240101
+  185 | 3
+  186 | 4
+  187 | -3
+  188 | 2
+  189 | 1000
+  190 | 25
+  191 | 1
+  192 | -4
+  273 | 9
+  274 | 10
+  275 | 11
+  276 | 12
+  277 | 13
+  278 | 14
+  279 | 15
+  280 | 16
+  345 | 2001
+  346 | 2002
+  347 | 2003
+  348 | 2004
+  349 | 2005
+  350 | 2006
+  351 | 2007
+  352 | 2008
+  395 | 235960
+  399 | 20240228235960
+  403 | 20240228235960
+  407 | 3
+  411 | 4
+  415 | 3
+  rows 54
+>>> 9833eb43 s1 SELECT * FROM c4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c4
+# v newdecimal(22,3) charset 63 from stored_as_numbers.c4
+  = id | v
+  33 | 235960.000
+  34 | 235959.500
+  35 | 235959.400
+  36 | 105959.600
+  37 | -235959.600
+  38 | 8385959.000
+  39 | 0.500
+  40 | 10203.000
+  97 | 20240228235960.000
+  98 | 20241231235959.500
+  99 | 20231231235959.400
+  100 | 20240101105959.600
+  101 | 20240101000000.500
+  102 | 99991231235959.400
+  103 | 20240101095959.500
+  104 | 20240101010203.000
+  137 | 20240228.000
+  138 | 20241231.000
+  139 | 20231231.000
+  140 | 20240101.000
+  141 | 20240101.000
+  142 | 99991231.000
+  143 | 20240101.000
+  144 | 20240101.000
+  193 | 2.500
+  194 | 3.500
+  195 | -2.500
+  196 | 2.400
+  197 | 1000.000
+  198 | 25.000
+  199 | 1.000
+  200 | -3.500
+  281 | 9.000
+  282 | 10.000
+  283 | 11.000
+  284 | 12.000
+  285 | 13.000
+  286 | 14.000
+  287 | 15.000
+  288 | 16.000
+  353 | 2001.000
+  354 | 2002.000
+  355 | 2003.000
+  356 | 2004.000
+  357 | 2005.000
+  358 | 2006.000
+  359 | 2007.000
+  360 | 2008.000
+  rows 48
+>>> 79bdf1b0 s1 SELECT * FROM c5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c5
+# v double(22,31) charset 63 from stored_as_numbers.c5
+  = id | v
+  41 | 235959.999999
+  42 | 235959.5
+  43 | 235959.4
+  44 | 105959.6
+  45 | -235959.6
+  46 | 8385959
+  47 | 0.5
+  48 | 10203
+  105 | 20240228235960
+  106 | 20241231235959.5
+  107 | 20231231235959.4
+  108 | 20240101105959.6
+  109 | 20240101000000.5
+  110 | 99991231235959.4
+  111 | 20240101095959.5
+  112 | 20240101010203
+  145 | 20240228
+  146 | 20241231
+  147 | 20231231
+  148 | 20240101
+  149 | 20240101
+  150 | 99991231
+  151 | 20240101
+  152 | 20240101
+  201 | 2.5
+  202 | 3.5
+  203 | -2.5
+  204 | 2.4
+  205 | 1000
+  206 | 25
+  207 | 1
+  208 | -3.5
+  289 | 9
+  290 | 10
+  291 | 11
+  292 | 12
+  293 | 13
+  294 | 14
+  295 | 15
+  296 | 16
+  361 | 2001
+  362 | 2002
+  363 | 2003
+  364 | 2004
+  365 | 2005
+  366 | 2006
+  367 | 2007
+  368 | 2008
+  rows 48
+>>> 4806bec5 s1 SELECT * FROM c6 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c6
+# v float(12,31) charset 63 from stored_as_numbers.c6
+  = id | v
+  49 | 235960
+  50 | 235960
+  51 | 235959
+  52 | 105960
+  53 | -235960
+  54 | 8385960
+  55 | 0.5
+  56 | 10203
+  113 | 20240200000000
+  114 | 20241200000000
+  115 | 20231200000000
+  116 | 20240100000000
+  117 | 20240100000000
+  118 | 99991200000000
+  119 | 20240100000000
+  120 | 20240100000000
+  153 | 20240200
+  154 | 20241200
+  155 | 20231200
+  156 | 20240100
+  157 | 20240100
+  158 | 99991200
+  159 | 20240100
+  160 | 20240100
+  209 | 2.5
+  210 | 3.5
+  211 | -2.5
+  212 | 2.4
+  213 | 1000
+  214 | 25
+  215 | 1
+  216 | -3.5
+  297 | 9
+  298 | 10
+  299 | 11
+  300 | 12
+  301 | 13
+  302 | 14
+  303 | 15
+  304 | 16
+  369 | 2001
+  370 | 2002
+  371 | 2003
+  372 | 2004
+  373 | 2005
+  374 | 2006
+  375 | 2007
+  376 | 2008
+  rows 48
+>>> ada51482 s1 SELECT * FROM c7 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c7
+# v bit(64) charset 63 unsigned from stored_as_numbers.c7
+  = id | v
+  57 | 0x000000000003a980
+  58 | 0x000000000003a980
+  59 | 0x00000000000399b7
+  60 | 0x000000000001adb0
+  61 | 0xfffffffffffc5680
+  62 | 0x00000000007ff5a7
+  63 | 0x0000000000000001
+  64 | 0x00000000000027db
+  121 | 0x000012688ba8e340
+  122 | 0x0000126ad813a740
+  123 | 0x000012667359e777
+  124 | 0x00001268840970f0
+  125 | 0x000012688407c341
+  126 | 0x00005af105d18777
+  127 | 0x00001268840949e0
+  128 | 0x000012688407eb1b
+  217 | 0x0000000000322e35
+  218 | 0x0000000000332e35
+  219 | 0x000000002d322e35
+  220 | 0x0000000000322e34
+  221 | 0x0000313030302e30
+  222 | 0x0000000022323522
+  223 | 0x0000000074727565
+  224 | 0x000000002d332e35
+  305 | 0x0000000000000009
+  306 | 0x000000000000000a
+  307 | 0x000000000000000b
+  308 | 0x000000000000000c
+  309 | 0x000000000000000d
+  310 | 0x000000000000000e
+  311 | 0x000000000000000f
+  312 | 0x0000000000000010
+  377 | 0x00000000000007d1
+  378 | 0x00000000000007d2
+  379 | 0x00000000000007d3
+  380 | 0x00000000000007d4
+  381 | 0x00000000000007d5
+  382 | 0x00000000000007d6
+  383 | 0x00000000000007d7
+  384 | 0x00000000000007d8
+  rows 40
+>>> 02a64037 s1 SELECT * FROM c8 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c8
+# v year(4) charset 63 unsigned zerofill from stored_as_numbers.c8
+  = id | v
+  225 | 2002
+  226 | 2004
+  228 | 2002
+  230 | 2025
+  231 | 2001
+  313 | 2009
+  314 | 2010
+  315 | 2011
+  316 | 2012
+  317 | 2013
+  318 | 2014
+  319 | 2015
+  320 | 2016
+  385 | 2001
+  386 | 2002
+  387 | 2003
+  388 | 2004
+  389 | 2005
+  390 | 2006
+  391 | 2007
+  392 | 2008
+  rows 21
+>>> de270214 s1 SELECT * FROM c9 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c9
+# v var_string(160) charset 255 from stored_as_numbers.c9
+  = id | v
+  233 | 2.5
+  234 | 3.5
+  235 | -2.5
+  236 | 2.4
+  237 | 1000.0
+  238 | "25"
+  239 | true
+  240 | -3.5
+  396 | 23:59:59.999999
+  400 | 2024-02-28 23:59:59.999999
+  404 | 2024-02-28 23:59:59.5
+  408 | 2.5
+  412 | 3.5
+  416 | 2.5
+  rows 14
+>>> 0eefe8b0 s1 SELECT * FROM c10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_as_numbers.c10
+# v blob(262140) charset 255 blob from stored_as_numbers.c10
+  = id | v
+  241 | 2.5
+  242 | 3.5
+  243 | -2.5
+  244 | 2.4
+  245 | 1000.0
+  246 | "25"
+  247 | true
+  248 | -3.5
+  rows 8

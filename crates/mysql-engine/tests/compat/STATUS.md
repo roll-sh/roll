@@ -12,11 +12,11 @@ In capitals: rows that are wrong.
 | ---: | ---: | ---: | --- | --- |
 | 9 | 36 | 229 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
-| 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
+| 7 | 17 | 32 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 13 | 42 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 19 | 106 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 18 | 104 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -42,13 +42,13 @@ In capitals: rows that are wrong.
 | 2 | 2 | 4 | column definitions: charset, extra binary, extra no_default_value, … | apps/hibernate: `SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(D` |
 | 2 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/hibernate: `select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_0.id rows ` |
 | 2 | 2 | 2 | answer: ORDER OF ROWS | apps/hibernate: `SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD` |
-| 1 | 16 | 494 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
+| 1 | 17 | 502 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 13 | 51 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 12 | 17 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
-| 1 | 7 | 59 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
+| 1 | 9 | 73 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
+| 1 | 5 | 7 | column definitions: extra zerofill | apps/hibernate: `select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),coalesce(o` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
-| 1 | 4 | 5 | column definitions: extra zerofill | apps/hibernate: `select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),coalesce(o` |
 | 1 | 3 | 15 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 3 | 9 | column definitions: extra binary, type long is longlong | apps/metabase: `-- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a445abfd2ad0` |
 | 1 | 2 | 5 | column definitions: extra blob, length of blob | apps/prisma: `SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA =` |
@@ -98,8 +98,8 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
 | 0 | 16 | 269 | answer: affected rows, id or info | query/day_of_a_query: `UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE id = 1)` |
-| 0 | 13 | 229 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
-| 0 | 12 | 127 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
+| 0 | 12 | 223 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
+| 0 | 12 | 122 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 11 | 185 | answer: no warning 1292 | query/day_of_a_query: `SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id` |
 | 0 | 8 | 116 | 1292 22007 Incorrect date value: '…' | query/day_of_a_query: `UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.y)` |
 | 0 | 8 | 44 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
@@ -118,7 +118,6 @@ In capitals: rows that are wrong.
 | 0 | 2 | 17 | 1292 22007 Truncated incorrect datetime value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL` |
 | 0 | 2 | 8 | answer: no warning 1585 | ddl/routines: `SELECT abs(-5), test.abs(-5)` |
 | 0 | 2 | 7 | 1292 22007 Incorrect datetime value: '…' for column '…' at row 1 | types/beside_timestamps: `UPDATE a SET z = z + 1 WHERE ts BETWEEN '0000-00-00' AND 20300101` |
-| 0 | 2 | 5 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 5 | 1292 22007 Incorrect time value: ' ' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9` |
 | 0 | 2 | 5 | column definitions: extra binary, type longlong is long | query/made_once: `SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m ORDER BY m` |
@@ -148,6 +147,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 5 | 1525 HY000 Incorrect DATE value: '…' | review/random_finds: `SELECT t.id FROM t WHERE @x >= t.da ORDER BY t.id` |
 | 0 | 1 | 4 | 1690 22003 BIGINT value is out of range in '…' | session/unreached: `UPDATE a SET z = z WHERE 9223372036854775807 + 1 = 0` |
 | 0 | 1 | 4 | 3020 HY000 Invalid argument for logarithm | session/unreached: `UPDATE a SET z = z WHERE LOG(0) = 0` |
+| 0 | 1 | 4 | column definitions: charset, extra binary, length of time | types/stored_as_numbers: `SELECT id, LEAST(t, NULL) FROM x WHERE id IN (1, 8) ORDER BY id` |
 | 0 | 1 | 4 | column definitions: extra binary, extra not_null, length of double | types/digits_into_texts: `EXECUTE q USING @v9` |
 | 0 | 1 | 4 | column definitions: extra not_null, extra zerofill | types/digits_into_texts: `EXECUTE q USING @v, @v` |
 | 0 | 1 | 4 | column definitions: length of var_string, no num | query/any_value: `SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n` |
@@ -166,6 +166,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | column definitions: no binary, table | query/rollup: `SELECT y, SUM(n) FROM s GROUP BY y WITH ROLLUP` |
 | 0 | 1 | 2 | no error where MySQL has 1210 | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
 | 0 | 1 | 2 | no error where MySQL has 1525 | review/random_finds: `SELECT t.id FROM t WHERE '1 ' IN (SELECT q.dt FROM o q) ORDER BY t.id` |
+| 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
 | 0 | 1 | 1 | 1099 HY000 Table '…' was locked with a READ lock and can'… | session/locked_programs: `INSERT INTO t VALUES (2)` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CAST-ing data to array of values' | types/json: `CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))` |
@@ -187,6 +188,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | answer: extra warning 1449 | ddl/programs_more: `CREATE DEFINER = 'root'@'localhost' PROCEDURE who() SQL SECURITY INVOKER SELECT 1` |
 | 0 | 1 | 1 | answer: no warning 1003 | txn/snapshots: `EXPLAIN FORMAT=TRADITIONAL SELECT * FROM a` |
 | 0 | 1 | 1 | answer: no warning 1235 | types/json: `SELECT d FROM j ORDER BY d, id` |
+| 0 | 1 | 1 | answer: no warning 1681 | types/stored_numbers: `CREATE TABLE c5 (id INT PRIMARY KEY, v DECIMAL(10,0) UNSIGNED)` |
 | 0 | 1 | 1 | answer: no warning 1751 | basic/temporary: `ROLLBACK` |
 | 0 | 1 | 1 | answer: no warning 3719, 3720 | session/old_in_programs: `CALL g()` |
 | 0 | 1 | 1 | column definitions: charset, extra binary, extra blob, … | types/json_table: `SELECT JSON_VALUE('{"a": "2024-02-29"}', '$.a' RETURNING DATE), JSON_VALUE('{"a": {"b": 1}}', '$.a' RETURNING ` |
@@ -229,7 +231,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 18698 of 21245 answers right (1171 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 20765 of 23304 answers right (1195 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -447,7 +449,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/subqueries | 40 | 40 | 8 |
 | query/texts_as_keys | 609 | 619 | 3 |
 | query/with_changes | 23 | 23 | 1 |
-| review/random_finds | 22 | 83 | 1 |
+| review/random_finds | 23 | 83 | 1 |
 | review/refused | 129 | 162 | 1 |
 | review/refused_heavy | 148 | 208 | 0 |
 | review/refused_places | 122 | 160 | 0 |
@@ -488,7 +490,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | txn/unchanged | 291 | 291 | 0 |
 | types/beside_timestamps | 817 | 921 | 0 |
 | types/choices | 11 | 11 | 0 |
-| types/chosen_dates | 560 | 889 | 188 |
+| types/chosen_dates | 566 | 889 | 188 |
 | types/chosen_in_lists | 7 | 14 | 0 |
 | types/collations | 37 | 38 | 1 |
 | types/compare | 20 | 25 | 3 |
@@ -506,9 +508,14 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/numbers_into_tables | 777 | 857 | 154 |
 | types/quotients_into_columns | 1159 | 1221 | 1 |
 | types/refused_changes | 29 | 68 | 0 |
-| types/sent_and_stored | 79 | 97 | 3 |
+| types/sent_and_stored | 89 | 97 | 3 |
 | types/sent_bounds | 759 | 998 | 0 |
 | types/stored_and_looked_up | 942 | 1054 | 0 |
+| types/stored_as_numbers | 861 | 869 | 18 |
+| types/stored_casts | 100 | 100 | 6 |
+| types/stored_dates | 208 | 208 | 0 |
+| types/stored_numbers | 759 | 760 | 0 |
+| types/stored_times | 122 | 122 | 0 |
 | types/strict | 47 | 49 | 0 |
 | types/texts_among_dates | 78 | 276 | 0 |
 | types/unfit_among_rows | 375 | 585 | 0 |

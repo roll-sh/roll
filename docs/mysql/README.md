@@ -587,6 +587,11 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
 
+**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
+whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
+FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
+year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
+
 **A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
 Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
 
