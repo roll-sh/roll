@@ -1,0 +1,369 @@
+> create type cp as (x int, y date)
+-- CREATE TYPE
+
+> do $$ declare c cp; begin raise notice '% % %', c::text, c is null, c; end $$
+NOTICE 00000: <NULL> t <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cp; begin raise notice '%', row_to_json(c); raise notice '%', c is not distinct from null; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function u() returns cp language plpgsql as $$ declare c cp; begin return c; end $$
+-- CREATE FUNCTION
+
+> select u(), u() is null, u()::text, (u()).x
+u:user | ?column?:bool | u:text | x:int4
+NULL | t | NULL | NULL
+-- SELECT 1
+
+> do $$ declare c cp; begin c.x := 1; raise notice '%', c; c := null; raise notice '% %', c, c::text; c.x := null; raise notice '% %', c, c::text; end $$
+NOTICE 00000: (1,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL> <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,) (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cp; begin begin c.x := 99; exception when others then raise notice '%', sqlerrm; end; raise notice '% %', c, c::text; end $$
+NOTICE 00000: (99,) (99,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cp; t text; begin select c::text into t; raise notice '%', t; t := coalesce(c::text,'none'); raise notice '%', t; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: none
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cp; begin select null::cp into c; raise notice '% %', c, c::text; select null,null into c; raise notice '% %', c, c::text; end $$
+NOTICE 00000: (,) (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,) (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function v(c cp) returns text language plpgsql as $$ begin return c::text; end $$
+-- CREATE FUNCTION
+
+> select v(null), v(row(null,null)), v('(,)')
+v:text | v:text | v:text
+NULL | (,) | (,)
+-- SELECT 1
+
+> create table ct(c cp, r int)
+-- CREATE TABLE
+
+> insert into ct values(null,1),('(,)',2)
+-- INSERT 0 2
+
+> do $$ declare c cp; r ct; begin for c in select ct.c from ct order by ct.r loop raise notice '% %', c, c::text; end loop; for r in select * from ct order by ct.r loop raise notice '% %', r, r.c::text; end loop; end $$
+NOTICE 00000: (,) (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 22P02: invalid input syntax for type integer: "(,)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+
+> do $$ declare r ct; begin raise notice '% % %', r, r::text, r.c::text; insert into ct select r.*; r.r := 3; raise notice '% %', r, r.c; end $$
+NOTICE 00000: <NULL> <NULL> <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,3) <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select * from ct
+c:user | r:int4
+(,) | 2
+NULL | 1
+NULL | NULL
+-- SELECT 3
+
+> create table e0(x int, y date)
+-- CREATE TABLE
+
+> create function o1(out c cp) language plpgsql as $$ begin end $$
+-- CREATE FUNCTION
+
+> select o1(), o1() is null, o1()::text
+o1:user | ?column?:bool | o1:text
+NULL | t | NULL
+-- SELECT 1
+
+> create function o2(out c cp, out n int) language plpgsql as $$ begin n := 1; end $$
+-- CREATE FUNCTION
+
+> select o2(), (o2()).c is null, (o2()).c::text
+o2:record | ?column?:bool | c:text
+(,1) | t | NULL
+-- SELECT 1
+
+> select * from o2()
+c:user | n:int4
+NULL | 1
+-- SELECT 1
+
+> create function o3(inout c cp) language plpgsql as $$ begin c.x := 5; end $$
+-- CREATE FUNCTION
+
+> select o3(null)
+o3:user
+(5,)
+-- SELECT 1
+
+> do $$ declare c cp; begin c.x := 1; select * into c from e0 where false; raise notice '% %', c, c::text; select x, y into c from e0; raise notice '% %', c, coalesce(c::text,'none'); end $$
+NOTICE 00000: (,) (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,) (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function o4() returns setof cp language plpgsql as $$ declare c cp; begin return next c; c.x := 1; return next c; c := null; return next c; end $$
+-- CREATE FUNCTION
+
+> select * from o4()
+x:int4 | y:date
+1 | NULL
+NULL | NULL
+NULL | NULL
+-- SELECT 3
+
+> select o4()
+o4:user
+(,)
+(,)
+(1,)
+-- SELECT 3
+
+> do $$ declare c cp; d cp; begin d := c; raise notice '% %', d, d is null; raise notice '%', c = d; raise notice '%', array[c]; raise notice '%', row(c); perform v(c); raise notice '%', v(c); c.y := '2020-01-01'; raise notice '% %', c, d; end $$
+NOTICE 00000: <NULL> t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: {NULL}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ()
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,2020-01-01) <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create or replace function v2(c cp) returns bool language sql as $$ select c is null and c is not distinct from null $$
+-- CREATE FUNCTION
+
+> do $$ declare c cp; begin raise notice '%', v2(c); if c is null then raise notice 'null'; end if; raise notice '%', num_nulls(c); raise notice '%', to_json(c); raise notice '%', pg_typeof(c); end $$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: null
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: cp
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cp not null := null; begin end $$
+ERROR 22004: null value cannot be assigned to variable "c" declared NOT NULL
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> do $$ declare c cp not null := (1,null); begin raise notice '%', c; c := null; end $$
+NOTICE 00000: (1,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 22004: null value cannot be assigned to variable "c" declared NOT NULL
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> create table ic(c cp, t text)
+-- CREATE TABLE
+
+> do $$ declare c cp; begin insert into ic values (c, 'a'); insert into ic values (c, c::text); insert into e0 select (c).*; execute 'insert into ic values ($1, $2::text)' using c, c; end $$
+-- DO
+
+> select c, c is null, t, c::text from ic
+c:user | ?column?:bool | t:text | c:text
+NULL | t | NULL | NULL
+NULL | t | NULL | NULL
+NULL | t | a | NULL
+-- SELECT 3
+
+> select * from e0
+x:int4 | y:date
+NULL | NULL
+-- SELECT 1
+
+> create procedure pc(inout c cp) language plpgsql as $$ begin raise notice '%', c; end $$
+-- CREATE PROCEDURE
+
+> do $$ declare c cp; begin call pc(c); raise notice '%', c; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function pc(cp) line 1 at RAISE
+CONTEXT: SQL statement "call pc(c)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at CALL
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> call pc(null)
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function pc(cp) line 1 at RAISE
+c:user
+NULL
+-- CALL
+
+> do $$ declare c cp[]; d cp; begin c[2] := d; raise notice '% %', c, c[2]::text; d := c[1]; raise notice '%', d; end $$
+NOTICE 00000: [2:2]={NULL} <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cp; r record; begin r := c; raise notice '%', r; select c into r; raise notice '%', r; select c.* into r; raise notice '%', r; r := row(c); raise notice '%', r; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ()
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ()
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function tr() returns trigger language plpgsql as $$ declare c e0; begin raise notice '% %', c, old; c := new; raise notice '%', c; return c; end $$
+-- CREATE FUNCTION
+
+> create trigger t before insert on e0 for each row execute function tr()
+-- CREATE TRIGGER
+
+> insert into e0 values(1,null)
+NOTICE 00000: <NULL> <NULL>
+CONTEXT: PL/pgSQL function tr() line 1 at RAISE
+NOTICE 00000: (1,)
+CONTEXT: PL/pgSQL function tr() line 1 at RAISE
+-- INSERT 0 1
+
+> insert into e0 values (null,null)
+NOTICE 00000: <NULL> <NULL>
+CONTEXT: PL/pgSQL function tr() line 1 at RAISE
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function tr() line 1 at RAISE
+-- INSERT 0 1
+
+> select * from e0
+x:int4 | y:date
+1 | NULL
+NULL | NULL
+NULL | NULL
+-- SELECT 3
+
+> do $$ declare c cp; r record; begin call pc(c); raise notice '%', c is null; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function pc(cp) line 1 at RAISE
+CONTEXT: SQL statement "call pc(c)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at CALL
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create procedure pd(inout c cp, inout n int) language plpgsql as $$ begin c.x := coalesce(c.x, 0) + n; n := n + 1; end $$
+-- CREATE PROCEDURE
+
+> do $$ declare c cp; m int := 3; begin call pd(c, m); raise notice '% %', c, m; call pd(c, m); raise notice '% %', c, m; end $$
+NOTICE 00000: (3,) 4
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (7,) 5
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare t text; c cp; begin c.x := 4; t := c; raise notice '%', t; end $$
+NOTICE 00000: (4,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create schema a370_n
+-- CREATE SCHEMA
+
+> create domain a370_n.small as int check (value < 5)
+-- CREATE DOMAIN
+
+> create domain a370_n.nn as int not null
+-- CREATE DOMAIN
+
+> create type cn as (x a370_n.small, y int)
+-- CREATE TYPE
+
+> do $$ declare c cn; begin c.x := 9; end $$
+ERROR 23514: value for domain a370_n.small violates check constraint "small_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a370_n datatype=small constraint=small_check
+
+> do $$ declare c cn; begin set local search_path = a370_n, public; c.x := 9; end $$
+ERROR 23514: value for domain small violates check constraint "small_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a370_n datatype=small constraint=small_check
+
+> do $$ declare c a370_n.small; begin perform set_config('search_path', 'a370_n, public', true); c := 9; end $$
+ERROR 23514: value for domain small violates check constraint "small_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a370_n datatype=small constraint=small_check
+
+> do $$ declare c a370_n.nn := 1; begin set local search_path = a370_n, public; begin c := null; exception when others then raise notice '%', sqlerrm; end; set local search_path = public; c := null; end $$
+NOTICE 00000: domain nn does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23502: domain a370_n.nn does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a370_n datatype=nn
+
+> prepare dn as select $1::a370_n.small
+-- PREPARE
+
+> execute dn(7)
+ERROR 23514: value for domain a370_n.small violates check constraint "small_check"
+OBJECTS: schema=a370_n datatype=small constraint=small_check
+
+> set search_path = a370_n, public
+-- SET
+
+> execute dn(7)
+ERROR 23514: value for domain small violates check constraint "small_check"
+OBJECTS: schema=a370_n datatype=small constraint=small_check
+
+> reset search_path
+-- RESET
+
+> execute dn(7)
+ERROR 23514: value for domain a370_n.small violates check constraint "small_check"
+OBJECTS: schema=a370_n datatype=small constraint=small_check
+
+> deallocate dn
+-- DEALLOCATE
+
+> drop schema a370_n cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to type a370_n.small
+DETAIL: drop cascades to column x of composite type cn
+DETAIL: drop cascades to type a370_n.nn
+-- DROP SCHEMA
+
+> drop table e0, ct, ic
+-- DROP TABLE
+
+> drop type cp, cn cascade
+NOTICE 00000: drop cascades to 9 other objects
+DETAIL: drop cascades to function u()
+DETAIL: drop cascades to function v(cp)
+DETAIL: drop cascades to function o1()
+DETAIL: drop cascades to function o2()
+DETAIL: drop cascades to function o3(cp)
+DETAIL: drop cascades to function o4()
+DETAIL: drop cascades to function v2(cp)
+DETAIL: drop cascades to function pc(cp)
+DETAIL: drop cascades to function pd(cp,integer)
+-- DROP TYPE
+

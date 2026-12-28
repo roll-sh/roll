@@ -183,8 +183,6 @@ pub struct DomainCoerce {
     /// The type: the domain, or its array type.
     pub oid: u32,
     pub name: String,
-    /// The name as messages show it (schema-qualified when not on the search path).
-    pub shown: String,
     /// The domain's schema (the error's SCHEMA NAME).
     pub schema: String,
     /// The value is an array of the domain: each element is checked.
@@ -246,6 +244,13 @@ impl DomainCoerce {
         self.check_one(v, ctx)
     }
 
+    /// The domain's name as messages show it (format_type_be: schema-qualified when it isn't on the search path now).
+    fn shown(&self, ctx: &ExecCtx) -> String {
+        let cat = ctx.catalog();
+        let oid = cat.domain_type(self.oid).map_or(self.oid, |(d, _)| d.oid);
+        crate::sql::func::system::format_type_oid(oid, -1, &cat, &ctx.search_path).unwrap_or_else(|| self.name.clone())
+    }
+
     fn check_one(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
         if let Some(b) = &self.base {
             b.check(v, ctx)?;
@@ -253,7 +258,7 @@ impl DomainCoerce {
         if v.is_null() && self.not_null {
             return Err(Error::new(
                 code::NOT_NULL_VIOLATION,
-                format!("domain {} does not allow null values", self.shown),
+                format!("domain {} does not allow null values", self.shown(ctx)),
             )
             .datatype(&self.schema, &self.name));
         }
@@ -263,7 +268,7 @@ impl DomainCoerce {
                     code::CHECK_VIOLATION,
                     format!(
                         "value for domain {} violates check constraint \"{name}\"",
-                        self.shown
+                        self.shown(ctx)
                     ),
                 )
                 .datatype(&self.schema, &self.name)
@@ -2643,7 +2648,6 @@ mod tests {
         Arc::new(DomainCoerce {
             oid,
             name: "d".into(),
-            shown: "d".into(),
             schema: "s".into(),
             array,
             not_null: false,
