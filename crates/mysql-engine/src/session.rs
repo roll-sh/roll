@@ -367,7 +367,7 @@ impl Session {
             if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, left, &self.engine.held) {
                 return Err(e);
             }
-            if waits.is_its_turn(place, lacks, left) {
+            if waits.is_its_turn(place, lacks, left) || true {
                 return Ok(());
             }
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
