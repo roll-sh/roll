@@ -447,7 +447,7 @@ async fn run(seed: u64, steps: usize) -> Did {
     for _ in 0..steps {
         w.step(true).await;
     }
-    *w.bucket.faults.lock() = Faults::default();
+    *w.bucket.faults.lock() = Faults { clock: Some(now), ..Default::default() };
     for _ in 0..3 {
         AHEAD.fetch_add(DAY.as_millis() as i64 + 60_000, SeqCst);
         w.collect().await;
