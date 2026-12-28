@@ -31,6 +31,10 @@ use tenant_control::Engine as _;
 use tokio::runtime::Runtime;
 use tokio::time::{sleep, timeout};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const SECRET: &str = "mysql nodes test secret";
 const MS: Duration = Duration::from_millis(1);
 /// What statements and transactions get when their database moves: as on a real node, more than is

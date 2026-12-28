@@ -42,9 +42,14 @@
 //!   per-execution guard (`script.painless.max_allocation_bytes`): an uncatchable
 //!   `painless_error`.
 
-use std::alloc::{GlobalAlloc, Layout};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The global allocator that keeps the running execution's account (see the module docs), and the number it keeps it in:
+/// bytes the execution may still allocate before its account is looked at. Hosts that run scripts wrap their allocator in
+/// it; without it executions are only bounded per object.
+pub use thread_heap::Counting;
+use thread_heap::{IDLE_ROOM, ROOM};
 
 use crate::types::cls;
 use crate::value::{JIndexMap, Value};
@@ -383,9 +388,6 @@ pub fn default_max_execution_bytes() -> u64 {
 /// How much an execution may grow between two looks at its account (and reports to its host).
 const STEP: i64 = 1 << 20;
 
-/// Room outside executions: far from 0 either way, so nothing looks at the account.
-const IDLE_ROOM: i64 = i64::MAX / 4;
-
 /// What this thread holds of what it allocated since `ROOM` was last set, negated: tests measure
 /// what a structure built on the thread holds by the difference.
 #[cfg(test)]
@@ -394,9 +396,6 @@ pub(crate) fn room() -> i64 {
 }
 
 thread_local! {
-    /// Bytes the running execution may still allocate before its account is looked at.
-    /// [`Counting`] subtracts every allocation on this thread and adds every free back.
-    static ROOM: Cell<i64> = const { Cell::new(IDLE_ROOM) };
     /// The room last handed out: frees can push [`ROOM`] above it only by giving back what was
     /// allocated before, possibly data the execution didn't make, so the account is looked at
     /// then too (one unsigned compare covers both, see [`memory_exhausted`]).
@@ -444,57 +443,6 @@ impl Account {
     }
 }
 
-/// A global allocator that keeps the running execution's account (see the module docs). Hosts
-/// that run scripts wrap their allocator in it; without it executions are only bounded per
-/// object.
-pub struct Counting<A>(pub A);
-
-#[inline(always)]
-fn take(bytes: usize) {
-    ROOM.set(ROOM.get().wrapping_sub(bytes as i64));
-}
-
-#[inline(always)]
-fn give(bytes: usize) {
-    ROOM.set(ROOM.get().wrapping_add(bytes as i64));
-}
-
-// SAFETY: every call is forwarded to the wrapped allocator unchanged; the counter is a
-// thread-local cell with a constant initializer and no destructor, which is usable at any time
-// on any thread and never allocates.
-unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
-    #[inline]
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { self.0.alloc(layout) };
-        if !p.is_null() {
-            take(layout.size());
-        }
-        p
-    }
-    #[inline]
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { self.0.alloc_zeroed(layout) };
-        if !p.is_null() {
-            take(layout.size());
-        }
-        p
-    }
-    #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        give(layout.size());
-        unsafe { self.0.dealloc(ptr, layout) }
-    }
-    #[inline]
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let p = unsafe { self.0.realloc(ptr, layout, new_size) };
-        // a failed realloc leaves the old block as it was
-        if !p.is_null() {
-            take(new_size.wrapping_sub(layout.size()));
-        }
-        p
-    }
-}
-
 /// The account of one execution, open while it is alive. Scopes nest: what an inner execution
 /// keeps counts against the outer one.
 pub struct MemoryScope {
@@ -513,6 +461,7 @@ impl MemoryScope {
     pub fn enter(limit: u64) -> MemoryScope {
         let limit = if limit == 0 { i64::MAX } else { limit.min(i64::MAX as u64) as i64 };
         let room = limit.min(STEP);
+        thread_heap::kept(true);
         let prev_room = ROOM.replace(room);
         let prev_cap = CAP.replace(room);
         let prev_hosting = HOSTING.replace(0);
@@ -567,6 +516,7 @@ impl Drop for MemoryScope {
         CAP.set(self.prev_cap);
         HOSTING.set(self.prev_hosting);
         ROOM.set(self.prev_room.wrapping_sub(held));
+        thread_heap::kept(self.prev.active);
         NESTED.set(NESTED.get().wrapping_add(held));
     }
 }
@@ -908,6 +858,63 @@ mod tests {
     use super::*;
     use crate::value::JList;
     use std::rc::Rc;
+    use thread_heap::Measure;
+
+    /// The number of this thread is a script's account and a measure of roll mysql's: neither finds it changed.
+    #[test]
+    fn a_script_and_a_measure_leave_each_other_right() {
+        // A script, after which 3000 bytes of it stay: its limit is its own, whatever was held before and is after.
+        let script = |held_before: usize| {
+            let scope = MemoryScope::enter(1 << 20);
+            assert_eq!(MemoryScope::held(), 0, "{held_before}");
+            let kept = vec![1u8; 3000];
+            assert!(refill(0).is_ok());
+            assert!(refill((1 << 20) - 3000).is_ok());
+            assert!(refill((1 << 20) - 2999).is_err());
+            // Its room is handed out anew: that is what a measure in the middle of it would stumble over.
+            assert_eq!(MemoryScope::held(), 3000);
+            drop(scope);
+            kept
+        };
+        // One after the other, both ways round.
+        let first = script(0);
+        let m = Measure::begin();
+        assert_eq!(m.held(), 0);
+        let mine = vec![2u8; 70_000];
+        assert_eq!(m.held(), 70_000);
+        // And a script in the middle of a measure: what it leaves is counted, what it took and gave back isn't.
+        let second = script(70_000);
+        assert_eq!(m.held(), 73_000);
+        drop(second);
+        assert_eq!(m.held(), 70_000);
+        // One that ends by a panic leaves the same.
+        let failed = std::panic::catch_unwind(|| {
+            let _scope = MemoryScope::enter(1 << 20);
+            let _gone = vec![3u8; 5000];
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(failed.is_err());
+        drop(failed);
+        assert_eq!(m.held(), 70_000);
+        drop(mine);
+        assert_eq!(m.held(), 0);
+        // What is from before the measure is no credit.
+        drop(first);
+        assert_eq!(m.held(), 0);
+        let more = vec![4u8; 100];
+        assert_eq!(m.held(), 100);
+        drop(more);
+        drop(script(0));
+    }
+
+    /// The other way about has no right answer: it says so.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic = "a script keeps its account"]
+    fn no_measure_in_the_middle_of_a_script() {
+        let _scope = MemoryScope::enter(0);
+        Measure::begin();
+    }
 
     #[test]
     fn deep_lists_drop_without_recursion() {

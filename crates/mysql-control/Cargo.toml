@@ -34,6 +34,7 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+thread-heap.workspace = true
 bytes.workspace = true
 mysql_async.workspace = true
 object_store.workspace = true

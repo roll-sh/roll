@@ -7,6 +7,10 @@ use mysql_engine::{Access, Awake, Param};
 use mysql_types::{Kind, Type, Value};
 use support::Server;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 #[tokio::test]
 async fn rows_are_there_after_the_database_was_unloaded() {
     let s = Server::start().await;

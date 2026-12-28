@@ -29,7 +29,7 @@ impl Session {
             Some(ExplainFormat::Tree) => {
                 let mut text = (String::new(), HashSet::new());
                 if let Some(q) = &plan {
-                    tree(&q.root, 0, &mut text);
+                    crate::bounds::bounded(&self.grown, &env.work, self.engine.work.statement_most(), || tree(&q.root, 0, &mut text))?;
                 }
                 self.table(&[text_column("EXPLAIN", 1024)], vec![vec![Value::str(&text.0)]], more, sink).await
             }
@@ -37,7 +37,7 @@ impl Session {
             Some(ExplainFormat::Traditional) | None => {
                 let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null, shown: Default::default() };
                 match &plan {
-                    Some(q) => t.query(q, kind),
+                    Some(q) => crate::bounds::bounded(&self.grown, &env.work, self.engine.work.statement_most(), || t.query(q, kind))?,
                     // An INSERT of values reads nothing.
                     None => t.push(1, kind, Value::Null, "ALL", vec![Value::Null; 4], None, String::new()),
                 }

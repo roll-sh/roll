@@ -30,6 +30,11 @@ impl Grown {
         Mark(all.0, all.1.bytes())
     }
 
+    /// What is counted now.
+    pub fn bytes(&self) -> usize {
+        self.0.lock().unwrap().1.bytes()
+    }
+
     /// What was bound since is gone.
     pub fn back(&self, to: Mark) {
         let mut all = self.0.lock().unwrap();
