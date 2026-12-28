@@ -1302,6 +1302,28 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.store(TxnState::set_catalog_inplace)
     }
 
+    /// The comments on constraints and indexes that are gone, with their table or domain or alone, go (deleteOneObject's
+    /// DeleteComments).
+    fn drop_lost_comments(&mut self, before: &Catalog) {
+        if self.cat.comments.is_empty() {
+            return;
+        }
+        let mut gone: Vec<u32> = Vec::new();
+        for (_, was, now) in before.tables.changes(&self.cat.tables) {
+            let cons = |t: Option<&Arc<Table>>| t.map_or_else(Vec::new, |t| t.constraints.iter().map(|c| c.oid).collect());
+            let now: Vec<u32> = cons(now);
+            gone.extend(cons(was).into_iter().filter(|c| !now.contains(c)));
+        }
+        gone.extend(before.indexes.changes(&self.cat.indexes).into_iter().filter(|c| c.2.is_none()).map(|c| c.0));
+        for (oid, was) in &before.domains {
+            let now = self.cat.domains.get(oid);
+            if !now.is_some_and(|now| Arc::ptr_eq(was, now)) {
+                gone.extend(was.con_oids.iter().map(|c| c.1).filter(|c| !now.is_some_and(|now| now.con_oids.iter().any(|x| x.1 == *c))));
+            }
+        }
+        gone.into_iter().for_each(|o| self.cat.drop_comments(o));
+    }
+
     fn prepare_save(&mut self) -> Result<()> {
         extension::prune_members(&mut self.cat);
         let before = self.synced.clone();
@@ -1310,6 +1332,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.prune_acls(&before);
         self.prune_colstats();
         self.keep_had_triggers(&before);
+        self.drop_lost_comments(&before);
         self.stamp_frozen_xids(&before);
         // A changed foreign-data wrapper or server row goes last in its catalog's heap.
         {
