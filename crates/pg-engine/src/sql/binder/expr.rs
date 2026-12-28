@@ -7084,7 +7084,7 @@ impl Binder<'_, '_> {
                         ..crate::sql::plan::UserAgg::as_builtin()
                     },
                 ),
-                None => (def, self.user_agg(&u, &arg_types, &res.ret, loc)?),
+                None => (def, self.user_agg(&u, &a2, &arg_types, &res.ret, loc)?),
             };
             return Ok(AggCall {
                 def,
@@ -7236,15 +7236,35 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// The collation `args` derive for a call over them, by name; None: none, or they conflict.
+    fn derived_name(&self, args: &[Expr]) -> Option<String> {
+        let mut coll = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable()) {
+            coll = coll.merge(self.collation_of(a).ok()?).ok()?;
+        }
+        match coll {
+            super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => Some(c),
+            _ => None,
+        }
+    }
+
     /// A user-defined aggregate's transition and final functions for a call with arguments of
     /// `arg_types` and result `ret` (polymorphic types resolved).
     fn user_agg(
         &mut self,
         u: &crate::catalog::Function,
+        args: &[Expr],
         arg_types: &[DataType],
         ret: &DataType,
         loc: i32,
     ) -> Result<crate::sql::plan::UserAgg> {
+        // (Its functions run under the collation the call's arguments derive, aggcollid: over the state and the arguments, which
+        // are no columns of this level.)
+        let coll = self.derived_name(args);
+        let col = |i: usize, t: &DataType| match &coll {
+            Some(c) if t.collatable() => Expr::Collate(Box::new(Expr::Col(i, t.clone())), c.clone(), super::IMPLICIT_COLLATE),
+            _ => Expr::Col(i, t.clone()),
+        };
         let spec = u
             .agg
             .as_deref()
@@ -7278,16 +7298,16 @@ impl Binder<'_, '_> {
             (t, _) => t.clone(),
         };
         let stype = subst(&spec.transtype);
-        let mut row = vec![Expr::Col(0, stype.clone())];
+        let mut row = vec![col(0, &stype)];
         row.extend(
             arg_types
                 .iter()
                 .enumerate()
-                .map(|(i, t)| Expr::Col(i + 1, t.clone())),
+                .map(|(i, t)| col(i + 1, t)),
         );
         let (trans, trans_strict) = self.agg_support_call(spec.transfn, row, &stype, loc)?;
         let (final_, final_strict) = if spec.finalfn != 0 {
-            let mut row = vec![Expr::Col(0, stype.clone())];
+            let mut row = vec![col(0, &stype)];
             if spec.finalextra {
                 row.extend(
                     arg_types
@@ -7310,18 +7330,18 @@ impl Binder<'_, '_> {
         // The moving-aggregate implementation, when it has an inverse transition.
         let moving = if spec.minvtransfn != 0 && spec.mtransfn != 0 {
             let mstype = subst(spec.mtranstype.as_ref().unwrap_or(&spec.transtype));
-            let mut row = vec![Expr::Col(0, mstype.clone())];
+            let mut row = vec![col(0, &mstype)];
             row.extend(
                 arg_types
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Expr::Col(i + 1, t.clone())),
+                    .map(|(i, t)| col(i + 1, t)),
             );
             let (trans, trans_strict) =
                 self.agg_support_call(spec.mtransfn, row.clone(), &mstype, loc)?;
             let inverse = self.agg_support_call(spec.minvtransfn, row, &mstype, loc)?;
             let (final_, final_strict) = if spec.mfinalfn != 0 {
-                let mut row = vec![Expr::Col(0, mstype.clone())];
+                let mut row = vec![col(0, &mstype)];
                 if spec.mfinalextra {
                     row.extend(
                         arg_types
@@ -7361,7 +7381,7 @@ impl Binder<'_, '_> {
         // The combine function, for a state other than `internal` (whose partial states
         // travel serialized).
         let combine = if spec.combinefn != 0 && spec.transtype.oid() != 2281 {
-            let row = vec![Expr::Col(0, stype.clone()), Expr::Col(1, stype.clone())];
+            let row = vec![col(0, &stype), col(1, &stype)];
             self.agg_support_call(spec.combinefn, row, &stype, loc).ok()
         } else {
             None
@@ -9356,7 +9376,14 @@ impl Binder<'_, '_> {
                 loc,
             ));
         };
-        let def = self.input_collation_def(Arc::new(def), &coerced);
+        let mut def = self.input_collation_def(Arc::new(def), &coerced);
+        // (fcinfo's collation: any C function may compare by it.)
+        if def.coll.is_none()
+            && let Some(c) = self.derived_name(&coerced)
+            && let Some(d) = crate::types::collation::apply(&def, &c, &self.cat, None)
+        {
+            def = d;
+        }
         let ret = fdef.ret.clone();
         if fdef.returns_set {
             self.check_srf_placement(loc)?;
