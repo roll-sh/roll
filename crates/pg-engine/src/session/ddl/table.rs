@@ -2950,6 +2950,10 @@ impl Ddl<'_, '_> {
     /// `ix_oid` is an exclusion constraint's (or a WITHOUT OVERLAPS key's), they must not conflict
     /// with each other. (As the table's owner: it is in index_build.)
     fn check_exclusion(&mut self, t: &Table, ix_oid: u32) -> Result<()> {
+        // (The upgrade's, over rows that conflict: `building_unchecked`. New rows are checked all the same.)
+        if super::BUILD_UNCHECKED.with(std::cell::Cell::get) {
+            return Ok(());
+        }
         let con = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == ix_oid));
         match con.filter(|_| t.partkey.is_none()).map(|k| k.name.clone()) {
             Some(name) => self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name)),
