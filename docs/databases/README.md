@@ -223,7 +223,7 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 ### What a node gives away
 
 The rule of both products: **everything a client or a worker can make rolld hold is counted against one budget, by
-whoever holds it, until it's let go; every wait has one deadline that nothing extends.** A budget
+whoever holds it, until it's let go; every wait has one deadline that nothing extends**, but a statement's time by what it waited for its turn (below). A budget
 (crate `budget`) has three bounds, for the node, an owner and a database. Over a bound roll sqlite's answer
 is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and errors are in
 [docs/mysql](../mysql/README.md#what-a-node-gives-away), and this table is roll sqlite's. Nothing is kept for a database that holds nothing.
@@ -256,6 +256,36 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   **A node needs 8 GB for roll sqlite and roll mysql.** With less a BLOB of the largest size (16 MiB) fits no answer, and
   one owner can keep the others from sending 16 MiB at once. rolld refuses to start them there, unless it's told to
   (`ROLL_DATABASES_ON_SMALL_NODES=true`, for trying them out), and says so in its log then.
+- **Who computes, when several want to** (`sqlite-worker/src/turns.rs`, places from `budget::cores`). A worker is a
+  process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
+  work would have nearly all of it. So rolld looks at a worker every 5 ms while statements run there for longer than that.
+  One that works a quarter of the time or more needs places, of which the node has as many as cores: one for each of its
+  statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then by
+  database, it gives one back. With fewer places than statements, or beside others of whom that is true, it's bound to as many cores; with none it stands still
+  (`SIGSTOP`) until its next turn. Nothing of this asks the worker anything, so it holds for one that a tenant's code is in
+  too. Shorter statements need no place, and an owner who is alone has all cores.
+
+  Measured on Linux 7.0 (GitHub's machines, 2026-12-28, `sqlite-worker/tests/turns.rs`, two runs each): B's query of one
+  statement, which alone takes 24 to 32 ms, beside 32 of A that count all the time, in one database or in eight. p50, and
+  the highest p99 of the runs:
+
+  | B's query | alone | without turns | with turns |
+  | --- | ---: | ---: | ---: |
+  | arm64, two cores | 32 ms | 354 to 517, p99 585 ms | 32, p99 32 ms |
+  | arm64, four cores | 31 ms | 240 to 325, p99 348 ms | 32 to 33, p99 50 ms |
+  | x86-64, two threads of one core | 24 ms | 690 to 720, p99 755 ms | 47 to 54, p99 62 ms |
+  | x86-64, four threads of two cores | 30 ms | 425 to 491, p99 514 ms | 54 to 55, p99 78 ms |
+
+  (Two threads of one core each run at about half its speed when both are busy: B can't have more there.) A query that reads one row had
+  a p99 of up to 12 ms with turns and without. What the turns cost: 0.3 µs for a statement of 34 µs on x86-64, nothing that
+  could be measured on arm64; and an owner whose eight databases take turns among themselves gets 1.9 of 2 cores, and 3.4
+  (x86-64) or 3.5 to 3.8 (arm64) of 4. The fleet's own machines weren't measured. What it doesn't do: statements of one
+  database share what that has as the kernel sees fit, so a long one can slow a small one of the same database.
+  - **Standing still is no work and takes nothing off a statement's time**, which ends later by that, but never later than
+    after its time twice. The same goes for the 120 s of a request. It does count for the write lock's 30 s and for the 5 s
+    that a write waits for it: others wait for those.
+  - roll mysql isn't in it yet. Its statements are to take their places from the same count, so that an owner has one share
+    of a node, not one in each product.
 - **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.
   Before it grows beyond that it waits in turn for room of the next size, no longer than the statement may run;
   without it only its own connection ends. Who waits holds only what is smaller, so nobody waits for each other:
@@ -343,7 +373,7 @@ and no such limit by address, for any product's HTTP.
 | Hello on a WebSocket | 10 s after it opened |
 | A request's body, or a WebSocket's message | 30 s after it began |
 | A WebSocket that stored SQL and asks for nothing | 60 s, then it's closed. Others may be silent |
-| A statement | 30 s; then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
+| A statement | 30 s, without what it waits for its turn on the cores (at most as long again); then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
 | All statements of a request, or a cursor | 120 s |
 | The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
 | A write that waits for the one before it | 5 s |

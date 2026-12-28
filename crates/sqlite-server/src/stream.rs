@@ -5,6 +5,7 @@ use crate::{Caller, Config, Refused};
 use sqlite_worker::{Answer, Bounds, Budget, Conn, Counts, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, row_size};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// Why a request of a stream failed, for its client.
@@ -240,6 +241,8 @@ impl Stream {
             self.conn = None;
             self.dead = Some(closed());
         }
+        // (What it stood still for others' turns isn't the request's.)
+        self.until += self.conn.as_mut().map_or(Duration::ZERO, Conn::waited);
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
         self.writing = if writing { self.writing.or(Some(self.last_used)) } else { None };
         self.last_used = Instant::now();
