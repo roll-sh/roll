@@ -525,6 +525,17 @@ impl Typing<'_> {
         }
     }
 
+    /// Nor does a text that is no number, or empty, beside a column of numbers: a year is no exception there. (An empty one is 0
+    /// beside a DOUBLE.)
+    pub fn among_rows(self, e: &mut Expr, beside: &Expr) {
+        let ExprKind::Const(v @ Value::Bytes(b)) = &e.kind else { return };
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && beside.ty.is_numeric();
+        if column && self.env.writing && self.env.mode.strict && e.ty.is_string() && !e.ty.literal_bits && (is_no_number(e) || b.trim_ascii().is_empty() && !beside.ty.is_real()) {
+            let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+            e.kind = ExprKind::Refused(format!("Truncated incorrect DOUBLE value: '{text}'").into());
+        }
+    }
+
     /// A variable's text beside a YEAR isn't made one, as a written text is: in a change it has to be a number.
     pub fn variable(self, e: &mut Expr, beside: &Expr) {
         if beside.ty.kind == Kind::Year && self.env.writing && self.env.mode.strict && is_no_number(e) && let ExprKind::Const(v) = &e.kind {
@@ -548,11 +559,32 @@ impl Typing<'_> {
         };
         // (0 is the zero date.)
         let zero = cast::to_f64(v, &e.ty, &mut env.clone())? == 0.0;
-        if zero || made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
+        // (A TIMESTAMP takes none that its range hasn't got either: 20240230 or 19690101.)
+        let fits = if beside.ty.kind == Kind::Timestamp { self.is_a_timestamp(v, &e.ty) } else { made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) };
+        if zero || fits {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
         Err(Error::new(1292, format!("Incorrect {what} value: '{text}' for column '{column}' at row 1")))
+    }
+
+    /// Whether a TIMESTAMP can have this value.
+    fn is_a_timestamp(self, v: &Value, ty: &Type) -> bool {
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        cast::store(v, ty, &Type::temporal(Kind::Timestamp, 6), "", &mut env).is_ok() && env.warnings.count == 0
+    }
+
+    /// The same of the bounds of a BETWEEN beside a TIMESTAMP, of which one is a number: the other is looked at like it then.
+    pub fn bound_fits(self, e: &Expr, column: &str) -> Result<()> {
+        let ExprKind::Const(v) = &e.kind else { return Ok(()) };
+        let strict = self.env.writing && self.env.mode.strict;
+        if !strict || v.is_null() || e.ty.is_numeric() || self.is_a_timestamp(v, &e.ty) {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+        Err(Error::new(1292, format!("Incorrect datetime value: '{text}' for column '{column}' at row 1")))
     }
 
     /// The date a number says, if it says one.
@@ -570,6 +602,9 @@ impl Typing<'_> {
         if !(beside.ty.has_date() && matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)))
             || !matches!(e.kind, ExprKind::Const(Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_)))
         {
+            return;
+        }
+        if beside.ty.kind == Kind::Timestamp && self.env.writing && self.env.mode.strict && let ExprKind::Const(v) = &e.kind && !self.is_a_timestamp(v, &e.ty) {
             return;
         }
         let day = beside.ty.kind == Kind::Date;
@@ -791,6 +826,19 @@ impl Typing<'_> {
                 e.kind = ExprKind::Refused("Truncated incorrect time value: ''".into());
             }
         }
+        // A text among dates and texts is compared with the dates as one. A change makes dates of all texts there: one that is
+        // none ends it.
+        let changes = self.env.writing && self.env.mode.strict;
+        let dated = list.len() > 1 && a.ty.is_string() && !a.ty.literal_bits
+            && list.iter().any(|e| e.ty.has_date()) && list.iter().all(|e| e.ty.has_date() || e.ty.is_string() || e.ty.kind == Kind::Null);
+        if dated && changes {
+            for e in &list {
+                if let ExprKind::Const(v @ Value::Bytes(_)) = &e.kind && self.date_of(e).is_none() {
+                    let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+                    return Ok(truth(ExprKind::Refused(format!("Incorrect date value: '{text}'").into()), false));
+                }
+            }
+        }
         // One that doesn't fit ends a change whatever else is in the list: it's looked at first.
         list.sort_by_key(|e| !matches!(e.kind, ExprKind::Refused(_)));
         // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
@@ -815,7 +863,9 @@ impl Typing<'_> {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
             let mut by = self.by_one_of(&a, &b, c, dates, several);
-            if a.ty.is_string() && b.ty.is_temporal() && !days {
+            if dated && b.ty.kind != Kind::Null && (changes || !b.ty.is_string()) {
+                by.0.by = As::DateTime;
+            } else if a.ty.is_string() && b.ty.is_temporal() && !days {
                 by.0.by = As::Str(c);
             }
             // Beside a time every text of a list is one. (Alone it's compared as a text.)

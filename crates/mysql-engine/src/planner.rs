@@ -876,9 +876,11 @@ fn asks_for_days(f: &mut From) {
     for (c, first) in f.conditions_mut().into_iter().zip(first) {
         if let ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, a, b, by) = &mut c.kind {
             let is_day = |e: &Expr| matches!(e.kind, ExprKind::Slot(s) if days.contains(&s));
+            // (What is the same for every row is nothing that an index is asked for row by row.)
+            let varies = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Slot(_) | ExprKind::Outer(..)));
             let is_number = |e: &Expr, day: &Expr| {
                 let here = day.slots().first().and_then(|s| table_of.get(s));
-                e.ty.is_integer() && !matches!(e.kind, ExprKind::Const(_)) && !e.slots().iter().any(|s| table_of.get(s) == here) && !here.is_some_and(|i| first.contains(i))
+                e.ty.is_integer() && varies(e) && !e.slots().iter().any(|s| table_of.get(s) == here) && !here.is_some_and(|i| first.contains(i))
             };
             by.0.key = [is_day(a) && is_number(b, a), is_day(b) && is_number(a, b)];
         }

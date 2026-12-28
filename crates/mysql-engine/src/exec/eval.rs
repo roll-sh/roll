@@ -196,6 +196,13 @@ impl Scope<'_> {
             ExprKind::In(a, list, values) => {
                 let x = self.eval(a, row)?;
                 if x.is_null() {
+                    // (A change reads what a row has in the list also where its own column is NULL.)
+                    if list.len() > 1 && self.env.writing && self.env.mode.strict && matches!(a.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) {
+                        for (b, by) in list.iter().filter(|(b, _)| !matches!(b.kind, ExprKind::Const(_) | ExprKind::Refused(_))) {
+                            let y = self.eval(b, row)?;
+                            by.0.read_right(&y, self.env)?;
+                        }
+                    }
                     return Ok(Value::Null);
                 }
                 if let Some(v) = values {

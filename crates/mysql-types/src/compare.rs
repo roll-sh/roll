@@ -178,6 +178,20 @@ impl Comparator {
         Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2], key: [false; 2], query: [false; 2] }
     }
 
+    /// What the right side is read as, of one that is compared with a NULL: in a strict change it has to say that.
+    pub fn read_right(&self, b: &Value, env: &mut Env) -> Result<()> {
+        if b.is_null() {
+            return Ok(());
+        }
+        match self.by {
+            As::Real => cast::to_f64(b, &self.b, env).map(drop),
+            As::Decimal => cast::to_decimal(b, &self.b, env).map(drop),
+            As::DateTime => fitting(self.varies[1], env, |env| date_side(b, &self.b, self.a.kind, self.constant[1], env)).map(drop),
+            As::Time => fitting(self.varies[1], env, |env| cast::to_time(b, &self.b, env)).map(drop),
+            _ => Ok(()),
+        }
+    }
+
     /// `None` when a side is NULL.
     pub fn compare(&self, a: &Value, b: &Value, env: &mut Env) -> Result<Option<Ordering>> {
         if self.key != [false; 2] && env.writing && env.mode.strict {
