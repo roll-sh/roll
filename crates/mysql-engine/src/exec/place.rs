@@ -61,6 +61,45 @@ impl Drop for Kept {
     }
 }
 
+/// What a database's statements hold who wait for more where they are, keeping what they have.
+///
+/// They never all wait for each other: one waits as long as those who don't hold enough of what it lacks. Whoever would be
+/// the last is refused, and gives back what it has. It is asked again and again, as what is lacking turns out to be more,
+/// and those who could help are over. (A lock isn't seen here: if who has the memory waits for a row that one of these has
+/// locked, only the time ends it.)
+#[derive(Default)]
+pub struct Stuck(Mutex<usize>);
+
+/// One of them, or not yet.
+pub struct Waits<'a>(&'a Stuck, usize);
+
+impl Stuck {
+    pub fn nobody(&self) -> Waits<'_> {
+        Waits(self, 0)
+    }
+}
+
+impl Waits<'_> {
+    /// Whether `place` may wait (on) for `lacks` bytes more, of which `free` are there, beside all `statements`.
+    pub fn may(&mut self, place: &Place, lacks: usize, free: usize, statements: &All) -> bool {
+        let mut waiting = self.0.0.lock().unwrap();
+        *waiting -= std::mem::take(&mut self.1);
+        let has = place.has();
+        if statements.load(Relaxed).saturating_sub(*waiting + has) + free < lacks {
+            return false;
+        }
+        *waiting += has;
+        self.1 = has;
+        true
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() -= self.1;
+    }
+}
+
 impl Place {
     /// A statement begins, or begins again.
     pub fn begin(&self, brief: bool, all: &All) {
@@ -110,6 +149,11 @@ impl Place {
     pub fn begins_again(&self) -> Option<usize> {
         let crowded = self.crowded.load(Relaxed).then_some(0);
         self.wanted().or(crowded).filter(|_| self.can_begin_again())
+    }
+
+    /// It failed for want of what others have, in the middle of a statement that can't begin again: how much it lacks.
+    pub fn lacks(&self) -> Option<usize> {
+        self.wanted().filter(|_| self.is_taken() && !self.can_begin_again()).map(|n| n.saturating_sub(self.has()))
     }
 
     pub fn is_placed(&self) -> bool {
