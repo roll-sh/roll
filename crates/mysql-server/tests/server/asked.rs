@@ -15,6 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 /// Such a statement goes on for half a minute and more if nobody notices. (Alone on a machine it's a fraction of a second.)
 const SOON: Duration = Duration::from_secs(8);
 
+/// What a connection takes that nobody reads, at the least: a client's end waits behind what is more. (Kernels differ in
+/// what they take by themselves.)
+const TAKEN: usize = 100 << 10;
+
 async fn start(sleep_after: Duration, tls: Option<tokio_rustls::TlsAcceptor>) -> SocketAddr {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
@@ -22,6 +26,8 @@ async fn start(sleep_after: Duration, tls: Option<tokio_rustls::TlsAcceptor>) ->
     let users = Arc::new(Users::default());
     let node = Node::new(Config { memory: budget::Budget::new(bytes(1 << 30)), sleep_after, ..quick() }, users.clone(), mysql(store, &users));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // (Its connections have the same.)
+    socket2::SockRef::from(&listener).set_recv_buffer_size(2 * TAKEN).unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.serve_listener(listener, tls));
     let mut c = Client::connect(addr, "app.my-1").await;
@@ -148,7 +154,7 @@ async fn the_client_is_asked_whatever_the_session_went_through() {
     let mut looks = Client::connect(addr, "app.my-1").await;
     let mut late = vec![];
     for before in ["nothing", "reset", "change of user", "sleep"] {
-        for ahead in [0usize, 200 << 10] {
+        for ahead in [0, TAKEN] {
             let mut c = Client::connect(addr, "app.my-1").await;
             match before {
                 "reset" => assert_eq!(c.ask(b"\x1f").await[0], 0),
