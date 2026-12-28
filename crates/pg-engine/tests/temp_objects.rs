@@ -211,6 +211,41 @@ fn a_crashed_servers_temporary_objects_are_nobodys() {
     assert_eq!(column(&mut reader, LEFT), Vec::<String>::new());
 }
 
+/// What a killed server left, with a prepared transaction's lock on it: the database's last session tries to remove it, and
+/// doesn't wait for the lock, which may stay for days.
+#[test]
+fn the_last_sessions_end_does_not_wait_for_what_others_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let crashed = tempfile::tempdir().unwrap();
+    let open = |dir: &std::path::Path| {
+        Engine::open(EngineOptions { data_dir: dir.to_path_buf(), sync: false, max_prepared_transactions: 5, ..EngineOptions::default() }).unwrap()
+    };
+    let e = open(dir.path());
+    {
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TYPE pg_temp.y AS ENUM ('a'); CREATE TABLE shop (a int, b pg_temp.y); CREATE TEMP TABLE free (a int)");
+        let mut other = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut other, "BEGIN; SELECT a FROM shop; PREPARE TRANSACTION 'p'; CHECKPOINT");
+        copy_dir(dir.path(), crashed.path());
+        run(&mut other, "ROLLBACK PREPARED 'p'");
+    }
+    drop(e);
+    let e = open(crashed.path());
+    let (tell, told) = std::sync::mpsc::channel();
+    let engine = e.clone();
+    std::thread::spawn(move || {
+        drop(engine.connect(1, "postgres", "postgres", "t").unwrap());
+        tell.send(())
+    });
+    told.recv_timeout(Duration::from_secs(20)).expect("the session's end waits for the prepared transaction");
+    let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+    assert!(column(&mut s, LEFT).contains(&"type y".to_string()));
+    run(&mut s, "ROLLBACK PREPARED 'p'");
+    drop(s);
+    let mut s = e.connect(3, "postgres", "postgres", "t").unwrap();
+    assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for f in std::fs::read_dir(from).unwrap() {
