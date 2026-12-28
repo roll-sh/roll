@@ -2286,7 +2286,7 @@ impl Binder<'_, '_> {
                 .zip(&order)
                 .map(|(n, k)| entry(n, &k.expr))
                 .collect();
-            // (Sub-selects are bound apart, each a plan of its own; equal() compares their
+            // (Sub-selects and window calls are bound apart, each one of its own; equal() compares their
             // queries: the same text in one SELECT is the same query.)
             let raw = |n: &Node| ast::deparse_expr(n).ok();
             let on_raw: Vec<Option<String>> = s.distinct_clause.iter().map(raw).collect();
@@ -2300,7 +2300,7 @@ impl Binder<'_, '_> {
                 .collect();
             let equal = |j: usize, i: usize| {
                 distinct_on[j].same_as(&order[i].expr)
-                    || (has_subquery(&distinct_on[j])
+                    || ((has_subquery(&distinct_on[j]) || calls_window(&distinct_on[j]))
                         && on_raw.get(j).is_some_and(|a| a.is_some() && order_raw.get(i) == Some(a)))
             };
             let same = |j: usize, i: usize| match (on_entries.get(j), order_entries.get(i)) {
@@ -9180,6 +9180,13 @@ fn has_subquery(e: &Expr) -> bool {
     found
 }
 
+/// Whether `e` reads a window call.
+fn calls_window(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |x| found |= matches!(x, Expr::Window(..)));
+    found
+}
+
 /// A FROM call's body: its executor's frames are a function scan's too
 /// (`stack::PG_FUNCSCAN_FRAME`), whether the body runs with the statement or when called.
 fn mark_scan(p: &mut Plan) {
@@ -9192,6 +9199,22 @@ fn mark_scan(p: &mut Plan) {
 
 
 impl Binder<'_, '_> {
+    /// The rows of a FROM item's call of a function that returns void: what the body returns is thrown away (a SETOF one runs too,
+    /// and has no rows of its own: `sql_result`). A SQL function's value is NULL, any other's an empty one.
+    fn void_rows(&self, fdef: &crate::catalog::Function, body: Plan, name: String) -> (Plan, Vec<OutCol>) {
+        let sql = fdef.language == "sql";
+        let runs = !sql || crate::sql::parse::void_query(fdef, &self.cat) || crate::sql::parse::body_runs_by_statement(fdef);
+        let plan = if fdef.returns_set && runs {
+            body
+        } else if fdef.returns_set {
+            Plan::Empty { ncols: 1, cols: None, info: None }
+        } else {
+            let v = if sql { Value::Null } else { Value::Text(Arc::from("")) };
+            Plan::Project { input: Arc::new(body), exprs: vec![Expr::Const(v, DataType::Void)] }
+        };
+        (plan, vec![OutCol::new(name, DataType::Void)])
+    }
+
     /// A FROM item's call's body, its columns the result's (`expand`: a row value to
     /// expand outside the call): bound with the call, and again over constant arguments
     /// for a custom plan.
@@ -9293,21 +9316,8 @@ impl Binder<'_, '_> {
             *expand = Some(outs);
             return Ok((body, bcols));
         }
-        // A void result: what the body returns is thrown away (a SETOF one runs too, and
-        // has no rows of its own: `sql_result`).
         if fdef.ret == DataType::Void {
-            let runs = fdef.language != "sql" || crate::sql::parse::void_query(fdef, &b.cat) || crate::sql::parse::body_runs_by_statement(fdef);
-            let plan = if fdef.returns_set && runs {
-                body
-            } else if fdef.returns_set {
-                Plan::Empty { ncols: 1, cols: None, info: None }
-            } else {
-                Plan::Project {
-                    input: Arc::new(body),
-                    exprs: vec![Expr::Const(Value::Null, DataType::Void)],
-                }
-            };
-            return Ok((plan, vec![OutCol::new(name.clone(), DataType::Void)]));
+            return Ok(b.void_rows(fdef, body, name));
         }
         if cols.len() != bcols.len() {
             return Err(Error::new(
@@ -9433,6 +9443,9 @@ impl Binder<'_, '_> {
         }
         if fdef.language == "sql" {
             super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
+        }
+        if fdef.ret == DataType::Void {
+            return Ok(b.void_rows(fdef, body, fdef.name.clone()));
         }
         if !record {
             cols = if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {
