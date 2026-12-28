@@ -2095,7 +2095,7 @@ fn run_trigger(
                 )));
             }
             if let Some((as_given, Value::Record(new))) = &given {
-                as_given.set(Arc::ptr_eq(new, &r));
+                as_given.set(!it.ret_copy && Arc::ptr_eq(new, &r));
             }
             // A record that isn't of a named type: `record` says nothing of its fields, and one that does may not
             // say which are of a domain. So its values must be such as the columns have.
@@ -2368,6 +2368,8 @@ struct Interp<'c, 'a> {
     /// The columns of the row `eval_as` last converted to a composite type.
     width: Option<usize>,
     ret_width: Option<usize>,
+    /// RETURN's expression was a variable other than NEW: a trigger returns a copy then, also where NEW was assigned to it.
+    ret_copy: bool,
     /// Errors being handled (innermost last), for RAISE; and GET STACKED DIAGNOSTICS.
     errors: Vec<Error>,
     savepoints: usize,
@@ -2531,6 +2533,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             misshapen: [None; 2],
             width: None,
             ret_width: None,
+            ret_copy: false,
             errors: Vec::new(),
             savepoints: 0,
             atomic: true,
@@ -4292,6 +4295,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                         // exits (exec_stmt_return, then convert_tuples_by_position).
                         let (mut v, ty) = self.eval(e, None)?;
                         if self.ret == DataType::Trigger {
+                            let var = e.text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')');
+                            self.ret_copy = !var.eq_ignore_ascii_case("new") && var.chars().all(|c| c.is_alphanumeric() || c == '_');
                             if self.never_set(&v) {
                                 v = Value::Null;
                             }
