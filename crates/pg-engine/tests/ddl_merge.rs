@@ -1091,6 +1091,22 @@ fn temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say() {
     assert_eq!(ask(&mut b, "SELECT (SELECT count(*) FROM perm), (SELECT count(*) FROM x)"), "1|1", "the whole string is undone");
     run(&mut b, "BEGIN READ ONLY; DISCARD TEMP; COMMIT");
     assert_eq!(ask(&mut b, "SELECT to_regclass('pg_temp.x')"), "NULL");
+    // Default privileges set for the schema, with or without anything in it.
+    for (left, end) in [("", true), ("", false), ("CREATE TEMP TABLE x(a int)", true), ("CREATE TEMP TABLE x(a int)", false)] {
+        run(&mut b, "CREATE TEMP TABLE x(a int)");
+        let schema = ask(&mut b, "SELECT pg_my_temp_schema()::regnamespace");
+        run(&mut b, "DISCARD TEMP");
+        run(&mut b, &format!("ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO PUBLIC; {left}"));
+        assert_eq!(ask(&mut b, "SELECT count(*) FROM pg_default_acl"), "1");
+        if end {
+            let pid = ask(&mut b, "SELECT pg_backend_pid()");
+            drop(std::mem::replace(&mut b, srv.connect("postgres")));
+            ended(&mut c, &pid);
+        } else {
+            run(&mut b, "DISCARD TEMP");
+        }
+        assert_eq!(ask(&mut c, "SELECT count(*) FROM pg_default_acl"), "0", "{left:?}, the session's end: {end}");
+    }
     // (A read-only transaction still is one afterwards.)
     assert!(ask(&mut b, "BEGIN READ ONLY; DISCARD TEMP; INSERT INTO perm VALUES (3, 3)").contains("ERR 25006"));
     drop((b, c));
@@ -1155,8 +1171,8 @@ fn commit_and_prepare_beside_temporary_tables() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, srv) = open(dir.path());
     let mut c = srv.connect("postgres");
-    for make in ["TABLE x(a int)", "VIEW x AS SELECT 1 a", "SEQUENCE x"] {
-        run(&mut c, &format!("CREATE TEMP {make}"));
+    for make in ["TEMP TABLE x(a int)", "TEMP VIEW x AS SELECT 1 a", "TEMP SEQUENCE x", "TYPE pg_temp.x AS (a int)"] {
+        run(&mut c, &format!("CREATE {make}"));
         run(&mut c, "BEGIN; DISCARD TEMP");
         assert!(ask(&mut c, "PREPARE TRANSACTION 'p'").contains("ERR 0A000 cannot PREPARE a transaction that has operated on temporary objects"), "{make}");
         run(&mut c, "DISCARD TEMP");
