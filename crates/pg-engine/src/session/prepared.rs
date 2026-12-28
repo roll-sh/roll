@@ -35,6 +35,12 @@ impl Session {
             let _ = self.finish_txn(false);
             return Err(e);
         }
+        // (As before a commit: what the last triggers raised couldn't be sent. A prepared transaction would stay, with its locks,
+        // and nobody would know of it.)
+        if let Err(e) = Self::all_was_sent() {
+            let _ = self.finish_txn(false);
+            return Err(e);
+        }
         // XACT_EVENT_PRE_PREPARE: postgres_fdw refuses.
         if let Err(e) = crate::ext::postgres_fdw::connection::pre_prepare(&self.state) {
             let _ = self.finish_txn(false);

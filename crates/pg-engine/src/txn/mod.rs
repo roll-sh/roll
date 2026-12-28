@@ -699,6 +699,11 @@ impl Database {
         for (info, v) in records.iter().filter(|r| tp.discarding(&r.0.gid)) {
             let mut txn = twophase::recover(self, info, &twophase::emptied(v)?)?;
             crate::repl::log::recovered(self, &mut txn, &info.gid, true)?;
+            #[cfg(test)]
+            if *twophase::FAIL_DISCARD.lock() == self.name {
+                twophase::FAIL_DISCARD.lock().clear();
+                self.store.fail_next_wal_sync();
+            }
             crate::repl::log::rollback_prepared(self, &txn, info.removals().collect())?;
             txn.rollback();
             tp.remove(&info.gid);
