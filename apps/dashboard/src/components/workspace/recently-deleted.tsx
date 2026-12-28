@@ -9,7 +9,7 @@ import { call } from "@/lib/roll-api";
 import type { DeletedProject } from "@/lib/secrets-api";
 import { deletedProjects, recoverEnvironment } from "@/lib/secrets-home";
 import type { ServerlessDb } from "@/lib/serverless-api";
-import { serverlessPath, type ServerlessKind } from "@/lib/serverless-databases";
+import type { ServerlessKind } from "@/lib/serverless-databases";
 import type { DeletedWorkspaceProject } from "@/lib/workspace-api";
 import { KIND_LABEL } from "@/lib/workspace-resources";
 import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
@@ -83,7 +83,7 @@ export function RecentlyDeleted({ scope }: { scope: Scope }) {
             name={of ? `${db.name} in ${of}` : db.name}
             says={`${KIND_LABEL[kind]} database, deleted ${near(db.deleted_ms!)}.${db.purge_ms ? ` Gone for good ${near(db.purge_ms)}.` : ""}`}
             back={async () => {
-              await toDo(`Bring back ${db.name}`, () => call("POST", `${serverlessPath(kind, db.id)}/undelete`));
+              await toDo(`Bring back ${db.name}`, () => call("POST", `/v1/${kind}/databases/${encodeURIComponent(db.id)}/undelete`));
               await Promise.all([again(), loadWorkspace()]);
               showNotice({ text: `${db.name} is back`, action: { label: "Open it", run: () => void navigate({ href: openHref(`${kind}:${db.id}`) }) } });
             }}
@@ -106,7 +106,7 @@ const FIRST = 5;
 /** The deleted ones of one product. A card stays on its canvas, so its project is known; the ones of no project are the person's own. */
 function useDeletedDatabases(kind: ServerlessKind, scope: Scope) {
   const { projects, kinds } = useWorkspace();
-  const { value, again } = useKnown<ServerlessDb[]>(kinds.has(kind) ? `${serverlessPath(kind)}?limit=200&deleted=true` : null, EVERY);
+  const { value, again } = useKnown<ServerlessDb[]>(kinds.has(kind) ? `/v1/${kind}/databases?limit=200&deleted=true` : null, EVERY);
   return (value ?? []).flatMap((db) => {
     const of = projects.find((p) => p.resources.some((r) => r.kind === kind && r.ref === db.id));
     return scope === "personal" || (of && projectInScope(of, scope)) ? [{ kind, db, of: of?.name, again }] : [];
