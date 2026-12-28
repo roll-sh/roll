@@ -103,6 +103,8 @@ impl Sorter {
         for (k, r) in self.rows.drain(..) {
             w.push(&[&k]).await?;
             w.push(&[&r]).await?;
+            // (The next may be a large document, which is made once more for the file.)
+            self.charge.give(row_size(&k) + row_size(&r));
         }
         self.runs.push(w.finish().await?);
         self.charge.clear();
