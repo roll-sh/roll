@@ -89,13 +89,13 @@ impl Rows {
     }
 
     /// The same for the store, in pieces: a large value isn't copied to be in the row. What is made for it all the same (a
-    /// large document) is counted first, for as long as the charge is there.
+    /// large document, or a buffer of many smaller values) is counted first, for as long as the charge is there.
     pub fn pieces(&self, row: &[Value], budget: &Arc<Budget>) -> Result<(Pieces, Option<Charge>)> {
         // (Where a row of a few hundred bytes is written this is all it costs.)
         if row.iter().map(Value::heap_size).sum::<usize>() < LARGE {
             return Ok((self.encode(row).into(), None));
         }
-        let made: usize = row.iter().map(|v| if let Value::Json(j) = v { j.heap_size() } else { 0 }).sum();
+        let made: usize = row.iter().filter(|v| matches!(v, Value::Json(_)) || v.heap_size() < LARGE).map(Value::heap_size).sum();
         let mut held = None;
         if made >= LARGE {
             held.insert(Charge::new(budget)).add(made)?;
