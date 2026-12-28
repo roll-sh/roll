@@ -1263,10 +1263,16 @@ impl DataType {
         match (self, to) {
             (a, b) if bytes(a) > 0 && bytes(b) > 0 => bytes(a) <= bytes(b),
             (a, T::Numeric(_)) if bytes(a) > 0 => to.typmod() < 0,
-            (T::Numeric(_), T::Numeric(_)) => to.typmod() < 0 || self == to,
+            // (numeric_support: of the same scale, as many digits or more.)
+            (T::Numeric(m), T::Numeric(n)) => *n < 0 || *m >= 0 && (m - 4) & 0x7ff == (n - 4) & 0x7ff && (m - 4) >> 16 <= (n - 4) >> 16,
             (T::Float4, T::Float4 | T::Float8) | (T::Float8, T::Float8) => true,
             (T::Date, T::Date | T::Timestamp(_) | T::Timestamptz(_)) => true,
             (T::Timestamp(_), T::Timestamp(_)) | (T::Timestamptz(_), T::Timestamptz(_)) => whole(),
+            (T::Time(_), T::Time(_)) | (T::Timetz(_), T::Timetz(_)) => whole(),
+            // (interval_support: of all fields, to the microsecond.)
+            (T::Interval(_), T::Interval(n)) => wide() || n >> 16 == 0x7fff && n & 0xffff >= 6,
+            (T::Varbit(_), T::Varbit(_)) => wide(),
+            (T::Cidr, T::Inet) => true,
             (T::Bpchar(_), T::Bpchar(_)) => wide(),
             (T::Text | T::Varchar(_) | T::Name, T::Text | T::Varchar(_)) => wide(),
             (a, b) => a == b,
