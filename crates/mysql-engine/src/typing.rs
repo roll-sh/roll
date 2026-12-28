@@ -574,6 +574,12 @@ impl Typing<'_> {
         if e.ty.kind == Kind::Year {
             return;
         }
+        // A strict change takes no date for a year: read as the number it isn't, the text ends it.
+        if self.env.writing && self.env.mode.strict
+            && matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1 && !b.is_empty())
+        {
+            return;
+        }
         if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year, true) = (&e.kind, &beside.kind, beside.ty.kind, beside.ty.zerofill)
             && let Some(y) = cast::year_beside(v, &e.ty, self.env) {
                 *e = constant(Value::UInt(y), Type::new(Kind::Year));

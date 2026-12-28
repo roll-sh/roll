@@ -718,4 +718,176 @@ UPDATE me SET k = k WHERE id = 0x32;
 UPDATE me SET k = k WHERE id = 0x32 OR id = x'31';
 UPDATE me SET k = k WHERE id IN (0x31, 7);
 UPDATE me SET k = k WHERE n >= 0b110010;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE n WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET n = COALESCE(n, ?);
+-- with: 'x'
+UPDATE m SET n = IF(1, n, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN y ELSE ? END = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(y, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE y WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET y = COALESCE(y, ?);
+-- with: 'x'
+UPDATE m SET y = IF(1, y, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE d WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET d = COALESCE(d, ?);
+-- with: 'x'
+UPDATE m SET d = IF(1, d, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE ti WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET ti = COALESCE(ti, ?);
+-- with: 'x'
+UPDATE m SET ti = IF(1, ti, ?);
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE COALESCE(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE IFNULL(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE NULLIF(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE GREATEST(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL;
+-- with: 5
+UPDATE m SET k = k WHERE COALESCE(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL;
+-- with: 5
+UPDATE m SET k = k WHERE IFNULL(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n;
+-- with: 5
+UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END;
+-- with: 5
+UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL;
+-- with: 5
+UPDATE m SET k = k WHERE NULLIF(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL;
 DROP TABLE t, e, c, ce, m, me;

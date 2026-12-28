@@ -35,6 +35,8 @@ pub(super) enum Sits {
     One,
     /// In a list or between two: that is no date there.
     Several,
+    /// It is one of what COALESCE, IF or CASE answer, in a strict change: a date or a time has to be one there too.
+    Among,
 }
 
 pub(super) fn whole(unsigned: bool) -> Type {
@@ -148,7 +150,7 @@ impl Binder<'_> {
         if want.kind == Kind::Time && sits != Sits::Free {
             return self.time(at, sent());
         }
-        if matches!(want.kind, Kind::Year | Kind::Bit) && sits != Sits::Free {
+        if matches!(want.kind, Kind::Year | Kind::Bit) && !matches!(sits, Sits::Free | Sits::Among) {
             return self.counted(at, sent(), want, sits);
         }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
@@ -162,7 +164,7 @@ impl Binder<'_> {
             if self.types.env.writing && self.types.env.mode.strict {
                 // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value. (One that is compared in
                 // there ends the change at once.)
-                return if self.skipped && sits == Sits::Free { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
+                return if self.skipped && matches!(sits, Sits::Free | Sits::Among) { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
             self.note_sent(at, 1292, message);
         }
@@ -176,7 +178,7 @@ impl Binder<'_> {
             return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
         }
         // Compared, a date is the number it is. (A double beside a column too: `literals` sees to that.)
-        if sits != Sits::Free && want.kind != Kind::Double && !matches!(made, Value::Real(_)) && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, false) {
+        if !matches!(sits, Sits::Free | Sits::Among) && want.kind != Kind::Double && !matches!(made, Value::Real(_)) && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, false) {
             return Ok(typing::constant(made, ty));
         }
         Ok(typing::constant(made, made_ty))
@@ -382,10 +384,10 @@ impl Binder<'_> {
         let all: Vec<&ast::Expr> = list.iter().collect();
         let text = self.text_type();
         match (name, &all[..]) {
-            ("coalesce" | "ifnull", _) => self.looking_later(|b| b.open_operands(&all, wanted, text, By::Together)),
-            ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
+            ("coalesce" | "ifnull", _) => self.looking_later(|b| { b.sits = b.judged(Sits::Among); b.open_operands(&all, wanted, text, By::Together) }),
+            ("greatest" | "least" | "nullif", _) => { self.sits = self.judged(Sits::Several); self.open_operands(&all, wanted, text, By::Together) }
             ("if", [c, a, b]) => {
-                let mut two = self.looking_later(|s| s.open_operands(&[a, b], wanted, text, By::Together))?;
+                let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
                 two.insert(0, self.truth(c)?);
                 Ok(two)
             }
@@ -398,6 +400,11 @@ impl Binder<'_> {
                 list.iter().enumerate().map(|(n, e)| self.expr_as(e, &takes(name, n).unwrap_or_else(|| text.clone()))).collect()
             }
         }
+    }
+
+    /// Where a sent value stands in an expression, for a strict change. A query takes what it can of one.
+    pub(super) fn judged(&self, sits: Sits) -> Sits {
+        if self.types.env.writing && self.types.env.mode.strict { sits } else { Sits::Free }
     }
 
     /// For arguments that aren't all evaluated.
