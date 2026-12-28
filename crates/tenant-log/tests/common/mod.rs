@@ -28,6 +28,9 @@ pub struct Faults {
     pub slow: f64,
     /// Bytes a second of one write. 0: no limit.
     pub speed: usize,
+    /// What time it is, in ms. A write that was sent more than 15 minutes before it arrives is refused, as S3 does by its
+    /// signature (RequestTimeTooSkewed). object_store signs a request once, however often it sends it.
+    pub clock: Option<fn() -> i64>,
 }
 
 /// Requests with this in their key wait. They go on in the order they came (tokio's `watch` would wake them in
@@ -245,6 +248,8 @@ fn lost() -> object_store::Error {
 #[async_trait::async_trait]
 impl ObjectStore for Bucket {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let time = || self.faults.lock().clock.map_or(0, |now| now());
+        let signed = time();
         self.travel().await;
         let f = *self.faults.lock();
         self.held(location).await;
@@ -269,6 +274,9 @@ impl ObjectStore for Bucket {
         }
         if *self.dead.borrow() && self.fails(0.5) {
             self.alive().await;
+        }
+        if time() - signed > 15 * 60_000 {
+            return Err(object_store::Error::PermissionDenied { path: location.to_string(), source: "403 RequestTimeTooSkewed".into() });
         }
         let r = self.inner.put_opts(location, payload, opts).await;
         drop(on_its_way);

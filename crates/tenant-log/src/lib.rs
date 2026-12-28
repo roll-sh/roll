@@ -79,11 +79,12 @@
 //! believes the time to be. (One that an index covers it has met: it writes the index.)
 //!
 //! *One case rests on the clocks alone.* A manifest is stored later than a quarantine after it was built, or after
-//! an object that it names first, by
-//! a machine whose two clocks both don't say so, and nobody else wrote it meanwhile. It may name an object
-//! that is gone. If it is the one that names the log, segments behind the number it names may be gone too:
-//! what is acknowledged in the log after that can be lost, since the next owner takes the first gap for the end. It takes a
-//! suspension of more than a day in the middle of that one write, and a wall clock that is still wrong after it.
+//! an object that it names first, by a machine whose two clocks both don't say so, and nobody else wrote it
+//! meanwhile. It may name an object that is gone. If it is the one that names the log, segments behind the number it
+//! names may be gone too: what is acknowledged in the log after that can be lost, since the next owner takes the first
+//! gap for the end. It takes a suspension of more than a day in the middle of that one write, and a wall clock that is
+//! still wrong after it. S3 refuses that write: it takes no request that was signed more than 15 minutes ago, or by a
+//! clock that is as much off, and a request that is sent again keeps its signature.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if

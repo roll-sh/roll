@@ -167,7 +167,7 @@ impl World {
         Tuning { clock: now, ..Tuning::DEFAULT }.set();
         let dir = tempfile::tempdir().unwrap();
         let mut rng = StdRng::seed_from_u64(seed);
-        let bucket = Bucket::new(seed, Faults { latency: MS * 6, jitter: MS * 4, ..Default::default() });
+        let bucket = Bucket::new(seed, Faults { latency: MS * 6, jitter: MS * 4, clock: Some(now), ..Default::default() });
         let mut all = Vec::new();
         for n in 0..3 {
             all.push(machine(&format!("n{n}"), bucket.another(), dir.path()).await);
