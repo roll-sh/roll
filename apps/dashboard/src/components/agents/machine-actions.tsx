@@ -30,6 +30,19 @@ async function attempt(what: string, fn: () => Promise<unknown>, after?: () => v
   }
 }
 
+/** A sandbox's one switch: wake or start it, or stop it. None for a computer, or while it's on its way. */
+export function machinePower(env: MachineActionsEnv, machine: Machine): MenuItem | undefined {
+  const { owner, services, sandboxes, readOnly } = env;
+  const sb = machine.sandbox ? sandboxes?.byMachine.get(machine.id) : undefined;
+  if (!sb || !services || readOnly) return;
+  const reload = () => sandboxes?.reload();
+  if (canStart(sb)) {
+    const asleep = machine.sandbox?.status === "stopped" && machine.sandbox.stopped_reason !== "owner";
+    return { label: asleep ? "Wake it now" : "Start", icon: <Play />, onSelect: () => void attempt(`start ${machine.name}`, () => services.sandboxes.start(owner, sb.id), reload) };
+  }
+  if (canStop(sb)) return { label: "Stop", icon: <Square />, onSelect: () => void attempt(`stop ${machine.name}`, () => services.sandboxes.stop(owner, sb.id), reload) };
+}
+
 /**
  * A machine's actions, in this order: new agent, add a project, wake or start and stop (a
  * sandbox), copies of it, its disk, freeing up space on it, rename, settings, then delete the sandbox or remove the machine.
@@ -45,20 +58,10 @@ export function machineActions(env: MachineActionsEnv, machine: Machine, opts: {
     reload();
     opts.onGone?.();
   };
-  const asleep = machine.sandbox?.status === "stopped" && machine.sandbox.stopped_reason !== "owner";
   const items: (MenuItem | false | undefined)[] = [
     !!startNew && up && { label: "New agent here", icon: <Plus />, onSelect: () => startNew(undefined, { machine: machine.id }) },
     up && { label: "Add a project", icon: <FolderPlus />, onSelect: () => openProjectDialog({ kind: "add", machine: machine.id }) },
-    !!sb && !!services && canStart(sb) && {
-      label: asleep ? "Wake it now" : "Start",
-      icon: <Play />,
-      onSelect: () => void attempt(`start ${machine.name}`, () => services.sandboxes.start(owner, sb.id), reload),
-    },
-    !!sb && !!services && canStop(sb) && {
-      label: "Stop",
-      icon: <Square />,
-      onSelect: () => void attempt(`stop ${machine.name}`, () => services.sandboxes.stop(owner, sb.id), reload),
-    },
+    machinePower(env, machine),
     !!sb && sb.image_pending && !update && {
       label: sandboxUpdateStatus(sb)!,
       icon: <ArrowUpCircle />,

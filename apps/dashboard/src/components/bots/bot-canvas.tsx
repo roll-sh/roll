@@ -6,6 +6,7 @@ import { AgentsCanvas } from "@/components/agents/agents-canvas";
 import { Conversation, IconButton } from "@/components/agents/session";
 import { AgentsContext, useAgentsSnapshot, useHold, type AgentsCtx } from "@/components/agents/use-agents";
 import { useAgentsConnection } from "@/components/agents/use-connection";
+import { saidFrom } from "@/lib/here";
 import { sameGraph, type Graph, type GraphNode } from "@/lib/agents-graph";
 import type { Size } from "@/lib/agents-layout";
 import { emptyData } from "@/lib/agents-store";
@@ -115,7 +116,7 @@ function BotNode({ row: r, onOpen }: { row: TeamRow; onOpen?: () => void }) {
         <RosterHead row={r} size={38} />
         <div className="min-w-0 flex-1">
           <p data-title className="truncate text-[14px] font-semibold tracking-[-0.02em]">{b.display_name}</p>
-          <p data-line className={`truncate text-[12px] ${r.kind === "asks" ? "text-accent" : "text-muted"}`}>
+          <p className={`truncate text-[12px] ${r.kind === "asks" ? "text-accent" : "text-muted"}`}>
             {doing && r.line ? (
               <span className={r.kind === "working" ? "shimmer" : ""}>
                 {r.line}
@@ -145,8 +146,8 @@ function WorkNode({ session: s }: { session: SessionView | Chat }) {
   const step = going && s.live?.step ? stepLine(s.live.step) : null;
   const chat = s.subject.kind === "chat";
   const Icon = chat ? MessageSquare : s.subject.kind === "change" ? GitPullRequest : CircleDot;
-  const asked = s.turns.findLast((t) => !t.relayed_by && (t.origin === "chat" || t.origin === "palette"))?.message.trim();
-  const title = chat ? asked || "Your chat" : s.subject.title.trim() || "Untitled";
+  const asked = s.turns.findLast((t) => !t.relayed_by && (t.origin === "chat" || t.origin === "palette"))?.message;
+  const title = chat ? (asked && saidFrom(asked).text.trim()) || "Your chat" : s.subject.title.trim() || "Untitled";
   return (
     <Card width={WORK_W} tone={going ? "busy" : undefined} label={title}>
       <div className="px-3.5 py-3">
@@ -154,19 +155,19 @@ function WorkNode({ session: s }: { session: SessionView | Chat }) {
           <Icon aria-hidden className="mt-[3px] size-3.5 shrink-0 text-muted" />
           <p data-title className="line-clamp-2 min-w-0 flex-1 leading-snug font-medium tracking-[-0.01em]">{title}</p>
           {going && p.total > 0 && (
-            <span data-line className="shrink-0 font-mono text-[11px] leading-5 text-subtle tabular-nums" aria-label={`${p.done} of ${p.total} done`}>
+            <span className="shrink-0 font-mono text-[11px] leading-5 text-subtle tabular-nums" aria-label={`${p.done} of ${p.total} done`}>
               {p.done}/{p.total}
             </span>
           )}
         </div>
         {!chat && s.subject.repo && (
-          <p data-line className="mt-0.5 truncate pl-[22px] font-mono text-[11px] text-subtle">
+          <p className="mt-0.5 truncate pl-[22px] font-mono text-[11px] text-subtle">
             {s.subject.repo}
             {s.subject.number !== null && `#${s.subject.number}`}
           </p>
         )}
         {!chat && going && (
-          <p data-line className="mt-1 truncate pl-[22px] text-[12px]">
+          <p className="mt-1 truncate pl-[22px] text-[12px]">
             <span className="shimmer">{step ? `${step.verb} ${step.arg}`.trim() : "Thinking"}</span>
           </p>
         )}
@@ -194,7 +195,7 @@ function AgentNode({ agent: a }: { agent: LiveAgent }) {
           <AgentGlyph state={a.state} />
         </span>
         <span data-title className="min-w-0 flex-1 truncate font-medium">{a.title || "An agent"}</span>
-        <span data-line className="shrink-0 text-[11px] text-subtle">{agentWord(a.state)}</span>
+        <span className="shrink-0 text-[11px] text-subtle">{agentWord(a.state)}</span>
       </div>
     </Card>
   );

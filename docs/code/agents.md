@@ -2071,6 +2071,13 @@ It never reads or logs a command's output or a file.
   (without `.git`, `.env` files and what git ignores), runs the command, brings back what `--get`
   names, and deletes it. When the command fails, the sandbox is stopped and kept for its hour, to
   look inside. If the caller vanishes at any point, the sandbox still goes by itself.
+- **It answers before a proxy gives up.** A request waits at most 75 s for its sandbox to wake
+  (`Code::wake_for_request`), then answers `503`: the sandbox goes on waking, and asked again it's
+  likely up (the CLI asks again by itself).
+- **An older sandbox says so.** A daemon that answers these streams names `sandbox.runs` among its
+  features. One without it gets 15 s to answer (those from before 27 December 2026 leave a stream they
+  don't know unanswered), then the caller is told to update the sandbox: `roll sandbox update`,
+  `agents_update_sandbox` or its menu in the dashboard. Its files stay.
 - **An agent's sandbox is temporary unless a person wants it kept.** `roll sandbox create` and
   `agents_create_sandbox` make one that's deleted once nobody has used it for 3 days (`--keep`, `keep`), or after 30 idle
   minutes (`--temporary`, `temporary`);
@@ -2322,8 +2329,11 @@ users, a fresh home and an older one), `user::linux::tests::a_home_is_fresh_two_
 
 ## Canvas
 
-The Agents row in the dashboard sidebar opens `/dashboard/agents` and stays highlighted on
-every agents view. It shows how many are live (accent when one waits on you). The "+" opens
+The Workspaces row in the dashboard sidebar opens `/dashboard/agents`, and the sidebar becomes the
+space's own (docs/code/agents-design.md, "The space"): the canvas, `/needs`, `/running`,
+`/machines` and `/machines/<id>`, then the projects with their threads (`/project/<id>`), the
+machines and tools; each is the canvas with only what it's about. The row shows how many are
+live (accent when one waits on you). The "+" opens
 `/dashboard/agents/new`. Individual live threads appear on the canvas. The teammate panel
 docks beside the page as it does elsewhere in the dashboard.
 
@@ -2482,9 +2492,9 @@ The surface has three views:
   - **Density:** comfortable, or compact. Compact folds each card to its name, status and what
     it's doing (the rest is `data-detail` in `nodes.tsx`) and roughly halves the gaps, so about
     twice as much work fits a screen when there's a lot running.
-  - **Grouping:** by machine (machines, then their projects), or by project (the projects are the
-    anchors, by name, and the machine cards go; the threads already say which machine they're on).
-    One machine is the common case, and then its card is a level that carries nothing.
+  - **Grouping:** by project (the default, the user's rule: the projects are the anchors, by name, and
+    each says which machine it's on), or by machine (machines, then their projects). By project
+    the machines are tiles after the projects, their lines to the model access cards drawn when pointed at.
   - **Show:** idle threads (not working, not waiting, nothing unseen; an idle thread stays while
     a fork under it works, or while a card of it is pinned) and terminals. Leaving idle threads
     off makes the canvas the work in flight, the thing an owner checks most. **Projects without
@@ -2498,8 +2508,8 @@ The surface has three views:
   still being probed always keeps its chip.
 
   **Project cards.** Each project has a card next to its machine, including before the first
-  thread. Click an empty card to start an agent there, or to open settings when the machine
-  can't run one. The checkout determines which machine owns the card. Other machines with
+  thread. A click (or Enter) goes into the project, its own canvas; an empty card's Start starts an
+  agent there. The checkout determines which machine owns the card. Other machines with
   work on that project ID connect to the same card, including in the focused view. Separate
   checkouts of the same repo are separate projects.
   A view can hide projects with no thread, terminal or pin left after filtering
@@ -2565,13 +2575,16 @@ The surface has three views:
     what it's using, with anything that needs doing (a sign-in, an error); what's `data-spare` is left
     to machine settings. A machine with more than three projects (`TILE_PROJECTS`), or one that shares
     a project with another machine, keeps its tree, the tiles beside and under it.
-    A tile's header has the icon of each access card it goes through (`ViaMarks`; red when it couldn't
+    A tile says which access cards it goes through (`ViaChips`; red when it couldn't
     join). Pointing at a machine draws its lines; pointing at an access card dims the machines that don't
     go through it, as a line to each covered them. No other line is drawn: one that's joining or failed
     says so on its own card.
-    A fleet's pan and zoom are remembered apart. Zoomed out, the meters thicken, so where the work is
-    still reads. `?demo=fleet` shows one, `&agents` with agents on all of it, `&machines=100` as many,
+    A fleet's pan and zoom are remembered apart. `?demo=fleet` shows one, `&agents` with agents on all of it, `&machines=100` as many,
     `&churn` with commands starting and ending and sandboxes sleeping, waking and being replaced.
+  - **By project, the machines are a column of their own** (`CanvasShape.hosts`, `placeHosts`), left of
+    the projects and in their order, each joined to its projects by a `runs` line in the project's
+    colour. A machine shows on every page that has a project of its (Everything has them all; a
+    fleet's only those with a project shown), and an access card wherever a machine it serves does.
   - **A fleet keeps still** (`lib/agents-steady.ts`). Agents make, stop and replace sandboxes and run a
     command every second or two; none of it may move what somebody is reading.
     - Every tile has a seat, and keeps it. A new sandbox takes the seat of the one of its name that
@@ -2602,10 +2615,8 @@ The surface has three views:
     own; each has its own edge (the first in a row from the trunk, the rest along a bus above the
     row and down the gap before them).
   - **Zooming out never enlarges text** (the user's rule): everything shrinks in proportion, as in
-    Figma. Below 55 % (`[data-brief]`) a card keeps its title; each other row becomes a bar as long
-    as its text in the row's colour, chips filled bars, and buttons, inputs, icons and lone dots go;
-    below 40 % (`[data-greek]`) the title becomes one quiet bar per line and the rows go, and the
-    identity edges widen so they stay ~2 screen px. What waits on you, works or failed keeps its
+    Figma. No text turns into bars (a sharp display still reads it): rows, chips,
+    buttons and icons stay at every zoom, and only the identity edges widen so they stay ~2 screen px. What waits on you, works or failed keeps its
     mark at every zoom: the card's border tone, drawn a step firmer as the zoom halves it, and a
     section header's dot. The card keeps its frame, colours and size; nothing moves. Readability
     comes from the layout, folding, drilling in and Fit.
@@ -2813,6 +2824,10 @@ The surface has three views:
   it at once when it's on screen, reads it from the saved draft when it isn't, and from the
   draft changing when it's in another window). Nothing starts until it's sent from the bar, where
   the project and the model show.
+- **An orchestrator knows its project.** Its goal goes with one last line (`lib/here.ts`): the
+  project, its machine, repository and branch, and the conversations at work or waiting there now
+  (`where.ts`; never one that's a person's alone), so it neither asks which project nor starts what's
+  under way. The conversation shows the goal without the line, and its title is the goal's.
 - **The prompt bar** (`prompt-bar.tsx`) and the launcher (`new-agent.tsx`) share one set of rules
   (`new-thread.ts`): the default project is the last one a thread was started in, else the one
   with the thread a person opened last (so an automation's threads nobody looked at don't pull

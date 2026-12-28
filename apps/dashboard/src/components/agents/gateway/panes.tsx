@@ -261,7 +261,7 @@ export function UsagePane({ view }: { view: GatewayView }) {
               {stack.series.map((s) => (
                 <li key={s.key} className="flex items-center gap-1.5">
                   <span className="size-2 rounded-[2px]" style={{ background: colour(s.key) }} aria-hidden />
-                  <ModelMark model={s.key} className="size-3 text-subtle" />
+                  <ModelMark model={s.key} className="size-3" />
                   <span className="text-muted">{s.key.startsWith("\u0000") ? "Other" : s.key}</span>
                 </li>
               ))}
@@ -358,5 +358,5 @@ function GroupList({ view, group, report }: { view: GatewayView; group: Group; r
 /** A model's maker's mark, when its name says who (`claude-*`, `gpt-*`, `gemini-*`); nothing otherwise. */
 export function ModelMark({ model, className }: { model: string; className?: string }) {
   const Logo = modelLogo(model);
-  return Logo ? <Logo className={cn("shrink-0", className)} aria-hidden /> : null;
+  return Logo ? <Logo className={cn("shrink-0 text-fg", className)} aria-hidden /> : null;
 }

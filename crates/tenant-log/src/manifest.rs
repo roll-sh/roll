@@ -2,7 +2,7 @@
 
 use crate::count::Sizes;
 use crate::segment::{self, Span, pack, pack_json, unpack, unpack_json};
-use crate::tuning::{HashMap, HashSet, tuning};
+use crate::tuning::{HashMap, HashSet, Moment, tuning};
 use crate::{At, Error, Lsn, Result, State};
 use anyhow::{Context, ensure};
 use base64::Engine;
@@ -14,6 +14,7 @@ use pg_storage::{ObjectVersion, Objects};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
 
 /// So many owners back a manifest tells what was the last write of each.
 pub const PAST: usize = 8;
@@ -337,7 +338,7 @@ pub struct Manifest {
     pub dropped: Vec<String>,
     /// Where the keys of objects go that these changes store, before they are.
     #[serde(skip)]
-    pub stored: Arc<Mutex<HashSet<String>>>,
+    pub stored: Arc<Mutex<Unnamed>>,
     /// Where the sizes of objects are that no manifest names yet.
     #[serde(skip)]
     pub fresh: Arc<Sizes>,
@@ -350,6 +351,9 @@ pub async fn put_json(objects: &Objects, key: &str, v: &impl Serialize) -> anyho
 pub async fn get_json<T: for<'a> Deserialize<'a>>(objects: &Objects, key: &str) -> anyhow::Result<T> {
     unpack_json(&objects.get(key).await?.with_context(|| format!("{key} is missing"))?).with_context(|| format!("{key} is unreadable"))
 }
+
+/// Keys of objects that no stored manifest names yet, and when each was given out: before its object was stored.
+pub type Unnamed = HashMap<String, Moment>;
 
 /// The manifest of a tenant that exists.
 pub async fn read(objects: &Objects, id: &str) -> Result<(Manifest, ObjectVersion)> {
@@ -436,6 +440,18 @@ impl Manifest {
         Some(self.bases.get(1).map_or(self.state_ms, |b| b.ms).saturating_add(self.retention_ms))
     }
 
+    /// An object that `state` would name first and that may be gone: its key was given out more than `limit` ago, or how
+    /// long ago can't be told, as the clock was set back by as much. Only of this open's own. Whatever else is new here was
+    /// named by a commit in the log, and the next open would find the same.
+    pub fn too_late<'a>(&self, state: &'a State, limit: Duration) -> Option<&'a String> {
+        let (now, unnamed) = (Moment::now(), self.stored.lock());
+        let old = |at: &Moment| at.until(now).max(now.until(*at)) > limit;
+        let mut old = state.refs.iter().filter(|k| unnamed.get(*k).is_some_and(old)).peekable();
+        old.peek()?;
+        let had: HashSet<&String> = self.state.refs.iter().collect();
+        old.find(|k| !had.contains(k))
+    }
+
     /// The product has a new state: the one before becomes history, or goes.
     pub async fn advance(&mut self, objects: &Objects, id: &str, state: State) -> anyhow::Result<()> {
         ensure!(state.covered >= self.state.covered, "{id}: a state up to {} after one up to {}", state.covered, self.state.covered);
@@ -468,7 +484,7 @@ impl Manifest {
                 z if z.len() > tuning().inline_state => {
                     let key = own_key(id, "base");
                     only += Weight::of(id, &key, z.len() as u64);
-                    self.stored.lock().insert(key.clone());
+                    self.stored.lock().insert(key.clone(), Moment::now());
                     objects.put(&key, z).await?;
                     Stored::Key(key)
                 }
@@ -566,7 +582,7 @@ impl Manifest {
             }
             let of = &self.pieces[first..first + tuning().fold / 2];
             let key = own_key(id, "index");
-            self.stored.lock().insert(key.clone());
+            self.stored.lock().insert(key.clone(), Moment::now());
             let list = pack_json(&of)?;
             let mut weight: Weight = of.iter().map(|p| p.weight(id)).sum();
             weight += Weight::of(id, &key, list.len() as u64);
@@ -668,14 +684,14 @@ fn whole_len(raw: &Bytes, p: &Piece) -> anyhow::Result<usize> {
     Ok(segment::frames(raw.clone(), p.first, p.last)?.iter().map(|f| 12 + f.payload.len()).sum())
 }
 
-async fn store(objects: &Objects, id: &str, mut p: Piece, raw: Vec<u8>, stored: &Mutex<HashSet<String>>) -> anyhow::Result<Piece> {
+async fn store(objects: &Objects, id: &str, mut p: Piece, raw: Vec<u8>, stored: &Mutex<Unnamed>) -> anyhow::Result<Piece> {
     let len = raw.len() as u64;
     let packed = if raw.len() > 256 << 10 { tokio::task::spawn_blocking(move || pack(&raw)).await?? } else { pack(&raw)? };
     p.place = if packed.len() <= tuning().inline {
         Place::Inline { data: base64::engine::general_purpose::STANDARD.encode(&packed), raw: len }
     } else {
         let key = own_key(id, "frames");
-        stored.lock().insert(key.clone());
+        stored.lock().insert(key.clone(), Moment::now());
         let size = packed.len() as u64;
         objects.put(&key, packed.into()).await?;
         Place::Object { key, raw: len, size }

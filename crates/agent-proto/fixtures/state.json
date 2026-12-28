@@ -522,7 +522,8 @@
             "thread.agent_ceiling",
             "bot.no_project_config",
             "bot.no_memory",
-            "machine.usage"
+            "machine.usage",
+            "sandbox.runs"
           ]
         },
         "sandbox": {
@@ -1080,7 +1081,8 @@
             "thread.agent_ceiling",
             "bot.no_project_config",
             "bot.no_memory",
-            "machine.usage"
+            "machine.usage",
+            "sandbox.runs"
           ]
         },
         "sandbox": {
@@ -1639,7 +1641,8 @@
             "thread.agent_ceiling",
             "bot.no_project_config",
             "bot.no_memory",
-            "machine.usage"
+            "machine.usage",
+            "sandbox.runs"
           ]
         },
         "sandbox": {
@@ -2192,7 +2195,8 @@
             "thread.agent_ceiling",
             "bot.no_project_config",
             "bot.no_memory",
-            "machine.usage"
+            "machine.usage",
+            "sandbox.runs"
           ]
         },
         "sandbox": {
@@ -2750,7 +2754,8 @@
             "thread.agent_ceiling",
             "bot.no_project_config",
             "bot.no_memory",
-            "machine.usage"
+            "machine.usage",
+            "sandbox.runs"
           ]
         },
         "sandbox": {

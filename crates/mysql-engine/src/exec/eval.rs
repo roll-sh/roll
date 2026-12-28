@@ -205,7 +205,7 @@ impl Scope<'_> {
                     return Ok(truth(if !found && v.null { None } else { Some(found) }));
                 }
                 let mut null = false;
-                for (b, by) in list {
+                for (b, by) in list.iter() {
                     let y = self.eval(b, row)?;
                     match self.compare(Compare::Eq, &x, &y, by)? {
                         Some(true) => return Ok(truth(Some(true))),

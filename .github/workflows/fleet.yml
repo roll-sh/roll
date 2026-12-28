@@ -2,7 +2,7 @@ name: fleet
 
 # roll cloud end to end (scripts/test-fleet.sh): every product through a local fleet of rolld
 # containers behind HAProxy, under load, through a SIGKILL, a rolling restart and a scale-out.
-# Slow (~20 min with the image build); run on demand.
+# Slow (about half an hour with the image's build); run on demand.
 on:
   workflow_dispatch:
 
@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 
 jobs:
@@ -20,13 +20,40 @@ jobs:
     # arm64, like the fleet (Graviton).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    env:
+      # The compiler on several threads for roll's own crates, stable Rust still (ci.yml).
+      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
+      # The system's linker takes three quarters of an hour for an unoptimised rolld here, and all of
+      # the memory. (mold, the deploy's, ends itself on one: "thunk->size() < max_thunk_size".)
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: scripts/test-fleet.sh
+      - name: Swap
+        run: scripts/ci-swap.sh
+      - name: Build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld libcurl4-openssl-dev
+      # Outside Docker, as the deploy builds it (deploy/cloud/Dockerfile, ROLLD_STAGE): its crates
+      # serve the suite's own build below. `scripts/test-fleet.sh` alone builds all of it in Docker.
+      - name: Build rolld
+        run: |
+          # What memory and swap do meanwhile, a line a minute.
+          vmstat -t -S M 60 &
+          cargo build --locked -p rolld --bin rolld -p roll-fetch --bin roll-fetch
+          kill %1
+          mkdir -p deploy/cloud/.prebuilt
+          for b in rolld roll-fetch; do strip --strip-debug -o "deploy/cloud/.prebuilt/$b" "target/debug/$b"; done
+      # The images deploy/cloud/Dockerfile builds from, as it names them.
+      - name: Pull the base images
+        run: |
+          mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
+          scripts/ci-pull.sh "${images[@]}"
+      - name: Build the image
+        run: docker build --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
+      - run: scripts/test-fleet.sh --no-build
         env:
           ROLL_E2E_WORK: ${{ runner.temp }}/fleet
       - if: failure()

@@ -12,6 +12,10 @@ mod target;
 use futures::StreamExt;
 use std::fmt::Write;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// Several times what is read at once.
 const ROWS: usize = 2_500;
 

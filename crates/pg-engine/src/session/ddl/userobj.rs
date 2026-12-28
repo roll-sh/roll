@@ -82,8 +82,11 @@ impl Ddl<'_, '_> {
         })
     }
 
-    /// The owner of a type (the bootstrap superuser for Postgres's own).
-    fn type_owner(&self, oid: u32) -> u32 {
+    /// The owner of a type (the bootstrap superuser for Postgres's own), of a row type its relation's.
+    pub(super) fn type_owner(&self, oid: u32) -> u32 {
+        if let Some((owner, _)) = self.cat.rowtype_rel(oid).and_then(|(rel, _)| self.cat.rel_owner(rel)) {
+            return owner;
+        }
         self.cat
             .obj_owner(crate::catalog::acl::ObjKind::Type, oid, self.db_owner())
             .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)

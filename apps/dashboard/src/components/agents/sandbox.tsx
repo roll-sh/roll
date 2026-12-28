@@ -71,7 +71,7 @@ export function PlanLimitNote({ limit, className = "text-[11.5px]" }: { limit: P
   const transient = planLimitTransient(limit);
   const spend = limit.code === "spend_cap_reached" || limit.limit === "spend_cap";
   return (
-    <p data-line role={transient ? undefined : "alert"} className={`${className} ${transient ? "text-muted" : "text-danger"}`}>
+    <p role={transient ? undefined : "alert"} className={`${className} ${transient ? "text-muted" : "text-danger"}`}>
       {planLimitText(limit)}
       {href && (
         <>
@@ -223,7 +223,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
     return (
       <div className="space-y-1" data-nodrag role="group" aria-label="Sandbox">
         <div className="flex items-center gap-2 text-[12px]">
-          <span data-line className={`min-w-0 truncate font-mono text-[11px] ${status === "running" ? "text-muted" : "text-subtle"}`} title={[used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`, status === "creating" && "Booting. It isn't billed until it connects", note, sb?.error].filter(Boolean).join(" · ") || undefined}>
+          <span className={`min-w-0 truncate font-mono text-[11px] ${status === "running" ? "text-muted" : "text-subtle"}`} title={[used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`, status === "creating" && "Booting. It isn't billed until it connects", note, sb?.error].filter(Boolean).join(" · ") || undefined}>
             {what}
             {updateStatus && !sb?.image_failed && <span className="font-sans text-subtle"> · {updateStatus}</span>}
           </span>
@@ -231,8 +231,8 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
             {rate}
           </span>
         </div>
-        {sb?.image_failed && <p data-line className="text-[11.5px] text-danger">{updateStatus}</p>}
-        {sb?.plan_limit && !planLimitTransient(sb.plan_limit) ? <PlanLimitNote limit={sb.plan_limit} /> : trouble && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
+        {sb?.image_failed && <p className="text-[11.5px] text-danger">{updateStatus}</p>}
+        {sb?.plan_limit && !planLimitTransient(sb.plan_limit) ? <PlanLimitNote limit={sb.plan_limit} /> : trouble && <p className="text-[11.5px] text-danger">{sb.error}</p>}
       </div>
     );
   }
@@ -241,7 +241,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
       <div className="flex items-center gap-2 text-[12px]">
         {!botHome && <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />}
         {/* Running is the machine's "online": then the line is what's rented. */}
-        <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
+        <span className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
             ? "Starting…"
             : busy === "stop"
@@ -261,7 +261,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
       </div>
       {used && used.running_hours >= 0.1 && (
         // This month's use (once there's some to say): a detail (compact density hides it; the size's tooltip keeps it).
-        <p data-detail data-spare={!controls || undefined} data-line className="text-[11.5px] text-subtle">
+        <p data-detail data-spare={!controls || undefined} className="text-[11.5px] text-subtle">
           <span className="font-mono text-muted">{used.running_hours.toFixed(1)} h</span> this month
           {!(free && used.price_usd === 0) && (
             <>
@@ -271,12 +271,12 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
           )}
         </p>
       )}
-      {status === "creating" && !sb?.plan_limit && !sb?.error && <p data-line className="text-[11.5px] text-subtle">Booting. It connects automatically and isn't billed until it does.</p>}
+      {status === "creating" && !sb?.plan_limit && !sb?.error && <p className="text-[11.5px] text-subtle">Booting. It connects automatically and isn't billed until it does.</p>}
       {/* Up, but its daemon never said hello: the server bills nothing until it does. */}
       {status === "running" && !machine.online && !machine.last_seen && (
-        <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
+        <p className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
-      {asleep && !botHome && <p data-spare={!controls || undefined} data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : freeAsleep ? `it's ${freeAsleep}` : "it isn't billed"}.</p>}
+      {asleep && !botHome && <p data-spare={!controls || undefined} className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : freeAsleep ? `it's ${freeAsleep}` : "it isn't billed"}.</p>}
       {updateStatus && status !== "deleting" && (
         <div className="text-[11.5px] text-muted">
           <div className="flex items-center justify-between gap-2">
@@ -290,7 +290,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
           {controls && update && !moving && <p className="mt-1 text-subtle">{update}</p>}
         </div>
       )}
-      {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p data-line className={`text-[11.5px] ${moving ? "text-muted" : "text-danger"}`}>{sb.error}</p>}
+      {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p className={`text-[11.5px] ${moving ? "text-muted" : "text-danger"}`}>{sb.error}</p>}
       {controls && sb && services && status !== "deleting" && (
         <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
           {confirm ? (

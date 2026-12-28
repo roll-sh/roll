@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 use support::{Client, Server};
 use tenant_log::{Log, LogConfig};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const TENANT: &str = "mysql/my-test";
 
 fn failed(said: &str) -> bool {

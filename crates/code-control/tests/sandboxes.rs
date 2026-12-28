@@ -2644,6 +2644,29 @@ async fn a_command_runs_on_a_sandbox_from_outside() {
     assert_eq!(w.req("POST", &format!("{base}/runs"), Some(json!({ "command": "" }))).await.0, StatusCode::BAD_REQUEST);
 }
 
+/// A sandbox whose daemon is too old to answer a stream it doesn't know says to update it, soon;
+/// one that's slow to wake says to ask again, before a proxy gives up on the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_on_an_older_or_waking_sandbox_answers_soon() {
+    let w = world(|c| c.wake_timeout = Duration::from_millis(700)).await;
+    let (id, machine, token) = w.running().await;
+    let runs = format!("/v1/code/agents/acme/sandboxes/{id}/runs");
+    let (s, v) = w.req("POST", &runs, Some(json!({ "command": "true" }))).await;
+    assert!(s == StatusCode::SERVICE_UNAVAILABLE && v["error"].as_str().unwrap().ends_with("Try again in a moment."), "{s} {v}");
+    // It reads the stream's opening and says nothing, as a daemon from before 27 December 2026.
+    let mut info = common::daemon::info();
+    info.features.retain(|f| f != agent_proto::feature::RUNS);
+    let (mut d, _) = Daemon::connect_with(&w.url, &token, info).await;
+    w.wait_online(&machine, true).await;
+    tokio::spawn(async move {
+        loop {
+            let _ = d.recv_any().await;
+        }
+    });
+    let (s, v) = w.req("POST", &runs, Some(json!({ "command": "true" }))).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("roll sandbox update"), "{s} {v}");
+}
+
 /// How long a sandbox stays up unused, and when it's deleted, are its own from the start.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_one_time_sandbox_says_when_it_sleeps_and_goes() {
