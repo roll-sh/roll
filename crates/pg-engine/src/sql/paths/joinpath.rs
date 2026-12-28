@@ -1127,6 +1127,10 @@ pub(crate) fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(St
             return Some((c.clone(), false)).filter(|(c, _)| c != "default").or_else(|| result_collation(colls, x));
         }
         Expr::Collate(_, c, _) => return Some((c.clone(), true)),
+        Expr::CoerceToDomain(x, d) if let Some(c) = &d.coll => {
+            let written = crate::sql::binder::collate_under_casts(x);
+            return Some(written.map_or_else(|| (c.clone(), false), |(c, _)| (c.to_string(), true)));
+        }
         Expr::Col(g, _) => return colls.get(*g).cloned().flatten().filter(|c| c != "default").map(|c| (c, false)),
         Expr::Case { whens, else_, .. } => whens.iter().map(|(_, r)| r).chain(else_.as_deref()).collect(),
         Expr::Subquery(s) if s.call.is_some() => s.params.iter().collect(),

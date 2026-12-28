@@ -203,6 +203,8 @@ pub struct DomainCoerce {
     /// to its type wherever a row becomes the composite; the value's type stays the
     /// composite, and deparsing shows just the value.
     pub fields: Vec<(usize, Arc<DomainCoerce>)>,
+    /// The collation a domain was declared with, by name, which its values have (never "default": those have their operand's).
+    pub coll: Option<String>,
 }
 
 impl DomainCoerce {
@@ -2673,6 +2675,7 @@ mod tests {
             tag: false,
             base: None,
             fields: Vec::new(),
+            coll: None,
         })
     }
 
