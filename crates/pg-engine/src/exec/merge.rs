@@ -309,17 +309,21 @@ impl MergeNode {
                         child_old = member.map(|_| fresh);
                         let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
                         // (As 18.6, a row that had no source row isn't checked again.)
-                        let seen = !has_source || holds(&p.visible)?;
+                        let seen = !has_source || ctx.in_recheck(|| holds(&p.visible))?;
                         if !seen && by_source && !by_target {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
-                        let mut joined = seen
-                            && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
-                            && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
-                        if let (Some(read), true) = (&read, joined) {
-                            joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
-                        }
+                        let mut joined = false;
+                        ctx.in_recheck(|| {
+                            joined = seen
+                                && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
+                                && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
+                            if let (Some(read), true) = (&read, joined) {
+                                joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
+                            }
+                            Ok::<_, Error>(())
+                        })?;
                         if has_source && !joined {
                             let mut source_only = row.clone();
                             for v in &mut source_only[off..=kpos] {
