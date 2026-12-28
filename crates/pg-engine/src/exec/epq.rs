@@ -202,6 +202,64 @@ pub fn holds(q: &Expr, now: &Row, ctx: &ExecCtx) -> Result<bool> {
     }
 }
 
+/// The EXISTS conditions of an EXISTS's own WHERE that are about the row outside it alone: pull_up_sublinks_qual_recurse joins them to that
+/// row beside it, so they have found rows of their own (`exists_join`). As conditions over that row. Not a NOT EXISTS among them,
+/// which finds none, nor those of an IN, whose sub-select is a query of its own.
+fn beside(s: &Subquery) -> Vec<Expr> {
+    fn own(p: &Plan, out: &mut Vec<Expr>) {
+        let mut take = |e: &Expr| {
+            let mut parts = Vec::new();
+            crate::sql::binder::optimize::conjuncts(e.clone(), &mut parts);
+            out.extend(parts.into_iter().filter(|q| q.columns().is_empty() && matches!(q, Expr::Subquery(i) if i.kind == SubqueryKind::Exists)));
+        };
+        match p {
+            Plan::Filter { input, pred } => {
+                take(pred);
+                own(input, out);
+            }
+            Plan::Scan(s) => s.filter.iter().for_each(take),
+            Plan::Join { kind: crate::sql::plan::JoinKind::Inner, left, right, cond, .. } => {
+                cond.iter().for_each(take);
+                own(left, out);
+                own(right, out);
+            }
+            Plan::Project { input, .. } | Plan::Distinct { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => own(input, out),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    if s.kind == SubqueryKind::Exists && !s.params.is_empty() {
+        own(&s.plan, &mut found);
+    }
+    // (Its values of that row, which `s` was passed, put in place.)
+    let lifted = |q: Expr| {
+        let Expr::Subquery(mut i) = q else { return None };
+        let mut ok = true;
+        for p in &mut i.params {
+            let e = std::mem::replace(p, Expr::null(crate::types::DataType::Unknown));
+            *p = e
+                .transform(&mut |x| {
+                    Ok(match x {
+                        Expr::Outer(1, k, t) => match s.params.get(k) {
+                            Some(v) => v.clone(),
+                            None => {
+                                ok = false;
+                                Expr::Outer(1, k, t)
+                            }
+                        },
+                        x => {
+                            ok &= !matches!(x, Expr::Outer(..));
+                            x
+                        }
+                    })
+                })
+                .ok()?;
+        }
+        (ok && joins(&i)).then_some(Expr::Subquery(i))
+    };
+    found.into_iter().filter_map(lifted).collect()
+}
+
 /// An EXISTS or IN of `q` that PostgreSQL makes a join has found a row for the version `read`, and it is that row which
 /// the new version, `now`, is checked beside: that there is another for it doesn't count. (Whether there is one at all
 /// is asked before, `holds`, but where the row is a copy.)
@@ -222,6 +280,11 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
     // (The same version, for all that it reads: the row it found is there.)
     if q.columns().iter().all(|&c| read[c] == now[c]) {
         return Ok(true);
+    }
+    for q in beside(s) {
+        if !found_again(&q, read, now, ctx)? {
+            return Ok(false);
+        }
     }
     let values = |es: &[Expr], row: &Row| es.iter().map(|e| eval(e, row, ctx)).collect::<Result<Row>>();
     let left = (values(&s.left, read)?, values(&s.left, now)?);

@@ -3298,3 +3298,17 @@ s1: BEGIN
 s1: UPDATE t SET k = 2 WHERE id = 1
 s2: SELECT id, k, nextval('sv') > 0 AS s FROM t WHERE EXISTS (SELECT 1 FROM e WHERE e.k = t.k) ORDER BY id FOR UPDATE
 s1: COMMIT
+== UPDATE, an EXISTS in an EXISTS about the row alone, which had found another row than there is for it now
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: UPDATE t SET note = 'now' WHERE EXISTS (SELECT 1 FROM g WHERE g.id = t.id AND EXISTS (SELECT 1 FROM f WHERE f.n = t.k)) RETURNING id, k
+s1: COMMIT
+== DELETE, the same with the row it had found there still
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET note = 'else' WHERE id = 2
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM g JOIN g h ON h.id = g.id WHERE g.id = t.id AND EXISTS (SELECT 1 FROM f WHERE f.n = t.k)) RETURNING id, k
+s1: COMMIT
