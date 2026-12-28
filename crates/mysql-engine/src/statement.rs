@@ -386,7 +386,7 @@ impl Session {
         let grown = self.grown.mark();
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
-        let mut assigns = false;
+        let (mut assigns, mut anew) = (false, false);
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -430,12 +430,17 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
+                b.anew = anew;
                 // (Whatever becomes of the text: see `bounds`.)
                 let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
                 match bound {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
+                        vec![]
+                    }
+                    Ok(_) if b.timed && b.unfit && !anew => {
+                        anew = true;
                         vec![]
                     }
                     // It is planned once more with what it wanted to know.

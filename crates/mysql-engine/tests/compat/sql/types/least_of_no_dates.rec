@@ -1,0 +1,2301 @@
+>>> ffe771da s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, z INT DEFAULT 0)
+  ok 0
+>>> 6ca0c23a s1 INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', 0), (2, '1999-12-31', '1999-12-31 23:5
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> f63caa14 s1 SELECT id, LEAST('', d), LEAST(t, ''), LEAST('', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('', d) var_string(40,31) charset 255
+# LEAST(t, '') var_string(104,31) charset 255
+# LEAST('', d, t) var_string(104,31) charset 255
+  = id | LEAST('', d) | LEAST(t, '') | LEAST('', d, t)
+  1 |  |  | 
+  2 |  |  | 
+  3 | \N | \N | \N
+  4 |  |  | 
+  5 |  |  | 
+  rows 5
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '' for column 't' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '' for column 't' at row 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '' for column 't' at row 5
+>>> 4eb0493c s1 SELECT id, GREATEST(d, ''), GREATEST('', t), GREATEST(d, '', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '') var_string(40,31) charset 255
+# GREATEST('', t) var_string(104,31) charset 255
+# GREATEST(d, '', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '') | GREATEST('', t) | GREATEST(d, '', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '' for column 't' at row 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '' for column 't' at row 5
+>>> 1a6e5881 s1 UPDATE a SET z = z + 1 WHERE LEAST('', d) = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 2b6d185a s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '') > d
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 556ec6fa s1 SELECT id, LEAST(' ', d), LEAST(t, ' '), LEAST(' ', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(' ', d) var_string(40,31) charset 255
+# LEAST(t, ' ') var_string(104,31) charset 255
+# LEAST(' ', d, t) var_string(104,31) charset 255
+  = id | LEAST(' ', d) | LEAST(t, ' ') | LEAST(' ', d, t)
+  1 |   |   |  
+  2 |   |   |  
+  3 | \N | \N | \N
+  4 |   |   |  
+  5 |   |   |  
+  rows 5
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 1
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 2
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 2
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 3
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 4
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 4
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 5
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 5
+>>> 7526b62a s1 SELECT id, GREATEST(d, ' '), GREATEST(' ', t), GREATEST(d, ' ', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, ' ') var_string(40,31) charset 255
+# GREATEST(' ', t) var_string(104,31) charset 255
+# GREATEST(d, ' ', t) var_string(104,31) charset 255
+  = id | GREATEST(d, ' ') | GREATEST(' ', t) | GREATEST(d, ' ', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 1
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 2
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 2
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 3
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 4
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 4
+  warning 1292 Incorrect date value: ' ' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 5
+  warning 1292 Incorrect datetime value: ' ' for column 't' at row 5
+>>> bbeccb09 s1 UPDATE a SET z = z + 1 WHERE LEAST(' ', d) = d
+  error 1292 22007 Incorrect date value: ' ' for column 'd' at row 1
+>>> 010f584a s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, ' ') > d
+  error 1292 22007 Incorrect datetime value: ' ' for column 't' at row 1
+>>> f822d1b2 s1 SELECT id, LEAST('x', d), LEAST(t, 'x'), LEAST('x', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('x', d) var_string(40,31) charset 255
+# LEAST(t, 'x') var_string(104,31) charset 255
+# LEAST('x', d, t) var_string(104,31) charset 255
+  = id | LEAST('x', d) | LEAST(t, 'x') | LEAST('x', d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 5dd807e2 s1 SELECT id, GREATEST(d, 'x'), GREATEST('x', t), GREATEST(d, 'x', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 'x') var_string(40,31) charset 255
+# GREATEST('x', t) var_string(104,31) charset 255
+# GREATEST(d, 'x', t) var_string(104,31) charset 255
+  = id | GREATEST(d, 'x') | GREATEST('x', t) | GREATEST(d, 'x', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 8e2fb511 s1 UPDATE a SET z = z + 1 WHERE LEAST('x', d) = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7dc8a622 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 'x') > d
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 79ce7f8a s1 SELECT id, LEAST('0', d), LEAST(t, '0'), LEAST('0', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('0', d) var_string(40,31) charset 255
+# LEAST(t, '0') var_string(104,31) charset 255
+# LEAST('0', d, t) var_string(104,31) charset 255
+  = id | LEAST('0', d) | LEAST(t, '0') | LEAST('0', d, t)
+  1 | 0 | 0 | 0
+  2 | 0 | 0 | 0
+  3 | \N | \N | \N
+  4 | 0 | 0 | 0
+  5 | 0 | 0 | 0
+  rows 5
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect date value: '0' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 3
+  warning 1292 Incorrect date value: '0' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect date value: '0' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+>>> c98b81fa s1 SELECT id, GREATEST(d, '0'), GREATEST('0', t), GREATEST(d, '0', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '0') var_string(40,31) charset 255
+# GREATEST('0', t) var_string(104,31) charset 255
+# GREATEST(d, '0', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '0') | GREATEST('0', t) | GREATEST(d, '0', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 3
+  warning 1292 Incorrect date value: '0' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect date value: '0' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+>>> 31098f59 s1 UPDATE a SET z = z + 1 WHERE LEAST('0', d) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 1
+>>> bc83ccfa s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '0') > d
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 1
+>>> bb58c2c3 s1 SELECT id, LEAST('2024-02-30', d), LEAST(t, '2024-02-30'), LEAST('2024-02-30', d, t) FROM a ORDER BY
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-02-30', d) var_string(40,31) charset 255
+# LEAST(t, '2024-02-30') var_string(104,31) charset 255
+# LEAST('2024-02-30', d, t) var_string(104,31) charset 255
+  = id | LEAST('2024-02-30', d) | LEAST(t, '2024-02-30') | LEAST('2024-02-30', d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2024-02-30 | 2024-02-30 | 2024-02-30
+  rows 5
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 5
+>>> 2fa2ac4f s1 SELECT id, GREATEST(d, '2024-02-30'), GREATEST('2024-02-30', t), GREATEST(d, '2024-02-30', t) FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-02-30') var_string(40,31) charset 255
+# GREATEST('2024-02-30', t) var_string(104,31) charset 255
+# GREATEST(d, '2024-02-30', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '2024-02-30') | GREATEST('2024-02-30', t) | GREATEST(d, '2024-02-30', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 5
+>>> 491d3fd4 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-02-30', d) = d
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> c038cd71 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-02-30') > d
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> 54cc427d s1 SELECT id, LEAST('2024-13-01', d), LEAST(t, '2024-13-01'), LEAST('2024-13-01', d, t) FROM a ORDER BY
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-13-01', d) var_string(40,31) charset 255
+# LEAST(t, '2024-13-01') var_string(104,31) charset 255
+# LEAST('2024-13-01', d, t) var_string(104,31) charset 255
+  = id | LEAST('2024-13-01', d) | LEAST(t, '2024-13-01') | LEAST('2024-13-01', d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2024-13-01 | 2024-13-01 | 2024-13-01
+  rows 5
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 5
+>>> e2169609 s1 SELECT id, GREATEST(d, '2024-13-01'), GREATEST('2024-13-01', t), GREATEST(d, '2024-13-01', t) FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-13-01') var_string(40,31) charset 255
+# GREATEST('2024-13-01', t) var_string(104,31) charset 255
+# GREATEST(d, '2024-13-01', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '2024-13-01') | GREATEST('2024-13-01', t) | GREATEST(d, '2024-13-01', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-13-01' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 5
+>>> 0ee90906 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-13-01', d) = d
+  error 1292 22007 Incorrect date value: '2024-13-01' for column 'd' at row 1
+>>> 954de04b s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-13-01') > d
+  error 1292 22007 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+>>> f6e226ae s1 SELECT id, LEAST('2024-01-01x', d), LEAST(t, '2024-01-01x'), LEAST('2024-01-01x', d, t) FROM a ORDER
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-01-01x', d) var_string(44,31) charset 255
+# LEAST(t, '2024-01-01x') var_string(76,31) charset 255
+# LEAST('2024-01-01x', d, t) var_string(76,31) charset 255
+  = id | LEAST('2024-01-01x', d) | LEAST(t, '2024-01-01x') | LEAST('2024-01-01x', d, t)
+  1 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 5
+>>> d0b73946 s1 SELECT id, GREATEST(d, '2024-01-01x'), GREATEST('2024-01-01x', t), GREATEST(d, '2024-01-01x', t) FRO
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-01-01x') var_string(44,31) charset 255
+# GREATEST('2024-01-01x', t) var_string(76,31) charset 255
+# GREATEST(d, '2024-01-01x', t) var_string(76,31) charset 255
+  = id | GREATEST(d, '2024-01-01x') | GREATEST('2024-01-01x', t) | GREATEST(d, '2024-01-01x', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-01-01x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-01x' for column 't' at row 5
+>>> aa1b2595 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-01-01x', d) = d
+  error 1292 22007 Incorrect date value: '2024-01-01x' for column 'd' at row 1
+>>> 4db6c786 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-01-01x') > d
+  error 1292 22007 Incorrect datetime value: '2024-01-01x' for column 't' at row 1
+>>> 736357d8 s1 SELECT id, LEAST('2024-01-15 25:00', d), LEAST(t, '2024-01-15 25:00'), LEAST('2024-01-15 25:00', d, 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-01-15 25:00', d) var_string(64,31) charset 255
+# LEAST(t, '2024-01-15 25:00') var_string(104,31) charset 255
+# LEAST('2024-01-15 25:00', d, t) var_string(104,31) charset 255
+  = id | LEAST('2024-01-15 25:00', d) | LEAST(t, '2024-01-15 25:00') | LEAST('2024-01-15 25:00', d, t)
+  1 | 2024-01-15 25:00 | 2024-01-15 25:00 | 2024-01-15 25:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2024-01-15 25:00 | 2024-01-15 25:00 | 2024-01-15 25:00
+  rows 5
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 5
+>>> 9fbea928 s1 SELECT id, GREATEST(d, '2024-01-15 25:00'), GREATEST('2024-01-15 25:00', t), GREATEST(d, '2024-01-15
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-01-15 25:00') var_string(64,31) charset 255
+# GREATEST('2024-01-15 25:00', t) var_string(104,31) charset 255
+# GREATEST(d, '2024-01-15 25:00', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '2024-01-15 25:00') | GREATEST('2024-01-15 25:00', t) | GREATEST(d, '2024-01-15 25:00', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 5
+>>> fe567855 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-01-15 25:00', d) = d
+  error 1292 22007 Incorrect date value: '2024-01-15 25:00' for column 'd' at row 1
+>>> bfa2a84e s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-01-15 25:00') > d
+  error 1292 22007 Incorrect datetime value: '2024-01-15 25:00' for column 't' at row 1
+>>> 2745dd00 s1 SELECT id, LEAST('2024-01-15 10:00', d), LEAST(t, '2024-01-15 10:00'), LEAST('2024-01-15 10:00', d, 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-01-15 10:00', d) var_string(64,31) charset 255
+# LEAST(t, '2024-01-15 10:00') var_string(76,31) charset 255
+# LEAST('2024-01-15 10:00', d, t) var_string(76,31) charset 255
+  = id | LEAST('2024-01-15 10:00', d) | LEAST(t, '2024-01-15 10:00') | LEAST('2024-01-15 10:00', d, t)
+  1 | 2024-01-15 | 2024-01-15 10:00:00 | 2024-01-15 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2024-01-15 | 2024-01-15 10:00:00 | 2024-01-15 10:00:00
+  rows 5
+>>> ba8a91f8 s1 SELECT id, GREATEST(d, '2024-01-15 10:00'), GREATEST('2024-01-15 10:00', t), GREATEST(d, '2024-01-15
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-01-15 10:00') var_string(64,31) charset 255
+# GREATEST('2024-01-15 10:00', t) var_string(76,31) charset 255
+# GREATEST(d, '2024-01-15 10:00', t) var_string(76,31) charset 255
+  = id | GREATEST(d, '2024-01-15 10:00') | GREATEST('2024-01-15 10:00', t) | GREATEST(d, '2024-01-15 10:00', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 10:00:00 | 2024-01-15 10:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 10:00:00 | 2024-01-15 10:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+>>> ddee9ec5 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-01-15 10:00', d) = d
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> d2d04016 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-01-15 10:00') > d
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 478f96d1 s1 SELECT id, LEAST('20240115', d), LEAST(t, '20240115'), LEAST('20240115', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('20240115', d) var_string(40,31) charset 255
+# LEAST(t, '20240115') var_string(76,31) charset 255
+# LEAST('20240115', d, t) var_string(76,31) charset 255
+  = id | LEAST('20240115', d) | LEAST(t, '20240115') | LEAST('20240115', d, t)
+  1 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  rows 5
+>>> ac23733d s1 SELECT id, GREATEST(d, '20240115'), GREATEST('20240115', t), GREATEST(d, '20240115', t) FROM a ORDER
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '20240115') var_string(40,31) charset 255
+# GREATEST('20240115', t) var_string(76,31) charset 255
+# GREATEST(d, '20240115', t) var_string(76,31) charset 255
+  = id | GREATEST(d, '20240115') | GREATEST('20240115', t) | GREATEST(d, '20240115', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+>>> 77b8cd22 s1 UPDATE a SET z = z + 1 WHERE LEAST('20240115', d) = d
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 09fd53a7 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '20240115') > d
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> aa2690ef s1 SELECT id, LEAST('240115', d), LEAST(t, '240115'), LEAST('240115', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('240115', d) var_string(40,31) charset 255
+# LEAST(t, '240115') var_string(76,31) charset 255
+# LEAST('240115', d, t) var_string(76,31) charset 255
+  = id | LEAST('240115', d) | LEAST(t, '240115') | LEAST('240115', d, t)
+  1 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  rows 5
+>>> 28246953 s1 SELECT id, GREATEST(d, '240115'), GREATEST('240115', t), GREATEST(d, '240115', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '240115') var_string(40,31) charset 255
+# GREATEST('240115', t) var_string(76,31) charset 255
+# GREATEST(d, '240115', t) var_string(76,31) charset 255
+  = id | GREATEST(d, '240115') | GREATEST('240115', t) | GREATEST(d, '240115', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+>>> 278e7c54 s1 UPDATE a SET z = z + 1 WHERE LEAST('240115', d) = d
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 69c597b9 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '240115') > d
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 894a30a6 s1 SELECT id, LEAST('0000-00-00', d), LEAST(t, '0000-00-00'), LEAST('0000-00-00', d, t) FROM a ORDER BY
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('0000-00-00', d) var_string(40,31) charset 255
+# LEAST(t, '0000-00-00') var_string(76,31) charset 255
+# LEAST('0000-00-00', d, t) var_string(76,31) charset 255
+  = id | LEAST('0000-00-00', d) | LEAST(t, '0000-00-00') | LEAST('0000-00-00', d, t)
+  1 | 0000-00-00 | 0000-00-00 | 0000-00-00
+  2 | 0000-00-00 | 0000-00-00 | 0000-00-00
+  3 | \N | \N | \N
+  4 | 0000-00-00 | 0000-00-00 | 0000-00-00
+  5 | 0000-00-00 | 0000-00-00 | 0000-00-00
+  rows 5
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 1
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 2
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 3
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 4
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 5
+>>> 9131fade s1 SELECT id, GREATEST(d, '0000-00-00'), GREATEST('0000-00-00', t), GREATEST(d, '0000-00-00', t) FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '0000-00-00') var_string(40,31) charset 255
+# GREATEST('0000-00-00', t) var_string(76,31) charset 255
+# GREATEST(d, '0000-00-00', t) var_string(76,31) charset 255
+  = id | GREATEST(d, '0000-00-00') | GREATEST('0000-00-00', t) | GREATEST(d, '0000-00-00', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 1
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 3
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 4
+  warning 1292 Incorrect date value: '0000-00-00' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '0000-00-00' for column 't' at row 5
+>>> 3ed4180f s1 UPDATE a SET z = z + 1 WHERE LEAST('0000-00-00', d) = d
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 7d1fa558 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '0000-00-00') > d
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 't' at row 1
+>>> 65921aca s1 SELECT id, LEAST('2024-00-00', d), LEAST(t, '2024-00-00'), LEAST('2024-00-00', d, t) FROM a ORDER BY
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-00-00', d) var_string(40,31) charset 255
+# LEAST(t, '2024-00-00') var_string(76,31) charset 255
+# LEAST('2024-00-00', d, t) var_string(76,31) charset 255
+  = id | LEAST('2024-00-00', d) | LEAST(t, '2024-00-00') | LEAST('2024-00-00', d, t)
+  1 | 2024-00-00 | 2024-00-00 | 2024-00-00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-00-00 | 2024-00-00 | 2024-00-00
+  5 | 2024-00-00 | 2024-00-00 | 2024-00-00
+  rows 5
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 5
+>>> 17a6eafa s1 SELECT id, GREATEST(d, '2024-00-00'), GREATEST('2024-00-00', t), GREATEST(d, '2024-00-00', t) FROM a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-00-00') var_string(40,31) charset 255
+# GREATEST('2024-00-00', t) var_string(76,31) charset 255
+# GREATEST(d, '2024-00-00', t) var_string(76,31) charset 255
+  = id | GREATEST(d, '2024-00-00') | GREATEST('2024-00-00', t) | GREATEST(d, '2024-00-00', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-00-00' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-00-00' for column 't' at row 5
+>>> 56e12453 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-00-00', d) = d
+  error 1292 22007 Incorrect date value: '2024-00-00' for column 'd' at row 1
+>>> 818ba0dc s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-00-00') > d
+  error 1292 22007 Incorrect datetime value: '2024-00-00' for column 't' at row 1
+>>> 40bc0822 s1 SELECT id, LEAST('-1', d), LEAST(t, '-1'), LEAST('-1', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('-1', d) var_string(40,31) charset 255
+# LEAST(t, '-1') var_string(104,31) charset 255
+# LEAST('-1', d, t) var_string(104,31) charset 255
+  = id | LEAST('-1', d) | LEAST(t, '-1') | LEAST('-1', d, t)
+  1 | -1 | -1 | -1
+  2 | -1 | -1 | -1
+  3 | \N | \N | \N
+  4 | -1 | -1 | -1
+  5 | -1 | -1 | -1
+  rows 5
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 1
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 2
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 3
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 4
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 5
+>>> 1b840a02 s1 SELECT id, GREATEST(d, '-1'), GREATEST('-1', t), GREATEST(d, '-1', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '-1') var_string(40,31) charset 255
+# GREATEST('-1', t) var_string(104,31) charset 255
+# GREATEST(d, '-1', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '-1') | GREATEST('-1', t) | GREATEST(d, '-1', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 1
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 3
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 4
+  warning 1292 Incorrect date value: '-1' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '-1' for column 't' at row 5
+>>> ffe30003 s1 UPDATE a SET z = z + 1 WHERE LEAST('-1', d) = d
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> c4f6a2cc s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '-1') > d
+  error 1292 22007 Incorrect datetime value: '-1' for column 't' at row 1
+>>> 0015482f s1 SELECT id, LEAST(240115, d), LEAST(t, 240115), LEAST(240115, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(240115, d) var_string(40,31) charset 255
+# LEAST(t, 240115) var_string(76,31) charset 255
+# LEAST(240115, d, t) var_string(76,31) charset 255
+  = id | LEAST(240115, d) | LEAST(t, 240115) | LEAST(240115, d, t)
+  1 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  rows 5
+>>> 9994e1cb s1 SELECT id, GREATEST(d, 240115), GREATEST(240115, t), GREATEST(d, 240115, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 240115) var_string(40,31) charset 255
+# GREATEST(240115, t) var_string(76,31) charset 255
+# GREATEST(d, 240115, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 240115) | GREATEST(240115, t) | GREATEST(d, 240115, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 00:00:00 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+>>> adf4f0d4 s1 UPDATE a SET z = z + 1 WHERE LEAST(240115, d) = d
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e56e6229 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 240115) > d
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e6053cc5 s1 SELECT id, LEAST(20240230, d), LEAST(t, 20240230), LEAST(20240230, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(20240230, d) var_string(40,31) charset 255
+# LEAST(t, 20240230) var_string(76,31) charset 255
+# LEAST(20240230, d, t) var_string(76,31) charset 255
+  = id | LEAST(20240230, d) | LEAST(t, 20240230) | LEAST(20240230, d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 20240230 | 20240230 | 20240230
+  rows 5
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 1
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 2
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 3
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 4
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 5
+>>> 59661db9 s1 SELECT id, GREATEST(d, 20240230), GREATEST(20240230, t), GREATEST(d, 20240230, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 20240230) var_string(40,31) charset 255
+# GREATEST(20240230, t) var_string(76,31) charset 255
+# GREATEST(d, 20240230, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 20240230) | GREATEST(20240230, t) | GREATEST(d, 20240230, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 1
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 3
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 4
+  warning 1292 Incorrect date value: '20240230' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '20240230' for column 't' at row 5
+>>> d72284e6 s1 UPDATE a SET z = z + 1 WHERE LEAST(20240230, d) = d
+  error 1292 22007 Incorrect date value: '20240230' for column 'd' at row 1
+>>> 64ac23fb s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 20240230) > d
+  error 1292 22007 Incorrect datetime value: '20240230' for column 't' at row 1
+>>> b1ca3ca7 s1 SELECT id, LEAST(20240115103000, d), LEAST(t, 20240115103000), LEAST(20240115103000, d, t) FROM a OR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(20240115103000, d) var_string(60,31) charset 255
+# LEAST(t, 20240115103000) var_string(76,31) charset 255
+# LEAST(20240115103000, d, t) var_string(76,31) charset 255
+  = id | LEAST(20240115103000, d) | LEAST(t, 20240115103000) | LEAST(20240115103000, d, t)
+  1 | 2024-01-15 | 2024-01-15 10:30:00 | 2024-01-15 10:30:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2024-01-15 | 2024-01-15 10:30:00 | 2024-01-15 10:30:00
+  rows 5
+>>> 5c0209b3 s1 SELECT id, GREATEST(d, 20240115103000), GREATEST(20240115103000, t), GREATEST(d, 20240115103000, t) 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 20240115103000) var_string(60,31) charset 255
+# GREATEST(20240115103000, t) var_string(76,31) charset 255
+# GREATEST(d, 20240115103000, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 20240115103000) | GREATEST(20240115103000, t) | GREATEST(d, 20240115103000, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 10:30:00 | 2024-01-15 10:30:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 10:30:00 | 2024-01-15 10:30:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+>>> 1f4ef3bc s1 UPDATE a SET z = z + 1 WHERE LEAST(20240115103000, d) = d
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 33311b01 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 20240115103000) > d
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> da946fb3 s1 SELECT id, LEAST(1.0, d), LEAST(t, 1.0), LEAST(1.0, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(1.0, d) var_string(40,31) charset 255
+# LEAST(t, 1.0) var_string(84,31) charset 255
+# LEAST(1.0, d, t) var_string(84,31) charset 255
+  = id | LEAST(1.0, d) | LEAST(t, 1.0) | LEAST(1.0, d, t)
+  1 | 1.0 | 1.0 | 1.0
+  2 | 1.0 | 1.0 | 1.0
+  3 | \N | \N | \N
+  4 | 1.0 | 1.0 | 1.0
+  5 | 1.0 | 1.0 | 1.0
+  rows 5
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 1
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 2
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 3
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 4
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 5
+>>> 732b0297 s1 SELECT id, GREATEST(d, 1.0), GREATEST(1.0, t), GREATEST(d, 1.0, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 1.0) var_string(40,31) charset 255
+# GREATEST(1.0, t) var_string(84,31) charset 255
+# GREATEST(d, 1.0, t) var_string(84,31) charset 255
+  = id | GREATEST(d, 1.0) | GREATEST(1.0, t) | GREATEST(d, 1.0, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.0 | 2024-02-29 10:00:00.0
+  2 | 1999-12-31 | 1999-12-31 23:59:59.0 | 1999-12-31 23:59:59.0
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.0 | 2024-01-01 00:00:00.0
+  5 | 2030-01-01 | 2030-01-01 00:00:00.0 | 2030-01-01 00:00:00.0
+  rows 5
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 1
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 3
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 4
+  warning 1292 Incorrect date value: '1.0' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '1.0' for column 't' at row 5
+>>> 44c47f40 s1 UPDATE a SET z = z + 1 WHERE LEAST(1.0, d) = d
+  error 1292 22007 Incorrect date value: '1.0' for column 'd' at row 1
+>>> f4b56f6d s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 1.0) > d
+  error 1292 22007 Incorrect datetime value: '1.0' for column 't' at row 1
+>>> 6bda8fc2 s1 SELECT id, LEAST(0, d), LEAST(t, 0), LEAST(0, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(0, d) var_string(40,31) charset 255
+# LEAST(t, 0) var_string(76,31) charset 255
+# LEAST(0, d, t) var_string(76,31) charset 255
+  = id | LEAST(0, d) | LEAST(t, 0) | LEAST(0, d, t)
+  1 | 0 | 0 | 0
+  2 | 0 | 0 | 0
+  3 | \N | \N | \N
+  4 | 0 | 0 | 0
+  5 | 0 | 0 | 0
+  rows 5
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect date value: '0' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 3
+  warning 1292 Incorrect date value: '0' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect date value: '0' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+>>> 9d760b92 s1 SELECT id, GREATEST(d, 0), GREATEST(0, t), GREATEST(d, 0, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 0) var_string(40,31) charset 255
+# GREATEST(0, t) var_string(76,31) charset 255
+# GREATEST(d, 0, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 0) | GREATEST(0, t) | GREATEST(d, 0, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '0' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 1
+  warning 1292 Incorrect date value: '0' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 3
+  warning 1292 Incorrect date value: '0' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 4
+  warning 1292 Incorrect date value: '0' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '0' for column 't' at row 5
+>>> 713014d9 s1 UPDATE a SET z = z + 1 WHERE LEAST(0, d) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 1
+>>> acd1b13a s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 0) > d
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 1
+>>> a93ce214 s1 SELECT id, LEAST(-5, d), LEAST(t, -5), LEAST(-5, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(-5, d) var_string(40,31) charset 255
+# LEAST(t, -5) var_string(76,31) charset 255
+# LEAST(-5, d, t) var_string(76,31) charset 255
+  = id | LEAST(-5, d) | LEAST(t, -5) | LEAST(-5, d, t)
+  1 | -5 | -5 | -5
+  2 | -5 | -5 | -5
+  3 | \N | \N | \N
+  4 | -5 | -5 | -5
+  5 | -5 | -5 | -5
+  rows 5
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 1
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 2
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 3
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 4
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 5
+>>> 23165f9c s1 SELECT id, GREATEST(d, -5), GREATEST(-5, t), GREATEST(d, -5, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, -5) var_string(40,31) charset 255
+# GREATEST(-5, t) var_string(76,31) charset 255
+# GREATEST(d, -5, t) var_string(76,31) charset 255
+  = id | GREATEST(d, -5) | GREATEST(-5, t) | GREATEST(d, -5, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 1
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 3
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 4
+  warning 1292 Incorrect date value: '-5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '-5' for column 't' at row 5
+>>> 9e2ae77d s1 UPDATE a SET z = z + 1 WHERE LEAST(-5, d) = d
+  error 1292 22007 Incorrect date value: '-5' for column 'd' at row 1
+>>> 7ead3e4e s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, -5) > d
+  error 1292 22007 Incorrect datetime value: '-5' for column 't' at row 1
+>>> 99c6d1ec s1 SELECT id, LEAST(2, d), LEAST(t, 2), LEAST(2, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(2, d) var_string(40,31) charset 255
+# LEAST(t, 2) var_string(76,31) charset 255
+# LEAST(2, d, t) var_string(76,31) charset 255
+  = id | LEAST(2, d) | LEAST(t, 2) | LEAST(2, d, t)
+  1 | 2 | 2 | 2
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2 | 2 | 2
+  5 | 2 | 2 | 2
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> e3a795ec s1 SELECT id, GREATEST(d, 2), GREATEST(2, t), GREATEST(d, 2, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 2) var_string(40,31) charset 255
+# GREATEST(2, t) var_string(76,31) charset 255
+# GREATEST(d, 2, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 2) | GREATEST(2, t) | GREATEST(d, 2, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> 05e3d333 s1 UPDATE a SET z = z + 1 WHERE LEAST(2, d) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 7c67152c s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 2) > d
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> c238533d s1 SELECT id, LEAST(5, d), LEAST(t, 5), LEAST(5, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(5, d) var_string(40,31) charset 255
+# LEAST(t, 5) var_string(76,31) charset 255
+# LEAST(5, d, t) var_string(76,31) charset 255
+  = id | LEAST(5, d) | LEAST(t, 5) | LEAST(5, d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> 215d41d1 s1 SELECT id, GREATEST(d, 5), GREATEST(5, t), GREATEST(d, 5, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 5) var_string(40,31) charset 255
+# GREATEST(5, t) var_string(76,31) charset 255
+# GREATEST(d, 5, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 5) | GREATEST(5, t) | GREATEST(d, 5, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> b9fcf58a s1 UPDATE a SET z = z + 1 WHERE LEAST(5, d) = d
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> 516a052f s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 5) > d
+  error 1292 22007 Incorrect datetime value: '5' for column 't' at row 1
+>>> 1c8d2680 s1 SELECT id, LEAST(20, d), LEAST(t, 20), LEAST(20, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(20, d) var_string(40,31) charset 255
+# LEAST(t, 20) var_string(76,31) charset 255
+# LEAST(20, d, t) var_string(76,31) charset 255
+  = id | LEAST(20, d) | LEAST(t, 20) | LEAST(20, d, t)
+  1 | 20 | 20 | 20
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 20 | 20 | 20
+  5 | 20 | 20 | 20
+  rows 5
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 2
+  warning 1292 Incorrect date value: '20' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 3
+  warning 1292 Incorrect date value: '20' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 4
+  warning 1292 Incorrect date value: '20' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 5
+>>> 6548eed8 s1 SELECT id, GREATEST(d, 20), GREATEST(20, t), GREATEST(d, 20, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 20) var_string(40,31) charset 255
+# GREATEST(20, t) var_string(76,31) charset 255
+# GREATEST(d, 20, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 20) | GREATEST(20, t) | GREATEST(d, 20, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 3
+  warning 1292 Incorrect date value: '20' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 4
+  warning 1292 Incorrect date value: '20' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '20' for column 't' at row 5
+>>> 6a5dad49 s1 UPDATE a SET z = z + 1 WHERE LEAST(20, d) = d
+  error 1292 22007 Incorrect date value: '20' for column 'd' at row 1
+>>> d2027ab2 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 20) > d
+  error 1292 22007 Incorrect datetime value: '20' for column 't' at row 1
+>>> 53f81b57 s1 SELECT id, LEAST(70, d), LEAST(t, 70), LEAST(70, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(70, d) var_string(40,31) charset 255
+# LEAST(t, 70) var_string(76,31) charset 255
+# LEAST(70, d, t) var_string(76,31) charset 255
+  = id | LEAST(70, d) | LEAST(t, 70) | LEAST(70, d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01
+  rows 5
+  warning 1292 Incorrect date value: '70' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 1
+  warning 1292 Incorrect date value: '70' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 2
+  warning 1292 Incorrect date value: '70' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 3
+  warning 1292 Incorrect date value: '70' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 4
+  warning 1292 Incorrect date value: '70' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 5
+>>> f178059b s1 SELECT id, GREATEST(d, 70), GREATEST(70, t), GREATEST(d, 70, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 70) var_string(40,31) charset 255
+# GREATEST(70, t) var_string(76,31) charset 255
+# GREATEST(d, 70, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 70) | GREATEST(70, t) | GREATEST(d, 70, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '70' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 1
+  warning 1292 Incorrect date value: '70' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 3
+  warning 1292 Incorrect date value: '70' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 4
+  warning 1292 Incorrect date value: '70' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '70' for column 't' at row 5
+>>> a328a92c s1 UPDATE a SET z = z + 1 WHERE LEAST(70, d) = d
+  error 1292 22007 Incorrect date value: '70' for column 'd' at row 1
+>>> cc857199 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 70) > d
+  error 1292 22007 Incorrect datetime value: '70' for column 't' at row 1
+>>> 04f78572 s1 SELECT id, LEAST(9999, d), LEAST(t, 9999), LEAST(9999, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(9999, d) var_string(40,31) charset 255
+# LEAST(t, 9999) var_string(76,31) charset 255
+# LEAST(9999, d, t) var_string(76,31) charset 255
+  = id | LEAST(9999, d) | LEAST(t, 9999) | LEAST(9999, d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01
+  rows 5
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 1
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 2
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 3
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 4
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 5
+>>> a53836da s1 SELECT id, GREATEST(d, 9999), GREATEST(9999, t), GREATEST(d, 9999, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 9999) var_string(40,31) charset 255
+# GREATEST(9999, t) var_string(76,31) charset 255
+# GREATEST(d, 9999, t) var_string(76,31) charset 255
+  = id | GREATEST(d, 9999) | GREATEST(9999, t) | GREATEST(d, 9999, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 1
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 3
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 4
+  warning 1292 Incorrect date value: '9999' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '9999' for column 't' at row 5
+>>> a39095a7 s1 UPDATE a SET z = z + 1 WHERE LEAST(9999, d) = d
+  error 1292 22007 Incorrect date value: '9999' for column 'd' at row 1
+>>> cd2ed420 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 9999) > d
+  error 1292 22007 Incorrect datetime value: '9999' for column 't' at row 1
+>>> f0b89bac s1 SELECT id, LEAST('2', d), LEAST(t, '2'), LEAST('2', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2', d) var_string(40,31) charset 255
+# LEAST(t, '2') var_string(104,31) charset 255
+# LEAST('2', d, t) var_string(104,31) charset 255
+  = id | LEAST('2', d) | LEAST(t, '2') | LEAST('2', d, t)
+  1 | 2 | 2 | 2
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2 | 2 | 2
+  5 | 2 | 2 | 2
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> d8afe6cc s1 SELECT id, GREATEST(d, '2'), GREATEST('2', t), GREATEST(d, '2', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2') var_string(40,31) charset 255
+# GREATEST('2', t) var_string(104,31) charset 255
+# GREATEST(d, '2', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '2') | GREATEST('2', t) | GREATEST(d, '2', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> 4e7f6a97 s1 UPDATE a SET z = z + 1 WHERE LEAST('2', d) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> c31e1b08 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2') > d
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 49ad54c0 s1 SELECT id, LEAST('2024', d), LEAST(t, '2024'), LEAST('2024', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024', d) var_string(40,31) charset 255
+# LEAST(t, '2024') var_string(104,31) charset 255
+# LEAST('2024', d, t) var_string(104,31) charset 255
+  = id | LEAST('2024', d) | LEAST(t, '2024') | LEAST('2024', d, t)
+  1 | 2024 | 2024 | 2024
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024 | 2024 | 2024
+  5 | 2024 | 2024 | 2024
+  rows 5
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+>>> e257a5c0 s1 SELECT id, GREATEST(d, '2024'), GREATEST('2024', t), GREATEST(d, '2024', t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024') var_string(40,31) charset 255
+# GREATEST('2024', t) var_string(104,31) charset 255
+# GREATEST(d, '2024', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '2024') | GREATEST('2024', t) | GREATEST(d, '2024', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+>>> 86a95ea5 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024', d) = d
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> e481c2ae s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024') > d
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> e009866a s1 SELECT id, LEAST('2024-01', d), LEAST(t, '2024-01'), LEAST('2024-01', d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-01', d) var_string(40,31) charset 255
+# LEAST(t, '2024-01') var_string(104,31) charset 255
+# LEAST('2024-01', d, t) var_string(104,31) charset 255
+  = id | LEAST('2024-01', d) | LEAST(t, '2024-01') | LEAST('2024-01', d, t)
+  1 | 2024-01 | 2024-01 | 2024-01
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01 | 2024-01 | 2024-01
+  5 | 2024-01 | 2024-01 | 2024-01
+  rows 5
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 5
+>>> 4021734a s1 SELECT id, GREATEST(d, '2024-01'), GREATEST('2024-01', t), GREATEST(d, '2024-01', t) FROM a ORDER BY
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, '2024-01') var_string(40,31) charset 255
+# GREATEST('2024-01', t) var_string(104,31) charset 255
+# GREATEST(d, '2024-01', t) var_string(104,31) charset 255
+  = id | GREATEST(d, '2024-01') | GREATEST('2024-01', t) | GREATEST(d, '2024-01', t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024-01' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024-01' for column 't' at row 5
+>>> 25d26321 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-01', d) = d
+  error 1292 22007 Incorrect date value: '2024-01' for column 'd' at row 1
+>>> 9cfd1122 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '2024-01') > d
+  error 1292 22007 Incorrect datetime value: '2024-01' for column 't' at row 1
+>>> 3ae573fd s1 SELECT id, LEAST(0x32, d), LEAST(t, 0x32), LEAST(0x32, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(0x32, d) var_string(10,31) charset 63 binary
+# LEAST(t, 0x32) var_string(19,31) charset 63 binary
+# LEAST(0x32, d, t) var_string(19,31) charset 63 binary
+  = id | LEAST(0x32, d) | LEAST(t, 0x32) | LEAST(0x32, d, t)
+  1 | 2 | 2 | 2
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2 | 2 | 2
+  5 | 2 | 2 | 2
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> 0c025241 s1 SELECT id, GREATEST(d, 0x32), GREATEST(0x32, t), GREATEST(d, 0x32, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 0x32) var_string(10,31) charset 63 binary
+# GREATEST(0x32, t) var_string(19,31) charset 63 binary
+# GREATEST(d, 0x32, t) var_string(19,31) charset 63 binary
+  = id | GREATEST(d, 0x32) | GREATEST(0x32, t) | GREATEST(d, 0x32, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> bab3724e s1 UPDATE a SET z = z + 1 WHERE LEAST(0x32, d) = d
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 4ba2ebdb s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 0x32) > d
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> c844f9ea s1 SELECT id, LEAST(TRUE, d), LEAST(t, TRUE), LEAST(TRUE, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(TRUE, d) var_string(40,31) charset 255
+# LEAST(t, TRUE) var_string(76,31) charset 255
+# LEAST(TRUE, d, t) var_string(76,31) charset 255
+  = id | LEAST(TRUE, d) | LEAST(t, TRUE) | LEAST(TRUE, d, t)
+  1 | 1 | 1 | 1
+  2 | 1 | 1 | 1
+  3 | \N | \N | \N
+  4 | 1 | 1 | 1
+  5 | 1 | 1 | 1
+  rows 5
+  warning 1292 Incorrect date value: '1' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect date value: '1' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect date value: '1' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 3
+  warning 1292 Incorrect date value: '1' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect date value: '1' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+>>> 2b5ac30a s1 SELECT id, GREATEST(d, TRUE), GREATEST(TRUE, t), GREATEST(d, TRUE, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, TRUE) var_string(40,31) charset 255
+# GREATEST(TRUE, t) var_string(76,31) charset 255
+# GREATEST(d, TRUE, t) var_string(76,31) charset 255
+  = id | GREATEST(d, TRUE) | GREATEST(TRUE, t) | GREATEST(d, TRUE, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '1' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect date value: '1' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 3
+  warning 1292 Incorrect date value: '1' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect date value: '1' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+>>> 0a4ad15f s1 UPDATE a SET z = z + 1 WHERE LEAST(TRUE, d) = d
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> e4cb5c00 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, TRUE) > d
+  error 1292 22007 Incorrect datetime value: '1' for column 't' at row 1
+>>> a3a4985a s1 SELECT id, LEAST(90.5, d), LEAST(t, 90.5), LEAST(90.5, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(90.5, d) var_string(40,31) charset 255
+# LEAST(t, 90.5) var_string(84,31) charset 255
+# LEAST(90.5, d, t) var_string(84,31) charset 255
+  = id | LEAST(90.5, d) | LEAST(t, 90.5) | LEAST(90.5, d, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01
+  rows 5
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 1
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 2
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 3
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 4
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 5
+>>> 91633412 s1 SELECT id, GREATEST(d, 90.5), GREATEST(90.5, t), GREATEST(d, 90.5, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 90.5) var_string(40,31) charset 255
+# GREATEST(90.5, t) var_string(84,31) charset 255
+# GREATEST(d, 90.5, t) var_string(84,31) charset 255
+  = id | GREATEST(d, 90.5) | GREATEST(90.5, t) | GREATEST(d, 90.5, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.0 | 2024-02-29 10:00:00.0
+  2 | 1999-12-31 | 1999-12-31 23:59:59.0 | 1999-12-31 23:59:59.0
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.0 | 2024-01-01 00:00:00.0
+  5 | 2030-01-01 | 2030-01-01 00:00:00.0 | 2030-01-01 00:00:00.0
+  rows 5
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 1
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 3
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 4
+  warning 1292 Incorrect date value: '90.5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '90.5' for column 't' at row 5
+>>> 7a64b37b s1 UPDATE a SET z = z + 1 WHERE LEAST(90.5, d) = d
+  error 1292 22007 Incorrect date value: '90.5' for column 'd' at row 1
+>>> 48c473cc s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 90.5) > d
+  error 1292 22007 Incorrect datetime value: '90.5' for column 't' at row 1
+>>> c45300fc s1 SELECT id, LEAST(1e0, d), LEAST(t, 1e0), LEAST(1e0, d, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(1e0, d) var_string(88,31) charset 255
+# LEAST(t, 1e0) var_string(104,31) charset 255
+# LEAST(1e0, d, t) var_string(104,31) charset 255
+  = id | LEAST(1e0, d) | LEAST(t, 1e0) | LEAST(1e0, d, t)
+  1 | 1 | 1 | 1
+  2 | 1 | 1 | 1
+  3 | \N | \N | \N
+  4 | 1 | 1 | 1
+  5 | 1 | 1 | 1
+  rows 5
+  warning 1292 Incorrect date value: '1' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect date value: '1' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect date value: '1' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 3
+  warning 1292 Incorrect date value: '1' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect date value: '1' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+>>> 1f6e48f4 s1 SELECT id, GREATEST(d, 1e0), GREATEST(1e0, t), GREATEST(d, 1e0, t) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, 1e0) var_string(88,31) charset 255
+# GREATEST(1e0, t) var_string(104,31) charset 255
+# GREATEST(d, 1e0, t) var_string(104,31) charset 255
+  = id | GREATEST(d, 1e0) | GREATEST(1e0, t) | GREATEST(d, 1e0, t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00.000000 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 23:59:59.000000 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00.000000 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 00:00:00.000000 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '1' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 1
+  warning 1292 Incorrect date value: '1' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 3
+  warning 1292 Incorrect date value: '1' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 4
+  warning 1292 Incorrect date value: '1' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '1' for column 't' at row 5
+>>> 20bcc1db s1 UPDATE a SET z = z + 1 WHERE LEAST(1e0, d) = d
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> c53889ac s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 1e0) > d
+  error 1292 22007 Incorrect datetime value: '1' for column 't' at row 1
+>>> c3129947 s1 SELECT id, LEAST(CAST(2024 AS YEAR), d), LEAST(t, CAST(2024 AS YEAR)), LEAST(CAST(2024 AS YEAR), d, 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(CAST(2024 AS YEAR), d) var_string(40,31) charset 255
+# LEAST(t, CAST(2024 AS YEAR)) var_string(76,31) charset 255
+# LEAST(CAST(2024 AS YEAR), d, t) var_string(76,31) charset 255
+  = id | LEAST(CAST(2024 AS YEAR), d) | LEAST(t, CAST(2024 AS YEAR)) | LEAST(CAST(2024 AS YEAR), d, t)
+  1 | 2024 | 2024 | 2024
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31
+  3 | \N | \N | \N
+  4 | 2024 | 2024 | 2024
+  5 | 2024 | 2024 | 2024
+  rows 5
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+>>> 646b3deb s1 SELECT id, GREATEST(d, CAST(2024 AS YEAR)), GREATEST(CAST(2024 AS YEAR), t), GREATEST(d, CAST(2024 A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(d, CAST(2024 AS YEAR)) var_string(40,31) charset 255
+# GREATEST(CAST(2024 AS YEAR), t) var_string(76,31) charset 255
+# GREATEST(d, CAST(2024 AS YEAR), t) var_string(76,31) charset 255
+  = id | GREATEST(d, CAST(2024 AS YEAR)) | GREATEST(CAST(2024 AS YEAR), t) | GREATEST(d, CAST(2024 AS YEAR), t)
+  1 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 23:59:59 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 00:00:00 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 3
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 4
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 5
+>>> 3de72a98 s1 UPDATE a SET z = z + 1 WHERE LEAST(CAST(2024 AS YEAR), d) = d
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 0acb527d s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, CAST(2024 AS YEAR)) > d
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 243ae603 s1 SELECT id, LEAST(2, '10', d), LEAST(d, '10', 2), LEAST('10', t, 2) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(2, '10', d) var_string(40,31) charset 255
+# LEAST(d, '10', 2) var_string(40,31) charset 255
+# LEAST('10', t, 2) var_string(104,31) charset 255
+  = id | LEAST(2, '10', d) | LEAST(d, '10', 2) | LEAST('10', t, 2)
+  1 | 10 | 10 | 10
+  2 | 10 | 10 | 10
+  3 | \N | \N | \N
+  4 | 10 | 10 | 10
+  5 | 10 | 10 | 10
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '10' for column 'd' at row 1
+  warning 1292 Incorrect date value: '10' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '10' for column 'd' at row 2
+  warning 1292 Incorrect date value: '10' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect date value: '10' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '10' for column 'd' at row 4
+  warning 1292 Incorrect date value: '10' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '10' for column 'd' at row 5
+  warning 1292 Incorrect date value: '10' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> c607cfbd s1 SELECT id, GREATEST(2, '10', d), GREATEST(d, '10', 2), GREATEST('10', t, 2) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(2, '10', d) var_string(40,31) charset 255
+# GREATEST(d, '10', 2) var_string(40,31) charset 255
+# GREATEST('10', t, 2) var_string(104,31) charset 255
+  = id | GREATEST(2, '10', d) | GREATEST(d, '10', 2) | GREATEST('10', t, 2)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '10' for column 'd' at row 1
+  warning 1292 Incorrect date value: '10' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '10' for column 'd' at row 2
+  warning 1292 Incorrect date value: '10' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect date value: '10' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '10' for column 'd' at row 4
+  warning 1292 Incorrect date value: '10' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '10' for column 'd' at row 5
+  warning 1292 Incorrect date value: '10' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '10' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> ccccde58 s1 SELECT id, LEAST('x', 2, d), LEAST(d, 2, 'x'), LEAST(2, t, 'x') FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('x', 2, d) var_string(40,31) charset 255
+# LEAST(d, 2, 'x') var_string(40,31) charset 255
+# LEAST(2, t, 'x') var_string(104,31) charset 255
+  = id | LEAST('x', 2, d) | LEAST(d, 2, 'x') | LEAST(2, t, 'x')
+  1 | 2 | 2 | 2
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2 | 2 | 2
+  5 | 2 | 2 | 2
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 88ee48e4 s1 SELECT id, GREATEST('x', 2, d), GREATEST(d, 2, 'x'), GREATEST(2, t, 'x') FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST('x', 2, d) var_string(40,31) charset 255
+# GREATEST(d, 2, 'x') var_string(40,31) charset 255
+# GREATEST(2, t, 'x') var_string(104,31) charset 255
+  = id | GREATEST('x', 2, d) | GREATEST(d, 2, 'x') | GREATEST(2, t, 'x')
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 1e29a9e6 s1 SELECT id, LEAST(5, 9, d), LEAST(d, 9, 5), LEAST(9, t, 5) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(5, 9, d) var_string(40,31) charset 255
+# LEAST(d, 9, 5) var_string(40,31) charset 255
+# LEAST(9, t, 5) var_string(76,31) charset 255
+  = id | LEAST(5, 9, d) | LEAST(d, 9, 5) | LEAST(9, t, 5)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '9' for column 'd' at row 1
+  warning 1292 Incorrect date value: '9' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '9' for column 'd' at row 2
+  warning 1292 Incorrect date value: '9' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect date value: '9' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect date value: '9' for column 'd' at row 4
+  warning 1292 Incorrect date value: '9' for column 'd' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect date value: '9' for column 'd' at row 5
+  warning 1292 Incorrect date value: '9' for column 'd' at row 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> d7ab1202 s1 SELECT id, GREATEST(5, 9, d), GREATEST(d, 9, 5), GREATEST(9, t, 5) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(5, 9, d) var_string(40,31) charset 255
+# GREATEST(d, 9, 5) var_string(40,31) charset 255
+# GREATEST(9, t, 5) var_string(76,31) charset 255
+  = id | GREATEST(5, 9, d) | GREATEST(d, 9, 5) | GREATEST(9, t, 5)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '9' for column 'd' at row 1
+  warning 1292 Incorrect date value: '9' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '9' for column 'd' at row 2
+  warning 1292 Incorrect date value: '9' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect date value: '9' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect date value: '9' for column 'd' at row 4
+  warning 1292 Incorrect date value: '9' for column 'd' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect date value: '9' for column 'd' at row 5
+  warning 1292 Incorrect date value: '9' for column 'd' at row 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '9' for column 't' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> 136f1ed3 s1 SELECT id, LEAST('2024-01-15', 2, d), LEAST(d, 2, '2024-01-15'), LEAST(2, t, '2024-01-15') FROM a OR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-01-15', 2, d) var_string(40,31) charset 255
+# LEAST(d, 2, '2024-01-15') var_string(40,31) charset 255
+# LEAST(2, t, '2024-01-15') var_string(76,31) charset 255
+  = id | LEAST('2024-01-15', 2, d) | LEAST(d, 2, '2024-01-15') | LEAST(2, t, '2024-01-15')
+  1 | 2 | 2 | 2
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2 | 2 | 2
+  5 | 2 | 2 | 2
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> c287bec1 s1 SELECT id, GREATEST('2024-01-15', 2, d), GREATEST(d, 2, '2024-01-15'), GREATEST(2, t, '2024-01-15') 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST('2024-01-15', 2, d) var_string(40,31) charset 255
+# GREATEST(d, 2, '2024-01-15') var_string(40,31) charset 255
+# GREATEST(2, t, '2024-01-15') var_string(76,31) charset 255
+  = id | GREATEST('2024-01-15', 2, d) | GREATEST(d, 2, '2024-01-15') | GREATEST(2, t, '2024-01-15')
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> f665afd0 s1 SELECT id, LEAST('2024-01-15', 5, d), LEAST(d, 5, '2024-01-15'), LEAST(5, t, '2024-01-15') FROM a OR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('2024-01-15', 5, d) var_string(40,31) charset 255
+# LEAST(d, 5, '2024-01-15') var_string(40,31) charset 255
+# LEAST(5, t, '2024-01-15') var_string(76,31) charset 255
+  = id | LEAST('2024-01-15', 5, d) | LEAST(d, 5, '2024-01-15') | LEAST(5, t, '2024-01-15')
+  1 | 2024-01-15 | 2024-01-15 | 2024-01-15
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00
+  5 | 2024-01-15 | 2024-01-15 | 2024-01-15
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> 8003e4dc s1 SELECT id, GREATEST('2024-01-15', 5, d), GREATEST(d, 5, '2024-01-15'), GREATEST(5, t, '2024-01-15') 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST('2024-01-15', 5, d) var_string(40,31) charset 255
+# GREATEST(d, 5, '2024-01-15') var_string(40,31) charset 255
+# GREATEST(5, t, '2024-01-15') var_string(76,31) charset 255
+  = id | GREATEST('2024-01-15', 5, d) | GREATEST(d, 5, '2024-01-15') | GREATEST(5, t, '2024-01-15')
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> 28f9ef8a s1 SELECT id, LEAST(240115, 5, d), LEAST(d, 5, 240115), LEAST(5, t, 240115) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(240115, 5, d) var_string(40,31) charset 255
+# LEAST(d, 5, 240115) var_string(40,31) charset 255
+# LEAST(5, t, 240115) var_string(76,31) charset 255
+  = id | LEAST(240115, 5, d) | LEAST(d, 5, 240115) | LEAST(5, t, 240115)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> 7b404d2a s1 SELECT id, GREATEST(240115, 5, d), GREATEST(d, 5, 240115), GREATEST(5, t, 240115) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(240115, 5, d) var_string(40,31) charset 255
+# GREATEST(d, 5, 240115) var_string(40,31) charset 255
+# GREATEST(5, t, 240115) var_string(76,31) charset 255
+  = id | GREATEST(240115, 5, d) | GREATEST(d, 5, 240115) | GREATEST(5, t, 240115)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect date value: '5' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 5
+>>> b794e9ed s1 SELECT id, LEAST(240115, 2, d), LEAST(d, 2, 240115), LEAST(2, t, 240115) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(240115, 2, d) var_string(40,31) charset 255
+# LEAST(d, 2, 240115) var_string(40,31) charset 255
+# LEAST(2, t, 240115) var_string(76,31) charset 255
+  = id | LEAST(240115, 2, d) | LEAST(d, 2, 240115) | LEAST(2, t, 240115)
+  1 | 2 | 2 | 2
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2 | 2 | 2
+  5 | 2 | 2 | 2
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> 01b729d7 s1 SELECT id, GREATEST(240115, 2, d), GREATEST(d, 2, 240115), GREATEST(2, t, 240115) FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST(240115, 2, d) var_string(40,31) charset 255
+# GREATEST(d, 2, 240115) var_string(40,31) charset 255
+# GREATEST(2, t, 240115) var_string(76,31) charset 255
+  = id | GREATEST(240115, 2, d) | GREATEST(d, 2, 240115) | GREATEST(2, t, 240115)
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  3 | \N | \N | \N
+  4 | 2024-01-15 | 2024-01-15 | 2024-01-15 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> 8f72a57b s1 SELECT id, LEAST('x', 'y', d), LEAST(d, 'y', 'x'), LEAST('y', t, 'x') FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST('x', 'y', d) var_string(40,31) charset 255
+# LEAST(d, 'y', 'x') var_string(40,31) charset 255
+# LEAST('y', t, 'x') var_string(104,31) charset 255
+  = id | LEAST('x', 'y', d) | LEAST(d, 'y', 'x') | LEAST('y', t, 'x')
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 0bd1b7bd s1 SELECT id, GREATEST('x', 'y', d), GREATEST(d, 'y', 'x'), GREATEST('y', t, 'x') FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# GREATEST('x', 'y', d) var_string(40,31) charset 255
+# GREATEST(d, 'y', 'x') var_string(40,31) charset 255
+# GREATEST('y', t, 'x') var_string(104,31) charset 255
+  = id | GREATEST('x', 'y', d) | GREATEST(d, 'y', 'x') | GREATEST('y', t, 'x')
+  1 | 2024-02-29 | 2024-02-29 | 2024-02-29 10:00:00.000000
+  2 | 1999-12-31 | 1999-12-31 | 1999-12-31 23:59:59.000000
+  3 | \N | \N | \N
+  4 | 2024-01-01 | 2024-01-01 | 2024-01-01 00:00:00.000000
+  5 | 2030-01-01 | 2030-01-01 | 2030-01-01 00:00:00.000000
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: 'y' for column 't' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 158a4af8 s1 SELECT id, LEAST(TIME '10:00:00', 'x', d), LEAST(d, 'x', TIME '10:00:00'), LEAST('x', t, TIME '10:00
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(TIME '10:00:00', 'x', d) var_string(40,31) charset 255
+# LEAST(d, 'x', TIME '10:00:00') var_string(40,31) charset 255
+# LEAST('x', t, TIME '10:00:00') var_string(104,31) charset 255
+  = id | LEAST(TIME '10:00:00', 'x', d) | LEAST(d, 'x', TIME '10:00:00') | LEAST('x', t, TIME '10:00:00')
+  1 | 10:00:00 | 10:00:00 | 10:00:00
+  2 | 10:00:00 | 10:00:00 | 10:00:00
+  3 | \N | \N | \N
+  4 | 10:00:00 | 10:00:00 | 10:00:00
+  5 | 10:00:00 | 10:00:00 | 10:00:00
+  rows 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 4
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 5
+>>> 92ca201a s1 SELECT id, LEAST(TIME '10:00:00', 2, d), LEAST(d, 2, TIME '10:00:00'), LEAST(2, t, TIME '10:00:00') 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# LEAST(TIME '10:00:00', 2, d) var_string(40,31) charset 255
+# LEAST(d, 2, TIME '10:00:00') var_string(40,31) charset 255
+# LEAST(2, t, TIME '10:00:00') var_string(76,31) charset 255
+  = id | LEAST(TIME '10:00:00', 2, d) | LEAST(d, 2, TIME '10:00:00') | LEAST(2, t, TIME '10:00:00')
+  1 | 10:00:00 | 10:00:00 | 10:00:00
+  2 | 10:00:00 | 10:00:00 | 10:00:00
+  3 | \N | \N | \N
+  4 | 10:00:00 | 10:00:00 | 10:00:00
+  5 | 10:00:00 | 10:00:00 | 10:00:00
+  rows 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 2
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 3
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 4
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 4
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect date value: '2' for column 'd' at row 5
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 5
+>>> 599a4baf s1 SELECT id FROM a WHERE LEAST(5, d) = d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 3
+  warning 1292 Incorrect date value: '5' for column 'd' at row 4
+>>> 1b778e21 s1 SELECT id FROM a WHERE GREATEST('2024-01-15', d) = d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+>>> 905159b3 s1 SELECT MAX(LEAST(d, '20')), MIN(GREATEST(d, '20')) FROM a
+# MAX(LEAST(d, '20')) var_string(40,31) charset 255
+# MIN(GREATEST(d, '20')) var_string(40,31) charset 255
+  = MAX(LEAST(d, '20')) | MIN(GREATEST(d, '20'))
+  20 | 1999-12-31
+  rows 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+  warning 1292 Incorrect date value: '20' for column 'd' at row 1
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 5
+  2 | 10
+  3 | 0
+  4 | 10
+  5 | 0
+  rows 5
+>>> 18fea8da s1 DROP TABLE a
+  ok 0

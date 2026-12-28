@@ -525,6 +525,17 @@ impl Typing<'_> {
         }
     }
 
+    /// Nor does a text that is no number, or empty, beside a column of numbers: a year is no exception there. (An empty one is 0
+    /// beside a DOUBLE.)
+    pub fn among_rows(self, e: &mut Expr, beside: &Expr) {
+        let ExprKind::Const(v @ Value::Bytes(b)) = &e.kind else { return };
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && beside.ty.is_numeric();
+        if column && self.env.writing && self.env.mode.strict && e.ty.is_string() && !e.ty.literal_bits && (is_no_number(e) || b.trim_ascii().is_empty() && !beside.ty.is_real()) {
+            let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+            e.kind = ExprKind::Refused(format!("Truncated incorrect DOUBLE value: '{text}'").into());
+        }
+    }
+
     /// A variable's text beside a YEAR isn't made one, as a written text is: in a change it has to be a number.
     pub fn variable(self, e: &mut Expr, beside: &Expr) {
         if beside.ty.kind == Kind::Year && self.env.writing && self.env.mode.strict && is_no_number(e) && let ExprKind::Const(v) = &e.kind {
@@ -791,6 +802,19 @@ impl Typing<'_> {
                 e.kind = ExprKind::Refused("Truncated incorrect time value: ''".into());
             }
         }
+        // A text among dates and texts is compared with the dates as one. A change makes dates of all texts there: one that is
+        // none ends it.
+        let changes = self.env.writing && self.env.mode.strict;
+        let dated = list.len() > 1 && a.ty.is_string() && !a.ty.literal_bits
+            && list.iter().any(|e| e.ty.has_date()) && list.iter().all(|e| e.ty.has_date() || e.ty.is_string() || e.ty.kind == Kind::Null);
+        if dated && changes {
+            for e in &list {
+                if let ExprKind::Const(v @ Value::Bytes(_)) = &e.kind && self.date_of(e).is_none() {
+                    let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+                    return Ok(truth(ExprKind::Refused(format!("Incorrect date value: '{text}'").into()), false));
+                }
+            }
+        }
         // One that doesn't fit ends a change whatever else is in the list: it's looked at first.
         list.sort_by_key(|e| !matches!(e.kind, ExprKind::Refused(_)));
         // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
@@ -815,7 +839,9 @@ impl Typing<'_> {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
             let mut by = self.by_one_of(&a, &b, c, dates, several);
-            if a.ty.is_string() && b.ty.is_temporal() && !days {
+            if dated && b.ty.kind != Kind::Null && (changes || !b.ty.is_string()) {
+                by.0.by = As::DateTime;
+            } else if a.ty.is_string() && b.ty.is_temporal() && !days {
                 by.0.by = As::Str(c);
             }
             // Beside a time every text of a list is one. (Alone it's compared as a text.)

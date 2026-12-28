@@ -9,6 +9,11 @@
 //! Only a number's type changes the value. Beside a text, a date, a year, bits or JSON it is what was sent, which those
 //! read as they read a literal; so is one that is assigned to a column as it is.
 //!
+//! What is sent beside a DATE and is none is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. But one value
+//! there that has a time too (or is the number 0) makes a DATETIME of what MySQL took for a DATE, and it prepares the statement
+//! anew, with every value as what it is. Then a text that is no date comes before all days, `d BETWEEN '' AND '2024-02-29 12:00'`
+//! finds what is up to then, and a 5 is a number ([`Binder::anew`]). (`d = ''` is an error then. Here it finds nothing.)
+//!
 //! **Not the same**: a statement that runs again with another type is prepared anew by MySQL, and stays so. After a double
 //! it calculates with doubles whatever is sent later. Here each run is by itself.
 
@@ -223,7 +228,9 @@ impl Binder<'_> {
     fn day(&mut self, at: ast::Span, sent: Expr, want: &Type, sits: Sits) -> Bound<Expr> {
         let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
         let number = matches!(v, Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_));
+        let is_date = want.kind == Kind::Date;
         if !number && !sent.ty.is_string() || v.is_null() {
+            self.timed |= is_date && matches!(sent.ty.kind, Kind::DateTime | Kind::Timestamp);
             return Ok(sent);
         }
         let mut env = self.types.env.clone();
@@ -231,13 +238,18 @@ impl Binder<'_> {
         env.warnings.clear();
         // (The zero date is one, and as a number it's before all days.)
         if number && cast::to_f64(v, &sent.ty, &mut env)? == 0.0 {
+            self.timed |= is_date;
             return Ok(sent);
         }
         let text = cast::to_text(v, &sent.ty, &env);
         let zero = text.trim_ascii().starts_with(b"0000");
         if let Ok(d) = cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env) {
+            self.timed |= is_date && match number {
+                true => cast::to_f64(v, &sent.ty, &mut env)? > 99_999_999.0,
+                false => text.trim_ascii().iter().any(|c| matches!(c, b' ' | b'T')),
+            };
             // A number that says one is one, also in a list with others.
-            let is_day = want.kind == Kind::Date && (d.hour, d.minute, d.second, d.micros) == (0, 0, 0, 0);
+            let is_day = is_date && (d.hour, d.minute, d.second, d.micros) == (0, 0, 0, 0);
             return Ok(match number && !zero && d.month > 0 {
                 true => typing::constant(Value::DateTime(d), if is_day { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, 0) }),
                 false => sent,
@@ -266,11 +278,16 @@ impl Binder<'_> {
             }
         }
         let message = format!("Incorrect datetime value: '{}'", String::from_utf8_lossy(&text));
+        self.unfit |= is_date;
         if self.types.env.writing && self.types.env.mode.strict {
-            return Ok(refused(message, Type::temporal(Kind::DateTime, 0)));
+            return Ok(if self.anew && is_date && number { sent } else { refused(message, Type::temporal(Kind::DateTime, 0)) });
         }
         self.note_sent(at, 1292, message);
-        Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
+        Ok(match self.anew && is_date {
+            true if number => sent,
+            true => typing::constant(Value::DateTime(mysql_types::DateTime::ZERO), Type::new(Kind::Date)),
+            false => typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)),
+        })
     }
 
     /// A parameter that is compared with a time: of a date its own. What is none is NULL, of a text that begins with one

@@ -163,14 +163,23 @@ impl Binder<'_> {
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
+                let turned = std::mem::take(&mut self.turned);
                 let once = match &expr.kind {
-                    A::Row(l) => self.rows_once(l, list)?,
+                    A::Row(l) => self.rows_once(l, list, *not || turned)?,
                     _ => None,
                 };
                 let found = if let Some(found) = once {
                     found
                 } else if let A::Row(_) = expr.kind {
-                    let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
+                    let mut pairs = Vec::with_capacity(list.len());
+                    for r in list {
+                        let e = self.compare_in(Compare::Eq, expr, r, true)?;
+                        // (One row alone too: what is no year or no DECIMAL.)
+                        if let (ExprKind::Refused(what), false) = (&e.kind, *not || turned) {
+                            return Err(Error::new(1292, what.to_string()).into());
+                        }
+                        pairs.push(e);
+                    }
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(or, pairs) }
                 } else {
                     let text = Type::varchar(0, self.types.env.collation);
@@ -448,7 +457,9 @@ impl Binder<'_> {
 
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
+        self.turned = matches!(&a.kind, ast::ExprKind::InList { expr, .. } if matches!(expr.kind, ast::ExprKind::Row(_)));
         let mut a = self.truth(a)?;
+        self.turned = false;
         // `NOT (a IN (SELECT …))` is `NOT IN`.
         if let ExprKind::Quantified { op: Compare::Eq, all: false, query, words, .. } = &mut a.kind && self.block().subqueries[*query].query.columns[0].ty.kind != Kind::Decimal {
             *words = plan::Words::Never;
@@ -555,7 +566,9 @@ impl Binder<'_> {
 
     /// `(a, b) IN ((c, d), …)`, all of it bound once: on either side may stand another one, which would be bound twice for
     /// each level otherwise. Where a or b isn't a small thing, or not the same each time, it is evaluated once for a row.
-    fn rows_once(&mut self, left: &[ast::Expr], list: &[ast::Expr]) -> Bound<Option<Expr>> {
+    ///
+    /// What doesn't fit among several rows ends a strict change before it reads one; for `NOT IN` where a row gets there.
+    fn rows_once(&mut self, left: &[ast::Expr], list: &[ast::Expr], not: bool) -> Bound<Option<Expr>> {
         let rows: Vec<&Vec<ast::Expr>> = list.iter().filter_map(|r| if let ast::ExprKind::Row(r) = &r.kind { Some(r) } else { None }).filter(|r| r.len() == left.len()).collect();
         // (What isn't such a row is an error, which the usual way says.)
         if list.len() < 2 || rows.len() < list.len() {
@@ -581,11 +594,19 @@ impl Binder<'_> {
             let mut its = Vec::with_capacity(r.len());
             for (((a, x), b), column) in left.iter().zip(&bound).zip(r).zip(&mut columns) {
                 let mut y = column.next().expect("one for each row");
+                let sent = matches!(y.kind, ExprKind::Refused(_));
                 self.types.time_fits(&mut y, x);
                 // Only a constant becomes another one by what it stands beside. For anything else its type is enough.
                 let own = light || matches!(x.kind, ExprKind::Const(_));
                 let mut beside = if own { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
-                self.literals((a, &mut beside), (b, &mut y), Beside::Several)?;
+                match self.literals((a, &mut beside), (b, &mut y), Beside::Several) {
+                    Err(Fail::Error(e)) if not && e.code == 1292 => y.kind = ExprKind::Refused(e.message.to_string().into()),
+                    said => said?,
+                }
+                self.types.among_rows(&mut y, x);
+                if let (ExprKind::Refused(what), false, false) = (&y.kind, sent, not) {
+                    return Err(Error::new(1292, what.to_string()).into());
+                }
                 its.push((own.then_some(beside), y));
             }
             made.push(its);
@@ -611,6 +632,9 @@ impl Binder<'_> {
                 let at = if listed { Beside::Several } else { Beside::One };
                 for ((x, y), (a, b)) in pairs.iter_mut().zip(l.iter().zip(r)) {
                     self.literals((a, x), (b, y), at)?;
+                    if listed && (x.ty.kind == Kind::Decimal || matches!(&y.kind, ExprKind::Const(Value::Bytes(t)) if x.ty.kind == Kind::Year && !t.trim_ascii().is_empty())) {
+                        self.types.among_rows(y, x);
+                    }
                 }
                 Ok(self.types.compare_rows(op, pairs, listed)?)
             }
