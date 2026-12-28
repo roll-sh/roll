@@ -404,6 +404,45 @@ CONTEXT: PL/pgSQL function inline_code_block line 31 at SQL statement
 > DELETE FROM trg_plain
 -- DELETE 6
 
+> CREATE TABLE trg_u (id int, old text, name text)
+-- CREATE TABLE
+
+> ALTER TABLE trg_u DROP COLUMN old
+-- ALTER TABLE
+
+> CREATE TABLE trg_w (id int, name text)
+-- CREATE TABLE
+
+> DO $$
+> DECLARE t text; o text;
+> BEGIN
+>   FOREACH t IN ARRAY ARRAY['trg_u', 'trg_w'] LOOP
+>     EXECUTE format('INSERT INTO %s VALUES (1, ''keep me''), (2, ''me too'')', t);
+>     EXECUTE format('CREATE FUNCTION trg_pick(x %1$s) RETURNS %1$s LANGUAGE plpgsql AS $f$ DECLARE v %1$s; BEGIN IF x.id = 1 THEN v := x; END IF; RETURN v; END $f$', t);
+>     CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN trg_pick(NEW); END $f$;
+>     EXECUTE format('CREATE TRIGGER t BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION trg_f()', t);
+>     EXECUTE format('UPDATE %s SET name = name || ''!''', t);
+>     EXECUTE format('CREATE FUNCTION trg_g() RETURNS trigger LANGUAGE plpgsql AS $f$ DECLARE v %s; BEGIN IF NEW.id = 3 THEN v := NEW; v.name := ''override''; END IF; RETURN coalesce(v, NEW); END $f$', t);
+>     EXECUTE format('CREATE TRIGGER i BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION trg_g()', t);
+>     EXECUTE format('INSERT INTO %s VALUES (3, ''a''), (4, ''b'')', t);
+>     EXECUTE format('SELECT string_agg(x::text, '' '' ORDER BY id) FROM %s x', t) INTO o;
+>     RAISE NOTICE '%: %', t, o;
+>     EXECUTE format('DROP TABLE %s CASCADE', t);
+>     DROP FUNCTION trg_f(), trg_g();
+>   END LOOP;
+> END $$
+NOTICE 00000: trg_u: (1,"keep me!") (2,"me too") (3,override) (4,b)
+CONTEXT: PL/pgSQL function inline_code_block line 14 at RAISE
+NOTICE 00000: drop cascades to function trg_pick(trg_u)
+CONTEXT: SQL statement "DROP TABLE trg_u CASCADE"
+CONTEXT: PL/pgSQL function inline_code_block line 15 at EXECUTE
+NOTICE 00000: trg_w: (1,"keep me!") (2,"me too") (3,override) (4,b)
+CONTEXT: PL/pgSQL function inline_code_block line 14 at RAISE
+NOTICE 00000: drop cascades to function trg_pick(trg_w)
+CONTEXT: SQL statement "DROP TABLE trg_w CASCADE"
+CONTEXT: PL/pgSQL function inline_code_block line 15 at EXECUTE
+-- DO
+
 > CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('x'::text, 5); END $$
 -- CREATE FUNCTION
 
