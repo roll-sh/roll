@@ -50978,6 +50978,12 @@ had asked about (`catch_up`, indexes on columns only: no function runs for a clo
 
   without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`.
 - The collation of an index's expression is what its value derives (`dml::expr_collation`, by joinpath's `result_collation`): before, a COLLATE inside it (`(k COLLATE ci) || ''`) or a CASE over a column of another collation left it the default one, and a UNIQUE
-  index or an exclusion constraint took rows 18.6 refuses. A key without any (its columns' conflict) is refused, an index's and a partition's (`Binder::bind_key`). Golden a371_key_expression_collation. Such indexes made before: index key format 6. Open: a key that is a cast to a domain with a collation (`(k::d)`) is keyed by the default one, as before.
 
   without a collation fails as a join and in a hash set too (`no_collation`). (`UNION` or `GROUP BY` of a `name` under a nondeterministic collation: 18.6's hash goes by its bytes and its sort by the collation, so its rows depend on the plan; here always the collation's.) Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
+
+  index or an exclusion constraint took rows 18.6 refuses. A key without any (its columns' conflict) is refused, an index's and a partition's (`Binder::bind_key`). Golden a371_key_expression_collation. Such indexes made before: index key format 6.
+
+### A cast to a domain with a collation, as an index's key (a371-60)
+
+**A unique index let duplicates in**: `CREATE UNIQUE INDEX ON t ((k::d))`, `d` declared with a nondeterministic collation, was keyed under the default one; the planner didn't use such an index. A
+coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key. Open: pg_index.indcollation and pg_attribute show the default collation for every key that is an expression (`lower(z)` too). An index on a cast to a domain without constraints orders rows but isn't used for `=`: the query's cast has become the bare column. A partition key that is an expression (`(z || '')`, `(k::d)`) still compares under the default collation: `A` isn't placed where `a` is (no query was found to lose rows by it); it needs a derived collation stored in `PartKeyCol`, as tables that exist must keep their rows' places.
