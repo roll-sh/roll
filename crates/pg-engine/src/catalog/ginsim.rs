@@ -654,6 +654,38 @@ impl GinIndex {
         self.bytes = 0;
     }
 
+    /// What stays of a model whose entries were forgotten, to be kept over a restart; None: it has them still.
+    pub fn summary(&self) -> Option<[u64; 10]> {
+        let m = &self.meta;
+        (self.nodes.is_empty() && self.pending.is_empty()).then(|| {
+            let tail = self.tail_free.map_or(0, |f| f as u64 + 1);
+            [
+                self.pages.into(), self.free.into(), self.pending_pages.into(), tail, m.pending_pages.into(), m.total_pages.into(),
+                m.entry_pages.into(), m.data_pages.into(), m.entries, 0,
+            ]
+        })
+    }
+
+    /// The model `summary` gave `s` of.
+    pub fn of_summary(s: &[u64; 10]) -> Option<GinIndex> {
+        let n = |i: usize| u32::try_from(s[i]).ok();
+        let meta = GinStats { pending_pages: n(4)?, total_pages: n(5)?, entry_pages: n(6)?, data_pages: n(7)?, entries: s[8] };
+        let tail_free = s[3].checked_sub(1).map(|f| f as usize);
+        if s[9] != 0 || tail_free.is_some_and(|f| f > LIST_PAGE_SIZE) {
+            return None;
+        }
+        Some(GinIndex { nodes: Vec::new(), pages: n(0)?, free: n(1)?, pending_pages: n(2)?, tail_free, meta, ..GinIndex::new() })
+    }
+
+    /// Its file has `pages` pages at least: it was that big, and a GIN index's file doesn't shrink.
+    pub fn at_least(&mut self, pages: u32) {
+        if let Some(more) = pages.checked_sub(self.pages).filter(|m| *m > 0) {
+            self.free += more;
+            self.pages = pages;
+            self.meta.total_pages = pages;
+        }
+    }
+
     /// ginInsertCleanup (as VACUUM runs it): the pending rows' entries go into the tree, a
     /// key at a time in order; the pending pages are freed for reuse. (`check`: whether to go on.)
     pub fn cleanup(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
