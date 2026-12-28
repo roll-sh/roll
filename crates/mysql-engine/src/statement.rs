@@ -548,6 +548,8 @@ impl Session {
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
         let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
         // (A program's step may be where this is asked, and a function's call in it the next one.)
+        let copy = list.to_vec();
+        let list = &copy[..];
         let (mut rows, columns) = deep(self.small_query_as(What::Values(&q, list), params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
