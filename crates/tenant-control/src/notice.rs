@@ -81,7 +81,7 @@ impl Catalog {
     /// Whether `account` is told by whoever asks. Then nobody else tells it for a while.
     fn tells(&self, account: &str) -> Result<bool> {
         let now = now_ms();
-        let sql = "UPDATE notices SET sent_ms = ?2, tries = tries + 1 WHERE account = ?1 AND confirmed = 0 AND sent_ms <= CASE WHEN tries < ?3 THEN ?4 ELSE ?5 END";
+        let sql = "UPDATE notices SET sent_ms = ?2, tries = tries + 1 WHERE account = ?1 AND confirmed = 0 AND (sent_ms <= ?5 OR (tries < ?3 AND sent_ms <= ?4))";
         Ok(self.sql().execute(sql, params![account, now, TRIES, now - SENDING_MS, now - DAY_MS])? > 0)
     }
 
