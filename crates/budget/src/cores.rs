@@ -23,6 +23,7 @@ use crate::Who;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -56,11 +57,17 @@ impl Lately {
         now.saturating_duration_since(*EPOCH).as_millis() as u32
     }
 
+    /// Milliseconds from `at` to `now`. None if another thread, which looked at the clock a moment later, was here first.
+    fn since(now: Instant, at: u32) -> u32 {
+        let since = Self::ms(now).wrapping_sub(at);
+        if since > u32::MAX / 2 { 0 } else { since }
+    }
+
     fn get(&self, now: Instant) -> f32 {
         let was = self.0.load(Relaxed);
         let (had, at) = (f32::from_bits(was as u32), (was >> 32) as u32);
         // (Wraps after 49 days: what was then is long gone, and is halved to nothing.)
-        let since = Self::ms(now).wrapping_sub(at);
+        let since = Self::since(now, at);
         if since == 0 || had == 0.0 { had } else { had * (-(since as f32) / HALF.as_millis() as f32).exp2() }
     }
 
@@ -73,7 +80,7 @@ impl Lately {
 /// One node's.
 pub struct Cores {
     state: Mutex<State>,
-    /// Who asked for something last (where what they had is kept), and when that was last somebody else than before.
+    /// Who asked for something last (their name as a number), and when that was last somebody else than before.
     last: AtomicUsize,
     changed: AtomicU32,
     places: usize,
@@ -130,6 +137,10 @@ impl Cores {
         Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
+    fn alone(&self, now: Instant) -> bool {
+        Lately::since(now, self.changed.load(Relaxed)) >= ALONE
+    }
+
     /// How many compute at a time.
     pub fn places(&self) -> usize {
         self.places
@@ -149,7 +160,9 @@ impl Cores {
         database.users += 1;
         let had = [owner.had.clone(), database.had.clone()];
         drop(state);
-        Arc::new(Runs { cores: self.clone(), who: who.clone(), lately: had, now: Mutex::default() })
+        let mut owner = std::hash::DefaultHasher::new();
+        who.owner.hash(&mut owner);
+        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, lately: had, now: Mutex::default() })
     }
 
     /// Somebody waits for a place: who has one gives it back after a slice.
@@ -336,6 +349,8 @@ impl Database {
 pub struct Runs {
     cores: Arc<Cores>,
     who: Who,
+    /// Its owner's name, as a number that isn't zero.
+    owner: usize,
     /// What its owner had, and its database.
     lately: [Arc<Lately>; 2],
     now: Mutex<Now>,
@@ -372,7 +387,8 @@ impl Drop for Runs {
 impl Runs {
     /// Its owner asks for something.
     fn asks(&self) {
-        let (me, cores) = (Arc::as_ptr(&self.lately[0]) as usize, &self.cores);
+        // (By name: what an owner had is forgotten after a while, and is somewhere else when they come back.)
+        let (me, cores) = (self.owner, &self.cores);
         if cores.last.load(Relaxed) != me && cores.last.swap(me, Relaxed) != 0 {
             cores.changed.store(Lately::ms(Instant::now()), Relaxed);
         }
@@ -381,7 +397,12 @@ impl Runs {
     /// Whether its owner takes more than what is taken for granted while others are there.
     pub fn is_heavy(&self) -> bool {
         let now = Instant::now();
-        self.lately[0].get(now) >= HEAVY && Lately::ms(now).wrapping_sub(self.cores.changed.load(Relaxed)) < ALONE
+        self.lately[0].get(now) >= HEAVY && !self.cores.alone(now)
+    }
+
+    /// Whether nobody but its owner asked for anything lately: then there is nobody to take turns with.
+    pub fn is_alone(&self) -> bool {
+        self.cores.alone(Instant::now())
     }
 
     /// The next command.
@@ -726,6 +747,19 @@ mod tests {
 
     fn sum(all: &[Arc<AtomicUsize>]) -> f64 {
         all.iter().map(|d| d.load(Relaxed)).sum::<usize>() as f64
+    }
+
+    /// Several count at once, and each looks at the clock first: who looked first may be here last.
+    #[test]
+    fn a_moment_that_is_over_already_forgets_nothing() {
+        LazyLock::force(&EPOCH);
+        let (had, now) = (Lately::default(), Instant::now() + Duration::from_secs(1));
+        had.add(Duration::from_millis(100), now + Duration::from_millis(3));
+        had.add(Duration::from_millis(100), now);
+        assert!((195_000.0..=200_000.0).contains(&had.get(now)), "{}", had.get(now));
+        let cores = Cores::new(1);
+        cores.changed.store(Lately::ms(now + Duration::from_millis(3)), Relaxed);
+        assert!(!cores.alone(now) && cores.alone(now + Duration::from_secs(20)));
     }
 
     /// First by owner, then by database, however many statements either has, and however short they are.
