@@ -487,9 +487,9 @@ pub struct JoinMeta {
     /// The columns (of the join's row) that ON conditions pushed down into the nullable
     /// side read: the join's own clause still involves them (make_outerjoininfo).
     pub pushed: Vec<usize>,
-    /// A merge join's key directions (descending, nulls first), per hash key: its inputs'
-    /// order (empty: ascending).
-    pub merge_dirs: Vec<(bool, bool)>,
+    /// A merge join's key directions (descending, nulls first), per hash key, with the `<` they are sorted by when it isn't
+    /// the keys' own: its inputs' order (empty: ascending).
+    pub merge_dirs: Vec<(bool, bool, Option<Arc<FuncDef>>)>,
     /// `FROM f(...)` of a PL function (the join of an empty row and its call): EXPLAIN
     /// shows it as the one Function Scan Postgres runs.
     pub from_call: Option<Arc<FromCall>>,

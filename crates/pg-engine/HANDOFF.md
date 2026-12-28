@@ -50805,3 +50805,14 @@ the scan asks every condition of the rows again.
 
 - **Too many rows**: `INSERT INTO t SELECT 1 FROM (SELECT s FROM b ORDER BY s FETCH FIRST 3 ROWS WITH TIES) q` took every row where an index gave the order: nothing above read `s`, so it came as NULL and every row tied. `child_needs` counts the ties' keys.
 - `(f(x)).*` of a function with OUT parameters failed in CREATE VIEW and in SQL functions (42809): a stored call has its OUT parameters as its columns (`stored_result`).
+
+### Two equalities of the same columns under different collations (a371-40)
+
+- **Wrong rows**: `a.x = b.x AND a.x = b.x COLLATE ci` checked one of the two, as did three tables joined under two collations, and an expression equated under `ci` in a class that compares exactly. A class keeps one collation (`ec_coll`, for a
+  class of expressions `XMember::coll`; `class_coll` reads both): a clause of another one is in no class (`other_collation`), is checked as written and isn't merged by the class's order.
+- A merge join sorts each side under its clause's collation by name, the database's default too (`order_under`, `expr_order`), and compares by the same (`JoinMeta::merge_dirs`): before, rows were sorted by one and compared by the other in a
+  database with an ICU default, and `ORDER BY` over such a join came unsorted. An outer join's too. A column or expression merged under two collations is merged by the first; the other clause is a join filter (18.6 can plan both).
+- 18.6 itself gives wrong rows or "mergejoin input data is out of order" for a few of these; `~/.cache/a371/a371-40/colljoin.py` works the right rows out by itself.
+- An equality under a nondeterministic collation carries no other order over: `param_equalities` says under which one it holds. Tests: tests/locale/a371_merge, orderjoin.py beside colljoin.py (two seeds of three in ICU databases).
+- An equality's collation is its operator's (`FuncDef::coll`); where that has none it is derived as assign_collations_walker does (`result_collation`): from what an expression's value is made of, not from what a CASE compares or `length(z)` reads.
+  A clause that compares exactly is never merged by a collation that takes other strings for equal.
