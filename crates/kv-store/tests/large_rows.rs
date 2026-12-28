@@ -108,7 +108,7 @@ fn how_fast() {
             let mut took = Vec::new();
             for _ in 0..5 {
                 let dir = tempfile::tempdir().unwrap();
-                let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Memory).unwrap();
+                let objects = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
                 let options = StoreOptions { spill_dir: Some(dir.path().join("spill")), ..Default::default() };
                 let store = Store::new(Log::start("test", objects, LogConfig::default()).await.unwrap(), options).unwrap();
                 store.create("mysql/a", Duration::ZERO).await.unwrap();
