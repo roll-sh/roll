@@ -36,7 +36,7 @@ pub mod reports;
 pub mod history;
 pub mod logs;
 pub mod runs;
-mod starter;
+pub(crate) mod starter;
 pub(crate) mod store;
 pub(crate) mod writes;
 

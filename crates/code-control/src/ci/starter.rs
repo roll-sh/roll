@@ -285,10 +285,23 @@ fn env_of(v: &Yaml) -> std::result::Result<BTreeMap<String, String>, String> {
     Ok(out)
 }
 
+/// A workflow's `on`: YAML 1.1 reads a bare one as true.
+fn on_of(w: &Yaml) -> Option<&Yaml> {
+    w.get("on").or_else(|| w.get(Yaml::Bool(true)))
+}
+
+/// What `on` says of `event`, null when it's only named; `None` when the workflow doesn't run on it.
+pub(crate) fn trigger<'a>(w: &'a Yaml, event: &str) -> Option<&'a Yaml> {
+    match on_of(w)? {
+        Yaml::String(s) => (s == event).then_some(&Yaml::Null),
+        Yaml::Sequence(l) => l.iter().any(|e| e.as_str() == Some(event)).then_some(&Yaml::Null),
+        m => m.get(event),
+    }
+}
+
 /// Whether a workflow runs on what a check runs on: a push or a pull request.
 fn on_code(w: &Yaml) -> bool {
-    // YAML 1.1 reads a bare `on` as true.
-    let on = w.get("on").or_else(|| w.get(Yaml::Bool(true)));
+    let on = on_of(w);
     let is = |s: &str| matches!(s, "push" | "pull_request" | "merge_group");
     match on {
         Some(Yaml::String(s)) => is(s),
@@ -542,21 +555,29 @@ impl Code {
         for dir in std::iter::once("").chain(folders.iter().map(String::as_str)) {
             wanted.extend(MANIFESTS.iter().map(|m| at(dir, m)).filter(|p| f.names.contains(p)));
         }
-        let workflows = self.store.list_tree(&r.id, head, ".github/workflows")?.unwrap_or_default();
-        wanted.extend(workflows.into_iter().filter(|e| e.kind == EntryKind::File && (e.path.ends_with(".yml") || e.path.ends_with(".yaml"))).map(|e| e.path).take(MAX_WORKFLOWS));
+        wanted.extend(self.workflow_paths(r, head)?.into_iter().take(MAX_WORKFLOWS));
         for path in wanted {
-            let Some(e) = self.store.entry(&r.id, head, &path)? else { continue };
             // A big lock file: that it's there is enough.
-            if self.store.blob_size(&r.id, &e.oid)?.is_none_or(|n| n > MAX_FILE) {
-                continue;
-            }
-            if let Some(file) = self.store.read_file(&r.id, head, &path).await?
-                && let Ok(text) = String::from_utf8(file.data.to_vec())
-            {
+            if let Some(text) = self.small_text(r, head, &path).await? {
                 f.text.insert(path, text);
             }
         }
         Ok((f, folders))
+    }
+
+    /// The repo's GitHub Actions workflow files.
+    pub(crate) fn workflow_paths(&self, r: &RepoRow, head: &ChangesetId) -> Result<Vec<String>> {
+        let files = self.store.list_tree(&r.id, head, ".github/workflows")?.unwrap_or_default();
+        Ok(files.into_iter().filter(|e| e.kind == EntryKind::File && (e.path.ends_with(".yml") || e.path.ends_with(".yaml"))).map(|e| e.path).collect())
+    }
+
+    /// A file's text; `None` when there's none, it isn't text or it's over [`MAX_FILE`].
+    pub(crate) async fn small_text(&self, r: &RepoRow, head: &ChangesetId, path: &str) -> Result<Option<String>> {
+        let Some(e) = self.store.entry(&r.id, head, path)? else { return Ok(None) };
+        if self.store.blob_size(&r.id, &e.oid)?.is_none_or(|n| n > MAX_FILE) {
+            return Ok(None);
+        }
+        Ok(self.store.read_file(&r.id, head, path).await?.and_then(|f| String::from_utf8(f.data.to_vec()).ok()))
     }
 }
 
