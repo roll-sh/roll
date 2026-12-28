@@ -50506,5 +50506,8 @@ entry for each trigram of a string: on a server of 2 GB, where the limit is 192 
 - One deep jsonb value could take many times its size (each path token repeats the keys above it): past 32 MB of them (`gin::ROW_PATHS`) the row is one every search reads.
 - A search by an index without a structure reads the table's rows a batch at a time (`scan::Batches`: 1,024 rows or 4 MB), as it does the candidates a structure names and BRIN's key ranges. A bitmap scan collected all of them first: 240 MB for each
   search of a table of 60,000 rows. Its time stays the table's (18.6 would search its index), and the planner picks the index all the same, as 18.6 does.
+- **One makes a structure, the others wait for it.** Searches that waited while one was given up or piled up found another in its place, or none, and each built its own: twenty at once took the server down. The place is taken by who saw what is in it now
+  (`Watch::replace`), the others look again (`structure`). A builder that is cancelled leaves nothing registered, so that the next one makes it. The size models of GIN and GiST indexes go the same way (`amkeep`): after a VACUUM each waiting planner made one.
+- The log a table's structures follow (`txn/watch.rs`) has a limit in bytes too (128 MB), and a structure that was given up reads none of it: it kept up to 262,144 rows for one that never came.
 - OPEN: the limit is for one index's structure; there is none for all of them together.
 Test session_state::a_search_structure_keeps_to_its_limit.

@@ -142,21 +142,6 @@ fn latest(w: Written) -> Vec<(Vec<u8>, Option<bytes::Bytes>)> {
     out
 }
 
-/// A new state for the model of index `index`, registered, and the time every commit before
-/// it is visible at. (Registered first: every commit after is logged for it.)
-fn registered(t: &Table, index: u32, st: &State, ctx: &ExecCtx) -> Result<crate::storage::SnapshotPin> {
-    let db = &ctx.sess.db;
-    let last = db.store.with_commit_lock(|last| {
-        db.watch.register(t.oid, slot(index, true), st.clone());
-        last
-    });
-    if let Err(e) = db.store.wait_visible(last) {
-        db.watch.forget_index(t.oid, slot(index, true));
-        return Err(e);
-    }
-    Ok(db.store.pin_visible())
-}
-
 /// GIN index `bix`'s pages and statistics (outer None: not for this transaction, whose
 /// catalog is its own; inner: not modelled).
 pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<Option<Option<GinSizes>>> {
@@ -173,51 +158,55 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
     }
     let db = &ctx.sess.db;
     let (index, cat) = (bix.index.oid, ctx.catalog());
-    let this = For {
-        files: (cat.relfilenode(t.oid), cat.relfilenode(index)),
-        fastupdate: fastupdate(bix),
-        history: db.relfiles.of(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
-        form: derive::form(t, &bix.index, ctx),
-    };
-    if let Some(st) = db.watch.state(t.oid, slot(index, true)) {
-        let mut g = crate::exec::search::held(&st, ctx)?;
-        if let Some(k) = g.downcast_mut::<GinKept>()
-            && k.this == this
-            && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), &st, k.ts, u64::MAX)
-        {
-            match k.follow(t, bix, w, ctx) {
-                Ok(true) => return Ok(Some(k.sizes())),
-                Ok(false) => {}
-                Err(e) => {
-                    // (The writes it took off the log aren't all in it.)
-                    *g = Box::new(());
-                    db.watch.forget_index(t.oid, slot(index, true));
-                    return Err(e);
+    // (Again where another planner made it anew while this one waited for it: `search::structure`.)
+    loop {
+        let this = For {
+            files: (cat.relfilenode(t.oid), cat.relfilenode(index)),
+            fastupdate: fastupdate(bix),
+            history: db.relfiles.of(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
+            form: derive::form(t, &bix.index, ctx),
+        };
+        let seen = db.watch.state(t.oid, slot(index, true));
+        if let Some(st) = &seen {
+            let mut g = crate::exec::search::held(st, ctx)?;
+            if let Some(k) = g.downcast_mut::<GinKept>()
+                && k.this == this
+                && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), st, k.ts, u64::MAX)
+            {
+                match k.follow(t, bix, w, ctx) {
+                    Ok(true) => return Ok(Some(k.sizes())),
+                    Ok(false) => {}
+                    Err(e) => {
+                        // (The writes it took off the log aren't all in it.)
+                        *g = Box::new(());
+                        db.watch.forget_index(t.oid, slot(index, true), st);
+                        return Err(e);
+                    }
                 }
             }
         }
-    }
-    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
-    let mut g = crate::exec::search::held(&st, ctx)?;
-    let pin = registered(t, index, &st, ctx)?;
-    let start = index_prefix(t.oid, 0);
-    let mut rows = 0;
-    let raw = db.store.scan(&start, &prefix_end(&start), pin.ts).inspect(|_| rows += 1);
-    let made = gin_model_of(t, bix, raw, ctx);
-    match made {
-        Ok(mut model) => {
-            if let GinMade::Model(m) = &mut model {
-                m.forget_entries();
+        let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
+        let mut g = crate::exec::search::held(&st, ctx)?;
+        let Some(pin) = crate::exec::search::registered(t, slot(index, true), seen, &st, ctx)? else { continue };
+        let start = index_prefix(t.oid, 0);
+        let mut rows = 0;
+        let raw = db.store.scan(&start, &prefix_end(&start), pin.ts).inspect(|_| rows += 1);
+        let made = gin_model_of(t, bix, raw, ctx);
+        return match made {
+            Ok(mut model) => {
+                if let GinMade::Model(m) = &mut model {
+                    m.forget_entries();
+                }
+                let kept = GinKept { this, model, ts: pin.ts, rows, missing: 0 };
+                let n = kept.sizes();
+                *g = Box::new(kept);
+                Ok(Some(n))
             }
-            let kept = GinKept { this, model, ts: pin.ts, rows, missing: 0 };
-            let n = kept.sizes();
-            *g = Box::new(kept);
-            Ok(Some(n))
-        }
-        Err(e) => {
-            db.watch.forget_index(t.oid, slot(index, true));
-            Err(e)
-        }
+            Err(e) => {
+                db.watch.forget_index(t.oid, slot(index, true), &st);
+                Err(e)
+            }
+        };
     }
 }
 
@@ -409,55 +398,58 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
     let (index, cat) = (bix.index.oid, ctx.catalog());
     let files = (cat.relfilenode(t.oid), cat.relfilenode(index));
     let form = derive::form(t, &bix.index, ctx);
-    if let Some(st) = db.watch.state(t.oid, slot(index, true)) {
-        let mut g = crate::exec::search::held(&st, ctx)?;
-        if let Some(k) = g.downcast_mut::<GistKept>()
-            && k.this.files == files
-            && k.this.form == form
-            && k.this.history == db.relfiles.of(t.oid).read().gist_logs.get(&index).map_or(0, |l| l.number())
-            && let to = snap.max(k.ts)
-            && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), &st, k.ts, to)
-            && k.follow(t, bix, w, to, ctx)
-        {
-            return Ok(Some(f(k, snap)));
-        }
-    }
-    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
-    let mut g = crate::exec::search::held(&st, ctx)?;
-    let pin = registered(t, index, &st, ctx)?;
-    let start = index_prefix(t.oid, 0);
-    match gist_model_from(t, bix, indexes, |_| db.store.scan(&start, &prefix_end(&start), pin.ts), ctx) {
-        Ok((model, Follows { history, ops, tids, sums, exact })) => {
-            let model = gist_model(model);
-            let fresh = match model.as_ref() {
-                // (The last of a tuple's: an earlier one went with a VACUUM.)
-                Some((_, rows)) => tids.iter().enumerate().filter(|(e, t)| rows.get(*e as u32).is_empty() && **t != gistlog::GONE).map(|(e, t)| (*t, e as u32)).collect(),
-                None => HashMap::new(),
-            };
-            let mut k = GistKept {
-                this: For { files, fastupdate: false, history, form },
-                model,
-                ts: pin.ts,
-                ops,
-                tids,
-                sums,
-                fresh,
-                of_key: None,
-                changes: Default::default(),
-                floor: pin.ts,
-            };
-            let r = f(&mut k, snap);
-            if exact {
-                *g = Box::new(k);
-            } else {
-                db.watch.forget_index(t.oid, slot(index, true));
+    loop {
+        let seen = db.watch.state(t.oid, slot(index, true));
+        if let Some(st) = &seen {
+            let mut g = crate::exec::search::held(st, ctx)?;
+            if let Some(k) = g.downcast_mut::<GistKept>()
+                && k.this.files == files
+                && k.this.form == form
+                && k.this.history == db.relfiles.of(t.oid).read().gist_logs.get(&index).map_or(0, |l| l.number())
+                && let to = snap.max(k.ts)
+                && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), st, k.ts, to)
+                && k.follow(t, bix, w, to, ctx)
+            {
+                return Ok(Some(f(k, snap)));
             }
-            Ok(Some(r))
         }
-        Err(e) => {
-            db.watch.forget_index(t.oid, slot(index, true));
-            Err(e)
-        }
+        let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
+        let mut g = crate::exec::search::held(&st, ctx)?;
+        let Some(pin) = crate::exec::search::registered(t, slot(index, true), seen, &st, ctx)? else { continue };
+        let start = index_prefix(t.oid, 0);
+        return match gist_model_from(t, bix, indexes, |_| db.store.scan(&start, &prefix_end(&start), pin.ts), ctx) {
+            Ok((model, Follows { history, ops, tids, sums, exact })) => {
+                let model = gist_model(model);
+                let fresh = match model.as_ref() {
+                    // (The last of a tuple's: an earlier one went with a VACUUM.)
+                    Some((_, rows)) => tids.iter().enumerate().filter(|(e, t)| rows.get(*e as u32).is_empty() && **t != gistlog::GONE).map(|(e, t)| (*t, e as u32)).collect(),
+                    None => HashMap::new(),
+                };
+                let mut k = GistKept {
+                    this: For { files, fastupdate: false, history, form },
+                    model,
+                    ts: pin.ts,
+                    ops,
+                    tids,
+                    sums,
+                    fresh,
+                    of_key: None,
+                    changes: Default::default(),
+                    floor: pin.ts,
+                };
+                let r = f(&mut k, snap);
+                if exact {
+                    *g = Box::new(k);
+                } else {
+                    db.watch.forget_index(t.oid, slot(index, true), &st);
+                }
+                Ok(Some(r))
+            }
+            Err(e) => {
+                db.watch.forget_index(t.oid, slot(index, true), &st);
+                Err(e)
+            }
+        };
     }
 }
 

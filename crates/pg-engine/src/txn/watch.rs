@@ -1,7 +1,7 @@
 //! Writes to watched tables, logged as they commit: under the commit lock, before they are
 //! visible to anyone. For structures derived from a table's rows that have to see every
 //! change to them (`exec::search`'s search structures of the index access methods without
-//! stored entries). A structure registers under the commit lock (`Watch::register`), reads
+//! stored entries). A structure registers under the commit lock (`Watch::replace`), reads
 //! the table as of a time every commit before that is visible at, and then takes the writes
 //! committed since from the log (`Watch::pending`, or up to a snapshot's time,
 //! `Watch::pending_to`): no commit falls between the two.
@@ -24,9 +24,13 @@ pub fn slot(index: u32, model: bool) -> u64 {
 
 pub const MODEL: u64 = 1 << 32;
 
-/// Writes a table's log keeps for structures that haven't read them: past that, the table's
+/// Writes a table's log keeps for structures that haven't read them, and their bytes: past that, the table's
 /// structures are dropped (and rebuilt when next needed) rather than the log growing.
 const MAX_LOG: usize = 1 << 18;
+const MAX_LOG_BYTES: usize = 128 << 20;
+
+/// The log position of a structure that reads nothing: one that was given up (`Watch::replace`).
+const NEVER: u64 = u64::MAX;
 
 #[derive(Default)]
 pub struct Watch {
@@ -41,8 +45,23 @@ struct Watched {
     /// new value, None: deleted).
     log: VecDeque<(u64, Vec<u8>, Option<Bytes>)>,
     base: u64,
+    /// The bytes of `log`; and the writes that went by without being logged, nobody reading them.
+    bytes: usize,
+    unread: usize,
     /// Each structure (by slot: `slot`): its state, and the log position it has read up to.
     states: HashMap<u64, (State, u64)>,
+}
+
+impl Watched {
+    /// Drops the log's prefix that every structure has read.
+    fn trim(&mut self) {
+        let end = self.base + self.log.len() as u64;
+        let low = self.states.values().map(|(_, a)| *a).filter(|a| *a != NEVER).min().unwrap_or(end);
+        for (_, k, v) in self.log.drain(..(low - self.base) as usize) {
+            self.bytes -= k.len() + v.map_or(0, |v| v.len());
+        }
+        self.base = low;
+    }
 }
 
 /// The table whose row `key` is (a data key: the table's oid, then index 0).
@@ -62,8 +81,13 @@ impl Watch {
             if let Some(t) = table_of(k)
                 && let Some(w) = tables.get_mut(&t)
             {
-                w.log.push_back((ts, k.clone(), v.clone()));
-                if w.log.len() > MAX_LOG {
+                if w.states.values().all(|(_, at)| *at == NEVER) {
+                    w.unread += 1;
+                } else {
+                    w.bytes += k.len() + v.as_ref().map_or(0, |v| v.len());
+                    w.log.push_back((ts, k.clone(), v.clone()));
+                }
+                if w.log.len().max(w.unread) > MAX_LOG || w.bytes > MAX_LOG_BYTES {
                     over.push(t);
                 }
             }
@@ -95,14 +119,26 @@ impl Watch {
         }
     }
 
-    /// Registers structure `state` of `table` (in `slot`), replacing any it had: it reads
-    /// the log from here on. Called under the store's commit lock.
-    pub fn register(&self, table: u32, slot: u64, state: State) {
+    /// Registers structure `state` in `slot` of `table`, where what is there is still `seen` (None: nothing): it reads the log from
+    /// here on. Called under the store's commit lock where it `reads`. False: another took the place, or it is gone: look again. So one of those who find a structure missing or outdated at once makes it, and the others
+    /// wait for that one. A structure given up reads nothing, and keeps none of the log.
+    pub fn replace(&self, table: u32, slot: u64, seen: Option<&State>, state: State, reads: bool) -> bool {
         let mut tables = self.tables.lock();
-        let w = tables.entry(table).or_default();
-        let at = w.base + w.log.len() as u64;
-        w.states.insert(slot, (state, at));
-        self.any.store(true, Ordering::Release);
+        let now = tables.get(&table).and_then(|w| w.states.get(&slot)).map(|(s, _)| s);
+        let same = match (now, seen) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            let w = tables.entry(table).or_default();
+            let at = if reads { w.base + w.log.len() as u64 } else { NEVER };
+            w.states.insert(slot, (state, at));
+            w.unread = 0;
+            w.trim();
+            self.any.store(true, Ordering::Release);
+        }
+        same
     }
 
     /// The structure registered in `slot` of `table`, if any.
@@ -122,7 +158,7 @@ impl Watch {
         let mut tables = self.tables.lock();
         let w = tables.get_mut(&table)?;
         let (s, at) = w.states.get_mut(&slot)?;
-        if !Arc::ptr_eq(s, state) {
+        if !Arc::ptr_eq(s, state) || *at == NEVER {
             return None;
         }
         let from = (*at - w.base) as usize;
@@ -130,11 +166,7 @@ impl Watch {
         let end = *at + n as u64;
         let out: Vec<_> = w.log.range(from..from + n).filter(|e| e.0 > after).cloned().collect();
         *at = end;
-        // The log's prefix every structure has read goes.
-        let low = w.states.values().map(|(_, a)| *a).min().unwrap_or(end);
-        let drop = (low - w.base) as usize;
-        w.log.drain(..drop);
-        w.base = low;
+        w.trim();
         Some(out)
     }
 
@@ -153,12 +185,14 @@ impl Watch {
         }
     }
 
-    /// Drops the structure in `slot` of `table`.
-    pub fn forget_index(&self, table: u32, slot: u64) {
+    /// Drops the structure in `slot` of `table`, where it is still `state`.
+    pub fn forget_index(&self, table: u32, slot: u64, state: &State) {
         if self.any.load(Ordering::Acquire)
             && let Some(w) = self.tables.lock().get_mut(&table)
+            && w.states.get(&slot).is_some_and(|(s, _)| Arc::ptr_eq(s, state))
         {
             w.states.remove(&slot);
+            w.trim();
         }
     }
 
