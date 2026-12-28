@@ -152,9 +152,9 @@ impl Budget {
                         Some((statements, turns)) => {
                             // What is kept for it beside what it has is for others, or two could wait for just that of each other.
                             place.keeps_no_more();
-                            let (mut waits, mut alone) = (turns.stuck.nobody(), false);
+                            let (mut waits, mut alone) = (turns.line.middle(), false);
                             let got = || place.grow(hold, now - has, all).is_ok() || {
-                                alone = !waits.may(place, now - has, hold, statements);
+                                alone = !waits.may(place.holds(), now - has, hold, statements.load(Relaxed));
                                 alone
                             };
                             turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, got)? && !alone
