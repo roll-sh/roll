@@ -196,7 +196,17 @@ pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
         Value::UInt(n) => *n as i128,
         // Past BIGINT's ends a double is its end, without a word.
         Value::Real(r) => (r.round_ties_even() as i128).clamp(i64::MIN as i128, i64::MAX as i128),
-        Value::Decimal(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
+        // A time is rounded as a time is: 23:59:59.5 is 240000, and not 235960.
+        Value::Time(x) => x.round(0, env.mode.time_truncate_fractional).number() as i128,
+        Value::DateTime(d) if t.kind == Kind::Date => d.date_number() as i128,
+        Value::DateTime(_) | Value::Timestamp(_) => match local(v, env).round(0, env.mode.time_truncate_fractional) {
+            Some(d) => d.number() as i128,
+            None => {
+                past_9999(env)?;
+                0
+            }
+        },
+        Value::Decimal(_) => {
             let d = to_decimal(v, t, env)?;
             let n = d.to_i128().unwrap_or(if d.is_negative() { i128::MIN } else { i128::MAX });
             let c = n.clamp(i64::MIN as i128, u64::MAX as i128);
@@ -887,7 +897,8 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 }
                 Value::Real(r) => r.round_ties_even() as i128,
                 Value::Json(_) => json_number(v, from, "INTEGER", name, env)?.round().clamp(-1e30, 1e30) as i128,
-                _ => whole(&to_decimal(v, from, env)?),
+                Value::Decimal(d) => whole(d),
+                _ => to_i128(v, from, env)?,
             };
             let (lo, hi) = to.int_range();
             let c = n.clamp(lo as i128, hi as i128);
