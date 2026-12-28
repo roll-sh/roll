@@ -50691,6 +50691,19 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
 - **A stored definition can only be asked what the build that stored it asked** (`binder::decisions`; a table of an older version is not made again, whatever `DECISIONS_VERSION` says):
   a new question has no answer in the views, CHECKs and defaults there are, and that is an internal error at each use. Ask with `Reading::known` and take none for "as that
   build did it" (`Binder::has_user_op`: NOT IN's `<>`, a row's operators).
+- **A change to a foreign table connects as whoever's rights its target is used with** (`TableRules::write_as`, `DeletePlan::write_as`): the owner of the innermost view, of the rule or
+  the SECURITY DEFINER function, else the current user, as a scan does by `check_as`. Each target, member and routed leaf carries its own: keep it out of anything ambient, which what a
+  trigger or function runs meanwhile would inherit. A batched row keeps its user. Test fdw_loopback::a_change_through_a_view_connects_as_its_owner.
+- **"The current user" there is the one the statement started as** (`ExecCtx::started_as`, in `Run` with what else a run keeps: a SQL function's statement and a cursor have their own), for
+  its scans too; a routed partition's is who it was at its first row (`reached_abroad`). A function may set another role while the statement runs. Rows not sent yet (`Abroad::pending`) are
+  the run's own, and each node that routes rows sends them at its end (`flush_pending`; MERGE too). Test fdw_loopback::a_statement_keeps_its_login_and_its_batches.
+- **MERGE is refused when a foreign table is among the partitions planning left** (`MergePlan::foreign`), as 18.6: as it starts and in EXPLAIN, wherever its rows go, pruning at start-up doesn't
+  help, and a constant false ON prunes nothing. One that planning pruned is no target, and a new row routed there is sent. Open: an inner join whose condition contradicts itself (`v = 1 AND
+  v = 2`) or a source known to be empty keeps other targets in 18.6 than here; EXPLAIN names the targets otherwise when none is left or ON is constant false;
+  a partition key joined to a constant of the source (`USING (SELECT 40 AS k) q ON p.v = q.k`) prunes there, not here, so that MERGE is refused.
+- Open: ANALYZE of a parent leaves its foreign children and partitions without statistics of their own; 18.6 analyzes them too.
+- A composite's literal is read where it's written (`Binder::with_field_domains`, `check_literal`), in a statement that is only analyzed too. One of a stored definition isn't read again if its
+  domains run functions, and keeps its check (stricter than 18.6: who reads the view needs EXECUTE on them, as for an array of a domain): a build before this may have stored it unread.
 - DDL that names a function asks for it by `Ddl::require_execute`, a built-in one too (CREATE OPERATOR, AGGREGATE, CONVERSION, a range's `subtype_diff`, estimators). CREATE CAST asks for
   none, as 18.6. Golden `a369_operator_functions`.
 - A function registered in `sql/func` that 18.6's pg_proc doesn't have is found as pg_catalog's, before an extension's of the same name: don't add any. (`gen_random_bytes` is one, and stays until stored
@@ -50699,11 +50712,12 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   (`bind_call` binds without planning).
 - **Not as 18.6, on purpose, don't align it**: a plan that a role made who may run a function gives another role of the session, who may not, nothing of it: not the
   constant it was folded to, nor its body in place of the call. 18.6 answers there, because the call is gone from the plan it keeps; where the function would run again it
-  refuses as ours does. A right isn't relaxed without a proof that nothing crosses with it, and there is none. (Decided 2026-12-28;
+  refuses as ours does. A right isn't relaxed without a proof that nothing crosses with it, and there is none. So with a domain's CHECK over an SQL function: 18.6 keeps the check for the
+  session with the function's body in it, once somebody who may run it has used the domain. (Decided 2026-12-28;
   kept_plans::a_kept_plan_gives_nothing_of_a_function_its_runner_may_not_call.)
 - Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
   row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
-  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator isn't asked for; a refused aggregate as a window function is called an aggregate in the error (18.6: a function); a statement refused as a PL/pgSQL FOR loop opens it has no CONTEXT line of its own; a SQL function that returns a composite of
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator isn't asked for, nor normalize()'s and IS NORMALIZED's, nor the `=` of a built-in type that rows are grouped by; a composite's field that is a domain over a composite isn't looked into when a literal is read, in plain statements too: neither its CHECK nor EXECUTE on what that calls; a foreign table's column of a domain is read without its CHECK, and what that calls isn't asked for; a refused aggregate as a window function is called an aggregate in the error (18.6: a function); a statement refused as a PL/pgSQL FOR loop opens it has no CONTEXT line of its own; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
 - Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.35, a built-in CHECK 30.81 / 30.88, a user's functions in CHECK, DEFAULT and
   index 80.41 / 82.71, a domain whose check calls one 69.61 / 71.69. `Catalog::may_execute` answers from the function's own grants where it can; the role's memberships are the dear part.

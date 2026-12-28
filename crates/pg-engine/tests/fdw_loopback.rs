@@ -471,3 +471,174 @@ fn analyzed_foreign_table_estimates() {
         assert!(p.contains(want), "{q}: {p}");
     }
 }
+
+/// A change through a view reaches the other server as the user the view's owner is there, whoever runs it
+/// (ExecGetResultRelCheckAsUser): sent whole, row by row and in batches, through a view of a view, a partitioned table and a
+/// rule. With security_invoker, and for the table itself, as whoever runs it.
+#[test]
+fn a_change_through_a_view_connects_as_its_owner() {
+    let (_data, engine) = loopback();
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    for q in [
+        "CREATE ROLE hi",
+        "CREATE ROLE lo",
+        "CREATE ROLE nomap",
+        "CREATE ROLE r_hi LOGIN",
+        "CREATE ROLE r_lo LOGIN",
+        "CREATE TABLE b (i int, v int)",
+        "CREATE TABLE log (who name, op text, i int)",
+        "CREATE FUNCTION lg() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN INSERT INTO public.log VALUES (session_user, tg_op, coalesce(new.i, old.i)); \
+         IF tg_op = ''DELETE'' THEN RETURN old; END IF; RETURN new; END'",
+        "CREATE TRIGGER lg BEFORE INSERT OR UPDATE OR DELETE ON b FOR EACH ROW EXECUTE FUNCTION lg()",
+        "GRANT ALL ON b TO r_hi, r_lo",
+        "DROP USER MAPPING FOR PUBLIC SERVER loopback",
+        "CREATE USER MAPPING FOR hi SERVER loopback OPTIONS (user 'r_hi', password_required 'false')",
+        "CREATE USER MAPPING FOR lo SERVER loopback OPTIONS (user 'r_lo', password_required 'false')",
+        "CREATE FOREIGN TABLE f (i int, v int) SERVER loopback OPTIONS (schema_name 'public', table_name 'b')",
+        "CREATE FOREIGN TABLE f5 (i int, v int) SERVER loopback OPTIONS (schema_name 'public', table_name 'b', batch_size '5')",
+        "CREATE VIEW v AS SELECT * FROM f",
+        "ALTER VIEW v OWNER TO lo",
+        "CREATE VIEW v5 AS SELECT * FROM f5",
+        "ALTER VIEW v5 OWNER TO lo",
+        "CREATE VIEW vv AS SELECT * FROM v",
+        "ALTER VIEW vv OWNER TO hi",
+        "CREATE VIEW vi WITH (security_invoker) AS SELECT * FROM f",
+        "ALTER VIEW vi OWNER TO lo",
+        "CREATE VIEW vn AS SELECT * FROM f",
+        "ALTER VIEW vn OWNER TO nomap",
+        "CREATE TABLE p (i int, v int) PARTITION BY LIST (v)",
+        "CREATE FOREIGN TABLE p1 PARTITION OF p FOR VALUES IN (1) SERVER loopback OPTIONS (schema_name 'public', table_name 'b')",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "CREATE VIEW vp AS SELECT * FROM p",
+        "ALTER VIEW vp OWNER TO lo",
+        // (Each changes the remote table by itself, for whoever runs it.)
+        "CREATE FUNCTION merges(n int) RETURNS int LANGUAGE plpgsql AS 'BEGIN MERGE INTO p USING (SELECT n AS i) s ON p.i = s.i AND p.v = 2 \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.i, 1); RETURN n - 100; END'",
+        "CREATE FUNCTION inserts(n int) RETURNS int LANGUAGE plpgsql AS 'BEGIN INSERT INTO f VALUES (n, 1); RETURN n - 100; END'",
+        "CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM merges(new.i + 100); RETURN new; END'",
+        "CREATE FOREIGN TABLE f6 (i int, v int) SERVER loopback OPTIONS (schema_name 'public', table_name 'b')",
+        "CREATE TRIGGER tr BEFORE INSERT ON f6 FOR EACH ROW EXECUTE FUNCTION tr()",
+        "CREATE VIEW v6 AS SELECT * FROM f6",
+        "ALTER VIEW v6 OWNER TO lo",
+        "GRANT ALL ON f, f5, f6, v, v5, v6, vv, vi, vn, p, p1, p2, vp TO hi, lo, nomap",
+    ] {
+        run(&mut s, q);
+    }
+    let as_hi = |s: &mut Session, q: &str| {
+        run(s, "SET ROLE hi");
+        let r = s.query(q).map(|_| ()).map_err(|e| e.message.to_string());
+        run(s, "RESET ROLE");
+        let log = run(s, "SELECT string_agg(who || ' ' || op || ' ' || i, ', ' ORDER BY i, op) FROM log");
+        run(s, "TRUNCATE log");
+        (r, log.join(""))
+    };
+    for (q, who) in [
+        ("INSERT INTO f VALUES (1, 1)", "r_hi INSERT 1"),
+        ("INSERT INTO v VALUES (2, 1)", "r_lo INSERT 2"),
+        ("INSERT INTO v5 SELECT i, 1 FROM generate_series(3, 9) i", "r_lo INSERT 3, r_lo INSERT 4, r_lo INSERT 5, r_lo INSERT 6, r_lo INSERT 7, r_lo INSERT 8, r_lo INSERT 9"),
+        ("INSERT INTO vv VALUES (10, 1)", "r_lo INSERT 10"),
+        ("INSERT INTO vi VALUES (11, 1)", "r_hi INSERT 11"),
+        ("INSERT INTO vp VALUES (12, 1)", "r_lo INSERT 12"),
+        ("UPDATE v SET v = 2 WHERE i = 2", "r_lo UPDATE 2"),
+        ("UPDATE v SET v = 2 + (random() * 0)::int WHERE i = 3", "r_lo UPDATE 3"),
+        ("UPDATE vi SET v = 2 WHERE i = 4", "r_hi UPDATE 4"),
+        ("DELETE FROM v WHERE i = 2", "r_lo DELETE 2"),
+        ("DELETE FROM v WHERE i = 3 AND random() < 2 RETURNING i", "r_lo DELETE 3"),
+        ("DELETE FROM vv WHERE i = 5", "r_lo DELETE 5"),
+        ("DELETE FROM f WHERE i = 1", "r_hi DELETE 1"),
+        ("WITH d AS (DELETE FROM v WHERE i = 6 RETURNING i) INSERT INTO f SELECT i + 100, 1 FROM d", "r_lo DELETE 6, r_hi INSERT 106"),
+        // What runs meanwhile connects as whoever runs it, not as the view's owner.
+        ("INSERT INTO v VALUES (merges(130), 1)", "r_lo INSERT 30, r_hi INSERT 130"),
+        ("INSERT INTO v VALUES (31, 1) RETURNING merges(131)", "r_lo INSERT 31, r_hi INSERT 131"),
+        ("INSERT INTO v VALUES (inserts(132), 1)", "r_lo INSERT 32, r_hi INSERT 132"),
+        ("INSERT INTO v6 VALUES (33, 1)", "r_lo INSERT 33, r_hi INSERT 133"),
+        ("UPDATE v SET v = merges(134) WHERE i = 30", "r_lo UPDATE 30, r_hi INSERT 134"),
+        ("DELETE FROM v WHERE i = merges(130 + (random() * 0)::int) AND i = 30", "r_lo DELETE 30, r_hi INSERT 130"),
+        // A partition that planning pruned is none of a MERGE's targets: a new row may go there.
+        ("MERGE INTO p USING (SELECT 40 AS i) s ON p.i = s.i AND p.v = 2 WHEN NOT MATCHED THEN INSERT VALUES (s.i, 1)", "r_hi INSERT 40"),
+        ("MERGE INTO vp USING (SELECT 41 AS i) s ON vp.i = s.i AND vp.v = 2 WHEN NOT MATCHED THEN INSERT VALUES (s.i, 1)", "r_lo INSERT 41"),
+        ("MERGE INTO vp USING (SELECT merges(142) AS i) s ON vp.i = s.i AND vp.v = 2 WHEN NOT MATCHED THEN INSERT VALUES (s.i, 1)", "r_lo INSERT 42, r_hi INSERT 142"),
+    ] {
+        let (r, log) = as_hi(&mut s, q);
+        assert_eq!(r, Ok(()), "{q}");
+        assert!(log.contains(who) && log.matches("r_").count() == who.matches("r_").count(), "{q}: {log}, not {who}");
+    }
+    for q in [
+        "MERGE INTO p USING (SELECT 50 AS i) s ON p.i = s.i WHEN NOT MATCHED THEN INSERT VALUES (s.i, 2)",
+        "MERGE INTO vp USING (SELECT 50 AS i) s ON false WHEN NOT MATCHED THEN INSERT VALUES (s.i, 1)",
+        "MERGE INTO vp USING (SELECT 50 AS i) s ON NULL WHEN NOT MATCHED THEN INSERT VALUES (s.i, 2)",
+        "EXPLAIN MERGE INTO p USING (SELECT 50 AS i) s ON false WHEN MATCHED THEN DO NOTHING",
+    ] {
+        let (r, log) = as_hi(&mut s, q);
+        assert_eq!(r, Err("cannot execute MERGE on relation \"p1\"".to_string()), "{q}");
+        assert!(!log.contains("r_"), "{q}: {log}");
+    }
+    let (r, _) = as_hi(&mut s, "INSERT INTO vn VALUES (20, 1)");
+    assert_eq!(r, Err("user mapping not found for user \"nomap\", server \"loopback\"".to_string()));
+}
+
+/// The login on the other server is settled as a statement starts, a routed partition's at its first row and a cursor's as it
+/// is opened, whatever role a function sets meanwhile. A batch's rows are sent at the end of their own statement.
+#[test]
+fn a_statement_keeps_its_login_and_its_batches() {
+    let (_data, engine) = loopback();
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    for q in [
+        "CREATE ROLE hi",
+        "CREATE ROLE lo",
+        "GRANT lo TO hi",
+        "CREATE ROLE r_hi LOGIN",
+        "CREATE ROLE r_lo LOGIN",
+        "CREATE TABLE b (i int, who name DEFAULT session_user)",
+        "CREATE VIEW w AS SELECT session_user::text AS who",
+        "GRANT ALL ON b, w TO r_hi, r_lo",
+        "DROP USER MAPPING FOR PUBLIC SERVER loopback",
+        "CREATE USER MAPPING FOR hi SERVER loopback OPTIONS (user 'r_hi', password_required 'false')",
+        "CREATE USER MAPPING FOR lo SERVER loopback OPTIONS (user 'r_lo', password_required 'false')",
+        "CREATE FOREIGN TABLE f (i int) SERVER loopback OPTIONS (schema_name 'public', table_name 'b')",
+        "CREATE FOREIGN TABLE fw (who text) SERVER loopback OPTIONS (schema_name 'public', table_name 'w')",
+        "CREATE TABLE p (i int, v int) PARTITION BY LIST (v)",
+        "CREATE TABLE b1 (i int, v int, who name DEFAULT session_user)",
+        "GRANT ALL ON b1 TO r_hi, r_lo",
+        "CREATE FOREIGN TABLE p1 PARTITION OF p FOR VALUES IN (1) SERVER loopback OPTIONS (schema_name 'public', table_name 'b1', batch_size '10')",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)",
+        "CREATE TABLE l (i int)",
+        // (`n` = `at`: the role is `lo` from there on.)
+        "CREATE FUNCTION sw(n int, at int) RETURNS int LANGUAGE plpgsql AS 'BEGIN IF n = at THEN SET LOCAL ROLE lo; END IF; RETURN n; END'",
+        "CREATE FUNCTION failed(n int) RETURNS int LANGUAGE plpgsql AS 'BEGIN BEGIN INSERT INTO l VALUES (n); PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; RETURN n; END'",
+        "CREATE FUNCTION cur() RETURNS refcursor LANGUAGE plpgsql SECURITY DEFINER AS 'DECLARE c refcursor := ''cc''; BEGIN OPEN c FOR SELECT who FROM fw; RETURN c; END'",
+        "ALTER FUNCTION cur() OWNER TO lo",
+        "GRANT ALL ON f, fw, p, p1, p2, l TO hi, lo",
+    ] {
+        run(&mut s, q);
+    }
+    let mut as_hi = |q: &[&str], then: &str| {
+        run(&mut s, "BEGIN");
+        run(&mut s, "SET LOCAL ROLE hi");
+        let mut last = Vec::new();
+        for q in q {
+            last = run(&mut s, q);
+        }
+        run(&mut s, "COMMIT");
+        let r = if then.is_empty() { last } else { run(&mut s, then) };
+        run(&mut s, "TRUNCATE b, b1, p2");
+        r.join(" ")
+    };
+    let b = "SELECT string_agg(i || ' ' || who, ', ' ORDER BY i) FROM b";
+    let b1 = "SELECT string_agg(i || ' ' || who, ', ' ORDER BY i) FROM b1";
+    for (q, then, want) in [
+        (&["INSERT INTO f VALUES (sw(1, 1))"][..], b, "1 r_hi"),
+        (&["INSERT INTO f SELECT sw(i, 2) FROM generate_series(1, 3) i"], b, "1 r_hi, 2 r_hi, 3 r_hi"),
+        (&["INSERT INTO p SELECT sw(i, 1), 1 FROM generate_series(1, 2) i"], b1, "1 r_lo, 2 r_lo"),
+        (&["INSERT INTO p SELECT sw(i, 2), 1 FROM generate_series(1, 3) i"], b1, "1 r_hi, 2 r_hi, 3 r_hi"),
+        (&["SELECT sw(1, 1), (SELECT who FROM fw)"], "", "Text(\"r_hi\")"),
+        (&["SELECT cur()", "FETCH ALL FROM cc"], "", "Text(\"r_lo\")"),
+        (&["DECLARE cc CURSOR FOR SELECT who FROM fw", "SET LOCAL ROLE lo", "FETCH ALL FROM cc"], "", "Text(\"r_hi\")"),
+        (&["MERGE INTO p USING generate_series(1, 12) g(n) ON p.i = n AND p.v = 2 WHEN NOT MATCHED THEN INSERT VALUES (n, 1)"], "SELECT 'n' || count(*) FROM b1", "n12"),
+        (&["INSERT INTO p VALUES (5, 2)", "MERGE INTO p USING (SELECT 5 AS i) s ON p.i = s.i AND p.v = 2 WHEN MATCHED THEN UPDATE SET v = 1"], b1, "5 r_hi"),
+        (&["INSERT INTO p SELECT failed(i), 1 FROM generate_series(1, 5) i"], "SELECT 'n' || count(*) FROM b1", "n5"),
+    ] {
+        let got = as_hi(q, then);
+        assert!(got.contains(want) && (want.contains("r_lo") || !got.contains("r_lo")), "{q:?}: {got}, not {want}");
+    }
+}

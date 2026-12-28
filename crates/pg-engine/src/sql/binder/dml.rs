@@ -476,6 +476,8 @@ impl Binder<'_, '_> {
             view,
             view_checks: Vec::new(),
             part_check,
+            write_as: None,
+            routed: None,
         })
     }
 
@@ -1293,7 +1295,8 @@ impl Binder<'_, '_> {
             self.require_view_bodies(v, true);
         }
         self.note_new_row(&rules, &target);
-        let plan_checks = rules.view_checks.clone();
+        rules.write_as = self.as_target_role(view.as_ref(), |b| Ok(b.check_as))?;
+        let (plan_checks, write_as) = (rules.view_checks.clone(), rules.write_as);
         let plan = InsertPlan {
             rules,
             source: Arc::new(source),
@@ -1305,7 +1308,7 @@ impl Binder<'_, '_> {
             overriding_system: over_system,
             overriding_user: over_user,
             sys: self.want_sys,
-            route: leaf_view_checks(self.partition_routing(&t)?, &plan_checks),
+            route: leaves_of(self.partition_routing(&t)?, &plan_checks, write_as),
             copy: None,
             // (Through an updatable view: its relation's alias in the view.)
             alias: match &view {
@@ -2732,7 +2735,7 @@ impl Binder<'_, '_> {
                     written: Vec::new(),
                     phv_quals: Vec::new(),
                     phv_proj: false,
-                    check_as: self.check_as,
+                    check_as: self.as_target_role(updatable, |b| Ok(b.check_as))?,
                     secured: None,
                     rti: self.next_rti(),
                     useful: Default::default(),
@@ -3025,6 +3028,7 @@ impl Binder<'_, '_> {
             }
             _ => {}
         }
+        let rti = self.next_rti();
         let mut tp = match &tview {
             Some(v) => {
                 let (p, cols) = self.bind_view_query(v)?;
@@ -3063,9 +3067,9 @@ impl Binder<'_, '_> {
                     written: Vec::new(),
                     phv_quals: Vec::new(),
                     phv_proj: false,
-                    check_as: self.check_as,
+                    check_as: self.as_target_role(view, |b| Ok(b.check_as))?,
                     secured: None,
-                    rti: self.next_rti(),
+                    rti,
                     useful: Default::default(),
                     params: Default::default(),
                     reltarget: Default::default(),
@@ -3139,6 +3143,9 @@ impl Binder<'_, '_> {
             (false, true) => JoinKind::Right,
             (true, true) => JoinKind::Full,
         };
+        // (A constant false condition is the join's own: it prunes none of the target's members.)
+        let never = matches!(&cond, Expr::Const(Value::Bool(false) | Value::Null, _));
+        let all = if inh && never { foreign_targets(&tp, rti) } else { Vec::new() };
         let plan = super::optimize::join(
             &self.cat,
             kind,
@@ -3149,11 +3156,13 @@ impl Binder<'_, '_> {
             off,
             nt,
         );
+        let foreign = if inh && !never { foreign_targets(&plan, rti) } else { all };
         let _ = rv;
 
         // WHEN clauses.
         let mut rules = self.table_rules(t)?;
         self.apply_view_defaults(&mut rules, view, false)?;
+        rules.write_as = self.as_target_role(view, |b| Ok(b.check_as))?;
         if let Some(v) = view {
             rules.view_checks = v.checks();
         }
@@ -3344,7 +3353,7 @@ impl Binder<'_, '_> {
         }
         // (Through an updatable view, its base table's.)
         let route = if tview.is_none() {
-            self.partition_routing(t)?
+            leaves_of(self.partition_routing(t)?, &[], rules.write_as)
         } else {
             None
         };
@@ -3360,6 +3369,7 @@ impl Binder<'_, '_> {
             old_new,
             sys: self.want_sys && tview.is_none(),
             members,
+            foreign,
             route,
             alias: ast::shown_alias(rv),
         };
@@ -3400,6 +3410,7 @@ impl Binder<'_, '_> {
         rules
             .triggers
             .retain(|tr| tr.trig.tgtype & crate::catalog::trigger_type::ROW != 0);
+        rules.write_as = main.write_as;
         // (The views' check options over its columns, as `update_member`'s.)
         rules.view_checks = main
             .view_checks
@@ -3605,6 +3616,7 @@ impl Binder<'_, '_> {
                 recheck.secure.splice(0..0, levels.iter().cloned());
                 Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
+            rules.write_as = self.as_target_role(view.as_ref(), |b| Ok(b.check_as))?;
             let mut members = Vec::new();
             let mut route = None;
             if inh {
@@ -3612,7 +3624,7 @@ impl Binder<'_, '_> {
                     members.push(self.update_member(&t, &child, &rules, &sets)?);
                 }
                 // Rows leaving their partition move through the partitioned table named.
-                route = self.partition_routing(&t)?;
+                route = leaves_of(self.partition_routing(&t)?, &[], rules.write_as);
             }
             let plan = UpdatePlan {
                 rules,
@@ -3656,6 +3668,7 @@ impl Binder<'_, '_> {
                 ..c.clone()
             })
             .collect();
+        rules.write_as = main.write_as;
         rules.view_checks = main
             .view_checks
             .iter()
@@ -3745,9 +3758,11 @@ impl Binder<'_, '_> {
                     });
                 }
             }
+            let write_as = self.as_target_role(view.as_ref(), |b| Ok(b.check_as))?;
             let view = self.cat.views.contains_key(&t.oid);
             let plan = DeletePlan {
                 table: t.clone(),
+                write_as,
                 triggers,
                 source: Arc::new(source),
                 returning,
@@ -3767,17 +3782,26 @@ impl Binder<'_, '_> {
     }
 }
 
-/// The views' check options of an INSERT routed into foreign partitions, as each foreign
-/// leaf's (ExecInitPartitionInfo's mapped WCOs): its server's stored row is what they check.
-fn leaf_view_checks(
+/// The foreign tables `p` reads as rows of the target whose range table entry is `rti`.
+fn foreign_targets(p: &Plan, rti: crate::sql::plan::Rti) -> Vec<u32> {
+    match p {
+        Plan::Scan(s) => (s.with_key && s.rti == rti && s.table.foreign.is_some()).then_some(s.table.oid).into_iter().collect(),
+        _ => crate::sql::explain::plan_inputs(p).into_iter().flat_map(|c| foreign_targets(c, rti)).collect(),
+    }
+}
+
+/// `route` with what the statement adds to its foreign leaves: the views' check options as each leaf's
+/// (ExecInitPartitionInfo's mapped WCOs), since its server's stored row is what they check, and `TableRules::write_as`.
+fn leaves_of(
     route: Option<Arc<crate::sql::plan::PartRouting>>,
     checks: &[(String, crate::sql::expr::Expr)],
+    write_as: Option<u32>,
 ) -> Option<Arc<crate::sql::plan::PartRouting>> {
     let route = route?;
-    if checks.is_empty() || !route.planned().iter().any(|l| l.rules.table.foreign.is_some()) {
+    if checks.is_empty() && write_as.is_none() || !route.planned().iter().any(|l| l.rules.table.foreign.is_some()) {
         return Some(route);
     }
-    let extra = crate::sql::plan::LeafExtra { view_checks: checks.to_vec(), ..Default::default() };
+    let extra = crate::sql::plan::LeafExtra { view_checks: checks.to_vec(), write_as, ..Default::default() };
     Some(Arc::new(Arc::unwrap_or_clone(route).with_extra(extra)))
 }
 

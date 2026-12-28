@@ -1941,7 +1941,7 @@ impl Ddl<'_, '_> {
         ));
         self.ctx.sess.framed(delete, |_| {
             for (k, r) in &gone {
-                crate::exec::dml::delete_row(t, bixs, k, r, self.ctx)?;
+                crate::exec::dml::delete_row(t, None, bixs, k, r, self.ctx)?;
             }
             Ok(())
         })?;

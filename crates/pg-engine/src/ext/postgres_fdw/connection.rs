@@ -557,7 +557,7 @@ pub fn pre_prepare(sess: &crate::session::state::SessionState) -> Result<()> {
 
 /// XACT_EVENT_ABORT: every remote transaction rolls back.
 pub fn abort(sess: &crate::session::state::SessionState) {
-    super::modify::discard_pending();
+    super::modify::forget_member_rows();
     let mut r = sess.remote.borrow_mut();
     let st = &mut r.fdw;
     if !st.xact_got_connection {

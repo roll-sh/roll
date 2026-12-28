@@ -597,9 +597,13 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
                 {
                     return Err(e);
                 }
+                if leaf.rules.table.is_foreign() {
+                    ctx.reached_abroad(routing.id, leaf.rules.table.oid);
+                }
                 moved_to_default(leaf.rules.table.oid)?;
-                // (Not a default one, whose rows are each looked at.)
-                if !matches!(bound, crate::catalog::PartBound::Default) {
+                // (Not a default one, whose rows are each looked at, nor a foreign one, reached anew by each statement run in
+                // this context.)
+                if !matches!(bound, crate::catalog::PartBound::Default) && !leaf.rules.table.is_foreign() {
                     ctx.leaves_held.set((routing.id, if id == routing.id { held | bit } else { bit }));
                 }
                 return Ok(*l);
@@ -679,7 +683,8 @@ fn router_now(routing: &PartRouting, oid: u32, ctx: &ExecCtx) -> Result<PartRout
     let mut now = ctx.routes_now.borrow_mut();
     let found = now.get_or_insert_default().found.entry(routing.id).or_default();
     let to: Vec<usize> = (leaves.into_iter())
-        .map(|l| {
+        .map(|mut l| {
+            l.rules.routed = Some(routing.id);
             let is = |x: &PartLeaf| x.rules.table.oid == l.rules.table.oid;
             let known = routing.planned().iter().position(is).or_else(|| found.iter().position(|x| is(x)).map(|n| routing.planned().len() + n));
             known.unwrap_or_else(|| {
@@ -798,6 +803,7 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
     let now = b.cat.table(table.oid).cloned().ok_or_else(|| crate::error::internal(format!("could not open relation with OID {}", table.oid)))?;
     let mut leaf = b.part_leaf(&routing.router.table, &now)?;
     routing.extra.put(&mut leaf, &routing.router.table);
+    leaf.rules.routed = Some(routing.id);
     ctx.routes_now.borrow_mut().get_or_insert_default().leaves.insert((routing.id, i), std::rc::Rc::new(leaf));
     Ok(())
 }
@@ -3594,7 +3600,7 @@ fn fk_parent_action(
                         if before && (!trigger::before_delete(&rules.triggers, &leaf, &crow, ctx)? || !untouched(&dkey, "deleted")?) {
                             continue;
                         }
-                        delete_row(&leaf, &rules.indexes, &dkey, &crow, ctx)?;
+                        delete_row(&leaf, rules.write_as, &rules.indexes, &dkey, &crow, ctx)?;
                         if trigger::wants_after(&rules.triggers, tt::DELETE, ctx) {
                             queue.push(AfterRow {
                                 event: tt::DELETE,
@@ -3885,16 +3891,17 @@ fn ri_restrict_period_query(cat: &crate::catalog::Catalog, parent: &Table, child
     Frame::Query { kind: "SQL statement", text, shift: 0 }
 }
 
-/// Delete one row (already locked): data and index entries. (Referential actions are AFTER
-/// triggers.)
+/// Delete one row (already locked): data and index entries; a foreign table's as `write_as` (`TableRules::write_as`).
+/// (Referential actions are AFTER triggers.)
 pub fn delete_row(
     t: &Table,
+    write_as: Option<u32>,
     indexes: &[BoundIndex],
     dkey: &[u8],
     old: &[Value],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    delete_row_with(t, indexes, dkey, old, false, ctx)
+    delete_row_with(t, write_as, indexes, dkey, old, false, ctx)
 }
 
 /// A postgres_fdw row's DELETE: what its remote statement returns (store_returning_result)
@@ -3904,6 +3911,7 @@ pub fn delete_row(
 #[inline(never)]
 fn foreign_delete_returning(
     t: &Table,
+    write_as: Option<u32>,
     dkey: &[u8],
     back: crate::ext::postgres_fdw::modify::Back,
     map: Option<&[Option<usize>]>,
@@ -3912,7 +3920,7 @@ fn foreign_delete_returning(
 ) -> Result<()> {
     let cols = back.cols.clone();
     let _back = crate::ext::postgres_fdw::modify::with_back(back);
-    let Some(row) = crate::ext::postgres_fdw::modify::delete(t, dkey, ctx)? else { return Ok(()) };
+    let Some(row) = crate::ext::postgres_fdw::modify::delete(t, write_as, dkey, ctx)? else { return Ok(()) };
     for c in cols {
         let at = match map {
             Some(m) => m.iter().position(|x| *x == Some(c)),
@@ -3932,6 +3940,7 @@ fn foreign_delete_returning(
 /// statistics by the caller then (`DeleteNode::uncounted`).
 fn delete_row_with(
     t: &Table,
+    write_as: Option<u32>,
     indexes: &[BoundIndex],
     dkey: &[u8],
     old: &[Value],
@@ -3939,7 +3948,7 @@ fn delete_row_with(
     ctx: &ExecCtx,
 ) -> Result<()> {
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
-        return crate::ext::postgres_fdw::modify::delete(t, dkey, ctx).map(|_| ());
+        return crate::ext::postgres_fdw::modify::delete(t, write_as, dkey, ctx).map(|_| ());
     }
     ssi_change(t, indexes, dkey, old, None, ctx)?;
     // heap_delete sets its xmax: writers of its unique keys wait for us now.
@@ -4115,7 +4124,7 @@ pub fn update_row_rls(
     check_row_except(rules, RowRls::of(rls), &new, &|i| !set(i) && old.get(i).zip(new.get(i)).is_some_and(|(a, b)| a.same_image(b)), ctx)?;
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
-        return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
+        return crate::ext::postgres_fdw::modify::update(t, rules.write_as, dkey, old, new, ctx);
     }
     ssi_change(t, &rules.indexes, dkey, old, Some(&new), ctx)?;
     // heap_update sets the old version's xmax: writers of its unique keys wait for us now.
@@ -4512,7 +4521,7 @@ pub fn insert_prepared(
         // (ON CONFLICT DO NOTHING goes to the server; other ON CONFLICT specifications
         // found no arbiter index while planning.)
         let do_nothing = on_conflict.is_some_and(|c| matches!(c.action, crate::sql::plan::ConflictAction::Nothing));
-        let Some(row) = modify::insert(t, p.row, do_nothing, ctx)? else {
+        let Some(row) = modify::insert(t, ctx.writes_as(rules), p.row, do_nothing, ctx)? else {
             return Ok(Inserted::Skipped);
         };
         if trigger::wants_after(&rules.triggers, tt::INSERT, ctx) {
@@ -6757,7 +6766,7 @@ fn member_at<T>(members: &[T], table: impl Fn(&T) -> u32, dkey: &[u8]) -> Option
 /// own columns may be more than the named table's, in another order, so it is read again by
 /// its key, unless its layout is the named table's.
 fn member_row(
-    t: &Table,
+    (t, write_as): (&Table, Option<u32>),
     map: &[Option<usize>],
     src: &[Value],
     dkey: &[u8],
@@ -6786,7 +6795,7 @@ fn member_row(
             && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t)
             && crate::ext::postgres_fdw::modify::catalog_tgtypes(&ctx.catalog(), t.oid).iter().any(|ty| ty & crate::catalog::trigger_type::ROW != 0)
         {
-            crate::ext::postgres_fdw::modify::fill_member_row(t, &mut row, &missing, dkey, ctx)?;
+            crate::ext::postgres_fdw::modify::fill_member_row(t, write_as, &mut row, &missing, dkey, ctx)?;
         }
         return Ok(row);
     }
@@ -7064,7 +7073,7 @@ pub(super) fn move_row(
     {
         return Ok(None);
     }
-    delete_row(t, &rules.indexes, dkey, old, ctx)?;
+    delete_row(t, rules.write_as, &rules.indexes, dkey, old, ctx)?;
     // Queued with the insert's events, which fire after it.
     if trigger::wants_after(&rules.triggers, tt::DELETE, ctx) {
         routed_after.push((
@@ -7334,7 +7343,7 @@ impl Node for UpdateNode {
                 Locked::Gone | Locked::Skipped => continue,
                 Locked::Later => return Err(triggered_change("updated")),
                 Locked::Same => match map {
-                    Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
+                    Some(map) => member_row((&t, self.plan.rules.write_as), map, &src, &dkey, ctx)?,
                     None => src[..n].to_vec(),
                 },
                 Locked::Newer(bytes) => {
@@ -8430,7 +8439,7 @@ impl DeleteNode {
             Locked::Gone | Locked::Skipped => return Ok(None),
             Locked::Later => return Err(triggered_change("deleted")),
             Locked::Same => match map {
-                Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
+                Some(map) => member_row((&t, self.plan.write_as), map, &src, &dkey, ctx)?,
                 None => src[..n].to_vec(),
             },
             Locked::Newer(bytes) => {
@@ -8463,11 +8472,11 @@ impl DeleteNode {
             });
             match back {
                 Some(back) if crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), &t) => {
-                    foreign_delete_returning(&t, &dkey, back, map, &mut src, ctx)?
+                    foreign_delete_returning(&t, self.plan.write_as, &dkey, back, map, &mut src, ctx)?
                 }
                 back => {
                     let _back = back.and_then(crate::ext::postgres_fdw::modify::with_back);
-                    delete_row_with(&t, indexes, &dkey, &old, self.defer_entries, ctx)?;
+                    delete_row_with(&t, self.plan.write_as, indexes, &dkey, &old, self.defer_entries, ctx)?;
                     if self.defer_entries {
                         match self.uncounted.iter_mut().find(|u| u.0 == t.oid) {
                             Some(u) => u.1 += 1,

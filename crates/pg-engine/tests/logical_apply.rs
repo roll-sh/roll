@@ -235,6 +235,26 @@ fn conflicts_and_disable_on_error() {
     x.same("SELECT * FROM t ORDER BY id");
 }
 
+/// As PostgreSQL 18.6: such a row is an error, sent nowhere.
+#[test]
+fn a_row_of_a_foreign_partition_is_refused() {
+    let mut x = pair();
+    rows(&mut x.p, "CREATE TABLE p (i int PRIMARY KEY, v int); CREATE TABLE b (i int, v int); CREATE PUBLICATION pb FOR TABLE p");
+    let port = x.port;
+    rows(&mut x.s, "CREATE EXTENSION postgres_fdw");
+    rows(&mut x.s, &format!("CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '127.0.0.1', port '{port}', dbname 'postgres')"));
+    rows(&mut x.s, "CREATE USER MAPPING FOR PUBLIC SERVER s OPTIONS (user 'postgres')");
+    rows(&mut x.s, "CREATE TABLE p (i int, v int) PARTITION BY LIST (v)");
+    rows(&mut x.s, "CREATE FOREIGN TABLE p1 PARTITION OF p FOR VALUES IN (1) SERVER s OPTIONS (table_name 'b', batch_size '10')");
+    rows(&mut x.s, "CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)");
+    x.subscribe("s", "pb", "copy_data = false, disable_on_error = true");
+    rows(&mut x.p, "INSERT INTO p VALUES (1, 2)");
+    wait_for(&mut x.s, "SELECT i FROM p2", &["[Int4(1)]".to_string()]);
+    rows(&mut x.p, "INSERT INTO p VALUES (2, 1)");
+    wait_for(&mut x.s, "SELECT subenabled FROM pg_subscription", &["[Bool(false)]".to_string()]);
+    assert_eq!(rows(&mut x.p, "SELECT * FROM b"), Vec::<String>::new());
+}
+
 #[test]
 fn two_phase() {
     let mut x = pair();

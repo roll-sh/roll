@@ -887,12 +887,15 @@ pub struct LeafExtra {
     pub view_checks: Vec<(String, Expr)>,
     /// COPY: only generated columns' domains are checked at the insertion.
     pub generated_domains: bool,
+    /// `TableRules::write_as`.
+    pub write_as: Option<u32>,
 }
 
 impl PartRouting {
-    pub fn new(router: PartRouter, planned: Vec<PartLeaf>, check: Option<Arc<Vec<PartLevel>>>, over: u64) -> PartRouting {
+    pub fn new(router: PartRouter, mut planned: Vec<PartLeaf>, check: Option<Arc<Vec<PartLevel>>>, over: u64) -> PartRouting {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        planned.iter_mut().for_each(|l| l.rules.routed = Some(id));
         PartRouting { router, planned, check, over, extra: Default::default(), id }
     }
 
@@ -912,6 +915,7 @@ impl PartRouting {
 
 impl LeafExtra {
     pub fn put(&self, leaf: &mut PartLeaf, root: &Table) {
+        leaf.rules.write_as = self.write_as;
         if self.generated_domains {
             leaf.rules.keep_generated_domains();
         }
@@ -1287,6 +1291,13 @@ pub struct TableRules {
     /// A partition: its partition constraint (every level up to the root), checked on
     /// direct writes.
     pub part_check: Option<Arc<Vec<PartLevel>>>,
+    /// Whose user mapping a foreign table's rows go to its server with: the owner of the view they are written through, of the
+    /// rule or function (ExecGetResultRelCheckAsUser); None: the current user as the statement starts
+    /// (`ExecCtx::writes_as`). Each target has its own, so what a trigger or
+    /// function runs meanwhile can't take it over.
+    pub write_as: Option<u32>,
+    /// A partition rows are routed to: the `PartRouting::id` (`ExecCtx::writes_as`).
+    pub routed: Option<u64>,
 }
 
 impl TableRules {
@@ -1622,6 +1633,8 @@ pub fn row_as_parent(map: &[Option<usize>], row: &[crate::types::Value]) -> Vec<
 #[derive(Clone, Debug)]
 pub struct DeletePlan {
     pub table: Arc<Table>,
+    /// As `TableRules::write_as`, of its members too.
+    pub write_as: Option<u32>,
     pub triggers: Vec<BoundTrigger>,
     pub source: Arc<Plan>,
     pub returning: Vec<Expr>,
@@ -1700,6 +1713,8 @@ pub struct MergePlan {
     /// The target's inheritance children (matched rows say which table they are in by
     /// their tableoid system column).
     pub members: Vec<MergeMember>,
+    /// The foreign tables among the target's members that planning left (its result relations): there is no MERGE into one.
+    pub foreign: Vec<u32>,
     /// A partitioned target: where new rows (and rows leaving their partition) go.
     pub route: Option<Arc<PartRouting>>,
     /// As `UpdatePlan::alias`.

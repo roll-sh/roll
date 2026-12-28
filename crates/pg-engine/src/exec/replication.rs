@@ -292,6 +292,16 @@ pub fn insert(tg: &Target, row: Row, ctx: &ExecCtx) -> Result<()> {
             fire(rules, after, tt::INSERT, &[], ctx)
         }
         Some(routing) => {
+            // (apply_handle_tuple_routing's CheckSubscriptionRelkind.)
+            if routing.planned().iter().any(|l| l.rules.table.is_foreign()) {
+                let leaf = dml::route_row(routing, &row, ctx)?;
+                let t = &dml::leaf_of(routing, leaf, ctx).rules.table;
+                if t.is_foreign() {
+                    let name = format!("{}.{}", ctx.catalog().schema_name(t.schema), t.name);
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("cannot use relation \"{name}\" as logical replication target"))
+                        .detail("This operation is not supported for foreign tables."));
+                }
+            }
             let mut routed = Vec::new();
             dml::insert_routed(routing, dml::RowRls::of(&[]), row, &mut routed, ctx)?;
             fire_routed(routing, routed, ctx)
@@ -345,7 +355,7 @@ pub fn delete(rules: &TableRules, dkey: &[u8], old: Row, ctx: &ExecCtx) -> Resul
             return Err(dml::triggered_change("deleted"));
         }
     }
-    dml::delete_row(t, &rules.indexes, dkey, &old, ctx)?;
+    dml::delete_row(t, rules.write_as, &rules.indexes, dkey, &old, ctx)?;
     let mut after = Vec::new();
     if trigger::wants_after(&rules.triggers, tt::DELETE, ctx) {
         after.push(AfterRow { event: tt::DELETE, old: Some(old), ..Default::default() });
