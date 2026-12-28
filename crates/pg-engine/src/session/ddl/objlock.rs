@@ -63,6 +63,10 @@ fn named(node: &N) -> Option<(O, LockMode, Vec<&pb::Node>)> {
             (kind(s.rename_type), LockMode::AccessExclusive, one(&s.object))
         }
         N::GrantStmt(s) if s.targtype == pb::GrantTargetType::AclTargetObject as i32 => (kind(s.objtype), LockMode::AccessShare, s.objects.iter().collect()),
+        // (ALTER EXTENSION .. ADD / DROP: the object, a relation by the lock on it.)
+        N::AlterExtensionContentsStmt(s) if !matches!(kind(s.objtype), O::ObjectTable | O::ObjectView | O::ObjectMatview | O::ObjectSequence | O::ObjectForeignTable) => {
+            (kind(s.objtype), LockMode::ShareUpdateExclusive, one(&s.object))
+        }
         _ => return None,
     })
 }
