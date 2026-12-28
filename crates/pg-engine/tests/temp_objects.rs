@@ -120,7 +120,7 @@ fn nothing_of_a_sessions_settings_keeps_its_temporary_rows() {
     }
 }
 
-/// The session's end waits for whoever reads its table, whatever its role's lock_timeout is.
+/// The session's end waits for whoever has a lock on its table, whatever its role's lock_timeout is.
 #[test]
 fn a_lock_on_a_temporary_table_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,7 +137,7 @@ fn a_lock_on_a_temporary_table_is_waited_for() {
     };
     let ended = std::thread::Builder::new().stack_size(64 << 20).spawn(session).unwrap();
     let schema = is_made.recv().unwrap();
-    run(&mut admin, &format!("BEGIN; SELECT count(*) FROM {schema}.secret"));
+    run(&mut admin, &format!("BEGIN; LOCK TABLE {schema}.secret IN ACCESS SHARE MODE"));
     go.send(()).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert!(!ended.is_finished());
@@ -183,7 +183,7 @@ fn a_crashed_servers_temporary_objects_are_nobodys() {
     };
     drop(e);
     let e = open(crashed.path());
-    // (Sessions come until each slot was had twice; the one that reads the table is of another slot.)
+    // (Sessions come until each slot was had twice; the one that locks the table is of another slot.)
     let find = |e: &Arc<Engine>, pid: i32| {
         let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
         for name in ["secret", "pg_temp.secret"] {
@@ -197,7 +197,7 @@ fn a_crashed_servers_temporary_objects_are_nobodys() {
         s
     };
     let mut reader = find(&e, 1);
-    run(&mut reader, &format!("BEGIN; SELECT count(*) FROM {slot}.secret"));
+    run(&mut reader, &format!("BEGIN; LOCK TABLE {slot}.secret IN ACCESS SHARE MODE"));
     for pid in 2..230 {
         let mut s = find(&e, pid);
         if pid % 40 == 0 {
@@ -338,4 +338,125 @@ fn the_last_sessions_end_takes_nothing_of_one_that_begins() {
     assert!(threads.into_iter().map(|t| t.join().unwrap()).sum::<i32>() > 30);
     let mut s = e.connect(9_999_999, "postgres", "postgres", "t").unwrap();
     assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}
+
+/// What 18.6 lets a superuser do with another session's temporary relations: drop, lock and rename them and look at their
+/// definitions, but not read or change them, nor make anything of its own depend on their rows.
+#[test]
+fn another_sessions_temporary_tables_are_not_read_or_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let (mut s, mut other) = (e.connect(1, "postgres", "postgres", "t").unwrap(), e.connect(2, "postgres", "postgres", "t").unwrap());
+    run(
+        &mut s,
+        "CREATE TABLE par (i int); INSERT INTO par VALUES (0); CREATE TABLE plain (i int); \
+         CREATE TEMP TABLE mine (i int); INSERT INTO mine VALUES (5); CREATE TEMP TABLE mypart (i int) PARTITION BY RANGE (i)",
+    );
+    run(
+        &mut other,
+        "CREATE TEMP TABLE rows (i int PRIMARY KEY); INSERT INTO rows VALUES (1), (2); CREATE INDEX rows_i ON rows (i); \
+         CREATE TEMP TABLE none (i int); CREATE TEMP TABLE kid () INHERITS (par); INSERT INTO kid VALUES (1); \
+         CREATE TEMP SEQUENCE sq; SELECT nextval('sq'); CREATE TEMP VIEW v AS SELECT i FROM rows; \
+         CREATE TEMP TABLE parted (i int) PARTITION BY RANGE (i); CREATE TYPE pg_temp.co AS (i int)",
+    );
+    let schema = column(&mut other, "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()").remove(0);
+    let refused: [(&str, &[&str]); 12] = [
+        (
+            "0A000: cannot access temporary tables of other sessions",
+            &[
+                "SELECT * FROM T.rows",
+                "SELECT i FROM T.rows WHERE i = 1",
+                "SELECT * FROM T.none",
+                "SELECT * FROM T.v",
+                "SELECT (SELECT count(*) FROM T.rows)",
+                "SELECT * FROM par LEFT JOIN T.none USING (i)",
+                "SELECT * FROM T.rows FOR UPDATE",
+                "SELECT * FROM T.sq",
+                "SELECT nextval('T.sq')",
+                "SELECT setval('T.sq', 9)",
+                "INSERT INTO T.none VALUES (1)",
+                "INSERT INTO T.rows VALUES (1) ON CONFLICT DO NOTHING",
+                "INSERT INTO plain SELECT i FROM T.rows",
+                "INSERT INTO plain VALUES (nextval('T.sq'))",
+                "UPDATE T.rows SET i = 9",
+                "UPDATE par SET i = 1 FROM T.rows r WHERE r.i = par.i",
+                "DELETE FROM T.none",
+                "MERGE INTO T.rows r USING (VALUES (1)) x(a) ON i = a WHEN MATCHED THEN DELETE",
+                "EXPLAIN SELECT * FROM T.rows",
+                "CREATE TEMP TABLE c AS SELECT * FROM T.rows",
+                "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM T.rows",
+                "DO $$ BEGIN PERFORM * FROM T.rows; END $$",
+                "ALTER SEQUENCE T.sq RESTART",
+            ],
+        ),
+        ("0A000: cannot truncate temporary tables of other sessions", &["TRUNCATE T.rows"]),
+        ("0A000: cannot cluster temporary tables of other sessions", &["CLUSTER T.rows USING rows_i"]),
+        ("0A000: cannot reindex temporary tables of other sessions", &["REINDEX TABLE T.rows", "REINDEX INDEX T.rows_i"]),
+        ("0A000: cannot create indexes on temporary tables of other sessions", &["CREATE INDEX ON T.none (i)"]),
+        (
+            "0A000: cannot alter temporary tables of other sessions",
+            &[
+                "ALTER TABLE T.rows ADD COLUMN z int DEFAULT 1",
+                "ALTER TABLE T.none ALTER COLUMN i TYPE bigint",
+                "ALTER TABLE T.rows DISABLE TRIGGER ALL",
+                "ALTER TABLE T.none OWNER TO CURRENT_USER",
+                "ALTER VIEW T.v ALTER COLUMN i SET DEFAULT 5",
+                "ALTER INDEX T.rows_i SET (fillfactor = 50)",
+                "ALTER SEQUENCE T.sq OWNER TO CURRENT_USER",
+                "ALTER TYPE T.co ADD ATTRIBUTE j int",
+                "ALTER TABLE par ADD COLUMN z int",
+            ],
+        ),
+        (
+            "42809: cannot inherit from temporary relation of another session",
+            &["CREATE TEMP TABLE c () INHERITS (T.none)", "ALTER TABLE mine INHERIT T.none"],
+        ),
+        (
+            "42809: cannot create as partition of temporary relation of another session",
+            &["CREATE TEMP TABLE c PARTITION OF T.parted FOR VALUES FROM (1) TO (2)"],
+        ),
+        (
+            "42809: cannot attach temporary relation of another session as partition",
+            &["ALTER TABLE mypart ATTACH PARTITION T.none FOR VALUES FROM (1) TO (2)"],
+        ),
+        (
+            "42P16: constraints on temporary tables must involve temporary tables of this session",
+            &["CREATE TEMP TABLE c (i int REFERENCES T.rows)", "ALTER TABLE mine ADD FOREIGN KEY (i) REFERENCES T.rows"],
+        ),
+        ("55000: currval of sequence \"sq\" is not yet defined in this session", &["SELECT currval('T.sq')"]),
+        ("42P16: cannot create relations in temporary schemas of other sessions", &["CREATE TABLE T.c (i int)"]),
+    ];
+    let here = |q: &str| q.replace("T.", &format!("{schema}."));
+    let mut wrong = Vec::new();
+    for (why, statements) in refused {
+        for q in statements {
+            let out = ask(&mut s, &here(q));
+            if !out.contains(&format!("ERROR {why}")) {
+                wrong.push(out);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.concat());
+    run(&mut s, &here("PREPARE p AS SELECT count(*) FROM T.rows"));
+    assert!(ask(&mut s, "EXECUTE p").contains("ERROR 0A000: cannot access"));
+    assert_eq!(column(&mut s, &here("SELECT coalesce(pg_sequence_last_value('T.sq'), -1)")), ["-1"]);
+    // What they are is anybody's to see, and the superuser's to drop. A table's rows without the others' children's.
+    run(
+        &mut s,
+        &here(
+            "BEGIN; LOCK TABLE T.rows; COMMIT; ANALYZE T.none; COMMENT ON TABLE T.rows IS 'x'; CREATE TABLE lk (LIKE T.rows INCLUDING ALL); \
+             ALTER TABLE T.none RENAME TO none2; DROP TABLE T.none2; SELECT pg_relation_size('T.rows'), pg_get_viewdef('T.v'::regclass)",
+        ),
+    );
+    assert_eq!(column(&mut s, "SELECT * FROM par"), ["0"]);
+    assert_eq!(column(&mut s, "SELECT i FROM mine"), ["5"], "its own are read");
+    assert_eq!(column(&mut s, "SELECT count(*) FROM pg_sequences"), ["0"]);
+    // Nothing was changed, and its own session does all of it.
+    assert_eq!(column(&mut other, "SELECT i FROM rows ORDER BY i"), ["1", "2"]);
+    assert_eq!(column(&mut other, "SELECT nextval('sq')"), ["2"]);
+    run(
+        &mut other,
+        "ALTER TABLE rows ADD COLUMN z int DEFAULT 1; UPDATE rows SET i = i + 5; REINDEX TABLE rows; TRUNCATE rows; \
+         ALTER SEQUENCE sq RESTART; CREATE TEMP TABLE c () INHERITS (rows); ALTER TYPE pg_temp.co ADD ATTRIBUTE j int",
+    );
 }
