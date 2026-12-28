@@ -9822,6 +9822,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-rustls 0.26.6",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tower",
  "tracing",

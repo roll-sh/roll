@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""scripts/check-sqlite-worker.py IMAGE: one node of roll sqlite in the fleet's image, as the fleet runs it (its own user,
+"""scripts/check-sqlite-worker.py IMAGE [--without-root]: one node of roll sqlite in the fleet's image, as the fleet runs it (its own user,
 Docker's default seccomp profile, no capability added), and what the kernel says of the process that runs a tenant's SQL.
 
 A database is made, written, read, left alone until its process ends, and woken. Then rolld gets SIGKILL and no worker may be
-left. It reads a worker's /proc from the host, partly as root (`sudo -n`): a worker isn't dumpable, so nobody else can.
+left. It reads a worker's /proc from the host, partly as root (`sudo -n`): a worker isn't dumpable, so nobody else can. `--without-root` leaves
+that part out, and says so.
 Exits 1 when something isn't as it must be."""
 import json, os, re, subprocess, sys, time, urllib.error, urllib.request
 
 IMAGE, NAME = sys.argv[1], "roll-sqlite-worker-check"
 TOKEN = "roll-sqlite-worker-check-operator-token-0123456789"
+ROOT = "--without-root" not in sys.argv
 bad = []
 
 
@@ -43,8 +45,12 @@ def read(path):
 
 
 def as_root(*a):
+    if not ROOT:
+        return None
     r = subprocess.run(["sudo", "-n", *a], capture_output=True, text=True, errors="replace")
-    return r.stdout if r.returncode == 0 else None
+    if r.returncode:
+        sys.exit(f"sudo -n {' '.join(a)}: {r.stderr.strip()} (--without-root leaves this part out)")
+    return r.stdout
 
 
 def status(pid):
@@ -138,7 +144,7 @@ def main():
         must("the kernel ends it before rolld", read(f"/proc/{w}/oom_score_adj").strip() == "1000", read(f"/proc/{w}/oom_score_adj").strip())
         files = as_root("find", f"/proc/{w}/fd", "-type", "l", "-printf", "%l\\n")
         if files is None:
-            print("??? its open files and environment: this user has no sudo here, NOT LOOKED AT")
+            print("??? its open files and environment: NOT LOOKED AT")
         else:
             files = files.split("\n")[:-1]
             kinds = {k: sum(f.split(":")[0] == k for f in files) for k in {f.split(":")[0] for f in files}}
@@ -149,13 +155,15 @@ def main():
     gone, took = wait("left alone, its process ends", 60, lambda: not workers(init)[1])
     if gone:
         must("left alone, its process ends", True, f"{took:.1f} s after the last request")
-    wait("left alone, no process of it is left", 60, lambda: not any(workers(init)))
+    gone, took = wait("left alone, no process of it is left", 60, lambda: not any(workers(init)))
+    if gone:
+        must("left alone, no process of it is left", True, f"{took:.1f} s later")
     start = time.time()
     got = rows()
     must("woken, it has what was written", got == want, f"{(time.time() - start) * 1000:.0f} ms, {got}")
 
     must("there is one to lose", len(workers(init)[1]) == 1, len(workers(init)[1]))
-    if as_root("true") is not None:
+    if ROOT:
         as_root("kill", "-KILL", rolld)
     else:
         docker("exec", NAME, "bash", "-c", "kill -KILL $(pidof rolld)")
@@ -170,5 +178,5 @@ try:
     main()
 finally:
     docker("rm", "-fv", NAME, ok=False)
-print(f"\n{'RED: ' + ', '.join(bad) if bad else 'all as it must be'}")
+print(f"\n{'RED: ' + ', '.join(bad) if bad else 'all as it must be' if ROOT else 'as it must be, but for its open files and environment'}")
 sys.exit(1 if bad else 0)

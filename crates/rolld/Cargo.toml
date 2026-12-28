@@ -149,6 +149,7 @@ fleet-e2e = ["dep:rdkafka"]
 fips = ["roll-tls/fips", "roll-secrets/fips", "roll-seal/fips", "instant-acme/fips"]
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 roll-gateway = { workspace = true, features = ["agent"] }
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
