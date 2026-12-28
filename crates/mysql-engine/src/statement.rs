@@ -477,14 +477,8 @@ impl Session {
             // In what a trigger does, say: the statement that fired it can't begin again. It waits as long as for a row, and
             // is bound once more: that shows nowhere.
             if let Some(e) = no_room {
-                let place = self.killer.place();
                 self.grown.again(grown);
-                let (Some(lacks), Some(room)) = (place.lacks(), &engine.room) else { return Err(e) };
-                let since = since.get_or_insert_with(std::time::Instant::now);
-                if !waits.may(place, lacks, room.hold().left(), &engine.held) || since.elapsed() > place.patience() / 3 {
-                    return Err(e);
-                }
-                self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(20)))).await?;
+                self.waits_where_it_is(&mut waits, *since.get_or_insert_with(std::time::Instant::now), e).await?;
                 continue;
             }
             for n in missing {

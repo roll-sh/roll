@@ -211,28 +211,35 @@ impl Budget {
     fn make_room(&self, who: &Who, n: usize) -> bool {
         let sum = |held: usize| held.saturating_add(n);
         let (its, owners) = self.bounds(who);
+        // What somebody holds of the owner's, the database's and the node's.
+        let fits = |owner: usize, database: usize, node: usize| sum(database) <= its && sum(owner) <= owners && sum(node) <= self.part(sum(owner));
         let (owner, database, node, mut keepers) = {
             let mut h = self.held.lock();
             if h.spare.node == 0 {
                 return false;
             }
-            let (owner, database) = h.all.of(who);
+            let ((owner, database), node) = (h.all.of(who), h.all.node);
             // (Something may have gone meanwhile.)
-            let full = sum(h.all.node) > self.part(sum(owner));
-            if sum(database) <= its && sum(owner) <= owners && !full {
+            if fits(owner, database, node) {
                 return true;
             }
+            // Nobody is asked for who won't fit without all of it either: on a full node that is each who waits.
+            let (o, d) = h.stays(who);
+            if !fits(o, d, node - h.spare.node) {
+                return false;
+            }
+            let full = sum(node) > self.part(sum(owner));
             h.keepers.retain(|k| k.1.strong_count() > 0);
             // Whose can help: of the database, or of its owner, or everybody's.
             let of = h.keepers.iter().filter(|(k, _)| full || k.database == who.database || sum(owner) > owners && k.owner == who.owner);
             let of: Vec<_> = of.filter_map(|(k, s)| Some((h.spare.databases.get(&k.database).copied()?, k.clone(), s.upgrade()?))).collect();
-            (owner, database, h.all.node, of)
+            (owner, database, node, of)
         };
         // Nothing goes for who won't fit all the same, with what is in use and stays.
         let idle: Vec<usize> = keepers.iter().map(|k| k.2.idle()).collect();
         let can = |of: &dyn Fn(&Who) -> bool| keepers.iter().zip(&idle).filter(|(k, _)| of(&k.1)).map(|(_, n)| n).sum::<usize>();
         let (own, theirs, all) = (can(&|k| k.database == who.database), can(&|k| k.owner == who.owner), can(&|_| true));
-        if sum(database).saturating_sub(own) > its || sum(owner).saturating_sub(theirs) > owners || sum(node).saturating_sub(all) > self.part(sum(owner).saturating_sub(theirs)) {
+        if !fits(owner.saturating_sub(theirs), database.saturating_sub(own), node.saturating_sub(all)) {
             return false;
         }
         // The first bound that `add` would go past, by how much, and whose go for it.

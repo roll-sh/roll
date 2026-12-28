@@ -307,3 +307,45 @@ async fn statements_that_compile_dont_wait_for_each_other() {
     }
     println!("{MANY} connections took {:.1} s", began.elapsed().as_secs_f64());
 }
+
+/// A statement that fires triggers can't begin again: what they fire in turn is compiled in the middle of it. It waits for the
+/// memory that another statement has, but two of them don't wait for each other: one is refused, and the other goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_compiled_in_the_middle_of_a_statement_waits_where_it_is() {
+    let _alone = ALONE.lock().await;
+    let (s, room) = node().await;
+    let mut c = s.connect(Some("test")).await;
+    let list = |n: usize| (1..=n).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    ok(&mut c, "CREATE TABLE t (id INT); INSERT INTO t VALUES (7)").await;
+    for i in 0..2 {
+        ok(&mut c, &format!("CREATE TABLE a{i} (id INT); CREATE TABLE b{i} (id INT, n INT)")).await;
+        ok(&mut c, &format!("CREATE TRIGGER a{i} BEFORE INSERT ON a{i} FOR EACH ROW INSERT INTO b{i} (id) VALUES (NEW.id)")).await;
+        ok(&mut c, &format!("CREATE TRIGGER b{i} BEFORE INSERT ON b{i} FOR EACH ROW SET NEW.n = NEW.id IN ({})", list(15_000))).await;
+    }
+    // Of 16 MB either takes 6, and 7 more while the second trigger is compiled.
+    let own = list(12_000);
+    let fires = |i: usize| format!("INSERT INTO a{i} SELECT id FROM t WHERE id IN ({own}) AND SLEEP(0.5) = 0");
+    let reads = format!("SELECT id FROM t WHERE id IN ({own}) AND SLEEP(1.5) = 0");
+    for (texts, refused) in [([fires(0), reads], false), ([fires(0), fires(1)], true)] {
+        // (Nothing is compiled yet.)
+        drop(room.0.take(&room.who(), room.0.left(&room.who())).unwrap());
+        assert_eq!(s.engine.kept().2, 0);
+        let began = std::time::Instant::now();
+        let mut all = Vec::new();
+        for sql in texts {
+            let mut c = s.connect(Some("test")).await;
+            all.push(tokio::spawn(async move { c.run(&sql).await }));
+        }
+        let mut said = Vec::new();
+        for a in all {
+            said.push(a.await.unwrap());
+        }
+        let took = began.elapsed();
+        println!("{said:?} after {took:.1?}");
+        assert_eq!(said.iter().filter(|s| s.starts_with("1041 ")).count(), refused as usize, "{said:?}");
+        // (Two who both waited would take ten seconds.)
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        assert!(refused || took > Duration::from_millis(1400), "it had room at once: {took:?}");
+    }
+    assert_eq!(c.run("SELECT COUNT(*), SUM(n) FROM (SELECT n FROM b0 UNION ALL SELECT n FROM b1) x").await, "2|2");
+}

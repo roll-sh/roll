@@ -6,6 +6,7 @@ use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::exec;
+use crate::exec::place::Waits;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, LONG, LONG_WORK, UserVars, parse_shared};
@@ -354,6 +355,24 @@ impl Session {
         // Nor does it wait with the smaller place that it had.
         self.killer.place().end();
         self.larger_place(wanted, tries).await.map(|()| true)
+    }
+
+    /// What a statement that can't begin again compiles or binds found no room (`e`), and gave back what it had: it waits
+    /// where it is, no longer than for a row, until there is more room than there was.
+    pub(crate) async fn waits_where_it_is(&self, waits: &mut Waits<'_>, since: Instant, e: Error) -> Result<()> {
+        let (place, mut before) = (self.killer.place(), None);
+        loop {
+            let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
+            let left = room.hold().left();
+            if before.is_some_and(|b| left > b || left >= lacks) {
+                return Ok(());
+            }
+            before.get_or_insert(left);
+            if !waits.may(place, lacks, left, &self.engine.held) || since.elapsed() > place.patience() / 3 {
+                return Err(e);
+            }
+            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+        }
     }
 
     /// The statement that ran, whose tree is gone, is to begin again from its text: there is room for all of it now.
