@@ -1,0 +1,101 @@
+> CREATE TABLE trp (a int, b int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE trp1 PARTITION OF trp FOR VALUES FROM (0) TO (10)
+-- CREATE TABLE
+
+> CREATE FUNCTION tr_new() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN  New ; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr_copy() RETURNS trigger LANGUAGE plpgsql AS 'DECLARE r record; BEGIN r := NEW; RETURN r; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr_row() RETURNS trigger LANGUAGE plpgsql AS 'DECLARE r trp1; BEGIN r := NEW; RETURN r; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr_self() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW := NEW; RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr_same() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := NEW.b; RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr_paren() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN (NEW); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr_moved() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 20; RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_new()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (11, 1)
+ERROR 23514: new row for relation "trp1" violates partition constraint
+DETAIL: Failing row contains (11, 1).
+OBJECTS: schema=public table=trp1
+
+> INSERT INTO trp1 VALUES (1, 1)
+-- INSERT 0 1
+
+> CREATE OR REPLACE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_copy()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (11, 1)
+ERROR 0A000: moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL: Before executing trigger "t", the row was to be in partition "public.trp1".
+
+> INSERT INTO trp1 VALUES (1, 1)
+-- INSERT 0 1
+
+> CREATE OR REPLACE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_row()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (11, 1)
+ERROR 0A000: moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL: Before executing trigger "t", the row was to be in partition "public.trp1".
+
+> CREATE OR REPLACE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_self()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (11, 1)
+ERROR 23514: new row for relation "trp1" violates partition constraint
+DETAIL: Failing row contains (11, 1).
+OBJECTS: schema=public table=trp1
+
+> CREATE OR REPLACE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_same()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (11, 1)
+ERROR 0A000: moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL: Before executing trigger "t", the row was to be in partition "public.trp1".
+
+> CREATE OR REPLACE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_paren()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (11, 1)
+ERROR 23514: new row for relation "trp1" violates partition constraint
+DETAIL: Failing row contains (11, 1).
+OBJECTS: schema=public table=trp1
+
+> CREATE OR REPLACE TRIGGER t BEFORE INSERT ON trp FOR EACH ROW EXECUTE FUNCTION tr_moved()
+-- CREATE TRIGGER
+
+> INSERT INTO trp1 VALUES (1, 1)
+ERROR 0A000: moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL: Before executing trigger "t", the row was to be in partition "public.trp1".
+
+> INSERT INTO trp VALUES (1, 1)
+ERROR 0A000: moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+DETAIL: Before executing trigger "t", the row was to be in partition "public.trp1".
+
+> SELECT tableoid::regclass, * FROM trp
+tableoid:regclass | a:int4 | b:int4
+trp1 | 1 | 1
+trp1 | 1 | 1
+-- SELECT 2
+
+> DROP TABLE trp
+-- DROP TABLE
+
+> DROP FUNCTION tr_new, tr_copy, tr_row, tr_self, tr_same, tr_paren, tr_moved
+-- DROP FUNCTION
+
