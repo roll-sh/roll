@@ -1,5 +1,5 @@
 mod common;
-use common::{engine_query, render, statements};
+use common::{engine_query, pgclient::PgClient, render, statements};
 use pg_engine::{
     engine::{Engine, EngineOptions},
     session::Session,
@@ -522,4 +522,64 @@ fn statement_timeout_covers_a_concurrent_index_builds_waits() {
         drop(a);
         e.shutdown();
     });
+}
+
+/// A session that sends to a client that doesn't read waits for it, and a cancel changes nothing about that. A termination
+/// ends it at once, as in 18.6: pg_terminate_backend's, DROP DATABASE's and the server's stop. (It stayed for good, with its locks.)
+/// A client that is slow gets all there is.
+#[test]
+fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
+    const SENDS: [&str; 3] = [
+        "SELECT repeat('x', 1000) FROM generate_series(1, 100000)",
+        "COPY (SELECT repeat('x', 1000) FROM generate_series(1, 100000)) TO STDOUT",
+        "DO $$ BEGIN FOR i IN 1..100000 LOOP RAISE NOTICE '%', repeat('x', 1000); END LOOP; END $$",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let auth = pg_engine::server::AuthMethod::Trust;
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", pg_engine::server::ServerOptions { auth }).unwrap().to_string();
+    let connect = |db: &str| PgClient::connect(&addr, "postgres", "pw", db).unwrap();
+    let mut ctl = e.connect(1_000_000, "postgres", "postgres", "ctl").unwrap();
+    rows(&mut ctl, "CREATE DATABASE unread");
+    let there = |ctl: &mut Session| rows(ctl, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()") == ["1"];
+    let sending = |ctl: &mut Session, db: &str, sql: &str| {
+        let mut c = connect(db);
+        c.send_query(sql).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(there(ctl), "{sql}");
+        c
+    };
+    let gone = |ctl: &mut Session, what: &str| {
+        let started = Instant::now();
+        while there(ctl) {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let signal = |ctl: &mut Session, f: &str| drop(rows(ctl, &format!("SELECT {f}(pid) FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' AND pid <> pg_backend_pid()")));
+    for sql in SENDS {
+        let c = sending(&mut ctl, "postgres", sql);
+        signal(&mut ctl, "pg_cancel_backend");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(there(&mut ctl), "a cancel ended it: {sql}");
+        signal(&mut ctl, "pg_terminate_backend");
+        gone(&mut ctl, sql);
+        drop(c);
+    }
+    let c = sending(&mut ctl, "unread", SENDS[0]);
+    rows(&mut ctl, "DROP DATABASE unread WITH (FORCE)");
+    drop(c);
+    let mut slow = sending(&mut ctl, "postgres", SENDS[0]);
+    let got = slow.results().unwrap();
+    assert!(matches!(&got[..], [common::Event::Result { rows, .. }] if rows.len() == 100_000), "a slow client gets less");
+    let c = sending(&mut ctl, "postgres", SENDS[0]);
+    drop((ctl, slow));
+    e.terminate_client_backends();
+    let started = Instant::now();
+    while e.client_backends() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "the server's stop waits for it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(c);
+    e.shutdown();
 }
