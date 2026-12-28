@@ -62,6 +62,9 @@ impl Ddl<'_, '_> {
                     format!("cannot inherit from temporary relation \"{}\"", t.name),
                 ));
             }
+            if self.ctx.sess.others_temp(&self.cat, t.schema) {
+                return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot inherit from temporary relation of another session"));
+            }
             self.require_owner(t.owner, "table", &t.name)?;
             if out.iter().any(|p| p.oid == t.oid) {
                 return Err(Error::new(
@@ -1296,6 +1299,9 @@ impl Ddl<'_, '_> {
                 code::WRONG_OBJECT_TYPE,
                 format!("cannot inherit from temporary relation \"{}\"", parent.name),
             ));
+        }
+        if self.ctx.sess.others_temp(&self.cat, parent.schema) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot inherit from temporary relation of another session"));
         }
         if t.inherits.contains(&parent.oid) {
             return Err(Error::new(

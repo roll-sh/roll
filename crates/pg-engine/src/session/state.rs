@@ -1021,6 +1021,11 @@ impl SessionState {
         format!("pg_temp_{}", self.proc.number())
     }
 
+    /// Whether schema `schema` is another session's for temporary objects (`RELATION_IS_OTHER_TEMP`, of a relation in it).
+    pub fn others_temp(&self, cat: &crate::catalog::Catalog, schema: u32) -> bool {
+        cat.schemas.get(&schema).is_some_and(|s| s.name.starts_with("pg_temp_") && s.name != self.temp_schema())
+    }
+
     /// Release session-level advisory locks (pg_advisory_unlock_all, disconnect).
     pub fn release_advisory(&self) {
         // The map's keys end in the lock mode (0 exclusive, 1 shared).

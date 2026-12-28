@@ -523,11 +523,11 @@ fn pg_get_sequence_data(a: &[Value], c: &FnCtx) -> Result<super::SrfIter> {
 }
 
 /// pg_sequence_last_value: its last value once called, else NULL (NULL too without SELECT
-/// or USAGE on it).
+/// or USAGE on it, and of another session's temporary one).
 fn pg_sequence_last_value(a: &[Value], c: &FnCtx) -> Result<Value> {
     use crate::catalog::acl;
     let seq = seq_arg(&a[0], c)?;
-    if seq_priv(&seq, c, acl::SELECT | acl::USAGE).is_err() {
+    if own_sequence(&seq, c).is_err() || seq_priv(&seq, c, acl::SELECT | acl::USAGE).is_err() {
         return Ok(Value::Null);
     }
     let (last, called, _) = c.exec.txn.borrow().seq_state(&seq)?;
@@ -561,6 +561,7 @@ pub struct SeqCache {
 /// The sequence's next value for this session: from the values it cached (CACHE n),
 /// else from the sequence.
 pub(crate) fn next_value(seq: &crate::catalog::Sequence, c: &FnCtx) -> Result<i64> {
+    own_sequence(seq, c)?;
     let (sess, txn) = (c.exec.sess, c.exec.txn.borrow());
     if seq.cache <= 1 {
         return txn.nextval(seq);
@@ -579,6 +580,14 @@ pub(crate) fn next_value(seq: &crate::catalog::Sequence, c: &FnCtx) -> Result<i6
     let v = vals.pop_front().unwrap_or_default();
     sess.seq_cache.borrow_mut().insert(seq.oid, SeqCache { file, vals, logged: txn.seq_logged.get() });
     Ok(v)
+}
+
+/// Another session's temporary sequence isn't read or advanced.
+fn own_sequence(seq: &crate::catalog::Sequence, c: &FnCtx) -> Result<()> {
+    if c.exec.with_catalog(|cat| c.exec.sess.others_temp(cat, seq.schema)) {
+        return Err(crate::sql::binder::perms::others_temporary("access"));
+    }
+    Ok(())
 }
 
 /// A temporary sequence: a read-only transaction may still advance it.
@@ -685,6 +694,7 @@ fn setval(a: &[Value], c: &FnCtx) -> Result<Value> {
     let v = int_arg(&a[1]);
     let called = a.get(2).and_then(|x| x.as_bool()).unwrap_or(true);
     let seq = lock_sequence(seq, seen, c)?;
+    own_sequence(&seq, c)?;
     c.exec.txn.borrow().setval(&seq, v, called)?;
     c.exec.sess.seq_cache.borrow_mut().remove(&seq.oid);
     if called {
