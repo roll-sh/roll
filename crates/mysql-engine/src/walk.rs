@@ -78,6 +78,7 @@ mod watched {
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
 #[track_caller]
 pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
+    crate::bounds::step();
     // More than any of our frames takes, unoptimised, with what it calls before it comes here again.
     stack(384 << 10, 4 << 20, f)
 }
