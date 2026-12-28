@@ -446,7 +446,8 @@ impl Change<'_> {
 
     async fn write<T: Serialize>(&self, key: Vec<u8>, value: Option<&T>) -> Result<()> {
         let bytes = value.map(|v| serde_json::to_vec(v).map_err(|e| broken(&e.to_string()))).transpose()?;
-        self.tx.load(key.into(), bytes.map(Into::into)).await.map_err(from_store)
+        // (Without the room it was written into, up to as much again: the store keeps it so until it is merged.)
+        self.tx.load(key.into(), bytes.map(|b| b.into_boxed_slice().into())).await.map_err(from_store)
     }
 
     /// Stored, and then known to everybody.

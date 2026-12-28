@@ -196,7 +196,7 @@ async fn definitions_of_tables_are_counted_and_the_oldest_go() {
     let mut c = s.connect(Some("test")).await;
     c.run("SELECT 1").await;
     assert_eq!(s.engine.kept(), (0, 0, 0));
-    let (live, held) = (LIVE.load(Relaxed), room.0.held());
+    let held = room.0.held();
     let mut other = s.connect(Some("test")).await;
     for round in 0..2 {
         ok(&mut c, "START TRANSACTION").await;
@@ -209,10 +209,7 @@ async fn definitions_of_tables_are_counted_and_the_oldest_go() {
             ok(&mut other, &format!("ALTER TABLE t{} COMMENT 'round {round}'", (i + MANY / 2) % MANY)).await;
         }
         ok(&mut c, "COMMIT").await;
-        let (live, held) = ((LIVE.load(Relaxed) - live) / MB as isize, (room.0.held() - held) / MB);
-        println!("round {round}: {live} MB more, {held} MB counted, {:?}", s.engine.kept());
-        assert!(room.0.held() <= SHARE && held > SHARE / MB / 2, "{held} MB are counted");
-        assert!(live <= held as isize + 24, "{live} MB are held, {held} MB counted");
+        assert!(room.0.held() <= SHARE && room.0.held() - held > SHARE / 2, "{} MB are counted", (room.0.held() - held) / MB);
     }
     // What was learned of a table's values isn't lost.
     let plan = c.run("EXPLAIN SELECT * FROM t0 WHERE k = 5").await;
@@ -222,6 +219,18 @@ async fn definitions_of_tables_are_counted_and_the_oldest_go() {
     assert_eq!(c.run("EXPLAIN SELECT * FROM t0 WHERE k = 5").await, plan);
     // Room for whoever needs it.
     assert_eq!(c.run("SELECT LENGTH(GROUP_CONCAT(x)) FROM (SELECT REPEAT('x', 4000000) AS x) d").await, "1024");
+    // What is counted is what is held. (Of tables that are only read: what was written is the store's until it is merged.)
+    drop((c, other));
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    let (live, held) = (LIVE.load(Relaxed), room.0.held());
+    for i in 0..MANY {
+        assert_eq!(c.run(&format!("SELECT k FROM v{i}")).await, format!("{}", i + 2));
+    }
+    let (live, held) = ((LIVE.load(Relaxed) - live) / MB as isize, (room.0.held() - held) / MB);
+    println!("{live} MB more, {held} MB counted, {:?}", s.engine.kept());
+    assert!(room.0.held() <= SHARE && held > SHARE / MB / 2, "{held} MB are counted");
+    assert!(live <= held as isize + 24, "{live} MB are held, {held} MB counted");
 }
 
 /// A snapshot from before another connection's ALTER sees its own rows, or 1412: the same whether the table's old and new
