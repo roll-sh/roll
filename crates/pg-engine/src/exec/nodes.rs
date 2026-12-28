@@ -3690,6 +3690,12 @@ impl ProjectNode {
         }
     }
 
+    /// The input's rows are this projection's already (`compute_below`'s first arm), so its columns are numbered as
+    /// this node's, not as `exprs` reads them.
+    fn made_below(&self) -> bool {
+        self.passed && self.plain.is_none()
+    }
+
     /// Hand pgvector distances, or a bounded sort's whole numeric column projection, to
     /// a parallel scan below, when there is one.
     fn compute_below(&mut self, ctx: &ExecCtx) -> Result<()> {
@@ -3967,6 +3973,9 @@ impl Node for ProjectNode {
     /// Its outputs that are one input column passed through twice, or two that are equal in
     /// every row of the input (a join's output that reads either side's equated column).
     fn equal_cols(&self) -> Vec<(usize, usize)> {
+        if self.made_below() {
+            return self.input.equal_cols();
+        }
         let cols: Vec<(usize, usize)> = self
             .exprs
             .iter()
@@ -3996,6 +4005,9 @@ impl Node for ProjectNode {
     /// row, `equal_cols`) are passed through as they are.
     fn key_order(&self) -> Option<Vec<(usize, bool, bool)>> {
         let below = self.input.key_order()?;
+        if self.made_below() {
+            return Some(below);
+        }
         let equal = self.input.equal_cols();
         let passed = |c: usize| self.exprs.iter().position(|e| matches!(e, Expr::Col(i, _) if *i == c));
         let mut out = Vec::new();
