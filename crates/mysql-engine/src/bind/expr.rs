@@ -160,6 +160,13 @@ impl Binder<'_> {
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
                 self.numbers_fit((expr, &a), &[(low, &l), (high, &h)])?;
+                if let (A::Column(c), Kind::Timestamp) = (&itself(expr).kind, a.ty.kind) && (l.ty.is_numeric() || h.ty.is_numeric()) {
+                    for (written, e) in [(low, &l), (high, &h)] {
+                        if !matches!(written.kind, A::UserVar(_) | A::Param(_) | A::Column(_)) {
+                            self.types.bound_fits(e, &c.name.name)?;
+                        }
+                    }
+                }
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {

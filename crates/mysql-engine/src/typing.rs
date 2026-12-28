@@ -559,11 +559,32 @@ impl Typing<'_> {
         };
         // (0 is the zero date.)
         let zero = cast::to_f64(v, &e.ty, &mut env.clone())? == 0.0;
-        if zero || made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
+        // (A TIMESTAMP takes none that its range hasn't got either: 20240230 or 19690101.)
+        let fits = if beside.ty.kind == Kind::Timestamp { self.is_a_timestamp(v, &e.ty) } else { made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) };
+        if zero || fits {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
         Err(Error::new(1292, format!("Incorrect {what} value: '{text}' for column '{column}' at row 1")))
+    }
+
+    /// Whether a TIMESTAMP can have this value.
+    fn is_a_timestamp(self, v: &Value, ty: &Type) -> bool {
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        cast::store(v, ty, &Type::temporal(Kind::Timestamp, 6), "", &mut env).is_ok() && env.warnings.count == 0
+    }
+
+    /// The same of the bounds of a BETWEEN beside a TIMESTAMP, of which one is a number: the other is looked at like it then.
+    pub fn bound_fits(self, e: &Expr, column: &str) -> Result<()> {
+        let ExprKind::Const(v) = &e.kind else { return Ok(()) };
+        let strict = self.env.writing && self.env.mode.strict;
+        if !strict || v.is_null() || e.ty.is_numeric() || self.is_a_timestamp(v, &e.ty) {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+        Err(Error::new(1292, format!("Incorrect datetime value: '{text}' for column '{column}' at row 1")))
     }
 
     /// The date a number says, if it says one.
@@ -581,6 +602,9 @@ impl Typing<'_> {
         if !(beside.ty.has_date() && matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)))
             || !matches!(e.kind, ExprKind::Const(Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_)))
         {
+            return;
+        }
+        if beside.ty.kind == Kind::Timestamp && self.env.writing && self.env.mode.strict && let ExprKind::Const(v) = &e.kind && !self.is_a_timestamp(v, &e.ty) {
             return;
         }
         let day = beside.ty.kind == Kind::Date;

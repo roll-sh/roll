@@ -12,7 +12,8 @@
 //! What is sent beside a DATE and is none is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. But one value
 //! there that has a time too (or is the number 0) makes a DATETIME of what MySQL took for a DATE, and it prepares the statement
 //! anew, with every value as what it is. Then a text that is no date comes before all days, `d BETWEEN '' AND '2024-02-29 12:00'`
-//! finds what is up to then, and a 5 is a number ([`Binder::anew`]). (`d = ''` is an error then. Here it finds nothing.)
+//! finds what is up to then, and a 5 is a number ([`Binder::anew`]). (`d = ''` is an error then. Here it finds nothing. And
+//! '2024-02-30' as the lower end finds nothing there where an index is asked, and is before all days without one: here always.)
 //!
 //! **Not the same**: a statement that runs again with another type is prepared anew by MySQL, and stays so. After a double
 //! it calculates with doubles whatever is sent later. Here each run is by itself.
