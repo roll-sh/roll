@@ -1,6 +1,7 @@
 # What has to be right before roll mysql is switched on, what applications meet first at the top.
 # `script, script | what`: STATUS.md counts what is still wrong in these scripts. An entry goes when it's right and
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
+types/words_by_length, query/orphans | a word in a TEXT or a VARCHAR of more than 255 bytes, read as a number in a change (v = 2, p.id = m.v, clean-ups of orphaned rows): refused with 1292 where MySQL does it
 types/json | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so
 types/year_and_texts | a YEAR beside a text or a date column in a change is refused where MySQL does it (y = '2024-01-01', y = d); a constant YEAR beside a date finds wrong rows
 types/greatest_of_dates | GREATEST and LEAST of a date and a constant that is no date, or a number: wrong values and rows, also in UPDATE
