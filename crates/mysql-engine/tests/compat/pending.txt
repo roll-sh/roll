@@ -606,11 +606,15 @@ query/any_value f12cee4c columns
 query/any_value fad013ce columns
 query/any_value fc40858a columns
 query/date_ranges_sent 304d2217 answer
+query/date_ranges_sent 30fc9366 answer
+query/date_ranges_sent 6a61b48c answer
 query/date_ranges_sent 773765c3 answer
 query/date_ranges_sent 7962d666 answer
 query/date_ranges_sent 8836d17b answer
+query/date_ranges_sent 9f0fc8b1 answer
 query/date_ranges_sent a7231d1c answer
 query/date_ranges_sent c50488d2 answer
+query/date_ranges_sent e2fe80b6 answer
 query/date_ranges_sent ef098e82 answer
 query/date_ranges_sent fcc3c6dc answer
 query/distinct_windows 10606859 columns

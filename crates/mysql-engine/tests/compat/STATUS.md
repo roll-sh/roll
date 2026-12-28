@@ -16,7 +16,7 @@ In capitals: rows that are wrong.
 | 5 | 12 | 29 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 17 | 102 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 17 | 106 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -213,7 +213,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 10590 of 11865 answers right (867 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 10586 of 11865 answers right (867 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -222,7 +222,7 @@ What applications meet first comes first (`before_on.txt`).
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
 | 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
-| 8 | 30 | d BETWEEN ? AND ? on a DATE with '' (or a text that is no date) and a text with a time sent, as an empty field of a filter form: finds nothing | query/date_ranges_sent |
+| 12 | 30 | d BETWEEN ? AND ? on a DATE with '' (or a text that is no date) and a text with a time sent, as an empty field of a filter form: finds nothing | query/date_ranges_sent |
 | 7 | 16 | GREATEST and LEAST of a date and a number, in a comparison: wrong rows (LEAST(90, d) = d) | types/greatest_of_dates |
 | 8 | 14 | COALESCE(d, 'x') IN (d, ...) with a NULL among the dates: changes rows where MySQL ends with 1292 | types/chosen_in_lists |
 
@@ -394,7 +394,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | ddl/views_write | 129 | 130 | 5 |
 | meta/show | 35 | 41 | 24 |
 | query/any_value | 17 | 17 | 8 |
-| query/date_ranges_sent | 22 | 30 | 0 |
+| query/date_ranges_sent | 18 | 30 | 0 |
 | query/distinct_windows | 10 | 10 | 7 |
 | query/enum_in_expressions | 24 | 24 | 7 |
 | query/group_by_queries | 13 | 13 | 8 |

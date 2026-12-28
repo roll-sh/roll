@@ -9,10 +9,13 @@
   2
   4
   rows 3
->>> 244842ad s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+>>> 6a61b48c s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
-  rows 0
+  1
+  2
+  4
+  rows 3
 >>> ef098e82 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
@@ -20,10 +23,13 @@
   2
   4
   rows 3
->>> a30b8293 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+>>> 30fc9366 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
-  rows 0
+  1
+  2
+  4
+  rows 3
 >>> c50488d2 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
@@ -31,10 +37,13 @@
   2
   4
   rows 3
->>> 300d49c3 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+>>> e2fe80b6 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
-  rows 0
+  1
+  2
+  4
+  rows 3
 >>> 773765c3 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
@@ -42,15 +51,18 @@
   2
   4
   rows 3
->>> 8605941e s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+>>> 9f0fc8b1 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
-  rows 0
+  1
+  2
+  4
+  rows 3
 >>> 6509c9e9 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
   rows 0
->>> b603229c s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+>>> ee5b87db s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
   rows 0
