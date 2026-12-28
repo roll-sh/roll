@@ -1196,5 +1196,95 @@
   ok 0 Rows matched: 1  Changed: 0  Warnings: 0
 >>> af1e3fb6 s1 UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL
   ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c634bf5b s1 INSERT INTO m (id, k) VALUES (3, 0)
+  ok 1
+>>> d5ddb435 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 4eee3c6d s1 UPDATE m SET k = k WHERE IFNULL(n, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 621b5732 s1 UPDATE m SET k = k WHERE IF(id < 3, n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 22f833cb s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN n ELSE ? END = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> c0481e02 s1 UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 317ca36e s1 UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 4059577d s1 UPDATE m SET k = k WHERE GREATEST(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 73a6240d s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(n, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5015d706 s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(n, ?) = n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 91448cbb s1 UPDATE m SET n = COALESCE(n, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f0cedbdb s1 UPDATE m SET n = COALESCE(n, ?)
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0a22c2d1 s1 UPDATE m SET k = k WHERE COALESCE(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 7cee12b6 s1 UPDATE m SET k = k WHERE IFNULL(y, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> e9087a4e s1 UPDATE m SET k = k WHERE IF(id < 3, y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 71210d39 s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN y ELSE ? END = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2cf2cbf1 s1 UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> a1b88dd5 s1 UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 30114a39 s1 UPDATE m SET k = k WHERE GREATEST(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> c95006d6 s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(y, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fa8cf2b2 s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(y, ?) = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 433423e9 s1 UPDATE m SET y = COALESCE(y, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 63115bf9 s1 UPDATE m SET y = COALESCE(y, ?)
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 76ff4971 s1 UPDATE m SET k = k WHERE COALESCE(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 05cfd50b s1 UPDATE m SET k = k WHERE IFNULL(d, ?) IS NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 0d9316ee s1 UPDATE m SET k = k WHERE IF(id < 3, d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> ee1659db s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN d ELSE ? END = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 271a0384 s1 UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 END
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 353e92ac s1 UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> f2ac7cd9 s1 UPDATE m SET k = k WHERE GREATEST(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> d90facab s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(d, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 12a4fdb2 s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(d, ?) = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b53c3273 s1 UPDATE m SET d = COALESCE(d, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4dda1af3 s1 UPDATE m SET d = COALESCE(d, ?)
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> fd534dbd s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> cb3fa2d2 s1 UPDATE m SET k = k WHERE IFNULL(ti, ?) IS NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 1c4a14ba s1 UPDATE m SET k = k WHERE IF(id < 3, ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 0852ae7f s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN ti ELSE ? END = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 1669cb21 s1 UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 END
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> bde4e8c1 s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 990e46c5 s1 UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> f13bd072 s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(ti, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a2b4851e s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(ti, ?) = ti
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4ec11af3 s1 UPDATE m SET ti = COALESCE(ti, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b1d15873 s1 UPDATE m SET ti = COALESCE(ti, ?)
+  error 1292 22007 Truncated incorrect time value: 'x'
 >>> d144a7ba s1 DROP TABLE t, e, c, ce, m, me
   ok 0
