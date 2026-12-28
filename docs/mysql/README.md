@@ -308,6 +308,15 @@ in `tests/compat/pending.txt`.
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
   with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
   that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
+- **A row can be read a moment before it is stored, by a transaction that holds a lock. MySQL doesn't do that by
+  default.** A commit gives up its locks before object storage has it, so that nobody waits for storage in line. Who is
+  given a lock meanwhile sees that commit, in plain reads after it too, and is answered at its own end, `COMMIT` or
+  `ROLLBACK`, once the commit is stored. If the node is lost in those milliseconds, such a row never was: the client gets
+  error 1053 or finds its connection gone, whichever way it ends the transaction. So what a transaction with a lock
+  read is certain once its end is answered; a client that closes the connection instead is told nothing. Everybody else
+  reads only what is stored. A locking read outside a transaction is over only then too, but if its answer is longer
+  than 32 KB, its first rows are sent before. MySQL has its log on disk before it lets go of the locks
+  (`sync_binlog` and `innodb_flush_log_at_trx_commit` at 1).
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
