@@ -510,3 +510,64 @@ async fn long_pieces_on_several_connections_have_their_share() {
     }
     assert!(all.iter().all(|had| (0.7..1.4).contains(&(had * 3.5))), "{all:?}");
 }
+
+/// Two places and one customer alone: a long sort, and small pieces on another connection. After three seconds twelve others come, who always
+/// ask. The sort's time was nobody's loss until then: whoever has it goes on as one of thirteen, and isn't the last until each of the others
+/// had three seconds. (Places are held by sleeping.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_piece_from_before_owes_nothing() {
+    let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+    let hold = |owner: String, piece: Duration, times: usize| {
+        let (runs, over, all) = (cores.runs(&Who::new(&owner, "d")), over.clone(), Arc::new(std::sync::Mutex::new(vec![])));
+        let told = all.clone();
+        tokio::spawn(async move {
+            for _ in 0..times {
+                if over.load(SeqCst) {
+                    break;
+                }
+                let place = runs.beside().await;
+                all.lock().unwrap().push(Instant::now());
+                tokio::time::sleep(piece).await;
+                drop(place);
+            }
+        });
+        told
+    };
+    hold("one".into(), Duration::from_millis(3300), 1);
+    let small = hold("one".into(), 10 * MS, usize::MAX);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let came = Instant::now();
+    let others: Vec<_> = (0..24).map(|n| hold(format!("o{}", n % 12), 10 * MS, usize::MAX)).collect();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    over.store(true, SeqCst);
+    let mut at: Vec<_> = small.lock().unwrap().iter().filter(|t| **t > came).map(|t| t.duration_since(came)).collect();
+    at.push(came.elapsed());
+    let longest = at.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(at[0]).max(at[0]);
+    let each = others.iter().map(|o| o.lock().unwrap().len()).sum::<usize>() / 12;
+    println!("in 8 s beside twelve others: {} small pieces, each of the others {each}; the longest time without one {longest:?}", at.len() - 1);
+    // (The 0.3 s that it had beside them are twelve times that for the others, on two places.)
+    assert!(longest < Duration::from_millis(3500), "{longest:?}");
+}
+
+/// One statement in slices of 5 ms beside six customers with two connections each in pieces of 100 ms: what it gets with so many places.
+/// Everybody sleeps, so what the machine's processors do plays no part in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn a_statement_beside_long_pieces_by_places() {
+    for places in [2, 4, 8] {
+        let (cores, over) = (Cores::new(places), Arc::new(AtomicBool::new(false)));
+        for n in 0..12 {
+            let (runs, over) = (cores.runs(&Who::new(&format!("o{}", n % 6), "d")), over.clone());
+            tokio::spawn(async move {
+                while !over.load(SeqCst) {
+                    let _place = runs.beside().await;
+                    tokio::time::sleep(100 * MS).await;
+                }
+            });
+        }
+        let (one, began) = (statement(&cores, "one", &over), Instant::now());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        over.store(true, SeqCst);
+        println!("{places} places: {:.3} of one, fair is {:.3}", one.load(SeqCst) as f64 / began.elapsed().as_millis() as f64, (places as f64 / 7.0).min(1.0));
+    }
+}
