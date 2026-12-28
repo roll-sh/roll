@@ -1294,12 +1294,23 @@ impl Ddl<'_, '_> {
             c.seq = None;
         }
         let mut own_fks = Vec::new();
-        for c in nt.constraints.iter_mut() {
+        // (What a key of its own has for the partitions of the table it refers to stays that key's.)
+        let derived: Vec<u32> = nt.constraints.iter().filter(|c| Catalog::fk_is_derived(&nt, c)).map(|c| c.oid).collect();
+        for c in nt.constraints.iter_mut().filter(|c| !derived.contains(&c.oid)) {
             c.islocal = true;
             if c.parent != 0 {
                 c.parent = 0;
                 c.inhcount = 0;
                 if matches!(c.kind, ConstraintKind::ForeignKey { .. }) {
+                    keep_checks_enabled(c);
+                    // The oids that follow the copy's are its action triggers' now, made here: its check triggers, which had
+                    // them, get two of their own, and stay disabled if they were.
+                    if c.ri_check == 0 {
+                        c.ri_check = self.cat.alloc_oids(2) - 1;
+                        for e in &mut c.ri_enabled {
+                            e.0 = c.ri_check + (e.0 - c.oid);
+                        }
+                    }
                     own_fks.push(c.clone());
                 }
             }
@@ -1336,6 +1347,14 @@ impl Ddl<'_, '_> {
         self.cat.put_table(nt);
         Ok(parent)
     }
+}
+
+/// Of partition's key `c`, what is said of triggers (`ri_enabled`) that aren't its two check triggers goes. (Stored ones can
+/// have the parent key's too, which its copies had taken along: once taken for its own, one of them turned off the check that
+/// keeps a referenced row.)
+fn keep_checks_enabled(c: &mut Constraint) {
+    let before = if c.ri_check == 0 { c.oid } else { c.ri_check };
+    c.ri_enabled.retain(|e| (before + 1..=before + 2).contains(&e.0));
 }
 
 /// An error about a partition pending detach, with Postgres's hint.
@@ -2479,6 +2498,16 @@ impl Ddl<'_, '_> {
                 c.parent = con.oid;
                 c.islocal = false;
                 c.inhcount = 1;
+                // Its action triggers go, the parent's key acts for it. Its check triggers stay the ones they were.
+                // (A key that isn't enforced has none.)
+                if c.enforced {
+                    if c.ri_check == 0 {
+                        c.ri_check = c.oid + 2;
+                    }
+                    keep_checks_enabled(c);
+                } else {
+                    c.ri_enabled.clear();
+                }
                 c.clone()
             }
             None => {
@@ -2498,6 +2527,7 @@ impl Ddl<'_, '_> {
                 let mut c = con.clone();
                 c.oid = self.alloc_fk_oid(2);
                 c.ri_check = 0;
+                c.ri_enabled.clear();
                 c.name = name;
                 if let ConstraintKind::ForeignKey { columns, .. } = &mut c.kind {
                     // (The SET columns, as the partition numbers them.)
@@ -2685,6 +2715,7 @@ impl Ddl<'_, '_> {
         let mut d = con.clone();
         d.oid = self.alloc_fk_oid(2);
         d.ri_check = 0;
+        d.ri_enabled.clear();
         d.name = name;
         if let ConstraintKind::ForeignKey {
             ref_table,
