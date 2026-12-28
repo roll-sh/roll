@@ -289,7 +289,7 @@ impl Typing<'_> {
         // Up to a day that isn't there is up to the one after it, without that.
         let (from, to) = (self.after(&low, &x), self.after(&high, &x));
         let below_it = to.is_some();
-        let (low, high) = (from.unwrap_or(low), to.unwrap_or(high));
+        let (mut low, mut high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
         let [mut above, mut below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
         // Whether a change is refused mustn't hang on which bound a row fails first: the one that is no number is asked first.
@@ -301,6 +301,19 @@ impl Typing<'_> {
                 (above.by, below.by) = (As::Real, As::Real);
             }
             let no_number = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1);
+            // An empty one is 0 beside numbers. Where the other bound makes numbers of a text, a time or a year it isn't, once
+            // a row gets there; and beside a DECIMAL two texts are looked at before any row.
+            let empty = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && b.trim_ascii().is_empty());
+            if x.ty.kind == Kind::Decimal && [&low, &high].iter().all(|e| text(e) && is_const(e)) && [&low, &high].iter().any(|e| empty(e)) {
+                return Err(Error::new(1292, "Truncated incorrect DECIMAL value: ''"));
+            }
+            if (text(&x) || matches!(x.ty.kind, Kind::Year | Kind::Time)) && [&low, &high].iter().any(|e| e.ty.is_numeric()) {
+                for e in [&mut low, &mut high] {
+                    if empty(e) {
+                        e.kind = ExprKind::Refused("Truncated incorrect DOUBLE value: ''".into());
+                    }
+                }
+            }
             last_first = matches!(high.kind, ExprKind::Refused(_)) || no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
             if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e)) {
                 let bad = [&low, &high].into_iter().find(|e| no_number(e)).map(|e| match &e.kind {
@@ -573,7 +586,8 @@ impl Typing<'_> {
     fn fit(self, mut e: Expr, beside: &Expr) -> Expr {
         self.year(&mut e, beside);
         let (ExprKind::Const(Value::Bytes(text)), ExprKind::Slot(_)) = (&e.kind, &beside.kind) else { return e };
-        if !e.ty.is_string() || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
+        // (0x32 is 50, though its one byte is a "2".)
+        if !e.ty.is_string() || e.ty.literal_bits || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
             return e;
         }
         let ty = &beside.ty;

@@ -186,7 +186,7 @@ impl Binder<'_> {
                         self.literals((expr, &mut a), (written, e), at)?;
                     }
                     // (With a text among them they are numbers.)
-                    if bound.iter().all(|e| e.ty.is_numeric()) {
+                    if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) {
                         self.numbers_fit((expr, &a), &list.iter().zip(&bound).collect::<Vec<_>>())?;
                     }
                     self.types.in_list(a, bound)?
