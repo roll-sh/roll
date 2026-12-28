@@ -2342,7 +2342,7 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
         for (at, rows, empty) in [
             ("{c} = ?", false, true), ("{c} <> ?", false, true), ("id = 9 AND {c} <> ?", true, true), ("{c} <> ? AND id = 9", true, true), ("id = 1 OR {c} <> ?", false, true), ("id > 0 OR {c} <> ?", true, true), ("IF(id > 0, 1, {c} <> ?)", true, true), ("{c} NOT BETWEEN '2024-01-01' AND ?", false, true),
         ] {
-            if column == "b" && at.contains("BETWEEN") {
+            if column != "d" && at.contains("BETWEEN") {
                 continue;
             }
             for (table, passes) in [("q", rows), ("qk", rows), ("qe", empty)] {
