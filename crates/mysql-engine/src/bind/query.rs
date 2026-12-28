@@ -312,9 +312,9 @@ impl Binder<'_> {
 
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
-            self.stored = into_texts.get(n) == Some(&true) && params::is_sum(&i.ast);
+            self.types.kept = into_texts.get(n) == Some(&true) && params::is_sum(&i.ast);
             let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"));
-            self.stored = false;
+            self.types.kept = false;
             let e = e?;
             if once_more && !walk::is_plain(&i.ast) && !window::has_window(&e) && !crate::bounds::doubles() {
                 self.block().made.push((n, phase, e.clone()));

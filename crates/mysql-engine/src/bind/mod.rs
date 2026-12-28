@@ -195,8 +195,6 @@ pub struct Binder<'a> {
     sits: params::Sits,
     /// It stands in COALESCE, IF or CASE, which don't look at each of their arguments.
     skipped: bool,
-    /// It is a sum that goes straight into a text column, with as many digits as what was sent has.
-    stored: bool,
     /// Of the select list of an INSERT … SELECT, which goes into text columns: for the next SELECT that is bound.
     into_texts: Vec<bool>,
     /// What MySQL would say at prepare of each parameter.
@@ -368,7 +366,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, stored: false, into_texts: Vec::new(), described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, into_texts: Vec::new(), described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {

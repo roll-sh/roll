@@ -605,7 +605,8 @@ mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00
 tables), where MySQL ends that with 1292 for NO_ZERO_DATE. The value stays what it was.
 
 **A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
-where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048.
+where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole
+number it is a BIGINT UNSIGNED, and a DECIMAL(20,0) in MySQL: a negative value that is inserted later is refused with 1264.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column

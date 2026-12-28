@@ -175,15 +175,6 @@ impl Binder<'_> {
             }
             self.note_sent(at, 1292, message);
         }
-        if self.stored && let Value::Decimal(d) = &made {
-            let digits = match v {
-                Value::Decimal(d) => d.scale(),
-                Value::Bytes(b) => Decimal::parse(b.trim_ascii()).map_or(0, |(d, _)| d.scale()),
-                _ => 0,
-            }.min(30);
-            let d = d.round(digits).unwrap_or(*d);
-            return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
-        }
         // Compared, a date is the number it is. (A double beside a column too: `literals` sees to that.)
         if !matches!(sits, Sits::Free | Sits::Among) && want.kind != Kind::Double && !matches!(made, Value::Real(_)) && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, false) {
             return Ok(typing::constant(made, ty));
@@ -503,9 +494,9 @@ impl Binder<'_> {
             self.says(n, &ty);
             return Ok(e);
         }
-        self.stored = to.is_string() && is_sum(e);
+        self.types.kept = to.is_string() && is_sum(e);
         let bound = self.expr_as(e, to);
-        self.stored = false;
+        self.types.kept = false;
         let mut bound = bound?;
         if to.is_string() {
             typing::with_its_digits(&mut bound);
@@ -514,13 +505,18 @@ impl Binder<'_> {
     }
 }
 
-/// Sums and products of what stands there, and of nothing that is a text on the way.
+/// Sums, products and choices of what stands there, and of nothing that is a text on the way. (IF and CASE hand on what they chose as it is,
+/// and their conditions are nobody's sum.)
 pub(super) fn is_sum(e: &ast::Expr) -> bool {
     use ast::{BinaryOp::*, ExprKind as A, UnaryOp};
     match &e.kind {
         A::Param(_) | A::Literal(_) | A::Column(_) => true,
         A::Unary { op: UnaryOp::Neg, expr } => crate::walk::deeper(|| is_sum(expr)),
-        A::Binary { op: Add | Sub | Mul, left, right } => crate::walk::deeper(|| is_sum(left) && is_sum(right)),
+        A::Binary { op: Add | Sub | Mul | Div, left, right } => crate::walk::deeper(|| is_sum(left) && is_sum(right)),
+        A::Func { name, args } => {
+            let its = ["coalesce", "ifnull", "nullif", "greatest", "least", "abs"];
+            name.schema.is_none() && its.iter().any(|n| name.name.name.eq_ignore_ascii_case(n)) && args.iter().all(|e| crate::walk::deeper(|| is_sum(e)))
+        }
         _ => false,
     }
 }
