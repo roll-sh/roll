@@ -1989,6 +1989,7 @@ impl Binder<'_, '_> {
             tag: false,
             base,
             fields: Vec::new(),
+            coll: self.cat.domain_collation(oid),
         })))
     }
 
@@ -2037,6 +2038,7 @@ impl Binder<'_, '_> {
             tag: false,
             base: None,
             fields,
+            coll: None,
         })))
     }
 
@@ -11633,6 +11635,7 @@ pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::exp
         tag: true,
         base: None,
         fields: Vec::new(),
+        coll: dc.coll.clone(),
     }
 }
 

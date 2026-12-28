@@ -3625,13 +3625,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             // A domain declared with a collation gives its values that collation
             // (information_schema's text domains "C": `system::domain_collation`).
             Expr::CoerceToDomain(_, d)
-                if let Some(c) = self.cat.domains.get(&d.oid).and_then(|x| {
-                    x.collation.clone().or_else(|| {
-                        (x.schema == crate::catalog::INFORMATION_SCHEMA_OID
-                            && crate::catalog::system::type_collation(&x.base) != 0)
-                            .then(|| "C".to_string())
-                    })
-                }) =>
+                if let Some(c) = self.cat.domain_collation(d.oid) =>
             {
                 return Ok(Coll::Implicit(c));
             }
@@ -4385,7 +4379,7 @@ fn reg_class_of(t: &DataType) -> Option<u32> {
 pub(crate) const IMPLICIT_COLLATE: i32 = -2;
 
 /// The COLLATE clause `e` is once the casts over it are put under it.
-fn collate_under_casts(e: &Expr) -> Option<(&str, i32)> {
+pub(crate) fn collate_under_casts(e: &Expr) -> Option<(&str, i32)> {
     match e {
         Expr::Collate(_, c, l) if *l != IMPLICIT_COLLATE => Some((c, *l)),
         Expr::Cast(x, _, t, _) | Expr::Relabel(x, t) if t.collatable() => collate_under_casts(x),
