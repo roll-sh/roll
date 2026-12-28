@@ -47,6 +47,9 @@ impl Host for Statement {
     fn give(&self, bytes: usize) {
         assert!(self.held.fetch_sub(bytes, Relaxed) >= bytes, "more is given back than was taken");
     }
+    fn taken(&self) -> usize {
+        self.held.load(Relaxed)
+    }
     fn tick(&self) -> Result<()> {
         if self.killed.load(Relaxed) { Err(Error::new(1317, "Query execution was interrupted")) } else { Ok(()) }
     }
