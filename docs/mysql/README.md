@@ -492,9 +492,9 @@ clients (`--example shares`, GitHub's arm64 runner, kernel 7.0, 28 December 2026
 
 A new connection to the node that asks whether it is well had its answer in 3.5 to 6.4 ms (99%), and in 0.1 to 4 s before.
 The customer with the 1,000 point reads gets 10 to 16% fewer of them done while somebody else is there. Alone, a customer
-gets fewer point reads done than without all this: 1.0 and 1.4% on x86-64, 2.0 and 3.6% on arm64 (with 64 and with 1,000
-connections; medians of 40 pairs of runs on five machines each, whose own differences were up to 0.4%; other measurements
-of nearly the same code had 0.9 to 3.4% on arm64). Of long statements it's about as many; four at once were 3 to
+who fills the node gets fewer point reads done than without all this: on arm64 1.4 to 3.4% with 64 connections and 2.7 to
+3.6% with 1,000, on x86-64 1.0 and 1.4% (medians of 40 pairs of runs on five machines each, three measurements on arm64 and
+one on x86-64, most of them with working time counted too). Measurements of the same code differ by 1 to 2% on arm64. Of long statements it's about as many; four at once were 3 to
 4% fewer in one measurement, whose runs differed by more than that.
 
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
