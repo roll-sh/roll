@@ -228,8 +228,8 @@ Afterwards:
 - Tried on 2026-12-28: rolld with roll sqlite in a Docker container with the fleet's user (uid 10001), Docker's own seccomp profile
   and no added rights, on x86-64. Its workers start, have their own filter besides Docker's, and answer.
 - On arm64 the same day, on GitHub's machines: `sqlite-worker/tests/confined.rs`, 17 of 17, on the machine itself and in such a container.
-- A worker in the fleet's own image on arm64, the same day (GitHub's machine, kernel 7.0, Docker 28.0.4 with its own profile): all that
-  step 4 looks at is as it says there. Without use the worker ended after 3 s and its parent 7 s later, and with rolld killed no worker
+- A worker in the fleet's own image on arm64, the same day (GitHub's machine, kernel 7.0, Docker 28.0.4 with its own profile): it's
+  as step 4 says, each of its 37 threads too, and its parent has one filter. Without use the worker ended after 3 s and its parent 7 s later, and with rolld killed no worker
   was left after 0.1 s. **Open:** any of it on Graviton with ECS's kernel, which step 3 looks at.
 - `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
 - `rolld/tests/databases.rs`, `what_is_tried_out_is_there_for_admins_alone`: an admin, a person's session and a token of theirs
