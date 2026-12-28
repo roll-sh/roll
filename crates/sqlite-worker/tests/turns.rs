@@ -216,8 +216,11 @@ async fn waiting_for_a_turn_is_no_work_and_no_time_and_ends() {
 
     // (Whoever gives several statements a time together hears of it.)
     let mut conn = b.connect().await.unwrap();
-    conn.execute(Statement::new(SOME, vec![]), BOUNDS).await.unwrap();
-    assert!(conn.waited() >= Duration::from_millis(10));
+    // (It had nothing for two seconds, so the first may have what the others had meanwhile.)
+    for _ in 0..2 {
+        conn.execute(Statement::new(SOME, vec![]), BOUNDS).await.unwrap();
+    }
+    assert!(conn.waited() >= Duration::from_millis(20));
     drop(conn);
 
     let _ = tokio::time::timeout(Duration::from_millis(500), run(&b, ENDLESS, 30_000)).await;

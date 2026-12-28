@@ -290,8 +290,9 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   to 8 ms, and of up to 15 ms beside statements that are in each other's way.
 
   `SELECT 1` of A's, beside 28 long statements in its own database, on two cores, p99: 1 to 4 ms if nobody else is there, 8 to 19 ms
-  beside another owner with as many, and 23 to 32 ms beside three. That is the price of turns, for it stands still with its
-  database: without them it's 3 to 7 and 3 to 13 ms.
+  beside another owner with as many, 22 to 32 ms beside three, and 26 to 40 ms beside eight (p50 up to 6, longest 51). On four cores
+  it's 15 to 19 ms beside eight. That is the price of turns, for it stands still with its database until its next turn: without them it's
+  2 to 13 ms.
 
   What else it costs: nothing while an owner is alone (1.99 of 2 cores, 3.98 of 4). While others are there A has 1.7 to 1.9 of 2 cores,
   or 3.3 to 3.5 of 4, beside somebody who asks for little, and with 31 small databases 1.3 to 1.5 of 2. A small statement takes about 2 %
