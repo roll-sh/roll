@@ -6,7 +6,6 @@ use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::exec;
-use crate::exec::place::Waits;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, LONG, LONG_WORK, UserVars, parse_shared};
@@ -369,21 +368,21 @@ impl Session {
         self.larger_place(wanted, tries).await.map(|()| true)
     }
 
-    /// What a statement that can't begin again binds or compiles found no room (`e`), and gave back what it had: it waits where
-    /// it is, no longer than for a row, until there is as much room as it lacked and it is its turn.
-    pub(crate) async fn waits_where_it_is(&self, waits: &mut Waits<'_>, since: Instant, e: Error) -> Result<()> {
+    /// What a statement that can't begin again binds found no room (`e`), and gave back what it had: it waits where it is, no
+    /// longer than for a row, until there is as much room as it lacked and it is its turn.
+    pub(crate) async fn waits_where_it_is(&self, waits: &mut budget::line::InMiddle<'_>, since: Instant, e: Error) -> Result<()> {
         let place = self.killer.place();
         let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
         let room = room.hold();
         place.keeps_no_more();
         waits.was_refused(room.fits(lacks));
         loop {
-            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, &room, &self.engine.held) {
+            if since.elapsed() > place.patience() / 3 || !waits.may(place.holds(), lacks, &room, self.engine.held.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(e);
             }
             // (First: whoever was refused with room there would try without a pause.)
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
-            if waits.is_its_turn(place, lacks, |n| room.fits(n)) {
+            if waits.is_its_turn(std::ptr::from_ref(place).addr(), lacks, |n| room.fits(n)) {
                 return Ok(());
             }
         }

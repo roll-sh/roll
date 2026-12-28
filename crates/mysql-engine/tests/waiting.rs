@@ -425,3 +425,66 @@ async fn one_that_finds_too_little_again_and_again_is_answered_all_the_same() {
     assert!(began.elapsed() > Duration::from_secs(3), "it had room before: {:?}", began.elapsed());
     gives.await.unwrap();
 }
+
+/// Others keep most of the node. Of twelve who each hold a list and need five times as much for their trigger some have to go,
+/// at once and one after the other, and the rest is answered: or all would hold what they lack until their time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_a_node_that_others_have_most_are_answered() {
+    let n = Node::start().await;
+    let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(35_000));
+    assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    // 34 MB are open to who holds much: the twelve have 28, and 13 more are needed for each trigger.
+    others.must_grow(222 << 20);
+    let own = list(5_000);
+    let (said, took) = n.at_once(12, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10)).await;
+    let answered = said.iter().filter(|s| s.is_empty()).count();
+    println!("{answered} of 12 on a node that others have, after {took:.1?}");
+    assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")), "{said:?}");
+    assert!(answered >= 5, "{answered} of 12 after {took:?}: {said:?}");
+}
+
+/// Somebody in the middle of their work keeps their row locks while they wait for memory: whoever wants such a row waits as much
+/// longer, and gets it when they are through, or have been refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_wants_a_row_of_one_that_waits_gets_it_afterwards() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); INSERT INTO fires VALUES (1, 1, 0); CREATE TRIGGER fires_u BEFORE UPDATE ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(30_000));
+    assert_eq!(run(&mut s, &made).await, "");
+    // (By itself it may wait ten seconds; in a transaction that has locks before, not one.)
+    for (before, answer, goes) in [("", "", true), ("BEGIN; SELECT n FROM fires WHERE id = 1 FOR UPDATE", "1041", false)] {
+        let mut others = Some(n.room.0.nothing(&Who::new("others", "others")));
+        // (384 MB of the node are open to who holds little: 9 are left, for all but the trigger.)
+        others.as_mut().unwrap().must_grow(375 << 20);
+        // (All sessions here have one number, and the list shows the last of them.)
+        let (mut b, mut a) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        run(&mut a, before).await;
+        let waits = tokio::spawn(async move {
+            let said = run(&mut a, "UPDATE fires SET n = n + 1 WHERE id = 1").await;
+            run(&mut a, "ROLLBACK").await;
+            said
+        });
+        let mut began = Instant::now();
+        loop {
+            let said = run(&mut s, "SHOW PROCESSLIST").await;
+            if said.contains("Waiting for memory") {
+                break;
+            }
+            assert!(!waits.is_finished() && began.elapsed() < Duration::from_secs(5), "{said}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        began = Instant::now();
+        let wants = tokio::spawn(async move { run(&mut b, "SELECT n FROM fires WHERE id = 1 FOR UPDATE").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!wants.is_finished(), "it has the row, whose lock another one keeps");
+        if goes {
+            others = None;
+        }
+        assert_eq!(wants.await.unwrap(), "2\n");
+        println!("who wanted the row had it after {:.1?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert!(waits.await.unwrap().starts_with(answer));
+        drop(others);
+    }
+}

@@ -4,6 +4,8 @@
 //! node is open to them: its last quarter only to those who hold next to nothing, so that a few owners who take all they can
 //! don't keep the others out (docs/databases/README.md, "What a node gives away").
 
+pub mod line;
+
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
@@ -93,6 +95,8 @@ struct Held {
     /// That, which is there once for all of a database who wait: for how many, how much, and for whom it is counted. (The
     /// database may get another owner while they do.)
     in_use: HashMap<Arc<str>, (usize, usize, Who)>,
+    /// How many of each database are [`Stays`], whether they wait just now or try once more.
+    middle: HashMap<Arc<str>, usize>,
     /// Who can give it up, by database.
     keepers: Vec<(Arc<str>, Weak<dyn Spares>)>,
     /// When it was last asked for for those who wait.
@@ -337,7 +341,7 @@ impl Budget {
             }
             h.looked = Some(now);
             let mut databases = HashSet::new();
-            h.waiting.iter().filter(|w| !w.to.is_closed() && databases.insert(w.who.database.clone())).map(|w| (w.who.clone(), w.n)).collect()
+            h.waiting.iter().filter(|w| !w.to.is_closed() && !h.middle.contains_key(&w.who.database) && databases.insert(w.who.database.clone())).map(|w| (w.who.clone(), w.n)).collect()
         };
         for (who, n) in &waiting {
             self.make_room(who, *n);
@@ -359,7 +363,8 @@ impl Budget {
     pub async fn wait(self: &Arc<Self>, who: &Who, n: usize, until: Instant) -> Result<Hold, Full> {
         let mut got = {
             // First what is kept without need goes, and then it is waited.
-            let first = |h: &Held| h.waiting.is_empty() || n <= self.small;
+            // (Whoever waits in the middle comes before.)
+            let first = |h: &Held| !h.middle.contains_key(&who.database) && (h.waiting.is_empty() || n <= self.small);
             if first(&self.held.lock()) && self.get(who, n, false).is_ok() {
                 return Ok(self.hold(who, n));
             }
@@ -460,20 +465,25 @@ impl Budget {
     /// Whether `n` more would be within the bounds, if `h` were what is held.
     fn allows(&self, h: &Counts, who: &Who, n: usize) -> Result<(), Full> {
         let (owner, database) = h.of(who);
+        self.within((h.node, owner, database), who, n)
+    }
+
+    /// The same of what the node, their owner and their database hold.
+    fn within(&self, (node, owner, database): (usize, usize, usize), who: &Who, n: usize) -> Result<(), Full> {
         let sum = |held: usize| held.checked_add(n);
         let (its, owners) = self.bounds(who);
         if sum(database).is_none_or(|n| n > its) {
             return Err(Full::Database);
         }
         let Some(owner) = sum(owner).filter(|n| *n <= owners) else { return Err(Full::Owner) };
-        if sum(h.node).is_none_or(|n| n > self.part(owner)) {
+        if sum(node).is_none_or(|n| n > self.part(owner)) {
             return Err(Full::Node);
         }
         Ok(())
     }
 
     /// Give those who wait what is free. Nobody gets something that one before them waits for: of the same database or owner, or
-    /// one to whom at least as much of the node is open.
+    /// one to whom at least as much of the node is open. Nor anybody of whose database somebody waits with what they have.
     fn grant(self: &Arc<Self>) {
         let mut granted = vec![];
         {
@@ -496,6 +506,10 @@ impl Budget {
             let all = if self.one { VecDeque::new() } else { std::mem::take(&mut h.waiting) };
             for w in all {
                 if w.to.is_closed() {
+                    continue;
+                }
+                if h.middle.contains_key(&w.who.database) {
+                    h.waiting.push_back(w);
                     continue;
                 }
                 let part = self.part(h.all.of(&w.who).0.saturating_add(w.n));
@@ -546,9 +560,10 @@ impl Drop for InLine<'_> {
 
 /// Somebody who waits for more of a budget and keeps what they have, from [`Stays::may`] on until they don't.
 ///
-/// They never all wait for each other, whosever databases they are of. One may wait only if what they lack would be within the
-/// bounds once everybody was gone who doesn't wait like that. Of those who stood in a circle one would have come last, and
-/// seen that only the others in it could help: that one is refused, and gives back what they have. (Who doesn't wait here can
+/// Those of several databases never all wait for each other, whosever they are. (In one database [`line`] sees to it.) One may wait
+/// only if what they lack would be within the bounds once everybody was gone who doesn't wait like that, and all of their own
+/// database. Of those who stood in a circle one would have come last, and seen that only the others in it could help: that one
+/// is refused, and gives back what they have. (Who doesn't wait here can
 /// stay for long, or wait for something else that one of these has. What sessions and open transactions keep isn't seen
 /// across databases. Only the time ends such a wait.)
 pub struct Stays {
@@ -568,12 +583,13 @@ impl Stays {
         if let Some(has) = self.has.take() {
             h.goes_on(&self.who, has);
         }
-        h.stays(&self.who, has, in_use);
-        let may = self.budget.allows(&h.stay, &self.who, lacks).is_ok();
+        let (owner, database) = h.stay.of(&self.who);
+        // (After a change of owner not all that is the database's is this owner's.)
+        let others = (h.stay.node - database + in_use, owner.saturating_sub(database) + in_use, 0);
+        let may = has.checked_add(lacks).is_some_and(|n| self.budget.within(others, &self.who, n).is_ok());
         if may {
+            h.stays(&self.who, has, in_use);
             self.has = Some(has);
-        } else {
-            h.goes_on(&self.who, has);
         }
         may
     }
@@ -589,6 +605,16 @@ impl Stays {
 impl Drop for Stays {
     fn drop(&mut self) {
         self.go_on();
+        let last = {
+            let mut h = self.budget.held.lock();
+            let n = h.middle.get_mut(&self.who.database).expect("counted since it was made");
+            *n -= 1;
+            *n == 0 && h.middle.remove(&self.who.database).is_some()
+        };
+        // Those in the queue had to wait for it.
+        if last {
+            self.budget.grant();
+        }
     }
 }
 
@@ -638,8 +664,27 @@ impl Hold {
         self.budget.room(&self.who, n).is_some()
     }
 
-    /// For one who may have to wait for more and keep what they have.
+    /// How much more this one's database could have now if `goes` of what it holds went back, and all that is kept to spare.
+    pub fn could_have(&self, goes: usize) -> usize {
+        let b = &self.budget;
+        let (its, owners) = b.bounds(&self.who);
+        let h = b.held.lock();
+        let (owner, database) = h.without_spare(&self.who);
+        let [node, owner, database] = [h.all.node - h.spare.node, owner, database].map(|held| held.saturating_sub(goes));
+        // Who holds little then may fill more of the node.
+        let node = [b.small, b.small.saturating_mul(16), usize::MAX].map(|holds| b.part(holds).saturating_sub(node).min(holds.saturating_sub(owner)));
+        node.into_iter().max().unwrap_or(0).min(owners.saturating_sub(owner)).min(its.saturating_sub(database))
+    }
+
+    /// How many of this one's database are in the queue.
+    pub fn in_queue(&self) -> usize {
+        self.budget.held.lock().waiting.iter().filter(|w| w.who.database == self.who.database && !w.to.is_closed()).count()
+    }
+
+    /// For one who has to wait for more and keep what they have. Until it is dropped nobody of the same database who stands in
+    /// the queue gets a place.
     pub fn stays(&self) -> Stays {
+        *self.budget.held.lock().middle.entry(self.who.database.clone()).or_default() += 1;
         Stays { budget: self.budget.clone(), who: self.who.clone(), has: None }
     }
 
@@ -739,7 +784,8 @@ mod tests {
 
     fn nothing_is_left(b: &Budget) -> bool {
         let h = b.held.lock();
-        [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty()) && h.spared.is_empty() && h.in_use.is_empty() && h.waiting.is_empty()
+        [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty())
+            && h.spared.is_empty() && h.in_use.is_empty() && h.middle.is_empty() && h.waiting.is_empty()
     }
 
     #[tokio::test(start_paused = true)]
@@ -1027,9 +1073,8 @@ mod tests {
         assert!(wa.may(150, 50, 50));
         assert!(!wb.may(100, 60, 50) && wb.may(100, 40, 50));
         drop(wb);
-        assert!(again.may(50, 50, 50) && !again.may(50, 60, 50));
-        wa.go_on();
-        assert!(again.may(50, 200, 50) && !again.may(50, 210, 50));
+        assert!(again.may(50, 200, 50));
+        assert_eq!(all.held.lock().stay.node, 150 + 50 + 50);
         drop((wa, again));
         assert!(nothing_is_left(&all));
         // The database gets another owner while they wait: what it's using is that one's then, and nothing stays counted.
@@ -1043,6 +1088,23 @@ mod tests {
         drop(before);
         drop(after);
         assert!(nothing_is_left(&all));
+    }
+
+    /// What a database could have beside others is what it would be given then, and not a byte more.
+    #[test]
+    fn what_could_be_had_is_as_much_as_there_would_be() {
+        let all = Budget::of_parts(Share { node: 1000, owner: 400, database: 300 }, 10);
+        for others in [0, 550, 650, 720, 900, 995, 1000] {
+            for (own, goes) in [(0, 0), (5, 0), (5, 5), (100, 0), (100, 60), (290, 290)] {
+                let (mut of_others, mut mine) = (all.nothing(&Who::new("others", "others")), all.nothing(&Who::new("a", "a")));
+                of_others.must_grow(others);
+                mine.must_grow(own);
+                let could = mine.could_have(goes);
+                mine.shrink_to(own - goes);
+                assert!(could == 0 || mine.fits(could), "{others} {own} {goes}: {could}");
+                assert!(!mine.fits(could + 1), "{others} {own} {goes}: {could}");
+            }
+        }
     }
 
     /// Somebody who holds little may fill more of the node than with what they ask for: `fits` says what `grow` will.

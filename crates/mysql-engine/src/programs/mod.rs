@@ -249,7 +249,7 @@ impl Session {
             crate::exec::turns::hand_on();
         }
         let mut tree = Kept::of(&self.engine, &self.killer);
-        let (mut tries, began, mut waits) = (0, std::time::Instant::now(), self.engine.turns.stuck.nobody());
+        let (mut tries, began, mut waits) = (0, std::time::Instant::now(), self.engine.turns.line.middle());
         let (steps, height, bytes) = loop {
             tries += 1;
             match compile(b, &source, &mut tree) {

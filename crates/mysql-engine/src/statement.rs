@@ -9,7 +9,6 @@ use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
-use crate::exec::place::LEAST;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::kept::{ENTRY, Kept, LONG_WORK};
@@ -388,7 +387,7 @@ impl Session {
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_) | What::Values(..)), lets_go)), false);
         let (mut assigns, mut anew) = (false, false);
         let engine = self.engine.clone();
-        let (mut waits, mut since) = (engine.turns.stuck.nobody(), None);
+        let (mut waits, mut since) = (engine.turns.line.middle(), None);
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -817,17 +816,17 @@ impl Session {
         // What there is beside what sessions and transactions hold. (The two aren't counted at one moment, and a
         // transaction may end.)
         let mut looks = 0;
-        let (most, all) = loop {
+        let all = loop {
             let (most, held) = hold.of_database();
             let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
             let all = most.saturating_sub(others + place.has());
             if all > wanted {
-                break (most, all);
+                break all;
             }
             // (A session keeps some bytes, also when nobody else is there.)
             let never = most.saturating_sub(place.has()) <= wanted;
             if never || looks == 10 {
-                return Err(match never || others < LEAST {
+                return Err(match never || others < budget::line::LEAST {
                     true => Error::new(1041, format!("Out of memory: the statement is too large for the {} MB that this database may have", most >> 20)),
                     false => crate::kept::no_memory(budget::Full::Database),
                 });
@@ -835,15 +834,25 @@ impl Session {
             looks += 1;
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
         };
-        // Not all of it, unless it must be: somebody else has room beside it.
-        let fair = all.min(most / 4 * 3);
-        let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
-        // Nor then: whoever waits behind it keeps their text, and a session that is over some bytes. All there was a moment ago
-        // may never be there again.
-        let n = if n > wanted { n } else { wanted + ((all - wanted) / 2).min(LEAST) };
+        let statements = || self.engine.held.load(std::sync::atomic::Ordering::Relaxed);
+        let line = &self.engine.turns.line;
+        let refused = budget::line::Refused { wanted, text: place.holds(), again: tries > 1, all, in_use: hold.spare_in_use() };
+        let n = line.asks(refused, &hold, statements());
         let began = std::time::Instant::now();
         let until = tokio::time::Instant::now() + place.patience_left();
-        let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
+        // (In the line until what it got is counted as its own.)
+        let waits = line.queue(place.holds(), n);
+        let got = async {
+            let mut got = std::pin::pin!(hold.wait_more(n, until));
+            loop {
+                match tokio::time::timeout(budget::line::NEXT, &mut got).await {
+                    Ok(got) => return got,
+                    Err(_) if waits.goes(&hold, statements(), std::time::Instant::now()) => return Err(budget::Full::Database),
+                    Err(_) => {}
+                }
+            }
+        };
+        let got = self.killer.wait("Waiting for memory", std::pin::pin!(got)).await?;
         place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
