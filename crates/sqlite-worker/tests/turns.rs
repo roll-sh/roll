@@ -1,0 +1,173 @@
+//! Who computes when several want to: a worker takes turns with others, and makes no room for nobody.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use sqlite_worker::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+test_worker!();
+
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 30_000, answer_bytes: 32 << 20, truncate: false };
+/// It never ends by itself, and is one that SQLite can stop.
+const ENDLESS: &str = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s";
+
+/// Some hundred milliseconds of work.
+const SOME: &str = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000000) SELECT count(*) FROM s";
+
+fn pool(places: usize) -> Arc<Pool> {
+    Pool::new(Config { warm: Duration::ZERO, cores: Cores::new(places), ..Config::new(Program::test()) })
+}
+
+/// A database of `owner`'s, and how many microseconds it worked.
+async fn open(pool: &Arc<Pool>, owner: &str, name: &str) -> (Arc<Db>, Arc<AtomicU64>) {
+    let worked = Arc::new(AtomicU64::new(0));
+    let sum = worked.clone();
+    let db = Db::open_of(pool, Who::new(owner, name), common::database().await, move |u| _ = sum.fetch_add(u.work_us, Relaxed)).unwrap();
+    (db, worked)
+}
+
+async fn run(db: &Arc<Db>, sql: &str, time_ms: u64) -> Result<Answer, Error> {
+    db.connect().await?.execute(Statement::new(sql, vec![]), Bounds { time_ms, ..BOUNDS }).await
+}
+
+/// `n` statements of `sql` at a time, until `go` is false.
+fn busy(db: &Arc<Db>, sql: &'static str, n: usize, go: &Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle<usize>> {
+    (0..n)
+        .map(|_| {
+            let (db, go) = (db.clone(), go.clone());
+            tokio::spawn(async move {
+                let mut done = 0;
+                while go.load(Relaxed) {
+                    done += run(&db, sql, 30_000).await.is_ok() as usize;
+                }
+                done
+            })
+        })
+        .collect()
+}
+
+/// However many statements an owner has at work, and however many databases: another has as much. And one that has several gives each
+/// of them the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn owners_have_the_same_and_so_have_the_databases_of_one() {
+    let _turn = TURN.lock().await;
+    let pool = pool(1);
+    let (go, mut all, mut worked) = (Arc::new(AtomicBool::new(true)), vec![], vec![]);
+    for (owner, name, statements) in [("a", "a1", 6), ("a", "a2", 1), ("b", "b1", 1)] {
+        let (db, w) = open(&pool, owner, name).await;
+        run(&db, "SELECT 1", 30_000).await.unwrap();
+        all.extend(busy(&db, SOME, statements, &go));
+        worked.push(w);
+    }
+    let now = || worked.iter().map(|w| w.load(Relaxed) as f64 / 1e3).collect::<Vec<_>>();
+    // (What they had before the first turns were taken is over.)
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let before = now();
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let had: Vec<_> = now().iter().zip(before).map(|(n, b)| n - b).collect();
+    go.store(false, Relaxed);
+    futures::future::join_all(all).await;
+    println!("milliseconds of work: a1 {:.0}, a2 {:.0}, b1 {:.0}", had[0], had[1], had[2]);
+    let (a, b) = (had[0] + had[1], had[2]);
+    assert!((0.3..0.7).contains(&(b / (a + b))), "{had:?}");
+    assert!((0.25..0.75).contains(&(had[1] / a)), "{had:?}");
+}
+
+/// What a statement waits for its turn is no work, and isn't taken off its time either. It ends when that is over all the same, and
+/// so does one whose client or whose database is gone while it stands still.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_a_turn_is_no_work_and_no_time_and_ends() {
+    let _turn = TURN.lock().await;
+    let pool = pool(1);
+    let ((a, _), (b, worked), (c, _)) = (open(&pool, "a", "a1").await, open(&pool, "b", "b1").await, open(&pool, "c", "c1").await);
+    for db in [&a, &b, &c] {
+        run(db, "SELECT 1", 30_000).await.unwrap();
+    }
+    let go = Arc::new(AtomicBool::new(true));
+    let others = [busy(&a, SOME, 1, &go), busy(&c, SOME, 1, &go)].into_iter().flatten().collect::<Vec<_>>();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    worked.store(0, Relaxed);
+    let began = Instant::now();
+    let ended = run(&b, ENDLESS, 1000).await;
+    let (took, work) = (began.elapsed(), worked.load(Relaxed) / 1000);
+    println!("of 1 s: {work} ms of work in {} ms", took.as_millis());
+    assert!(matches!(&ended, Err(Error::Sql(e)) if e.message.contains("ran longer")), "{ended:?}");
+    // (A third of the time would be 333 ms.)
+    assert!(took >= Duration::from_millis(1500) && took < Duration::from_millis(3500), "{took:?}");
+    assert!((450..1500).contains(&work), "{work} ms");
+
+    // (Whoever gives several statements a time together hears of it.)
+    let mut conn = b.connect().await.unwrap();
+    conn.execute(Statement::new(SOME, vec![]), BOUNDS).await.unwrap();
+    assert!(conn.waited() >= Duration::from_millis(50));
+    drop(conn);
+
+    let _ = tokio::time::timeout(Duration::from_millis(500), run(&b, ENDLESS, 30_000)).await;
+    tokio::time::timeout(Duration::from_secs(3), b.idle(Duration::ZERO)).await.expect("one whose client left goes on");
+    let left = tokio::spawn({
+        let b = b.clone();
+        async move { run(&b, ENDLESS, 30_000).await.is_err() }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    b.close();
+    assert!(tokio::time::timeout(Duration::from_secs(2), left).await.expect("one whose database was closed goes on").unwrap());
+    go.store(false, Relaxed);
+    futures::future::join_all(others).await;
+}
+
+fn spread(mut took: Vec<Duration>) -> String {
+    took.sort();
+    let at = |p: f64| took[((took.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3;
+    format!("p50 {:.1} ms, p99 {:.1} ms, longest {:.1} ms, of {}", at(0.5), at(0.99), at(1.0), took.len())
+}
+
+/// Measures, on two cores: `FAIR_PLACES=1000` is without turns.
+#[ignore = "measures"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_owner_has_beside_another() {
+    let places = std::env::var("FAIR_PLACES").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let secs = Duration::from_secs(4);
+    let pool = pool(places);
+    let (b, b_worked) = open(&pool, "b", "b1").await;
+    run(&b, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)", 30_000).await.unwrap();
+    run(&b, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000) INSERT INTO t SELECT i, hex(randomblob(50)) FROM s", 30_000).await.unwrap();
+    let asks = [("small", "SELECT v FROM t WHERE id = 7"), ("medium", "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 300000) SELECT count(*) FROM s")];
+    let one = async |sql: &str| {
+        let (mut took, until) = (vec![], Instant::now() + secs);
+        while Instant::now() < until {
+            let began = Instant::now();
+            run(&b, sql, 30_000).await.unwrap();
+            took.push(began.elapsed());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        took
+    };
+    for (what, sql) in asks {
+        println!("FAIR {places} places, B {what} alone: {}", spread(one(sql).await));
+    }
+    // (The second kind is in its own way: the threads of a process share what makes random numbers and memory.)
+    let hex = "SELECT sum(hex(randomblob(500000)) LIKE '%0%1%2%3%4%5%6%7%8%9%A%B%C%D%E%F%Z') FROM (WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100) SELECT i FROM s)";
+    for (databases, each, sql_of_a, kind) in [(1, 32, SOME, "count"), (8, 4, SOME, "count"), (8, 4, hex, "hex")] {
+        let (go, mut long, mut worked) = (Arc::new(AtomicBool::new(true)), vec![], vec![]);
+        for n in 0..databases {
+            let (a, w) = open(&pool, "a", &format!("a{n}")).await;
+            long.extend(busy(&a, sql_of_a, each, &go));
+            worked.push(w);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for (what, sql) in asks {
+            let sum = || worked.iter().map(|w| w.load(Relaxed)).sum::<u64>() as f64;
+            let (a, b, began) = (sum(), b_worked.load(Relaxed) as f64, Instant::now());
+            let took = spread(one(sql).await);
+            let of = |us: f64| us / began.elapsed().as_micros() as f64;
+            println!("FAIR {places} places, B {what} beside {databases} databases of A with {each} {kind} each: {took}; cores: A {:.2}, B {:.2}", of(sum() - a), of(b_worked.load(Relaxed) as f64 - b));
+        }
+        go.store(false, Relaxed);
+        futures::future::join_all(long).await;
+    }
+}
