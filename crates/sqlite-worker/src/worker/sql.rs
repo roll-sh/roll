@@ -155,6 +155,7 @@ impl Sql {
     fn begin(&self, b: Option<&Bounds>, fresh: Option<Counts>) {
         let c = self.connection();
         c.deadline = Instant::now() + b.map_or(Duration::from_secs(10), |b| Duration::from_millis(b.time_ms));
+        c.turn.begin();
         (c.error, c.pragma) = (None, None);
         // (What is only described doesn't run.)
         c.read_only = b.is_some_and(|b| b.read_only);
@@ -369,6 +370,7 @@ impl Sql {
 
     fn send_rows(&self, rows: &[u8]) -> Result<(), SqlError> {
         let c = self.connection();
+        c.turn.leave();
         rows.chunks(wire::FRAME).try_for_each(|piece| wire::send_raw(&mut &*c.socket, &FromWorker::Rows { version: c.version }, piece)).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
     }
 
@@ -426,7 +428,9 @@ unsafe extern "C" fn on_busy(p: *mut c_void, _: c_int) -> c_int {
 }
 
 unsafe extern "C" fn on_progress(p: *mut c_void) -> c_int {
-    unsafe { of(p) }.stop() as c_int
+    let c = unsafe { of(p) };
+    c.turn.go_on(|| c.stop());
+    c.stop() as c_int
 }
 
 /// What a tenant's SQL may do. It's their database, so only what reaches beyond it, or breaks how it's stored, is refused.
