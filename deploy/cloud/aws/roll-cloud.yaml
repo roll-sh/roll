@@ -13,7 +13,7 @@ Metadata:
       - Label: { default: Fleet }
         Parameters: [Nodes, MaxNodes, InstanceType, InstanceType2, InstanceType3, OnDemandInstances, OnDemandAbovePercent, MinInstances, MaxInstances, DesiredInstances, NodeCpu, NodeMemory, DiskGiB]
       - Label: { default: Products }
-        Parameters: [Sqlite]
+        Parameters: [Sqlite, SqliteTrial]
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
@@ -94,6 +94,13 @@ Parameters:
     Description: >-
       roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back). It
       needs instances with 8 GB: rolld doesn't start with it on less, and the rule below refuses it.
+  SqliteTrial:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With Sqlite: only roll's admins have roll sqlite, and to everybody else it's a product that's
+      off. "false" opens it to everybody.
   DiskGiB:
     Type: Number
     Default: 30
@@ -309,6 +316,7 @@ Rules:
 
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]
+  TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
   Bootstrapped: !Not [!Equals [!Ref ImageTag, none]]
   HasType2: !Not [!Equals [!Ref InstanceType2, ""]]
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
@@ -1927,6 +1935,7 @@ Resources:
                 - HasSqlite
                 - postgres,redis,streams,tasks,storage,nosql,queues,code,search,sqlite
                 - postgres,redis,streams,tasks,storage,nosql,queues,code,search
+            - !If [TriesSqlite, { Name: ROLL_SQLITE_TRIAL, Value: "1" }, !Ref AWS::NoValue]
             # Postgres runs on roll's own engine, the build crates/rolld/src/pg-engine.json names
             # (docs/cloud/README.md, "Postgres on the fleet"), at most 512 MB a database (2 CU).
             # For roll's admins alone until the engine is ready for customers.

@@ -68,6 +68,19 @@ these two came the same way. A list of exceptions would be a second meaning of `
 exchange, say it in the changelog before the day, with how to find such tokens (`access_checkup`). How many
 databases such a token can make is its account's limit (below).
 
+## A trial first
+
+`ROLL_SQLITE_TRIAL` and `ROLL_MYSQL_TRIAL` leave a product that is on to roll's admins (`Config::trial` in `crates/roll-access`). The operator,
+its tokens and an admin's session have all of it. To everybody else it's a product that's off:
+
+- **Its API answers 404**, as it does where the product isn't on, whatever they ask with: a session, a token with `*`, a client they
+  signed in, a bot.
+- **MCP lists none of its tools** to them and doesn't speak of it, and the token builder doesn't offer it.
+- **No card**: a member can't put one in a project, and doesn't see one that an admin put there. A project's events still name it,
+  so keep the trial's databases in projects that only admins are in.
+- **The dashboard** shows it to admins only. `GET /v1/info`, which anyone can read, has it under `trial` and not among `products`.
+- A database's own token or password works for whoever has it: handing one out is the admin's choice.
+
 ## The certificate
 
 `*.sqlite.<region>.<domain>` and `*.mysql.<region>.<domain>` are a certificate of their own (`databases` in
@@ -91,4 +104,6 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 - The security review comes first.
 - Take both out of `UNRELEASED` in the Add menu (`components/workspace/add/items.ts`): it then says of one
   that is off that it isn't available yet, as it does of Postgres.
-- Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products".
+- Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products". A rolld whose `ROLL_PRODUCTS` isn't set
+  runs them from then on, but on a node with less than 8 GB it leaves them out and says so in its log. Where they're named it still
+  refuses to start there.
