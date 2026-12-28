@@ -16,7 +16,7 @@ use super::{Analyzed, BoundQuery};
 use crate::sql::paths::ScanChoice;
 use crate::error::Result;
 use crate::exec::ExecCtx;
-use crate::sql::expr::{Expr, eval};
+use crate::sql::expr::{Expr, eval_now};
 use crate::sql::plan::{Plan, ScanPlan};
 use crate::types::{DataType, Value};
 
@@ -363,7 +363,7 @@ impl Subst<'_, '_> {
                         return Err(Bail::Never);
                     }
                     let call = Expr::Call(def.clone(), args, ty.clone());
-                    match eval(&call, &[], self.ctx) {
+                    match eval_now(&call, &[], self.ctx) {
                         Ok(v) if !v.is_null() => Expr::Const(v, ty.clone()),
                         _ => return Err(Bail::Rebind),
                     }
@@ -411,7 +411,7 @@ pub fn estimate_casts(plan: &Plan, ctx: &ExecCtx) -> Result<()> {
         };
         for x in operands {
             if !reads_row(x) && stale(x) {
-                eval(x, &[], ctx)?;
+                eval_now(x, &[], ctx)?;
             }
         }
         Ok(())

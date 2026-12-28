@@ -1,0 +1,350 @@
+//! Databases of builds before names format 2, which stored definitions as text alone: opened by this
+//! build, each is given what its names mean, once, and nobody's search path and nothing made since
+//! decides it any more. (`catalog::old_defs`)
+//!
+//! `tests/data/bare_names.tar.gz`, made with `bare_names.sql`, is of a build that stored some users'
+//! names bare: such a name is the one object of the name its owner can have meant, never another role's,
+//! or the definition fails when it is used. `old_defs.tar.gz`, made with `old_defs.sql`, has definitions
+//! of every kind and objects that would match them better: they answer as PostgreSQL 18.6's do
+//! (`old_defs_use.out`, recorded there).
+
+use pg_engine::engine::{Engine, EngineOptions};
+use pg_engine::session::Session;
+use pg_engine::types::Value;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn open(dir: &Path) -> Arc<Engine> {
+    Engine::open(EngineOptions {
+        data_dir: dir.to_path_buf(),
+        cache_bytes: 4 << 20,
+        memtable_bytes: 1 << 20,
+        sync: false,
+        idle_close: Duration::from_secs(60),
+        superuser: "postgres".into(),
+        password: None,
+        server_files: None,
+        server_programs: false,
+        shared_preload_libraries: Vec::new(),
+        locale: Default::default(),
+        outbound: Vec::new(),
+        max_prepared_transactions: 2,
+        auth_files: Default::default(),
+        settings: Vec::new(),
+    })
+    .unwrap()
+}
+
+/// The last statement's rows, values separated by `|`, rows by `,`; or its error.
+fn ask(s: &mut Session, sql: &str) -> String {
+    let show = |v: &Value| match v {
+        Value::Null => String::new(),
+        Value::Text(t) => t.to_string(),
+        Value::Int4(i) => i.to_string(),
+        Value::Int8(i) => i.to_string(),
+        Value::Bool(b) => b.to_string(),
+        v => format!("{v:?}"),
+    };
+    match s.query(sql) {
+        Ok(r) => (r.last().unwrap().rows.iter())
+            .map(|r| r.iter().map(show).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>()
+            .join(","),
+        Err(e) => e.message.to_string(),
+    }
+}
+
+#[test]
+fn an_older_database_names_its_objects_with_their_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bare_names.tar.gz");
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    for round in 0..2 {
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // How they print, to somebody who doesn't search `app`: `two` is left as it was (app and oth
+        // have one) and so is `three`, which only mal has; `abs` is the built-in one from now on, `one` is
+        // ali's although mal has one too, and so is `four`, which mal has beside it.
+        let args = "select string_agg(proname || '(' || pg_get_function_arguments(oid) || ')', ' ' order by proname) from pg_proc where proname in ('f1', 'f2', 'f3', 'f4', 'f5', 'f6')";
+        assert_eq!(
+            ask(&mut s, args),
+            "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT 'two(1)' \
+             /* can't be told what it means: function app.f2: \"two\" is stored without its schema, and more than one object has the name (schemas app, oth) */ <>) f3(x integer DEFAULT abs(1)) \
+             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT 'three(1)' \
+             /* can't be told what it means: function app.f5: \"three\" is stored without its schema, and only another role's object has the name */ <>) f6(x integer DEFAULT four(1))"
+        );
+        assert_eq!(
+            ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'"),
+            "CREATE RULE r AS\n    ON INSERT TO app.log\n   WHERE (new.n OPERATOR(app.===) 11) DO INSTEAD NOTHING;"
+        );
+        // (pg_dump shows no warnings: what can't be told is in the dump with its object's name, and doesn't restore: an operator without an operand can only fail.)
+        assert_eq!(
+            ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r2'"),
+            "CREATE RULE r2 AS\n    ON INSERT TO app.log2\n   WHERE 'new.n ==== 11' \
+             /* can't be told what it means: rule r2 on table app.log2: \"====\" is stored without its schema, and only another role's object has the name */ <> DO INSTEAD NOTHING;"
+        );
+        // What can't be told isn't guessed.
+        let broken = "a definition stored by an older version can't be used, because what it means can't be told";
+        assert_eq!(ask(&mut s, "insert into app.log2 values (1)"), broken);
+        assert_eq!(ask(&mut s, "select app.f5()"), broken);
+        ask(&mut s, "set role mal; set search_path = mal");
+        assert_eq!(ask(&mut s, "select app.f1(), app.f3(), app.f4()"), "101 ok|1|6");
+        assert_eq!(ask(&mut s, "select app.f2()"), broken);
+        assert_eq!(ask(&mut s, "select app.f6()"), "401");
+        assert_eq!(ask(&mut s, "create temp table d(x app.d1); insert into d default values; select x from d"), "102");
+        assert_eq!(ask(&mut s, "truncate d; drop table d; insert into app.v(k) values (1) returning a"), "104");
+        assert_eq!(ask(&mut s, "insert into app.log values (1), (2); select string_agg(n::text, ' ') from app.log"), ["2", "2 2"][round]);
+        // What was stored well all along isn't anybody else's to change either, inside a DDL
+        // statement with the same words too.
+        for sql in [
+            "select (select string_agg(secret, '') from app.acc) || (select string_agg(secret, '') from app.vb) || app.sd('Q')",
+            "create temp table e as select (select string_agg(secret, '') from app.acc) || (select string_agg(secret, '') from app.vb) || app.sd('Q') x, \
+             (select lower(x) from (select 'Q'::varchar x) q) y; select x from e",
+        ] {
+            assert_eq!(ask(&mut s, sql), "mmq");
+        }
+        assert_eq!(ask(&mut s, "insert into app.ck values ('BAD')"), "new row for relation \"ck\" violates check constraint \"ck_o_check\"");
+        drop(s);
+        drop(engine);
+    }
+}
+
+/// Unpack a database of `tests/data`.
+fn unpack(name: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = format!("{}/tests/data/{name}.tar.gz", env!("CARGO_MANIFEST_DIR"));
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    dir
+}
+
+/// The statements of `tests/data/<answers>` that give something else than 18.6's answers there.
+fn differing(s: &mut Session, answers: &str) -> String {
+    let recorded = std::fs::read_to_string(format!("{}/tests/data/{answers}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut wrong = String::new();
+    for part in recorded.split("\n> ").map(|p| p.trim_start_matches("> ")) {
+        let (sql, want) = part.split_once('\n').unwrap();
+        let got = match s.query(sql) {
+            Ok(r) => (r.last().unwrap().rows.iter())
+                .map(|r| r.iter().map(|v| match v { Value::Text(t) => t.to_string(), Value::Bool(b) => if *b { "t" } else { "f" }.to_string(), v => ask_one(v) }).collect::<Vec<_>>().join("|"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(e) => format!("ERROR: {}", e.message),
+        };
+        if got.trim_end() != want.trim_end() {
+            wrong += &format!("> {sql}\n--- 18.6\n{want}\n--- roll\n{got}\n");
+        }
+    }
+    wrong
+}
+
+/// Views whose joins use columns under column aliases of the view's own: a build from before a367-62 gave a side other
+/// names when a column was added below, and six of the eight here failed from then on (`old_defs::mended`).
+#[test]
+fn views_an_added_column_broke_are_mended() {
+    let dir = unpack("old_using");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_using_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    // They go on following their relations.
+    s.query("alter table d rename column id to ident; alter table d add column id int default 9; alter table a rename column v to vv").unwrap();
+    assert_eq!(ask(&mut s, "select x from w1; select x from w6"), "x");
+    // A star that build stored as it was written is the columns there were.
+    assert_eq!(ask(&mut s, "alter table a add column z2 int default 7; select w9::text from w9"), "(1,2,3,2,4)");
+}
+
+/// A star over the table's own row, in a rule's VALUES, an index, a CHECK or a statistics object, is the columns there were:
+/// the rules go on writing, and LIKE copies the others.
+#[test]
+fn stars_over_the_own_row_are_its_columns() {
+    let dir = unpack("old_rows");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_rows_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Older builds stored a user's aggregate by its bare name and found it by the path of whoever used the view: citext's `max`,
+/// one on its owner's path, and, in a superuser's view, another role's in `public` (made after it). The first two stay.
+#[test]
+fn users_aggregates_are_found_on_the_owners_path() {
+    let dir = unpack("old_aggregates");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_aggregates_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The process `half_an_upgrade` starts: it dies after two indexes of the upgrade of the directory in the environment.
+#[test]
+fn dies_half_way_through_an_upgrade() {
+    let Ok(dir) = std::env::var("ROLL_TEST_HALF_UPGRADE") else { return };
+    let engine = open(dir.as_ref());
+    pg_engine::engine::INDEX_UPGRADE_STOP.store(2, std::sync::atomic::Ordering::Relaxed);
+    if engine.connect(2, "postgres", "postgres", "t").err().is_some_and(|e| e.message == "the index key upgrade was stopped") {
+        std::process::abort();
+    }
+}
+
+/// Whether the upgrade of `dir` was killed half way (false: it got to the end).
+fn half_an_upgrade(dir: &Path) -> bool {
+    let me = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(me).args(["dies_half_way_through_an_upgrade", "--exact"]).env("ROLL_TEST_HALF_UPGRADE", dir).output().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert!(out.status.signal() == Some(6) || out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    !out.status.success()
+}
+
+/// Older builds kept a collation by its bare name, in columns, keys, domains and attributes (`old_collations`). It is what
+/// they took the name for, whatever is renamed or moved from then on, and what was built in the order of another collation
+/// is built again: also when the first upgrade was killed after two indexes.
+#[test]
+fn collations_kept_by_name_are_themselves() {
+    for killed in [0, 1, 3] {
+        let dir = unpack("old_collations");
+        for _ in 0..killed {
+            assert!(half_an_upgrade(dir.path()));
+        }
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // `c` was y.c for the last build (x.c is called c2 since), `r` nobody's: the default one. An index finds what the table has.
+        assert_eq!(ask(&mut s, "select string_agg(a.attrelid::regclass::text || ' ' || coalesce(c.collnamespace::regnamespace || '.' || c.collname, '-'), ', ' order by a.attrelid::regclass::text, attnum) \
+            from pg_attribute a left join pg_collation c on c.oid = a.attcollation where a.attrelid in ('u'::regclass, 'w'::regclass, 'rp'::regclass) and a.attcollation <> 0"), "rp y.c, u y.c, u pg_catalog.default, w y.c");
+        assert_eq!(ask(&mut s, "select indexrelid::regclass::text from pg_index where not indisvalid"), "");
+        for (q, want) in [("w where k = 'b1'", "0"), ("w where k = 'B1'", "3"), ("w where k > 'm'", "210"), ("u where k = 'b'", "0"), ("rp where k = 'A'", "1"), ("rp where k > 'm'", "2")] {
+            for off in ["enable_seqscan", "enable_indexscan, enable_indexonlyscan, enable_bitmapscan"] {
+                for x in off.split(", ") {
+                    s.query(&format!("set {x} = off")).unwrap();
+                }
+                assert_eq!(ask(&mut s, &format!("select count(*)::text from {q}")), want, "{q} without {off}");
+                s.query("reset all").unwrap();
+            }
+        }
+        assert_eq!(ask(&mut s, "insert into u values (4, 'a', 'x')"), "duplicate key value violates unique constraint \"u_pkey\"");
+        let wrong = differing(&mut s, "old_collations_use.out");
+        assert!(wrong.is_empty(), "killed {killed} times: {wrong}");
+    }
+}
+
+/// What depended on the sessions of an older build: an aggregate of another role's that is the only one of its name goes on
+/// being used; an index or a partition key over a literal that every session read in its own time zone is built again, or
+/// its rows looked at; bodies whose DELETE, UPDATE or MERGE has a NATURAL join print; one that nobody can tell the meaning of
+/// is printed within its frame, or a dump's restore would run its statements.
+#[test]
+fn what_older_sessions_decided_is_settled_once() {
+    let dir = unpack("old_sessions");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("set timezone = 'America/New_York'; set datestyle = 'ISO, DMY'").unwrap();
+    assert_eq!(ask(&mut s, "select indexrelid::regclass::text from pg_index where not indisvalid"), "");
+    for q in ["t where ts > '2026-05-31 21:00'::timestamptz and id > 0", "t where d >= '05/03/2026'::date and id > 0", "t where ts - '2026-06-01 00:00'::timestamptz = interval '3 hours'", "pl where ts > '2026-05-31 21:00'::timestamptz"] {
+        let mut found = Vec::new();
+        for off in ["enable_seqscan", "enable_indexscan", "enable_partition_pruning"] {
+            s.query(&format!("set {off} = off")).unwrap();
+            if off == "enable_indexscan" {
+                s.query("set enable_bitmapscan = off; set enable_indexonlyscan = off").unwrap();
+            }
+            found.push(ask(&mut s, &format!("select count(*)::text from {q}")));
+            s.query("reset enable_seqscan; reset enable_indexscan; reset enable_bitmapscan; reset enable_indexonlyscan; reset enable_partition_pruning").unwrap();
+        }
+        assert!(found.iter().all(|n| *n == found[0]) && found[0] != "0", "{q}: {found:?}");
+    }
+    let body = ask(&mut s, "select pg_get_function_sqlbody('f2'::regproc)");
+    assert!(body.starts_with("BEGIN ATOMIC\n") && body.ends_with(";\nEND") && body.contains("can't be told what it means"), "{body}");
+    let wrong = differing(&mut s, "old_sessions_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Whose object a stored name means when another role has put one that fits better beside it: its owner's or a superuser's
+/// first, of several of those the one that fits best; another role's if there is no other; one of two other roles' is nobody's
+/// to choose. What an older build read from the clock at each use goes on doing so. A CHECK over a literal that the sessions
+/// took otherwise is valid again only if the rows agree.
+#[test]
+fn an_owners_objects_come_before_what_fits_better() {
+    let dir = unpack("old_choices");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_choices_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    // Nobody gets rows by a policy whose meaning is open, and nobody none in silence.
+    for q in ["select count(*) from app.p4", "delete from app.p4", "insert into app.p4 values (3, 'oc_u', 'x')", "select * from app.v4"] {
+        let e = s.query(&format!("set role oc_u; {q}")).unwrap_err();
+        assert!(e.code == "55000" && e.detail.as_deref().is_some_and(|d| d.contains("oc_x") && d.contains("oc_y") && d.contains("OWNER TO")), "{q}: {e:?}");
+    }
+    s.query("reset role; set search_path = app, public").unwrap();
+    let shown = ask(&mut s, "select string_agg(attname || ' ' || pg_get_expr(adbin, adrelid), ', ' order by attnum) from pg_attrdef join pg_attribute on attrelid = adrelid and attnum = adnum where adrelid = 'n'::regclass");
+    assert_eq!(shown, "a now(), b CURRENT_DATE, c ((CURRENT_DATE - 1))::timestamp without time zone, e ('tomorrow 08:00'::text)::timestamp with time zone, w 'now'::text");
+    s.query("begin; insert into n (id) values (2)").unwrap();
+    assert_eq!(ask(&mut s, "select a = now() and b = current_date and c = current_date - 1 and e = (current_date + 1) + time '08:00' and w = 'now' from n where id = 2"), "true");
+    assert_eq!(ask(&mut s, "select a = now() and b = current_date and w = 'now' from nv"), "true");
+    assert_eq!(ask(&mut s, "select nf() = current_date + 1 and current_date::nd = current_date"), "true");
+    s.query("rollback").unwrap();
+    assert_eq!(ask(&mut s, "insert into n (id, d) values (3, current_date + 2)"), "new row for relation \"n\" violates check constraint \"n_d_check\"");
+    assert_eq!(ask(&mut s, "select conname::text, convalidated from pg_constraint where conname in ('wide', 'fits', 'n_d_check') order by 1"), "fits|true,n_d_check|true,wide|false");
+}
+
+/// An index or a view whose meaning is gone, or a rule a body can't write past, takes nothing else with it: once it is
+/// made again, all that stood beside it is as it was.
+#[test]
+fn what_cannot_be_told_takes_nothing_else_with_it() {
+    let dir = unpack("old_neighbours");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // Nothing of a role's ran with the rights of the engine's own session: not a CHECK's function, nor a domain's of a literal.
+    // (The owner's did, for a CHECK that is looked at.)
+    assert_eq!(ask(&mut s, "select bool_or(super), count(*) > 0 from ya.ran"), "false|true");
+    let wrong = differing(&mut s, "old_neighbours_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    // A CHECK computed with a function, or a virtual column, whose literal the sessions took otherwise: valid if its rows agree.
+    assert_eq!(ask(&mut s, "select conname::text, convalidated from pg_constraint where conname in ('lc_not', 'lf_fits', 'lv_not', 'wt_who') order by 1"), "lc_not|false,lf_fits|true,lv_not|false,wt_who|true");
+    // psql ends a body where it has counted as many ends as begins and cases, names or not, and sends what follows by itself:
+    // one nobody can tell the meaning of has nothing in it to count, or to send.
+    // A word stays one, the time beside it is that of each use.
+    assert_eq!(ask(&mut s, "insert into nwd default values returning a, b = now(), c"), "now|true|now|t");
+    assert_eq!(ask(&mut s, "insert into cw (id) values (2) returning lower(r) = now(), a[1] = now(), (c).a = now()"), "true|true|true");
+    // What its owner made since isn't taken in silence for another role's that was there first.
+    let e = s.query("select * from ya.vy").unwrap_err();
+    assert!(e.code == "55000" && e.detail.as_deref().is_some_and(|d| d.contains("nb_x") && d.contains("since")), "{e:?}");
+    // (In this directory as in any other: the views over its built-in domains.)
+    let views = ask(&mut s, "select string_agg(viewname, ' ') from pg_views where schemaname = 'information_schema'");
+    let refused: Vec<&str> = views.split(' ').filter(|v| s.query(&format!("table information_schema.{v}")).is_err()).collect();
+    assert!(views.split(' ').count() > 50 && refused.is_empty(), "{refused:?}");
+    let shown = ask(&mut s, "select pg_get_function_sqlbody('hz'::regproc)");
+    let text = shown.strip_prefix("BEGIN ATOMIC\nSELECT ").and_then(|t| t.strip_suffix(" */ <>;\nEND")).and_then(|t| t.rsplit_once("' /* ")).map(|t| t.0);
+    let text = text.map(|t| t.trim_start_matches('E').strip_prefix('\'').unwrap_or("'"));
+    assert!(text.is_some_and(|t| t.contains("a()") && !t.replace("\'\'", "").contains('\'')), "{shown}");
+}
+
+#[test]
+fn an_older_database_answers_as_when_its_definitions_were_made() {
+    let dir = unpack("old_defs");
+    let engine = open(dir.path());
+    // A view a transaction prepared by the older build made: nothing would say what its names mean. That build has to
+    // finish it first.
+    let e = engine.connect(1, "postgres", "postgres", "t").err().unwrap();
+    assert!(e.code == "55000" && e.message.contains("prepared transactions: \"late\""), "{e:?}");
+    engine.rollback_prepared_for_test("postgres", "late").unwrap();
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_defs_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    // Nothing shows how definitions are kept: no catalog has a mark of the engine's own (a NUL) or a table.
+    let all = "select oid::regclass::text from pg_class where relkind in ('r', 'v') and relnamespace in ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) order by 1";
+    let catalogs: Vec<String> = ask(&mut s, all).split(',').map(str::to_string).collect();
+    assert!(catalogs.len() > 150, "{catalogs:?}");
+    for c in catalogs {
+        let rows = ask(&mut s, &format!("select x::text from {c} x"));
+        for mark in ["\0", "\"uses\"", "\"answers\"", "Routine {"] {
+            assert!(!rows.contains(mark), "{c} shows {mark:?}: {}", rows.split(',').find(|r| r.contains(mark)).unwrap());
+        }
+    }
+}
+
+fn ask_one(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Int8(i) => i.to_string(),
+        Value::Int4(i) => i.to_string(),
+        v => format!("{v:?}"),
+    }
+}

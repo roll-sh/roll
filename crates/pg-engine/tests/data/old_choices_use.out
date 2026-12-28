@@ -1,0 +1,29 @@
+> insert into app.t1 values ('bad')
+ERROR: new row for relation "t1" violates check constraint "t1_v_check"
+> set role oc_u; select id, body from app.p1 order by id
+2|mine
+> select id, body from app.p2 order by id
+2|mine
+> select id, body from app.p3 order by id
+2|mine
+> select * from app.v1 order by 1
+oc_o
+oc_u
+> select * from app.v2
+row
+> select * from app.v3
+the superuser's row
+> select app.d('bad'), app.d('good')
+f|t
+> insert into app.t1 values ('bad')
+ERROR: new row for relation "t1" violates check constraint "t1_v_check"
+> reset role; select pg_get_constraintdef(oid) from pg_constraint where conname = 't1_v_check'
+CHECK (app.ok((v)::text))
+> select qual from pg_policies where tablename in ('p1', 'p2', 'p3') and schemaname = 'app' order by tablename
+(app.nm((o)::text) = CURRENT_USER)
+((o)::text OPERATOR(app.====) (CURRENT_USER)::text)
+lib."only"((body)::character varying)
+> select pg_get_viewdef('app.v2'::regclass) || pg_get_viewdef('app.v3'::regclass)
+ SELECT (app.later((v)::text))::character varying(9) AS v
+   FROM app.t4; SELECT app.two(v) AS two
+   FROM app.t4;

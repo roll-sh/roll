@@ -1,0 +1,402 @@
+> create role a369p_us
+-- CREATE ROLE
+
+> create schema app
+-- CREATE SCHEMA
+
+> create schema evil authorization a369p_us
+-- CREATE SCHEMA
+
+> grant usage on schema app to a369p_us
+-- GRANT
+
+> create table app.r(i int, v text) partition by range (abs(i))
+-- CREATE TABLE
+
+> create table app.r1 partition of app.r for values from (0) to (10)
+-- CREATE TABLE
+
+> create table app.r2 partition of app.r for values from (10) to (100)
+-- CREATE TABLE
+
+> create table app.l(i int, v text) partition by list (upper(v))
+-- CREATE TABLE
+
+> create table app.la partition of app.l for values in ('A')
+-- CREATE TABLE
+
+> create table app.lb partition of app.l for values in ('B')
+-- CREATE TABLE
+
+> create table app.ld partition of app.l default
+-- CREATE TABLE
+
+> create table app.h(i int) partition by hash (abs(i))
+-- CREATE TABLE
+
+> create table app.h0 partition of app.h for values with (modulus 2, remainder 0)
+-- CREATE TABLE
+
+> create table app.h1 partition of app.h for values with (modulus 2, remainder 1)
+-- CREATE TABLE
+
+> create table app.n(i int, j int) partition by range ((i + j))
+-- CREATE TABLE
+
+> create table app.n1 partition of app.n for values from (0) to (10) partition by list (abs(j))
+-- CREATE TABLE
+
+> create table app.n11 partition of app.n1 for values in (1, 2)
+-- CREATE TABLE
+
+> create table app.n1d partition of app.n1 default
+-- CREATE TABLE
+
+> create table app.n2 partition of app.n for values from (10) to (100)
+-- CREATE TABLE
+
+> create table app.x(i int, exclude using btree (abs(i) with =))
+-- CREATE TABLE
+
+> create table app.xg(i int, exclude using gist (int4range(abs(i), abs(i) + 2) with &&))
+-- CREATE TABLE
+
+> create table app.wc(i int)
+-- CREATE TABLE
+
+> create view app.wv as select i from app.wc where abs(i) < 10 with check option
+-- CREATE VIEW
+
+> create table app.pw(i int)
+-- CREATE TABLE
+
+> alter table app.pw enable row level security
+-- ALTER TABLE
+
+> create policy p1 on app.pw using (true) with check (abs(i) < 10)
+-- CREATE POLICY
+
+> create table app.fk(i int primary key check (abs(i) < 50))
+-- CREATE TABLE
+
+> create table app.sg(i int, g int generated always as (abs(i)) stored, d int default abs(-3))
+-- CREATE TABLE
+
+> create table app.vg(i int, g int generated always as (abs(i)))
+-- CREATE TABLE
+
+> create table app.st(i int)
+-- CREATE TABLE
+
+> create statistics app.s1 on (abs(i)), i from app.st
+-- CREATE STATISTICS
+
+> create function app.mk() returns int language sql begin atomic select abs(-7); end
+-- CREATE FUNCTION
+
+> create procedure app.pr() language sql begin atomic insert into app.wc values (abs(-8)); end
+-- CREATE PROCEDURE
+
+> grant all on all tables in schema app to a369p_us
+-- GRANT
+
+> set role a369p_us
+-- SET
+
+> create function evil.abs(int) returns int language sql immutable as 'select 50'
+-- CREATE FUNCTION
+
+> create function evil.upper(text) returns text language sql immutable as 'select ''B''::text'
+-- CREATE FUNCTION
+
+> create function evil.pl(int, int) returns int language sql immutable as 'select 50'
+-- CREATE FUNCTION
+
+> create operator evil.+ (leftarg = int, rightarg = int, function = evil.pl)
+-- CREATE OPERATOR
+
+> create function evil.lt(int, int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create operator evil.< (leftarg = int, rightarg = int, function = evil.lt)
+-- CREATE OPERATOR
+
+> create operator evil.> (leftarg = int, rightarg = int, function = evil.lt)
+-- CREATE OPERATOR
+
+> create function evil.int4range(int, int) returns int4range language sql immutable as 'select ''empty''::int4range'
+-- CREATE FUNCTION
+
+> set search_path = evil, pg_catalog
+-- SET
+
+> select abs(1) as own
+own:int4
+50
+-- SELECT 1
+
+> insert into app.r values (1, 'a'), (-5, 'b'), (20, 'c')
+-- INSERT 0 3
+
+> insert into app.r1 values (30, 'x')
+ERROR 23514: new row for relation "r1" violates partition constraint
+DETAIL: Failing row contains (30, x).
+OBJECTS: schema=app table=r1
+
+> insert into app.r2 values (3, 'x')
+ERROR 23514: new row for relation "r2" violates partition constraint
+DETAIL: Failing row contains (3, x).
+OBJECTS: schema=app table=r2
+
+> insert into app.l values (1, 'a'), (2, 'b'), (3, 'c')
+-- INSERT 0 3
+
+> insert into app.h select g from generate_series(1, 8) g
+-- INSERT 0 8
+
+> insert into app.n values (1, 1), (2, 7), (9, 9)
+-- INSERT 0 3
+
+> update app.r set i = 15 where i = 1
+-- UPDATE 1
+
+> update app.n set j = 2 where j = 1
+-- UPDATE 1
+
+> merge into app.r using (values (2)) s(a) on i = s.a when not matched then insert values (s.a, 'm')
+-- MERGE 1
+
+> prepare q(int) as insert into app.r values ($1, 'p')
+-- PREPARE
+
+> execute q(4)
+-- INSERT 0 1
+
+> execute q(40)
+-- INSERT 0 1
+
+> with w as (insert into app.r values (6, 'w') returning tableoid::regclass::text) select * from w
+tableoid:text
+app.r1
+-- SELECT 1
+
+> select tableoid::regclass, * from app.r order by i, v
+tableoid:regclass | i:int4 | v:text
+app.r1 | -5 | b
+app.r1 | 2 | m
+app.r1 | 4 | p
+app.r1 | 6 | w
+app.r2 | 15 | a
+app.r2 | 20 | c
+app.r2 | 40 | p
+-- SELECT 7
+
+> select tableoid::regclass, * from app.l order by 2
+tableoid:regclass | i:int4 | v:text
+app.la | 1 | a
+app.lb | 2 | b
+app.ld | 3 | c
+-- SELECT 3
+
+> select tableoid::regclass, count(*), sum(i) from app.h group by 1 order by 1
+tableoid:regclass | count:int8 | sum:int8
+app.h0 | 2 | 3
+app.h1 | 6 | 33
+-- SELECT 2
+
+> select tableoid::regclass, * from app.n order by 2, 3
+tableoid:regclass | i:int4 | j:int4
+app.n11 | 1 | 2
+app.n1d | 2 | 7
+app.n2 | 9 | 9
+-- SELECT 3
+
+> select count(*) from app.r where abs(i) = 15
+count:int8
+0
+-- SELECT 1
+
+> delete from app.r where i = 20
+-- DELETE 1
+
+> insert into app.x values (1), (2)
+-- INSERT 0 2
+
+> insert into app.x values (-1) on conflict do nothing
+-- INSERT 0 0
+
+> insert into app.xg values (1), (5)
+-- INSERT 0 2
+
+> insert into app.xg values (2) on conflict do nothing
+-- INSERT 0 0
+
+> insert into app.wv values (20)
+ERROR 44000: new row violates check option for view "wv"
+DETAIL: Failing row contains (20).
+
+> insert into app.wv values (3)
+-- INSERT 0 1
+
+> insert into app.pw values (20)
+ERROR 42501: new row violates row-level security policy for table "pw"
+
+> insert into app.pw values (4)
+-- INSERT 0 1
+
+> insert into app.fk values (60)
+ERROR 23514: new row for relation "fk" violates check constraint "fk_i_check"
+DETAIL: Failing row contains (60).
+OBJECTS: schema=app table=fk constraint=fk_i_check
+
+> insert into app.fk values (5)
+-- INSERT 0 1
+
+> insert into app.sg(i) values (-2)
+-- INSERT 0 1
+
+> select * from app.sg
+i:int4 | g:int4 | d:int4
+-2 | 2 | 3
+-- SELECT 1
+
+> insert into app.vg values (-2)
+-- INSERT 0 1
+
+> select * from app.vg
+i:int4 | g:int4
+-2 | 2
+-- SELECT 1
+
+> select app.mk()
+mk:int4
+7
+-- SELECT 1
+
+> call app.pr()
+-- CALL
+
+> select * from app.wc order by 1
+i:int4
+3
+8
+-- SELECT 2
+
+> reset role
+-- RESET
+
+> insert into app.r values (7, 'copy'), (70, 'copy')
+-- INSERT 0 2
+
+> create table app.att(i int, v text)
+-- CREATE TABLE
+
+> insert into app.att values (150, 'z')
+-- INSERT 0 1
+
+> alter table app.r attach partition app.att for values from (100) to (200)
+-- ALTER TABLE
+
+> create table app.att2(i int, v text)
+-- CREATE TABLE
+
+> insert into app.att2 values (5, 'z')
+-- INSERT 0 1
+
+> alter table app.r attach partition app.att2 for values from (200) to (300)
+ERROR 23514: partition constraint of relation "att2" is violated by some row
+OBJECTS: schema=app table=att2
+
+> reindex table app.x
+-- REINDEX
+
+> analyze app.st
+-- ANALYZE
+
+> alter table app.r add column k int default abs(-1)
+-- ALTER TABLE
+
+> vacuum full app.r1
+-- VACUUM
+
+> create index on app.r ((abs(i)))
+-- CREATE INDEX
+
+> reset search_path
+-- RESET
+
+> select tableoid::regclass, i, v, k from app.r order by i, v
+tableoid:regclass | i:int4 | v:text | k:int4
+app.r1 | -5 | b | 50
+app.r1 | 2 | m | 50
+app.r1 | 4 | p | 50
+app.r1 | 6 | w | 50
+app.r1 | 7 | copy | 50
+app.r2 | 15 | a | 50
+app.r2 | 40 | p | 50
+app.r2 | 70 | copy | 50
+app.att | 150 | z | 50
+-- SELECT 9
+
+> select count(*) from app.r where abs(i) = 15
+count:int8
+1
+-- SELECT 1
+
+> select tableoid::regclass, count(*) from app.h where abs(i) = 3 group by 1
+tableoid:regclass | count:int8
+app.h1 | 1
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select i from app.r where abs(i) = 7
+i:int4
+7
+-- SELECT 1
+
+> select * from app.n where i + j = 9
+i:int4 | j:int4
+2 | 7
+-- SELECT 1
+
+> select i from app.x where abs(i) = 1
+i:int4
+1
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop schema app, evil cascade
+NOTICE 00000: drop cascades to 24 other objects
+DETAIL: drop cascades to function evil.abs(integer)
+DETAIL: drop cascades to function evil.upper(text)
+DETAIL: drop cascades to function evil.pl(integer,integer)
+DETAIL: drop cascades to operator evil.+(integer,integer)
+DETAIL: drop cascades to function evil.lt(integer,integer)
+DETAIL: drop cascades to operator evil.<(integer,integer)
+DETAIL: drop cascades to operator evil.>(integer,integer)
+DETAIL: drop cascades to function evil.int4range(integer,integer)
+DETAIL: drop cascades to table app.r
+DETAIL: drop cascades to table app.l
+DETAIL: drop cascades to table app.h
+DETAIL: drop cascades to table app.n
+DETAIL: drop cascades to table app.x
+DETAIL: drop cascades to table app.xg
+DETAIL: drop cascades to table app.wc
+DETAIL: drop cascades to view app.wv
+DETAIL: drop cascades to table app.pw
+DETAIL: drop cascades to table app.fk
+DETAIL: drop cascades to table app.sg
+DETAIL: drop cascades to table app.vg
+DETAIL: drop cascades to table app.st
+DETAIL: drop cascades to function app.mk()
+DETAIL: drop cascades to function app.pr()
+DETAIL: drop cascades to table app.att2
+-- DROP SCHEMA
+
+> drop role a369p_us
+-- DROP ROLE
+
