@@ -2285,6 +2285,9 @@ pub struct Catalog {
     /// so, before there was a 7).
     #[serde(default)]
     pub index_keys_begun: bool,
+    /// The index key format that upgrade is to (0: not said, a build before began it).
+    #[serde(default)]
+    pub index_keys_for: u32,
     /// The indexes, partitioned tables and CHECKs the upgrade of the names has still to be followed by a rebuild of, or a
     /// look at, and why (`old_collations::in_doubt`, `old_defs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2703,6 +2706,7 @@ impl Catalog {
             storage_format: crate::storage::keys::STORAGE_FORMAT,
             names_format: old_defs::NAMES_FORMAT,
             index_keys_begun: false,
+            index_keys_for: 0,
             recollated: BTreeMap::new(),
             catalog_format: persist::CATALOG_FORMAT,
             ..Default::default()
