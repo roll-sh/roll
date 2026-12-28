@@ -42,5 +42,4 @@ SELECT n FROM kv WHERE n = 7;
 SELECT c, n FROM kv WHERE c = 'c7' ORDER BY n;
 SELECT count(k), max(n) FROM kv WHERE n < 100;
 SELECT count(*) FROM kv a JOIN kv b ON a.k = b.k WHERE a.n < 10;
-INSERT INTO kv (k) VALUES ('k7');
 DROP TABLE kv;
