@@ -488,6 +488,8 @@ impl Session {
             // (Somebody may have locked a name, for as long as they like.)
             if !missing.is_empty() {
                 waits.leaves();
+                // (Nor is that a wait for memory.)
+                since = None;
             }
             for n in missing {
                 if crate::catalog::programs::is_function(&n.name) {
