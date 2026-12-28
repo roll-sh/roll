@@ -24,3 +24,5 @@ execute bq('a'); execute bq('b');
 create function b9(x bdz) returns boolean language plpgsql as $$ begin return b1(x) and x = 'A'; end $$;
 select b9('a'), b9('b');
 deallocate bq; reset enable_seqscan; drop table bt; drop function b1, b2, b3, b4, b5, b6, b7, b8, b9; drop domain bdzz; drop domain bdz; drop collation bci;
+create domain bpd as text; create table bpt(a int, b bpd); insert into bpt values (1, 'A'); create function bpf(x text, y text) returns boolean language sql return y = 'A'; select bpf(b, b), bpf('A', 'A') from bpt; create view bpv as select bpf(b, b) from bpt; select * from bpv; drop view bpv; drop function bpf;
+create domain bpi as int check (value > 0); create function bpg(x bpd) returns setof int language sql stable begin atomic select a from bpt where b = x; end; create function bph(x bpi) returns setof text language sql stable begin atomic select b from bpt where a >= x; end; select * from bpg('A'); select bpg('A'); select * from bph(1); select y from bpt, lateral bpg(b) y; prepare bpp(text) as select * from bpg($1); execute bpp('A'); deallocate bpp; drop function bpg, bph; drop table bpt; drop domain bpd; drop domain bpi;
