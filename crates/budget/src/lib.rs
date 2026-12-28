@@ -518,9 +518,15 @@ impl Hold {
         n > self.budget.small && self.budget.held.lock().waiting.iter().any(|w| !w.to.is_closed() && (w.who.database == self.who.database || w.who.owner == self.who.owner))
     }
 
-    /// [`Budget::left`] of whose this is.
+    /// [`Budget::left`] of whose this is, without what their database keeps to spare and is using now. (It asks who keeps it.)
     pub fn left(&self) -> usize {
-        self.budget.left(&self.who)
+        let (spare, keepers) = {
+            let h = self.budget.held.lock();
+            let of = h.keepers.iter().filter(|(k, _)| k.database == self.who.database);
+            (h.spare.of(&self.who).1, of.filter_map(|k| k.1.upgrade()).collect::<Vec<_>>())
+        };
+        let idle = keepers.iter().map(|k| k.idle()).sum();
+        self.budget.left(&self.who).saturating_sub(spare.saturating_sub(idle))
     }
 
     /// The most that this one's database may hold in all, and what it holds now that can't go.
@@ -687,7 +693,9 @@ mod tests {
         assert_eq!(hold.grow(36), Err(Full::Database));
         assert_eq!(first.has(), [4, 5, 6]);
         // Nor when what could go is in use.
+        let left = hold.left();
         first.0.lock().iter_mut().take(2).for_each(|i| i.1 = true);
+        assert_eq!((left - hold.left(), b.left(&hold.who)), (20, left));
         assert_eq!(hold.grow(16), Err(Full::Database));
         assert_eq!(first.has(), [4, 5, 6]);
         first.0.lock().iter_mut().for_each(|i| i.1 = false);

@@ -80,6 +80,11 @@ impl Node {
         n
     }
 
+    /// What is held but for what is kept to spare: compiled triggers and tables' definitions.
+    fn held(&self) -> usize {
+        SHARE - self.room.0.left(&self.room.who())
+    }
+
     async fn session(&self, database: Option<&str>) -> Session {
         let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
         let login = Login { user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
@@ -137,7 +142,7 @@ async fn whoever_fits_alone_is_answered_however_many_come_at_once() {
     assert_eq!(said, vec!["2\n"; 4]);
     assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "4\n");
     // Nothing of it is still counted.
-    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+    assert!(n.held() < 1 << 20, "{}", n.held());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -192,7 +197,7 @@ async fn what_a_trigger_does_waits_for_room() {
         // Somebody has most of the memory, for a second and a half.
         let (mut other, long) = (n.session(Some("test")).await, format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", self::list(180_000)));
         let holds = tokio::spawn(async move { run(&mut other, &long).await });
-        while n.room.0.held() < SHARE / 4 * 3 {
+        while n.held() < SHARE / 4 * 3 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -203,7 +208,7 @@ async fn what_a_trigger_does_waits_for_room() {
         assert!(began.elapsed() > Duration::from_millis(500), "it had room at once: {:?}", began.elapsed());
         assert_eq!(holds.await.unwrap(), "1\n");
     }
-    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+    assert!(n.held() < 1 << 20, "{}", n.held());
 }
 
 /// Such statements keep what they have while they wait. If all that hold the memory waited, none would get on before their
@@ -248,7 +253,7 @@ async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
         assert!(said.iter().any(String::is_empty) && took < Duration::from_secs(9), "{said:?} after {took:?}");
         run(&mut s, "DELETE FROM fires; DELETE FROM values_of").await;
     }
-    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+    assert!(n.held() < 1 << 20, "{}", n.held());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
