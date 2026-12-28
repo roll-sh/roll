@@ -486,6 +486,8 @@ pub struct SessionState {
     /// Security-restricted operations running (REFRESH MATERIALIZED VIEW's query, ...):
     /// InSecurityRestrictedOperation.
     pub sro: Cell<u32>,
+    /// This is the engine's own session, a superuser's, for an upgrade at the first login (`Engine::upgrade_session`).
+    pub upkeep: Cell<bool>,
     /// What is running, outermost first: errors and notices raised in it get CONTEXT lines.
     pub frames: RefCell<Vec<crate::error::Frame>>,
     /// SYSTEM_USER: `auth_method:identity` when the client authenticated (None: trusted).
@@ -540,6 +542,24 @@ pub struct SqlFnPlans {
 }
 
 impl SessionState {
+    /// The search_path a session of `role`'s has in this database.
+    pub fn path_of(&self, role: u32) -> String {
+        let cat = self.db.catalog();
+        let here = self.db.name.as_str();
+        // (process_settings' order, the most specific first.)
+        let set = [(role, Some(here)), (role, None), (0, Some(here)), (0, None)].into_iter().find_map(|(role, database)| {
+            let of = cat.role_settings.iter().filter(|e| e.role == role && e.database.as_deref() == database);
+            of.flat_map(|e| &e.settings).find(|(name, _)| name.eq_ignore_ascii_case("search_path")).map(|(_, value)| value.clone())
+        });
+        set.unwrap_or_else(|| self.settings.borrow().get_str("search_path").unwrap_or("\"$user\", public").to_string())
+    }
+
+    /// Whether nothing of a role's may run now: the engine sees to a database of its own accord, and nobody's operation is
+    /// entered (`maintain::as_owner`). A function of any role's would have a superuser's rights.
+    pub fn nobodys(&self) -> bool {
+        self.upkeep.get() && self.definer.borrow().is_empty()
+    }
+
     pub fn new(db: Arc<Database>, cluster: Arc<dyn Cluster>, user: &str, pid: i32) -> SessionState {
         let mut seed = [0u8; 8];
         let _ = getrandom::fill(&mut seed);
@@ -653,6 +673,7 @@ impl SessionState {
             keys_allowed: RefCell::default(),
             path_memo: RefCell::new(None),
             sro: Cell::new(0),
+            upkeep: Cell::new(false),
             frames: RefCell::new(Vec::new()),
             system_user: None,
             in_use: RefCell::new(Vec::new()),
