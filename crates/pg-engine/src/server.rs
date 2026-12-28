@@ -1339,6 +1339,8 @@ fn handle(
             return c.flush();
         }
     };
+    // (The session and its backend entry have the slot from here, which may be another one than at first: `settle_slot`.)
+    drop(proc);
     c.store = Arc::downgrade(&s.state.db.store);
     s.reads_clear_cancel = true;
     s.state.settings.borrow_mut().tcp = !unix;
@@ -1503,7 +1505,6 @@ fn handle(
     // FATAL, unread when the socket closed, was no reset; `Closing` reads and drops such input
     // now, until the client closes its end.)
     drop(s);
-    drop(proc);
     drop(_guard);
     let _ = c.wr.s.shutdown(std::net::Shutdown::Write);
     r

@@ -5928,7 +5928,7 @@ impl Ddl<'_, '_> {
             }
         }
         if !roots.is_empty() {
-            self.drop_objects_as(&roots, cascade, s.concurrent)?;
+            self.drop_objects_as(&roots, cascade, if s.concurrent { Deletion::Concurrently } else { Deletion::Command })?;
         }
         self.save()?;
         Ok(tag)
@@ -6486,17 +6486,19 @@ impl Ddl<'_, '_> {
         roots: &[crate::catalog::depend::Addr],
         cascade: bool,
     ) -> Result<()> {
-        self.drop_objects_as(roots, cascade, false)
+        self.drop_objects_as(roots, cascade, Deletion::Command)
     }
 
-    /// `drop_objects`; `concurrently`: DROP INDEX CONCURRENTLY's one index.
-    fn drop_objects_as(
+    /// `drop_objects`, as `how` says.
+    pub(super) fn drop_objects_as(
         &mut self,
         roots: &[crate::catalog::depend::Addr],
         cascade: bool,
-        concurrently: bool,
+        how: Deletion,
     ) -> Result<()> {
         use crate::catalog::depend::{self, Report};
+        let internal = matches!(how, Deletion::Internal { .. });
+        let keep_extensions = matches!(how, Deletion::Internal { keep_extensions: true });
         // (A copy nothing changes: its lookups may hash.)
         let cat = {
             let mut c = self.cat.clone();
@@ -6520,10 +6522,10 @@ impl Ddl<'_, '_> {
             // Only the dependencies of what may depend on the objects the walk reaches are
             // derived (`depend::scoped_dependents`), when it can tell; otherwise the whole
             // catalog's.
-            let scoped = depend::scoped_dependents(self.ctx, &cat, roots).map(Ok);
+            let scoped = depend::scoped_dependents(self.ctx, &cat, roots, keep_extensions).map(Ok);
             let full = || {
                 let deps = depend::depends(self.ctx, &cat);
-                depend::find_dependents(&cat, &deps, roots)
+                depend::find_dependents(&cat, &deps, roots, keep_extensions)
             };
             #[cfg(debug_assertions)]
             if let Some(Ok(t)) = &scoped {
@@ -6558,7 +6560,7 @@ impl Ddl<'_, '_> {
         }
         if self.moved_on() {
             self.refresh_catalog()?;
-            return self.drop_objects_as(roots, cascade, concurrently);
+            return self.drop_objects_as(roots, cascade, how);
         }
         let more = |n: usize| match n {
             0 => String::new(),
@@ -6580,6 +6582,7 @@ impl Ddl<'_, '_> {
                     .detail(format!("{}{}", lines.join("\n"), more(n)))
                     .hint("Use DROP ... CASCADE to drop the dependent objects too."));
             }
+            Report::Cascades(..) if internal => {}
             Report::Cascades(lines, n) => match lines.as_slice() {
                 [] => {}
                 [one] if n == 0 => self.notice(one.clone()),
@@ -6608,13 +6611,22 @@ impl Ddl<'_, '_> {
             #[cfg(debug_assertions)]
             owners: Default::default(),
             before: cat.clone(),
-            concurrently,
+            concurrently: matches!(how, Deletion::Concurrently),
         };
-        // What sql_drop event triggers will see.
-        super::event_trigger::note_dropped(
-            &cat,
-            &targets.iter().map(|t| (t.obj, t.flags)).collect::<Vec<_>>(),
-        );
+        if internal {
+            // heap_drop_with_catalog's CheckTableNotInUse (an open cursor reads the table, say).
+            for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
+                if let Some(t) = cat.tables.get(&t.obj.1) {
+                    self.ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
+                }
+            }
+        } else {
+            // What sql_drop event triggers will see.
+            super::event_trigger::note_dropped(
+                &cat,
+                &targets.iter().map(|t| (t.obj, t.flags)).collect::<Vec<_>>(),
+            );
+        }
         // A table's TOAST table and its index go with it (internal dependents), locked
         // for deletion as they are found.
         for tg in &targets {
@@ -7485,6 +7497,18 @@ fn system_class_kind(name: &str) -> Option<char> {
             Some(crate::types::Value::Char(c)) => Some(*c as char),
             _ => text_at(r, 17).chars().next(),
         })
+}
+
+/// Who deletes (performMultipleDeletions' flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Deletion {
+    /// A command.
+    Command,
+    /// DROP INDEX CONCURRENTLY, its one index.
+    Concurrently,
+    /// The server itself (PERFORM_DELETION_INTERNAL and _QUIETLY): no notices, and nothing for event triggers.
+    /// `keep_extensions`: an object goes without the extension it is a member of (_SKIP_EXTENSIONS).
+    Internal { keep_extensions: bool },
 }
 
 /// The objects `drop_objects` deletes, for `delete_object`: whole objects (class, oid), and,

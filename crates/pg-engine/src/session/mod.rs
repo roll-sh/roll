@@ -21,12 +21,14 @@ mod pgss;
 pub(crate) mod litplan;
 mod plandeps;
 mod prepared;
+mod temp;
 pub mod sink;
 mod utility;
 pub(crate) use utility::{LIST_QUOTE, split_guc_list};
 pub(crate) use utility::set_value;
 pub(crate) use utility::routine_set;
 
+use ddl::temp::TempDrop;
 use crate::error::{Error, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
 use crate::sql::binder::ast::inner;
@@ -520,6 +522,8 @@ pub struct Session {
     /// The running statement's timeout is armed (`exec::arm_statement_timeout`): it runs from when
     /// it started, across everything it does. Each statement of a query string and each extended-protocol message starts it afresh.
     waits_armed: bool,
+    /// The catalog version in which the session's temporary schema was found empty as it began (`own_schema_is_empty`).
+    temp_empty_at: Option<u64>,
     /// Its notification listener (`listener`).
     listener: std::cell::OnceCell<crate::notify::ListenerHandle>,
     /// NOTICE / WARNING messages for the client.
@@ -730,6 +734,7 @@ impl Session {
             cancel: Arc::new(AtomicBool::new(false)),
             reads_clear_cancel: false,
             waits_armed: false,
+            temp_empty_at: None,
             listener: std::cell::OnceCell::new(),
             notices: Vec::new(),
             infer_params: false,
@@ -1063,15 +1068,6 @@ impl Session {
             let _ = self.finish_txn(false);
             return Err(e);
         }
-        // ON COMMIT DELETE ROWS / DROP of temporary tables (PreCommit_on_commit_actions).
-        if commit
-            && self.txn.is_some()
-            && !self.state.on_commit.borrow().is_empty()
-            && let Err(e) = self.run_on_commit_actions()
-        {
-            let _ = self.finish_txn(false);
-            return Err(e);
-        }
         // Holdable cursors run into a store before the transaction commits (failing, it
         // rolls back).
         if commit
@@ -1095,6 +1091,16 @@ impl Session {
             }
             Ok::<(), Error>(())
         })() {
+            let _ = self.finish_txn(false);
+            return Err(e);
+        }
+        // ON COMMIT DELETE ROWS / DROP of temporary tables (PreCommit_on_commit_actions), after the
+        // cursors that read them are held or closed (PreCommit_Portals): the COMMIT failed beside one that was open.
+        if commit
+            && self.txn.is_some()
+            && !self.state.on_commit.borrow().is_empty()
+            && let Err(e) = self.run_on_commit_actions()
+        {
             let _ = self.finish_txn(false);
             return Err(e);
         }
@@ -1199,25 +1205,14 @@ impl Session {
             .filter(|t| t.partkey.is_none())
             .map(|t| format!("ONLY {}", name(t)))
             .collect();
-        let drop: Vec<String> = live
-            .iter()
-            .filter(|(_, drop)| *drop)
-            .filter_map(|(oid, _)| cat.tables.get(oid).map(|t| name(t)))
-            .collect();
+        let drop: Vec<u32> = live.iter().filter(|(_, drop)| *drop).map(|(oid, _)| *oid).collect();
         *self.state.on_commit.borrow_mut() = live.into_iter().filter(|(_, d)| !d).collect();
-        let mut stmts = Vec::new();
         if !truncate.is_empty() {
-            stmts.push(format!("TRUNCATE TABLE {}", truncate.join(", ")));
-        }
-        if !drop.is_empty() {
-            stmts.push(format!("DROP TABLE IF EXISTS {} CASCADE", drop.join(", ")));
-        }
-        for sql in stmts {
+            let sql = format!("TRUNCATE TABLE {}", truncate.join(", "));
             let parsed = crate::sql::parse::parse(&sql)?;
-            let Some(node) = parsed.first().and_then(|s| s.stmt.as_deref()).and_then(inner) else {
-                continue;
+            let Some(node) = parsed.first().and_then(|s| s.stmt.as_deref()).and_then(inner).cloned() else {
+                return Err(crate::error::internal("ON COMMIT DELETE ROWS"));
             };
-            let node = node.clone();
             // The server does this, whoever the current user is, without notices.
             self.state
                 .definer
@@ -1226,7 +1221,11 @@ impl Session {
             let before = self.notices.len();
             self.state.on_commit_truncating.set(true);
             let held = self.state.notice_hold.replace(self.state.notice_hold.get() + 1);
-            let r = self.with_ctx(&[], |ctx| ddl::execute(ctx, &node, "").map(|_| ()));
+            // (Also at the end of a read-only transaction: it failed at its COMMIT.)
+            let r = self.with_ctx(&[], |ctx| {
+                let _writable = ddl::temp::Writable::new(ctx);
+                ddl::execute(ctx, &node, "").map(|_| ())
+            });
             self.state.notice_hold.set(held);
             self.state.on_commit_truncating.set(false);
             self.notices.truncate(before);
@@ -1249,6 +1248,9 @@ impl Session {
                     e
                 }
             })?;
+        }
+        if !drop.is_empty() {
+            self.drop_temporary(&TempDrop::OnCommit(drop))?;
         }
         Ok(())
     }
@@ -4585,72 +4587,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.finish_txn(false);
-        // RemoveTempRelationsCallback: the session's temporary objects go with it (done by
-        // the server, whoever the current user is), quietly, before the session is gone:
-        // another session looking at the schema afterwards finds it empty. (Concurrent DDL
-        // of other sessions merges with the drop at commit.)
-        let own_temp = |me: &Self| {
-            let cat = me.state.db.catalog();
-            let own = me.state.temp_schema();
-            cat.schemas.values().filter(|s| s.name == own).any(|s| {
-                cat.tables.values().any(|t| t.schema == s.oid)
-                    || cat.views.values().any(|v| v.schema == s.oid)
-                    || cat.sequences.values().any(|q| q.schema == s.oid)
-                    || cat.functions.values().any(|f| f.schema == s.oid)
-            })
-        };
-        if own_temp(self) {
-            self.state
-                .definer
-                .borrow_mut()
-                .push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
-            for _ in 0..20 {
-                let ok = self.drop_temp_objects(false).is_ok();
-                let _ = self.finish_txn(false);
-                if ok || !own_temp(self) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            self.state.definer.borrow_mut().pop();
-            // Still there: the next session in this proc slot (its pg_temp_N) drops them before
-            // it uses the schema, as InitTempTableNamespace's RemoveTempRelations does, and
-            // doesn't find them as its own (`Engine::connect`).
-            if own_temp(self) {
-                self.state.db.temp_leftovers.store(true, Ordering::Relaxed);
-            }
-        }
-        // Leftovers of sessions that couldn't clean up go with the database's last session.
-        let has_temp = |me: &Self| {
-            let cat = me.state.db.catalog();
-            cat.schemas
-                .values()
-                .filter(|s| s.name.starts_with("pg_temp_"))
-                .any(|s| {
-                    cat.tables.values().any(|t| t.schema == s.oid)
-                        || cat.views.values().any(|v| v.schema == s.oid)
-                        || cat.sequences.values().any(|q| q.schema == s.oid)
-                })
-        };
-        if has_temp(self) {
-            self.state.db.temp_cleanups.fetch_add(1, Ordering::SeqCst);
-            if self.state.db.sessions.load(Ordering::SeqCst) == 1 {
-                self.state
-                    .definer
-                    .borrow_mut()
-                    .push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
-                for _ in 0..20 {
-                    let ok = self.drop_temp_objects(true).is_ok();
-                    let _ = self.finish_txn(false);
-                    if ok || !has_temp(self) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                self.state.definer.borrow_mut().pop();
-            }
-            self.state.db.temp_cleanups.fetch_sub(1, Ordering::SeqCst);
-        }
+        // RemoveTempRelationsCallback: the session's temporary objects go with it, before the session is gone:
+        // another session looking at the schema afterwards finds it empty.
+        self.end_temp();
         self.state.db.notify.detach(self.state.pid);
         self.state.db.sessions.fetch_sub(1, Ordering::Relaxed);
         self.state.db.touch();
