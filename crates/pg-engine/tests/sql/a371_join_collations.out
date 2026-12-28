@@ -1,0 +1,327 @@
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table a371_ca(id int, x text, y text)
+-- CREATE TABLE
+
+> insert into a371_ca values (1, 'a', 'A'), (2, 'A', 'a'), (3, 'b', 'b'), (4, 'B', 'a'), (5, null, 'c')
+-- INSERT 0 5
+
+> create table a371_cb(id int, x text, y text)
+-- CREATE TABLE
+
+> insert into a371_cb values (1, 'A', 'a'), (2, 'a', 'A'), (3, 'B', 'b'), (4, 'c', null), (5, 'b', 'a')
+-- INSERT 0 5
+
+> create table a371_cc(id int, x text)
+-- CREATE TABLE
+
+> insert into a371_cc values (1, 'a'), (2, 'A'), (3, 'b'), (4, 'C')
+-- INSERT 0 4
+
+> analyze a371_ca
+-- ANALYZE
+
+> analyze a371_cb
+-- ANALYZE
+
+> analyze a371_cc
+-- ANALYZE
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x AND a.x = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x COLLATE ci AND a.x = b.x ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x AND a.y = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+-- SELECT 3
+
+> SELECT a.id, b.id FROM a371_ca a LEFT JOIN a371_cb b ON a.x = b.x COLLATE ci AND a.x = b.x ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+5 | NULL
+-- SELECT 5
+
+> SELECT a.id FROM a371_ca a WHERE EXISTS (SELECT FROM a371_cb b WHERE a.x = b.x COLLATE ci AND b.x = a.x) ORDER BY 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT a.id FROM a371_ca a WHERE NOT EXISTS (SELECT FROM a371_cb b WHERE a.x = b.x COLLATE ci AND b.x = a.x) ORDER BY 1
+id:int4
+5
+-- SELECT 1
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE b.x = c.x COLLATE ci AND b.y = a.y AND c.x = a.x COLLATE ci ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 2 | 1
+1 | 2 | 2
+2 | 1 | 1
+2 | 1 | 2
+3 | 3 | 3
+4 | 5 | 3
+-- SELECT 6
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE c.x = b.y AND b.y = a.x COLLATE ci AND a.y = c.x ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 2 | 2
+2 | 1 | 1
+2 | 5 | 1
+3 | 3 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE b.x = c.x AND (a.x || '') = b.x COLLATE ci ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 1 | 2
+1 | 2 | 1
+2 | 1 | 2
+2 | 2 | 1
+3 | 5 | 3
+4 | 5 | 3
+-- SELECT 6
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE (a.x || '') = b.x AND (a.x || '') = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE (a.x || '') = (b.x || '') AND (a.x || '') = (b.x || '') COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x AND a.x = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x COLLATE ci AND a.x = b.x ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x AND a.y = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+-- SELECT 3
+
+> SELECT a.id, b.id FROM a371_ca a LEFT JOIN a371_cb b ON a.x = b.x COLLATE ci AND a.x = b.x ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+5 | NULL
+-- SELECT 5
+
+> SELECT a.id FROM a371_ca a WHERE EXISTS (SELECT FROM a371_cb b WHERE a.x = b.x COLLATE ci AND b.x = a.x) ORDER BY 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT a.id FROM a371_ca a WHERE NOT EXISTS (SELECT FROM a371_cb b WHERE a.x = b.x COLLATE ci AND b.x = a.x) ORDER BY 1
+id:int4
+5
+-- SELECT 1
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE b.x = c.x COLLATE ci AND b.y = a.y AND c.x = a.x COLLATE ci ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 2 | 1
+1 | 2 | 2
+2 | 1 | 1
+2 | 1 | 2
+3 | 3 | 3
+4 | 5 | 3
+-- SELECT 6
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE c.x = b.y AND b.y = a.x COLLATE ci AND a.y = c.x ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 2 | 2
+2 | 1 | 1
+2 | 5 | 1
+3 | 3 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE b.x = c.x AND (a.x || '') = b.x COLLATE ci ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 1 | 2
+1 | 2 | 1
+2 | 1 | 2
+2 | 2 | 1
+3 | 5 | 3
+4 | 5 | 3
+-- SELECT 6
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE (a.x || '') = b.x AND (a.x || '') = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE (a.x || '') = (b.x || '') AND (a.x || '') = (b.x || '') COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_mergejoin
+-- RESET
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x AND a.x = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x COLLATE ci AND a.x = b.x ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE a.x = b.x AND a.y = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+-- SELECT 3
+
+> SELECT a.id, b.id FROM a371_ca a LEFT JOIN a371_cb b ON a.x = b.x COLLATE ci AND a.x = b.x ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+5 | NULL
+-- SELECT 5
+
+> SELECT a.id FROM a371_ca a WHERE EXISTS (SELECT FROM a371_cb b WHERE a.x = b.x COLLATE ci AND b.x = a.x) ORDER BY 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT a.id FROM a371_ca a WHERE NOT EXISTS (SELECT FROM a371_cb b WHERE a.x = b.x COLLATE ci AND b.x = a.x) ORDER BY 1
+id:int4
+5
+-- SELECT 1
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE b.x = c.x COLLATE ci AND b.y = a.y AND c.x = a.x COLLATE ci ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 2 | 1
+1 | 2 | 2
+2 | 1 | 1
+2 | 1 | 2
+3 | 3 | 3
+4 | 5 | 3
+-- SELECT 6
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE c.x = b.y AND b.y = a.x COLLATE ci AND a.y = c.x ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 2 | 2
+2 | 1 | 1
+2 | 5 | 1
+3 | 3 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id, c.id FROM a371_ca a, a371_cb b, a371_cc c WHERE b.x = c.x AND (a.x || '') = b.x COLLATE ci ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4
+1 | 1 | 2
+1 | 2 | 1
+2 | 1 | 2
+2 | 2 | 1
+3 | 5 | 3
+4 | 5 | 3
+-- SELECT 6
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE (a.x || '') = b.x AND (a.x || '') = b.x COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> SELECT a.id, b.id FROM a371_ca a, a371_cb b WHERE (a.x || '') = (b.x || '') AND (a.x || '') = (b.x || '') COLLATE ci ORDER BY 1, 2
+id:int4 | id:int4
+1 | 2
+2 | 1
+3 | 5
+4 | 3
+-- SELECT 4
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_nestloop
+-- RESET
+
+> drop table a371_ca, a371_cb, a371_cc
+-- DROP TABLE
+
+> drop collation ci
+-- DROP COLLATION
+
