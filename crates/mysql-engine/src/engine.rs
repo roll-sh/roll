@@ -88,7 +88,9 @@ impl Engine {
         }
         let db = options.store.open_claiming(&options.tenant, claim).await.map_err(|e| crate::error::unopened(&options.tenant, e))?;
         if let Some(room) = options.room.clone() {
+            let of = room.clone();
             db.counts_in(move || room.hold());
+            db.owned_by(move || of.who());
         }
         let catalog = Catalog::new(db.clone());
         let accounts = Accounts::new(db.clone(), options.directory);

@@ -32,6 +32,7 @@ mod room;
 mod table;
 mod tree;
 mod tx;
+mod unflushed;
 mod work;
 mod writes;
 

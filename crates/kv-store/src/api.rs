@@ -32,6 +32,10 @@ pub enum Error {
     /// is to be rolled back; the transaction can go on.
     #[error("Out of memory: {0}")]
     NoMemory(budget::Full),
+    /// 1041 of a commit: this node, the owner's databases, or this one have too much in memory that isn't in tables yet, and it
+    /// didn't become less in time. Nothing was committed, and the transaction is rolled back.
+    #[error("Out of memory: {0}. The transaction was rolled back")]
+    NotCommitted(budget::Full),
     /// All databases' open transactions together changed more than the node keeps. This one is to be
     /// rolled back, and may go through later.
     #[error("this server has no room for a large transaction at the moment")]
@@ -73,11 +77,11 @@ pub struct StoreOptions {
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
-    /// All databases' unflushed memory: over it, the largest is written out. At twice as much the
-    /// commits of those databases wait that have more than their share of it, so that one whose
-    /// tables storage doesn't take holds up only itself. (Its uploads end with the storage client's
-    /// own timeouts, 30 seconds for the log and manifests and three minutes for tables, and are tried
-    /// again.)
+    /// All databases' unflushed memory: over it, the largest is written out. There is never more than twice as much
+    /// (`unflushed.rs`): a commit takes its room before it is made, waits for it, and is refused after two seconds. One
+    /// owner's databases have at most a quarter of that, so those whose tables storage doesn't take hold up only
+    /// themselves. (Such uploads end with the storage client's own timeouts, 30 seconds for the log and manifests and
+    /// three minutes for tables, and are tried again.)
     pub memtables_bytes: usize,
     /// Memory for whatever writes tables, of all databases together: a quarter for flushes, a quarter for
     /// large transactions' files, half for merges. Who finds none waits (`work.rs`). A merge takes up to

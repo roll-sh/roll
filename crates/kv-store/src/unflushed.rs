@@ -1,0 +1,113 @@
+//! The memory that commits take until they are in tables: counted for the node, their owner and their database (crate
+//! `budget`), and taken before a commit is made.
+//!
+//! - **Where a transaction waits**: before its first lock or change, when nobody waits for it, as long as storage is behind
+//!   and up to [`BEFORE`]. That slows down whoever writes faster than storage takes it. At its commit it has locks: it waits
+//!   for [`AT_COMMIT`] and is refused then ([`Error::NotCommitted`]). Nothing was appended until there.
+//! - **What it waits for** is a flush, which needs neither locks nor room here: what a flush adds itself is counted without
+//!   being asked for.
+//! - **Who can fill it**: an owner has at most a quarter. Three of them, whose tables storage doesn't take, leave a quarter
+//!   for those who hold next to nothing; and next to nothing doesn't stand behind anybody's large commit.
+
+use crate::db::DbInner;
+use crate::*;
+use budget::{Budget, Hold, Share, Who};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// As long as a statement whose transaction has locks waits for memory elsewhere.
+const AT_COMMIT: Duration = Duration::from_secs(2);
+const BEFORE: Duration = Duration::from_secs(10);
+/// How often whoever waits looks for something else to write out.
+const LOOKS: Duration = Duration::from_millis(100);
+
+pub fn budget(o: &StoreOptions) -> Arc<Budget> {
+    let node = o.memtables_bytes.saturating_mul(2).max(64);
+    let owner = node / 4;
+    let share = Share { node, owner, database: owner.min(o.memtable_bytes.saturating_mul(4)).max(1) };
+    Budget::of_parts(share, next_to_nothing(share))
+}
+
+fn next_to_nothing(share: Share) -> usize {
+    share.owner.div_ceil(16)
+}
+
+impl DbInner {
+    /// Room for a commit of about `bytes`, in the order they come.
+    pub async fn room_to_commit(self: &Arc<Self>, bytes: usize) -> Result<Hold> {
+        // One that is larger than all its database may have comes when there is nothing else.
+        let bytes = bytes.min(self.store.unflushed.share().database);
+        let until = Instant::now() + AT_COMMIT;
+        loop {
+            let who = self.whose();
+            // (On the heap: a commit's future is part of every statement's.)
+            let mut got = Box::pin(self.store.unflushed.wait(&who, bytes, until));
+            let mut pause = Duration::ZERO;
+            let got = loop {
+                tokio::select! {
+                    biased;
+                    got = &mut got => break got,
+                    () = self.closing() => return Err(self.gone_error()),
+                    () = tokio::time::sleep(pause) => {}
+                }
+                self.make_room(&who);
+                pause = LOOKS;
+            };
+            match got {
+                // Too many wait already.
+                Err(_) if Instant::now() + LOOKS < until => tokio::time::sleep(LOOKS).await,
+                got => return got.map_err(Error::NotCommitted),
+            }
+        }
+    }
+
+    /// A transaction that nobody waits for is about to lock or change something. It goes on when there is room enough, or for
+    /// a small commit and this database has nothing itself that could be written out; or after a while: its commit is told.
+    pub async fn room_to_begin(self: &Arc<Self>) -> Result<()> {
+        let all = &self.store.unflushed;
+        let fits = |who: &Who| {
+            let left = all.left(who);
+            left >= all.share().database / 4 || left >= next_to_nothing(all.share()) && self.unflushed() == 0
+        };
+        let who = self.whose();
+        if fits(&who) {
+            return Ok(());
+        }
+        let waits = async {
+            for n in 0.. {
+                if n % 10 == 0 {
+                    self.make_room(&who);
+                }
+                tokio::time::sleep(LOOKS / 10).await;
+                if fits(&who) {
+                    break;
+                }
+            }
+        };
+        let waits = Box::pin(tokio::time::timeout(BEFORE, waits));
+        tokio::select! {
+            _ = waits => Ok(()),
+            () = self.closing() => Err(self.gone_error()),
+        }
+    }
+
+    fn make_room(self: &Arc<Self>, who: &Who) {
+        if self.unflushed() > 0 {
+            self.flush_in_background();
+        }
+        self.store.flush_largest(Some(&who.owner));
+        self.others_flush();
+    }
+
+    /// Another database is written out when the node has much in memory, or this one's owner has.
+    pub fn others_flush(&self) {
+        let (all, who) = (&self.store.unflushed, self.whose());
+        if all.held() > self.store.options.memtables_bytes {
+            self.store.flush_largest(None);
+        }
+        if all.left(&who) < all.share().database / 4 {
+            self.store.flush_largest(Some(&who.owner));
+        }
+    }
+}

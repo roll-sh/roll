@@ -14,7 +14,7 @@ use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -76,6 +76,8 @@ pub(crate) struct TxInner {
     tally: Arc<Tally>,
     grow: Option<Grow>,
     reads: OnceLock<Reads>,
+    /// It has locks or changes, or had its chance to wait before them.
+    writes_began: AtomicBool,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
@@ -152,6 +154,7 @@ impl TxInner {
             tally: o.tally,
             grow: o.grow,
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
+            writes_began: AtomicBool::new(false),
             db,
             counters: Mutex::default(),
         })
@@ -212,12 +215,20 @@ impl TxInner {
         matches!(self.isolation, Isolation::RepeatableRead | Isolation::Serializable)
     }
 
+    /// Before its first lock or change it waits while storage is behind. Later it doesn't: others may be waiting for it.
+    async fn begins_to_write(&self) -> Result<()> {
+        if self.writes_began.swap(true, Relaxed) { Ok(()) } else { self.db.room_to_begin().await }
+    }
+
     async fn lock(&self, ask: Ask, on_locked: OnLocked) -> Result<Got> {
         self.lock_as_read(ask, on_locked, NEWEST).await
     }
 
     /// `read_at`: the last commit when the rows were read that `ask` relies on.
     async fn lock_as_read(&self, ask: Ask, on_locked: OnLocked, read_at: u64) -> Result<Got> {
+        if on_locked == OnLocked::Wait {
+            self.begins_to_write().await?;
+        }
         let mut spills = None;
         let answer = loop {
             {
@@ -823,6 +834,7 @@ impl Tx {
 
     pub async fn load_pieces(&self, key: Bytes, value: Option<Pieces>) -> Result<()> {
         let _call = self.0.call()?;
+        self.0.begins_to_write().await?;
         let value = match value {
             Some(v) => self.0.made(v).await?,
             None => Value::Delete,
@@ -894,6 +906,15 @@ impl Tx {
             return Ok(db.visible());
         }
         db.ready().await?;
+        // What goes into the log goes into memory too. (A large one is in tables from the start.)
+        let bytes = {
+            let st = tx.state.lock();
+            (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.bytes())
+        };
+        let room = match bytes {
+            Some(n) => Some(db.room_to_commit(n).await?),
+            None => None,
+        };
         let mut counters = std::mem::take(&mut *tx.counters.lock());
         for i in (0..counters.len()).rev() {
             // Undone since, with its statement.
@@ -934,7 +955,7 @@ impl Tx {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
             let body = commit.pieces()?;
-            db.append(&body, commit.rows, commit.drops, &counters)?
+            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"))?
         };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);

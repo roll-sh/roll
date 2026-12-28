@@ -468,7 +468,7 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
 - **What the store takes of a node's memory is a sum of what it's given** (`StoreOptions`), however many databases
-  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes`,
+  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes` (below),
   and `work_bytes` for whatever writes tables. A flush takes what it writes of that, a merge or a large
   transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
   turn; commits go on meanwhile. One that takes over 5 seconds, because its uploads hang, steps aside for the next, and
@@ -476,6 +476,12 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and so do large values that are read: the statement is
   asked for the room before (`TxOptions::reads`), and the log has up to 64 MB on its way.
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
+- **A commit takes its room in memory before it is made** (`kv-store/src/unflushed.rs`), until its rows are in tables: of
+  the node's twice `memtables_bytes`, an owner may have a quarter. When storage is behind, a transaction waits up to 10
+  seconds before its first lock or change, and at its commit, where others may wait for its locks, 2 seconds. Then it is
+  rolled back with error 1041, which says so. An owner whose tables storage doesn't take fills only their own part. It would
+  take three of them to hold up others' large commits, and small ones still go on. What a long reader keeps of rows
+  that are written out isn't counted, nor are the 1,000 rows a statement's plan looks at by itself.
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
   tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases

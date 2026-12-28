@@ -77,6 +77,11 @@ impl Dropped {
 }
 
 impl Tree {
+    /// What isn't in tables yet, the newest first.
+    pub fn mems(&self) -> impl Iterator<Item = &Arc<Mem>> {
+        std::iter::once(&self.mem).chain(self.frozen.iter().map(|f| &f.mem))
+    }
+
     /// About how many bytes the database is: its tables and large values as they are stored, and the rows that
     /// aren't yet. Not what a drop has taken already, though it may lie there a moment longer.
     pub fn size(&self) -> u64 {
