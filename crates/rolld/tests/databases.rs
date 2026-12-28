@@ -428,10 +428,10 @@ async fn an_owner_busy_in_both_products_has_as_much_as_another() {
     let alone = bobs(Duration::from_secs(2)).await;
     let (ended, mut busy) = (Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]), tokio::task::JoinSet::new());
     for _ in 0..4 {
-        let (n, http, ada) = (ended.clone(), http.clone(), ada.clone());
+        let (n, http, hers) = (ended.clone(), http.clone(), ada.clone());
         busy.spawn(async move {
             loop {
-                in_mysql(&http, &ada, JOIN).await;
+                in_mysql(&http, &hers, JOIN).await;
                 n[0].fetch_add(1, Relaxed);
             }
         });
