@@ -1302,14 +1302,18 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.store(TxnState::set_catalog_inplace)
     }
 
-    /// The comments on constraints and indexes that are gone, with their table or domain or alone, go (deleteOneObject's
+    /// The comments on constraints, indexes and columns that are gone, with their table or domain or alone, go (deleteOneObject's
     /// DeleteComments).
     fn drop_lost_comments(&mut self, before: &Catalog) {
         if self.cat.comments.is_empty() {
             return;
         }
-        let mut gone: Vec<u32> = Vec::new();
-        for (_, was, now) in before.tables.changes(&self.cat.tables) {
+        let (mut gone, mut columns): (Vec<u32>, Vec<(u32, i32)>) = Default::default();
+        for (oid, was, now) in before.tables.changes(&self.cat.tables) {
+            if let (Some(was), Some(now)) = (was, now) {
+                let dropped = was.columns.iter().zip(&now.columns).enumerate().filter(|(_, (a, b))| b.dropped && !a.dropped);
+                columns.extend(dropped.map(|(i, _)| (oid, i as i32 + 1)));
+            }
             let cons = |t: Option<&Arc<Table>>| t.map_or_else(Vec::new, |t| t.constraints.iter().map(|c| c.oid).collect());
             let now: Vec<u32> = cons(now);
             gone.extend(cons(was).into_iter().filter(|c| !now.contains(c)));
@@ -1322,6 +1326,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
         }
         gone.into_iter().for_each(|o| self.cat.drop_comments(o));
+        columns.into_iter().for_each(|(o, sub)| self.cat.drop_comment(o, sub));
     }
 
     fn prepare_save(&mut self) -> Result<()> {
