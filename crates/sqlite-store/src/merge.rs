@@ -89,7 +89,7 @@ fn flush_due(core: &Core) -> bool {
     let i = core.inner.lock();
     let active = i.stack.runs[0].mem().expect("commits go to the first run").size();
     let cfg = &core.store.cfg;
-    active.bytes >= cfg.flush_bytes || active.commits >= cfg.flush_commits || i.stack.runs[1..].iter().any(|r| r.mem().is_some()) || i.stack.covered() > i.published
+    active.bytes >= cfg.flush_bytes || active.commits >= cfg.flush_commits || i.stack.runs[1..].iter().any(|r| r.mem().is_some()) || i.unstored()
 }
 
 /// A merge of the stored layers that is due: which, and whether into the parts.
@@ -134,8 +134,8 @@ pub(crate) async fn flush(core: &Arc<Core>, all: bool) -> Result<bool> {
         i.stack.clone()
     };
     let Some(last) = stack.runs.iter().rposition(|r| r.mem().is_some()).filter(|i| *i > 0) else {
-        // A commit that brought its own layers is only to be named.
-        let due = stack.covered() > core.inner.lock().published;
+        // A commit that brought its own layers is only to be named, and one that never came no longer.
+        let due = core.inner.lock().unstored();
         if due {
             core.publish(&Stack::clone).await?;
         }

@@ -16,6 +16,9 @@ use tenant_control::Catalog;
 use tenant_log::{Log, LogConfig};
 use tower::ServiceExt;
 
+#[path = "../../../tenant-log/tests/common/outage.rs"]
+pub mod outage;
+
 pub fn now_ms() -> i64 {
     code_sql::now_ms()
 }
@@ -29,13 +32,15 @@ pub struct Shared {
     dir: tempfile::TempDir,
     db: code_sql::Db,
     pub log: LogConfig,
+    /// Every node's way to object storage.
+    pub storage: Arc<outage::Asked>,
 }
 
 impl Shared {
     pub fn new(name: &str) -> Shared {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("sqlite.db")), name).unwrap();
-        Shared { dir, db, log: LogConfig::default() }
+        Shared { dir, db, log: LogConfig::default(), storage: Arc::default() }
     }
 
     pub async fn node(&self, name: &str) -> Node {
@@ -53,6 +58,7 @@ impl Shared {
     pub async fn node_at(&self, name: &str, idle: std::time::Duration, worker: sqlite_worker::Config, address: Address) -> Node {
         let catalog = Catalog::open(self.db.clone(), PRODUCT).unwrap();
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
+        let objects = outage::Outage::over(&objects, &self.storage);
         let store = Store::start(Log::start(name, objects, self.log.clone()).await.unwrap(), StoreConfig::default()).unwrap();
         Node { sqlite: Sqlite::new(catalog, store, worker, idle, "local", address).unwrap() }
     }

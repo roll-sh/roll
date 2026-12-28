@@ -50,7 +50,8 @@ The answer:
     Only kinds whose ids are never given out again have one (`HOME_KINDS`: postgres, redis,
     stream, nosql, search, service, mcp_upstream, sqlite, mysql); a product deleting the resource drops it
     (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs, and nobody
-    anything of a product that isn't released and is off on this node (`Workspace::not_yet`);
+    anything of a product that isn't released and is off on this node (`Workspace::not_yet`), or that only
+    roll's admins have yet (`Workspace::trial`: a member isn't shown an admin's card of it either);
   - what `Owners` (set by rolld) says is one of the project's **owners'** (role `owner`):
     - for the person who made the project, as before members: everything, when they're an admin
       account (`Owners::trusts`); for another owner, only what's their own (`Owners::owns`);

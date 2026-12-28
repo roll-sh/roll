@@ -256,3 +256,54 @@ async fn users_made_in_sql_are_the_same_records() {
     // The name is free there.
     n.ok("POST", &format!("/v1/mysql/databases/{}/users", branch.db), json!({ "name": "report" })).await;
 }
+
+/// A mail service that takes a mail and never answers holds up neither the other accounts nor what else is to be done in that hour.
+/// Whose mail wasn't confirmed is told an hour later, and after three tries once a day. (Both products', from what they share.)
+#[tokio::test]
+async fn a_mail_service_that_never_answers_stops_nothing_else() {
+    let n = Node::start(shared(), vec![]).await;
+    let c = &n.mysql.control;
+    // (Each is past a bound of nothing.)
+    c.allowances(Box::new(|of| {
+        let tenant_control::For::Account(a) = of else { return Ok(None) };
+        Ok(Some(tenant_control::Allowance { account: a.into(), plan: "free".into(), limits: Some(tenant_control::Limits::new(10, 0, 2)), capped: false }))
+    }));
+    let accounts: Vec<String> = (10..30).map(|i| format!("usr_{i}")).collect();
+    for a in &accounts {
+        c.catalog.sql().execute("INSERT INTO crowded (account, since_ms) VALUES (?1, 1)", [a.as_str()]).unwrap();
+    }
+    // Whose names begin so has no answer.
+    let (silent, sent, tried) = (Arc::new(Mutex::new("usr_")), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+    let (si, se, tr) = (silent.clone(), sent.clone(), tried.clone());
+    c.notifies("https://roll.example/dashboard/mysql".into(), Box::new(move |account, _| {
+        *tr.lock().unwrap() += 1;
+        let (never, sent) = (account.starts_with(*si.lock().unwrap()), se.clone());
+        Box::pin(async move {
+            if never {
+                std::future::pending::<()>().await;
+            }
+            sent.lock().unwrap().push(account.to_string());
+            Ok(())
+        })
+    }));
+    tokio::time::pause();
+    // Some hours later: how long housekeeping takes, how many mails it tries, and who has had one then.
+    let later = async |hours: i64, never: &'static str| {
+        *silent.lock().unwrap() = never;
+        *tried.lock().unwrap() = 0;
+        c.catalog.sql().execute("UPDATE notices SET sent_ms = sent_ms - ?1", [hours * 3_600_000]).unwrap();
+        let began = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(3600), c.housekeeping()).await.expect("housekeeping waits for a mail").unwrap();
+        let mut who = sent.lock().unwrap().clone();
+        who.sort();
+        (began.elapsed().as_secs(), *tried.lock().unwrap(), who)
+    };
+    let (took, tried, who) = later(1, "usr_").await;
+    assert!((30..600).contains(&took) && tried < 20 && who.is_empty(), "{took} s, {tried} {who:?}");
+    let (took, tried, who) = later(1, "usr_10").await;
+    assert!(took < 60 && tried == 20 && who[..] == accounts[1..], "{took} s, {tried} {who:?}");
+    assert_eq!(later(1, "usr_10").await.1, 1);
+    assert_eq!(later(1, "nobody").await.1, 0, "it may have had three already");
+    let (_, tried, who) = later(23, "nobody").await;
+    assert!(tried == 1 && who == accounts, "{tried} {who:?}");
+}

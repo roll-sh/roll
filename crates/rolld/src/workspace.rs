@@ -25,6 +25,11 @@ pub fn not_yet(on: Products) -> Vec<Kind> {
     Kind::ALL.into_iter().filter(off).collect()
 }
 
+/// The kinds that are `products`' resources.
+pub fn kinds_of(products: Products) -> Vec<Kind> {
+    Kind::ALL.into_iter().filter(|k| products.iter().any(|p| p.name() == k.product())).collect()
+}
+
 /// An org's roll code owner (docs/orgs.md): the org's name is a roll code owner's, in one namespace
 /// with people's handles, and the owner is made, renamed and deleted with the org. Without roll
 /// code on this node an org has no owner (it holds projects only), and its name is checked
