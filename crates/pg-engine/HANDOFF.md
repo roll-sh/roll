@@ -50449,3 +50449,9 @@ The Sort the planner puts under a merge join has no `using` either, by the value
 Whoever leaves a sort out because of its input's order asks `same_orders` first (both Incremental Sorts, `SortedSetOp::input`, the arms of `union_merged`): what orders the rows below must go by the values just when the reader does, and an order that isn't found above a merge join isn't trusted. **A new reader of a presorted input has to ask it too**; the debug builds' `widths::in_order` names them.
 18.6 merges by the collation and stops there too; ours reads such an outer side to its end. To stop as early, `merge_sort_keys` would need the collation's `<`, for the stop and for `mergesim`.
 Locale test `a370_order_of_a_subselect`; ~/.cache/a370/r7/all44.sh asks an engine some 5,000 such questions beside 18.6, above.py 2,700 of every kind of node above a merge join.
+
+## A column equated under two collations (agent 371, cand/a371-57, 2026-12-28)
+
+**Wrong rows**: `FROM a, b, c WHERE a.z = b.x AND c.x = b.x`, `a.z` under a nondeterministic collation, joined c by `a.z = c.x`. `ec_const_order` (binder/optimize.rs) put a join clause between each side's first member of its class, and built its classes by the
+members' types alone: `b.x` was one member of one class. Its members are now an expression and the collation its clause compares under. `oj_class_clauses` (a WHERE's equalities above a left join) leaves such clauses as written. Golden a371_collated_class_members;
+random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
