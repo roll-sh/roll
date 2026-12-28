@@ -50996,3 +50996,8 @@ coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_
 
 - `ROWS FROM (f(), ..)` and `WITH ORDINALITY` over a `RETURNS void LANGUAGE sql` function were refused by the check of its last statement; a void function in FROM that isn't SQL gives an empty value, not NULL (`void_rows`, `start_srf`).
 - A window's PARTITION BY and ORDER BY keys without one collation raise 42P21, as GROUP BY's do. `DISTINCT ON (max(n) OVER ())` matches an ORDER BY written alike (window calls are bound apart, as sub-selects are). Golden a371_small_forms.
+
+### What the upgrade to index key format 6 names (a371-62)
+
+- The advice about stored generated columns says what SET EXPRESSION does: every row again, those old on purpose too, and every inheriting table's column.
+- An EXCLUDE constraint or a key WITHOUT OVERLAPS added to a partitioned table before a371-23 is checked in none of the partitions it had then, and stays so after an upgrade: `warn_of_unchecked` names it. Dropping and adding it again checks the rows.
