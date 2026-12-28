@@ -2084,7 +2084,24 @@ impl Engine {
             let columns: Vec<&str> = stored.map(|c| c.name.as_str()).collect();
             if !columns.is_empty() {
                 let name = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
-                warn!(database = %db.name, table = %name, columns = ?columns, "stored generated columns are left as they are: builds before may have computed them by comparing strings under another collation than their expressions do now. Rows written from now on have the new values; ALTER TABLE .. ALTER COLUMN .. SET EXPRESSION with the same expression computes the others again");
+                warn!(database = %db.name, table = %name, columns = ?columns, "stored generated columns are left as they are: builds before may have computed them by comparing strings under another collation than their expressions do now. Rows written from now on have the new values; ALTER TABLE .. ALTER COLUMN .. SET EXPRESSION with the same expression computes the others again: every row's, those that are old on purpose too (a function or a setting was another then), and in every table that inherits the column");
+            }
+        }
+    }
+
+    /// EXCLUDE constraints and keys WITHOUT OVERLAPS of partitioned tables that a partition has no index for: builds before added them to
+    /// the table alone, looked at no row there was, and check none that comes to such a partition. Named in a warning.
+    fn warn_of_unchecked(db: &Database) {
+        let cat = db.catalog();
+        for t in cat.tables.values().filter(|t| t.partkey.is_some()) {
+            for c in t.constraints.iter().filter(|c| matches!(c.kind, crate::catalog::ConstraintKind::Exclusion { .. })) {
+                let Some(ix) = c.kind.index().and_then(|i| cat.indexes.get(&i)).filter(|i| i.valid) else { continue };
+                let has = |p: &u32| cat.table(*p).is_some_and(|p| p.indexes.iter().any(|i| cat.indexes.get(i).is_some_and(|i| i.parent == ix.oid)));
+                let without: Vec<&str> = cat.partitions(t.oid).iter().filter(|p| !has(p)).filter_map(|p| cat.table(*p)).map(|p| p.name.as_str()).collect();
+                if !without.is_empty() {
+                    let name = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+                    warn!(database = %db.name, table = %name, constraint = %c.name, partitions = ?without, "a constraint isn't checked in partitions the table had when it was added: rows there may conflict. Drop it and add it again, which refuses while they do");
+                }
             }
         }
     }
@@ -2332,6 +2349,9 @@ impl Engine {
         self.validate_again(db)?;
         self.check_partition_order(db, from)?;
         Self::warn_of_generated(db, from);
+        if from < 6 {
+            Self::warn_of_unchecked(db);
+        }
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
     }
 
