@@ -239,7 +239,7 @@ impl Session {
     pub(crate) async fn compiled(&self, b: &impl Body) -> Result<Arc<Program>> {
         match self.engine.catalog.kept.body(b.compiled()) {
             Some(p) => Ok(p),
-            None => Box::pin(self.compile(b)).await,
+            None => crate::walk::deep(self.compile(b)).await,
         }
     }
 

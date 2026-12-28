@@ -219,9 +219,9 @@ impl Engine {
         self.db.size_now()
     }
 
-    /// How many definitions of routines and how many compiled bodies are in memory: for tests.
+    /// How many tables and views, routines and compiled bodies are in memory: for tests.
     #[doc(hidden)]
-    pub fn kept(&self) -> (usize, usize) {
+    pub fn kept(&self) -> (usize, usize, usize) {
         self.catalog.kept.kept()
     }
 

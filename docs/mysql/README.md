@@ -396,6 +396,8 @@ one budget holds everything that clients make the node keep in memory:
 | Row locks | before each is given, for the whole database, 64 MB at most (1206) |
 | Temporary tables' definitions, warnings | after each statement |
 | What names stand for: views, those in them, and the columns of every table | while the statement is planned |
+| Definitions that were read (tables, views, routines), and what functions, procedures and triggers were compiled to | as long as they are kept, by what the allocator says they take. They are kept for the next use and go when anybody finds no room: first those not used for longest, never one in use. Before that nobody is refused or waits |
+| Compiling one | as a part of the statement that needs it |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |

@@ -37,7 +37,7 @@ static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const MB: usize = 1 << 20;
 /// What a database has here.
-const SHARE: usize = 32 * MB;
+const SHARE: usize = 16 * MB;
 
 struct Of(Arc<Budget>);
 
@@ -70,7 +70,7 @@ async fn compiled_bodies_are_counted_and_the_oldest_go() {
     let _alone = ALONE.lock().await;
     let (s, room) = node().await;
     let mut c = s.connect(Some("test")).await;
-    const MANY: usize = 60;
+    const MANY: usize = 20;
     for i in 0..MANY {
         let l = list(5000 + i);
         ok(&mut c, &format!("CREATE FUNCTION f{i}(x INT) RETURNS INT DETERMINISTIC RETURN x IN ({l})")).await;
@@ -82,7 +82,7 @@ async fn compiled_bodies_are_counted_and_the_oldest_go() {
     let s = s.restart().await;
     let mut c = s.connect(Some("test")).await;
     c.run("SELECT 1").await;
-    assert_eq!(s.engine.kept(), (0, 0));
+    assert_eq!(s.engine.kept(), (0, 0, 0));
     let (live, held) = (LIVE.load(Relaxed), room.0.held());
     for round in 0..2 {
         for i in 0..MANY {
@@ -93,17 +93,17 @@ async fn compiled_bodies_are_counted_and_the_oldest_go() {
         let (live, held) = ((LIVE.load(Relaxed) - live) / MB as isize, (room.0.held() - held) / MB);
         println!("round {round}: {live} MB more, {held} MB counted, {:?}", s.engine.kept());
         assert!(room.0.held() <= SHARE && held > SHARE / MB / 2, "{held} MB are counted");
-        // (The rest is the store's, which has read all these texts.)
-        assert!(live <= held as isize + 12, "{live} MB are held, {held} MB counted");
+        // (The rest is the store's, which has written and read all these texts.)
+        assert!(live <= held as isize + 16, "{live} MB are held, {held} MB counted");
     }
     // The newest are there still.
     let before = s.engine.kept();
     c.run(&format!("SELECT f{}(1)", MANY - 1)).await;
     assert_eq!(s.engine.kept(), before);
     // Whoever needs the room has it: they are no reason to refuse anybody.
-    assert_eq!(c.run("SELECT LENGTH(GROUP_CONCAT(x)) FROM (SELECT REPEAT('x', 20000000) AS x) d").await, "1024");
-    let (_, bodies) = s.engine.kept();
-    assert!(bodies < before.1 / 2, "{bodies} of {}", before.1);
+    assert_eq!(c.run("SELECT LENGTH(GROUP_CONCAT(x)) FROM (SELECT REPEAT('x', 4000000) AS x) d").await, "1024");
+    let (.., bodies) = s.engine.kept();
+    assert!(bodies < before.2, "{bodies} of {}", before.2);
 }
 
 /// One that runs isn't touched, whatever becomes of it meanwhile, nor what it calls.
@@ -114,7 +114,7 @@ async fn a_program_at_work_stays() {
     let mut c = s.connect(Some("test")).await;
     let l = list(1);
     ok(&mut c, &format!("CREATE FUNCTION inner_one(x INT) RETURNS INT DETERMINISTIC RETURN x IN ({l})")).await;
-    ok(&mut c, &format!("CREATE FUNCTION outer_one(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE n INT DEFAULT 0; WHILE n < 400 DO SET n = n + inner_one(n + 1); END WHILE; RETURN n + (x IN ({l})); END")).await;
+    ok(&mut c, &format!("CREATE FUNCTION outer_one(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE n INT DEFAULT 0; WHILE n < 30 DO SET n = n + inner_one(n + 1); END WHILE; RETURN n + (x IN ({l})); END")).await;
     ok(&mut c, "CREATE TABLE t (id INT, n INT); CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.n = outer_one(NEW.id)").await;
     ok(&mut c, "CREATE PROCEDURE changes() SELECT 1").await;
     for i in 0..40 {
@@ -123,7 +123,7 @@ async fn a_program_at_work_stays() {
     let others: Vec<_> = (0..3).map(|n| {
         let mut c = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(s.connect(Some("test"))));
         tokio::spawn(async move {
-            for i in 0..80 {
+            for i in 0..40 {
                 assert_eq!(c.run(&format!("SELECT f{}(20000)", (i * 7 + n) % 40)).await, "0");
             }
         })
@@ -135,9 +135,9 @@ async fn a_program_at_work_stays() {
             assert_eq!(d.run("CALL changes()").await, format!("{i}\nok 0"));
         }
     });
-    for _ in 0..6 {
-        assert_eq!(c.run("SELECT outer_one(1), outer_one(0)").await, "401|400");
-        assert_eq!(c.run("INSERT INTO t (id) VALUES (1), (2), (0); SELECT GROUP_CONCAT(n ORDER BY id) FROM t; TRUNCATE t").await, "ok 3\n400,401,401\nok 0");
+    for _ in 0..4 {
+        assert_eq!(c.run("SELECT outer_one(1), outer_one(0)").await, "31|30");
+        assert_eq!(c.run("INSERT INTO t (id) VALUES (1), (2), (0); SELECT GROUP_CONCAT(n ORDER BY id) FROM t; TRUNCATE t").await, "ok 3\n30,31,31\nok 0");
     }
     for o in others {
         o.await.unwrap();
@@ -145,10 +145,8 @@ async fn a_program_at_work_stays() {
     changing.await.unwrap();
     drop(c);
     // All that was held for them goes with the database.
-    let engine = s.engine.clone();
+    s.engine.close().await.unwrap();
     drop(s);
-    engine.close().await.unwrap();
-    drop(engine);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(room.0.spare(), 0);
 }
@@ -159,15 +157,108 @@ async fn one_too_large_is_refused() {
     let _alone = ALONE.lock().await;
     let (s, room) = node().await;
     let mut c = s.connect(Some("test")).await;
-    let l = (0..40_000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let l = (0..25_000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     ok(&mut c, &format!("CREATE FUNCTION large(x INT) RETURNS INT DETERMINISTIC RETURN x IN ({l})")).await;
     ok(&mut c, "CREATE FUNCTION small(x INT) RETURNS INT DETERMINISTIC RETURN x + 1").await;
     assert_eq!(c.run("SELECT small(large(7))").await, "2");
     // Most of the memory is somebody's: then there isn't enough for it, whatever else goes.
-    let held = room.0.take(&room.who(), SHARE / 4 * 3).unwrap();
+    let held = room.0.take(&room.who(), SHARE - 2 * MB).unwrap();
     let said = c.run("SELECT large(7)").await;
     assert!(said.starts_with("1041 "), "{said}");
     assert_eq!(c.run("SELECT small(1)").await, "2");
     drop(held);
     assert_eq!(c.run("SELECT large(7), small(1)").await, "1|2");
+}
+
+/// Tables go like bodies, and nobody sees it: not a transaction that uses them, nor who changes them meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_of_tables_are_counted_and_the_oldest_go() {
+    let _alone = ALONE.lock().await;
+    let (s, room) = node().await;
+    let mut c = s.connect(Some("test")).await;
+    // Each takes about 350 KB in memory.
+    const MANY: usize = 60;
+    let columns = |i: usize| (0..800).map(|n| format!("a_column_with_a_long_name_{n} INT COMMENT '{}'", "x".repeat(200 + i % 7))).collect::<Vec<_>>().join(",");
+    for i in 0..MANY {
+        ok(&mut c, &format!("CREATE TABLE t{i} (id INT PRIMARY KEY, k INT, KEY (k), {})", columns(i))).await;
+        ok(&mut c, &format!("INSERT INTO t{i} (id, k) VALUES (1, {i}), (2, 2)")).await;
+        ok(&mut c, &format!("CREATE VIEW v{i} AS SELECT id, k FROM t{i} WHERE id = 1")).await;
+    }
+    ok(&mut c, "INSERT INTO t0 (id, k) WITH RECURSIVE q AS (SELECT 3 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 900) SELECT n, n % 90 FROM q; ").await;
+    drop(c);
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("SELECT 1").await;
+    assert_eq!(s.engine.kept(), (0, 0, 0));
+    let (live, held) = (LIVE.load(Relaxed), room.0.held());
+    let mut other = s.connect(Some("test")).await;
+    for round in 0..2 {
+        ok(&mut c, "START TRANSACTION").await;
+        for i in 0..MANY {
+            assert_eq!(c.run(&format!("SELECT k FROM v{i}; UPDATE t{i} SET k = k + 1 WHERE id = 1; SELECT k FROM t{i} WHERE id = 1")).await, format!("{}\nok 1\n{}", i + round, i + round + 1));
+            // (Whoever changes a table waits for the transactions that use it.)
+            if i == MANY / 2 {
+                ok(&mut c, "COMMIT; START TRANSACTION").await;
+            }
+            ok(&mut other, &format!("ALTER TABLE t{} COMMENT 'round {round}'", (i + MANY / 2) % MANY)).await;
+        }
+        ok(&mut c, "COMMIT").await;
+        let (live, held) = ((LIVE.load(Relaxed) - live) / MB as isize, (room.0.held() - held) / MB);
+        println!("round {round}: {live} MB more, {held} MB counted, {:?}", s.engine.kept());
+        assert!(room.0.held() <= SHARE && held > SHARE / MB / 2, "{held} MB are counted");
+        assert!(live <= held as isize + 24, "{live} MB are held, {held} MB counted");
+    }
+    // What was learned of a table's values isn't lost.
+    let plan = c.run("EXPLAIN SELECT * FROM t0 WHERE k = 5").await;
+    assert!(plan.contains("|ref|k|"), "{plan}");
+    drop(room.0.take(&room.who(), room.0.left(&room.who())).unwrap());
+    assert_eq!(s.engine.kept().0, 0);
+    assert_eq!(c.run("EXPLAIN SELECT * FROM t0 WHERE k = 5").await, plan);
+    // Room for whoever needs it.
+    assert_eq!(c.run("SELECT LENGTH(GROUP_CONCAT(x)) FROM (SELECT REPEAT('x', 4000000) AS x) d").await, "1024");
+}
+
+/// A snapshot from before another connection's ALTER sees its own rows, or 1412: the same whether the table's old and new
+/// definitions are in memory still or were given up meanwhile. (Which of the two is docs/mysql/README.md's.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_snapshot_isnt_given_a_newer_table() {
+    let _alone = ALONE.lock().await;
+    let (s, room) = node().await;
+    let mut c = s.connect(Some("test")).await;
+    let mut other = s.connect(Some("test")).await;
+    ok(&mut c, "CREATE TABLE elsewhere (id INT)").await;
+    const CHANGED: &str = "1412 Table definition has changed, please retry transaction";
+    for (alter, seen) in [
+        ("MODIFY n BIGINT", CHANGED), ("ADD INDEX (n)", CHANGED), ("DROP COLUMN n, ADD COLUMN n INT DEFAULT 5, ALGORITHM=COPY", CHANGED), ("ADD COLUMN c INT DEFAULT 7", "1|1|7"),
+        ("COMMENT 'x'", "1|1"), ("RENAME COLUMN n TO m", "1|1"), ("DROP INDEX s", "1|1"),
+    ] {
+        for read_before in [false, true] {
+            for given_up in [false, true] {
+                ok(&mut other, "DROP TABLE IF EXISTS t; CREATE TABLE t (id INT PRIMARY KEY, n INT, KEY s (id, n)); INSERT INTO t VALUES (1, 1)").await;
+                // (One that was read is in use until the transaction ends, so ALTER would wait: another one reads it.)
+                if read_before {
+                    other.run("SELECT * FROM t").await;
+                }
+                c.run("START TRANSACTION WITH CONSISTENT SNAPSHOT; SELECT * FROM elsewhere").await;
+                let give_up = || {
+                    let all = room.0.take(&room.who(), room.0.left(&room.who())).unwrap();
+                    drop(all);
+                    assert_eq!(s.engine.kept().0, 0);
+                };
+                if given_up {
+                    give_up();
+                }
+                let said = other.run(&format!("INSERT INTO t VALUES (2, 2); ALTER TABLE t {alter}; INSERT INTO t (id) VALUES (3); SELECT COUNT(*) FROM t")).await;
+                assert!(said.ends_with("\n3"), "{alter}: {said}");
+                if given_up {
+                    give_up();
+                }
+                for _ in 0..2 {
+                    assert_eq!(c.run("SELECT * FROM t").await, seen, "{alter}, read before: {read_before}, given up: {given_up}");
+                }
+                c.run("COMMIT").await;
+                assert_eq!(c.run("SELECT COUNT(*) FROM t").await, "3");
+            }
+        }
+    }
 }

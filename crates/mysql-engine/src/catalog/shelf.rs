@@ -1,12 +1,13 @@
-//! What is kept in memory of a database's definitions because it may be wanted again: routines, and what bodies were
-//! compiled to.
+//! What is kept in memory of a database's definitions because it may be wanted again: tables with their statistics, views,
+//! routines, and what bodies were compiled to.
 //!
 //! It is counted in the database's part of the node's memory, and it goes when anybody finds no room there
 //! ([`budget::Spares`]): what wasn't used for longest first, and never what somebody is using. Then it's read, or compiled,
-//! again.
+//! again. It is the same then: whoever uses a definition, and be it in a transaction of several statements, has a lock on
+//! its name. Nothing is lost with it: statistics are stored when they are found, and rows are counted when a table is read.
 
-use super::Routine;
-use crate::kept::Room;
+use super::{Relation, Routine};
+use crate::kept::{ENTRY, Room};
 use crate::names::Name;
 use crate::programs::Program;
 use budget::Hold;
@@ -23,6 +24,8 @@ pub struct Shelf {
     /// Where the compiled bodies are, routines' and triggers'. (One that is gone is taken out now and then.)
     bodies: Mutex<Vec<Weak<Slot>>>,
     routines: Mutex<HashMap<Name, Shelved<Routine>>>,
+    /// By schema, then name.
+    relations: Mutex<HashMap<String, HashMap<String, Shelved<Relation>>>>,
 }
 
 /// A definition, and what it takes.
@@ -54,20 +57,32 @@ impl Compiled {
 }
 
 /// Something that can go.
-enum One {
+enum One<'a> {
     Body(Arc<Slot>),
-    Routine(Name),
+    Routine(&'a Name),
+    Relation(&'a str, &'a str),
 }
 
-impl<T> Shelved<T> {
+/// Whether nobody has a definition but the shelf.
+trait Idle {
+    fn is_idle(&self) -> bool;
+}
+
+impl Idle for Arc<Routine> {
     fn is_idle(&self) -> bool {
-        Arc::strong_count(&self.it) == 1
+        Arc::strong_count(self) == 1
+    }
+}
+
+impl Idle for Arc<Relation> {
+    fn is_idle(&self) -> bool {
+        Arc::strong_count(self) == 1 && if let Relation::Table(t) = &**self { Arc::strong_count(t) == 1 } else { true }
     }
 }
 
 impl Shelf {
     pub fn new(room: Option<Arc<dyn Room>>) -> Arc<Shelf> {
-        let shelf = Arc::new(Shelf { room, began: Instant::now(), bodies: Mutex::default(), routines: Mutex::default() });
+        let shelf = Arc::new(Shelf { room, began: Instant::now(), bodies: Mutex::default(), routines: Mutex::default(), relations: Mutex::default() });
         if let Some(room) = &shelf.room {
             let spares: Weak<dyn budget::Spares> = Arc::<Shelf>::downgrade(&shelf);
             room.hold().keeps_spares(spares);
@@ -90,6 +105,7 @@ impl Shelf {
     /// The same for a definition, which somebody is about to use: it's counted whether there is room or not, and goes as
     /// soon as nobody uses it any more and the room is wanted.
     fn shelve<T>(&self, it: Arc<T>, bytes: usize) -> Shelved<T> {
+        let bytes = bytes + ENTRY + size_of::<Shelved<T>>();
         let hold = self.room_for(bytes).unwrap_or_else(|| {
             let mut hold = self.room.as_ref()?.hold().spare();
             hold.must_grow(bytes);
@@ -121,6 +137,38 @@ impl Shelf {
         drop(gone);
     }
 
+    pub fn relation(&self, schema: &str, name: &str) -> Option<Arc<Relation>> {
+        let relations = self.relations.lock().unwrap();
+        let r = relations.get(schema)?.get(name)?;
+        r.used.store(self.now(), Relaxed);
+        Some(r.it.clone())
+    }
+
+    /// [`Shelf::put_routine`]
+    pub fn put_relation(&self, schema: &str, name: &str, r: &Arc<Relation>, bytes: usize, current: impl Fn() -> bool) {
+        let new = self.shelve(r.clone(), bytes);
+        let mut relations = self.relations.lock().unwrap();
+        let old = if current() { relations.entry(schema.into()).or_default().insert(name.into(), new) } else { Some(new) };
+        drop(relations);
+        drop(old);
+    }
+
+    /// Put a relation in another's place, if that is still the one known. (It takes as much: only its statistics are
+    /// other ones.)
+    pub fn replace_relation(&self, schema: &str, name: &str, old: &Arc<Relation>, new: &Arc<Relation>) {
+        let mut relations = self.relations.lock().unwrap();
+        if let Some(r) = relations.get_mut(schema).and_then(|s| s.get_mut(name)).filter(|r| Arc::ptr_eq(&r.it, old)) {
+            r.it = new.clone();
+        }
+    }
+
+    pub fn forget_relations<'a>(&self, names: impl Iterator<Item = (&'a str, &'a str)>) {
+        let mut relations = self.relations.lock().unwrap();
+        let gone: Vec<_> = names.filter_map(|(schema, name)| relations.get_mut(schema)?.remove(name)).collect();
+        drop(relations);
+        drop(gone);
+    }
+
     /// What `c` was compiled to, if it's still there.
     pub fn body(&self, c: &Compiled) -> Option<Arc<Program>> {
         let p = c.0.program.lock().unwrap().clone()?;
@@ -141,10 +189,10 @@ impl Shelf {
         c.0.program.lock().unwrap().get_or_insert(new).clone()
     }
 
-    /// How many definitions and how many compiled bodies are kept: for tests.
-    pub fn kept(&self) -> (usize, usize) {
+    /// How many tables and views, routines and compiled bodies are kept: for tests.
+    pub fn kept(&self) -> (usize, usize, usize) {
         let bodies = self.bodies.lock().unwrap().iter().filter_map(Weak::upgrade).filter(|b| b.program.lock().unwrap().is_some()).count();
-        (self.routines.lock().unwrap().len(), bodies)
+        (self.relations.lock().unwrap().values().map(HashMap::len).sum(), self.routines.lock().unwrap().len(), bodies)
     }
 }
 
@@ -162,33 +210,41 @@ impl budget::Spares for Shelf {
                 found.push((slot.used.load(Relaxed), bytes, One::Body(slot)));
             }
         }
-        for (name, r) in self.routines.lock().unwrap().iter().filter(|r| r.1.is_idle()) {
-            found.push((r.used.load(Relaxed), r.bytes, One::Routine(name.clone())));
+        // Nobody else has two of its locks at a time. From here on nobody begins to use a definition; a body somebody may.
+        let (mut routines, mut relations) = (self.routines.lock().unwrap(), self.relations.lock().unwrap());
+        for (name, r) in routines.iter().filter(|r| r.1.it.is_idle()) {
+            found.push((r.used.load(Relaxed), r.bytes, One::Routine(name)));
+        }
+        for (schema, its) in relations.iter() {
+            for (name, r) in its.iter().filter(|r| r.1.it.is_idle()) {
+                found.push((r.used.load(Relaxed), r.bytes, One::Relation(schema, name)));
+            }
         }
         // (Stable: of a routine used last at one time first the body goes.)
         found.sort_by_key(|f| f.0);
-        let (mut gone, mut bodies, mut routines) = (0, Vec::new(), Vec::new());
+        let (mut gone, mut bodies, mut names, mut tables) = (0, Vec::new(), Vec::new(), Vec::new());
         for (_, bytes, one) in found {
             if gone >= n {
                 break;
             }
-            // Somebody may have begun to use it.
-            let went = match one {
+            match one {
                 One::Body(slot) => {
                     let mut p = slot.program.lock().unwrap();
-                    let idle = p.as_ref().is_some_and(|p| Arc::strong_count(p) == 1);
-                    if idle { p.take().map(|p| bodies.push(p)).is_some() } else { false }
+                    if p.as_ref().is_none_or(|p| Arc::strong_count(p) > 1) {
+                        continue;
+                    }
+                    bodies.push(p.take());
                 }
-                One::Routine(name) => {
-                    let mut all = self.routines.lock().unwrap();
-                    let idle = all.get(&name).is_some_and(Shelved::is_idle);
-                    if idle { all.remove(&name).map(|r| routines.push(r)).is_some() } else { false }
-                }
-            };
-            gone += if went { bytes } else { 0 };
+                One::Routine(name) => names.push(name.clone()),
+                One::Relation(schema, name) => tables.push((schema.to_string(), name.to_string())),
+            }
+            gone += bytes;
         }
+        let routines_gone: Vec<_> = names.iter().map(|n| routines.remove(n)).collect();
+        let relations_gone: Vec<_> = tables.iter().filter_map(|(schema, name)| relations.get_mut(schema)?.remove(name)).collect();
+        drop((routines, relations));
         // Whoever asks may measure what they allocate meanwhile: this was allocated by others.
-        thread_heap::aside(|| drop((bodies, routines)));
+        thread_heap::aside(|| drop((bodies, routines_gone, relations_gone)));
         gone
     }
 }

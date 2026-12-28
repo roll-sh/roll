@@ -29,8 +29,6 @@ type Known<T> = Mutex<HashMap<String, Arc<T>>>;
 pub struct Catalog {
     db: Db,
     schemas: Known<Schema>,
-    /// By schema, then name.
-    relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
     /// What goes when its memory is needed.
@@ -50,7 +48,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(db: Db, room: Option<Arc<dyn Room>>) -> Catalog {
-        Catalog { db, kept: Shelf::new(room), schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
+        Catalog { db, kept: Shelf::new(room), schemas: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -67,24 +65,26 @@ impl Catalog {
     }
 
     pub async fn relation(&self, schema: &str, name: &str) -> Result<Option<Arc<Relation>>> {
-        let known = self.relations.lock().unwrap().get(schema).and_then(|s| s.get(name)).cloned();
-        if let Some(r) = known {
+        if let Some(r) = self.kept.relation(schema, name) {
             return self.counted(schema, name, r).await.map(Some);
         }
+        // Not only at a statement's beginning: it may have gone, and be used next in a trigger's or a function's.
+        crate::walk::deep(self.read_relation(schema, name)).await
+    }
+
+    async fn read_relation(&self, schema: &str, name: &str) -> Result<Option<Arc<Relation>>> {
         let changes = self.changes.load(Ordering::Acquire);
-        let Some(mut r) = self.read::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
+        let Some((mut r, mut bytes)) = self.read_sized::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
         if let Relation::Table(t) = &mut r {
-            let mut stats: Stats = self.read(&keys::stats(t.id)).await?.unwrap_or_default();
+            let (mut stats, more) = self.read_sized::<Stats>(&keys::stats(t.id)).await?.unwrap_or_default();
+            bytes += more;
             stats.rows = row_estimate(&self.db, t).await?;
             stats = self.looked_at(t, stats).await?;
             Arc::make_mut(t).stats = Some(Arc::new(stats));
             self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
         let r = Arc::new(r);
-        let mut relations = self.relations.lock().unwrap();
-        if self.changes.load(Ordering::Acquire) == changes {
-            relations.entry(schema.into()).or_default().insert(name.into(), r.clone());
-        }
+        self.kept.put_relation(schema, name, &r, bytes, || self.changes.load(Ordering::Acquire) == changes);
         Ok(Some(r))
     }
 
@@ -108,7 +108,7 @@ impl Catalog {
             return Ok(r.clone());
         }
         let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..stats.clone() }).await?)), ..t.clone() })));
-        self.replace(schema, name, r, &new);
+        self.kept.replace_relation(schema, name, r, &new);
         Ok(new)
     }
 
@@ -164,14 +164,6 @@ impl Catalog {
         }
     }
 
-    /// Put a relation in another's place, if that is still the one known.
-    fn replace(&self, schema: &str, name: &str, old: &Arc<Relation>, new: &Arc<Relation>) {
-        let mut all = self.relations.lock().unwrap();
-        if let Some(at) = all.get_mut(schema).and_then(|s| s.get_mut(name)).filter(|r| Arc::ptr_eq(r, old)) {
-            *at = new.clone();
-        }
-    }
-
     /// ANALYZE TABLE. Its name is locked for use.
     pub async fn analyze(&self, t: &Table) -> Result<()> {
         let stats = sample(&self.db, t, SAMPLE).await?;
@@ -179,10 +171,9 @@ impl Catalog {
         let bytes = serde_json::to_vec(&stats).map_err(|e| broken(&e.to_string()))?;
         tx.load(keys::stats(t.id).into(), Some(bytes.into())).await.map_err(from_store)?;
         tx.commit().await.map_err(from_store)?;
-        let known = self.relations.lock().unwrap().get(&t.schema).and_then(|s| s.get(&t.name)).cloned();
-        if let Some(old) = known.filter(|r| matches!(&**r, Relation::Table(o) if o.id == t.id && o.version == t.version)) {
+        if let Some(old) = self.kept.relation(&t.schema, &t.name).filter(|r| matches!(&**r, Relation::Table(o) if o.id == t.id && o.version == t.version)) {
             let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(stats)), ..t.clone() })));
-            self.replace(&t.schema, &t.name, &old, &new);
+            self.kept.replace_relation(&t.schema, &t.name, &old, &new);
         }
         Ok(())
     }
@@ -230,6 +221,10 @@ impl Catalog {
         if let Some(r) = self.kept.routine(n) {
             return Ok(Some(r));
         }
+        crate::walk::deep(self.read_routine(n)).await
+    }
+
+    async fn read_routine(&self, n: &Name) -> Result<Option<Arc<Routine>>> {
         let changes = self.changes.load(Ordering::Acquire);
         let Some((r, bytes)) = self.read_sized::<Routine>(&keys::program(n)).await? else { return Ok(None) };
         let r = Arc::new(r);
@@ -299,7 +294,7 @@ pub struct Change<'a> {
     /// For the rows a definition's change moves (CREATE INDEX, a copying ALTER).
     pub tx: Tx,
     schemas: Vec<(String, Option<Schema>)>,
-    relations: Vec<(String, String, Option<Relation>)>,
+    relations: Vec<(String, String)>,
     /// Tables that got or lost a child.
     parents: Vec<Name>,
     moved: Vec<Name>,
@@ -341,14 +336,14 @@ impl Change<'_> {
 
     async fn put(&mut self, schema: String, name: String, r: Relation) -> Result<()> {
         self.write(keys::relation(&schema, &name), Some(&r)).await?;
-        self.relations.push((schema, name, Some(r)));
+        self.relations.push((schema, name));
         Ok(())
     }
 
     /// The definition alone: the old name of a rename, and a view.
     pub async fn forget(&mut self, schema: &str, name: &str) -> Result<()> {
         self.write::<Relation>(keys::relation(schema, name), None).await?;
-        self.relations.push((schema.into(), name.into(), None));
+        self.relations.push((schema.into(), name.into()));
         Ok(())
     }
 
@@ -474,15 +469,8 @@ impl Change<'_> {
         moved.extend(self.moved.into_iter().map(|n| (n, Instant::now())));
         drop(moved);
         self.catalog.kept.forget_routines(&self.routines);
-        let mut relations = self.catalog.relations.lock().unwrap();
-        for (schema, name, r) in self.relations {
-            let of = relations.entry(schema).or_default();
-            of.remove(&name);
-            // A table is read again when it's named next, with its count.
-            if let (Ok(_), Some(r @ Relation::View(_))) = (&done, r) {
-                of.insert(name, Arc::new(r));
-            }
-        }
+        // They are read again when they're named next, a table with its count.
+        self.catalog.kept.forget_relations(self.relations.iter().map(|(schema, name)| (schema.as_str(), name.as_str())));
         done.map(|_| ())
     }
 }
