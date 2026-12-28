@@ -35,6 +35,8 @@ export function SideCard({ label, anchor, children, ...surface }: { label: strin
   const at = anchor.getBoundingClientRect();
   const right = (anchor.closest("aside") ?? anchor).getBoundingClientRect().right;
   const top = Math.max(8, Math.min(at.top - 6, window.innerHeight - 240));
+  // The slim sidebar is itself a card under the pointer: no second one beside it.
+  if (anchor.closest("[data-slim]")) return null;
   return createPortal(
     <div
       data-agents

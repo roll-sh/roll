@@ -63,7 +63,8 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `POST /v1/sqlite/databases/{id}/import` | a SQLite file (`application/vnd.sqlite3`, into a database without tables only) or SQL text (`application/sql`) | `{ "size_bytes": number }`. All of it or nothing |
 
 **Usage** counts every statement, those that fail and those that run out of time too. One whose client
-leaves counts a row for each microsecond it ran. A SQLite file that is dumped or imported counts 40
+leaves is stopped and counts what it had read and written, as the others do. Only one that doesn't stop, and whose process has to
+be ended, counts its working time alone. A SQLite file that is dumped or imported counts 40
 rows for each of its 4 KiB pages.
 
 Creating a branch or a database is instant: a row, and one small object.
@@ -151,8 +152,9 @@ interface Usage {
   rows_written: number;              // rows inserted, updated or deleted, and their index entries
   commits: number;                   // transactions that wrote
   wakes: number;                     // times it was opened from object storage
+  work_ms: number;                   // working time: processor time that its clients' statements had, no waiting in it. Counted, not charged for
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
-  by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[]; // days without use are left out
+  by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[]; // days without use are left out
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
   // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it. Its data as it is now, without history.
   account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;

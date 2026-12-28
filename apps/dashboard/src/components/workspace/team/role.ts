@@ -84,7 +84,7 @@ type Card = { kind: ResourceKind; name: string };
 const closed: ResourceKind[] = ["bucket", "stream", "queue", "nosql", "tasks", "repo"];
 /** What stays as it is for them. */
 export function without(role: ElevationRole, env: string | undefined, cards: readonly Card[]): string {
-  const same = cards.filter((c) => (env ? c.kind !== "service" : closed.includes(c.kind) || (role === "developer" && c.kind === "postgres"))).map((c) => c.name);
+  const same = cards.filter((c) => c.kind !== "ci" && (env ? c.kind !== "service" : closed.includes(c.kind) || (role === "developer" && c.kind === "postgres"))).map((c) => c.name);
   return and.format(["Who is in the project", "saying yes for others", ...(same.length > 3 ? [...same.slice(0, 2), `${same.length - 2} more cards`] : same)]);
 }
 

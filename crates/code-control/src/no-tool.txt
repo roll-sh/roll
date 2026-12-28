@@ -91,6 +91,7 @@ GET /v1/code/ci/machines/{machine}/connect                                      
 GET /v1/code/ci/machines/{machine}/trees/{changeset}                            one of roll's own machines' (its token's): the tree of a job it runs
 POST /v1/code/ci/actions/machines/{machine}/task                                a GitHub job's machine's own call (its token's): which runner it is
 POST /v1/code/ci/actions/machines/{machine}/done                                a GitHub job's machine's own call (its token's): its runner ended
+GET /v1/code/ci/repos                                                           no tool yet: what ran on roll's machines this month, by repository
 GET /v1/code/github                                                             an admin's: GitHub installations span tenants
 GET /v1/code/github/installations                                               an admin's: GitHub installations span tenants
 GET /v1/code/github/me                                                          a person's GitHub authorization
@@ -107,8 +108,8 @@ POST /v1/code/owners/{owner}/ci/runners                                         
 DELETE /v1/code/owners/{owner}/ci/runners/{runner}                              a person's: revoking a machine that runs the owner's code
 GET /v1/code/owners/{owner}/ci/actions                                          no tool yet: whether its GitHub organisations' jobs run on roll's machines
 PUT /v1/code/owners/{owner}/ci/actions                                          a person's: moves an organisation's jobs onto machines the owner pays for
-GET /v1/code/repos/{owner}/{repo}/ci/actions                                    no tool yet: which of its GitHub Actions jobs can run on roll, and what that still needs
-POST /v1/code/repos/{owner}/{repo}/ci/actions                                   a person's: moves its jobs onto machines the owner pays for
+GET /v1/code/owners/{owner}/ci/actions/repos                                    no tool yet: which jobs of its repositories on GitHub can run on roll, and what that still needs
+POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}                  a person's: moves a repository's jobs onto machines the owner pays for
 GET /v1/code/owners/{owner}/github                                              no tool yet: an owner's GitHub connection, shown in its settings (bots use list_github_repos)
 GET /v1/code/owners/{owner}/github/repos                                        no tool yet: the import picker for people (bots use list_github_repos)
 POST /v1/code/owners/{owner}/github/connect                                     a person's: binding GitHub is OAuth in a browser, as an admin of the GitHub account

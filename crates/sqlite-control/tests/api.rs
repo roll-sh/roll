@@ -607,7 +607,11 @@ async fn a_days_use_is_on_the_bill_of_who_paid_then() {
         n.sqlite.engine.close(&id).await.unwrap();
         ids.push(id);
     }
+    c.usage.add(&ids[0], tenant_control::Used { work_us: 40_000, ..Default::default() });
     c.usage.flush().await;
+    // (Whoever sets prices asks for a day by account. Working time is there, and on no bill.)
+    let today = c.catalog.used_on(c.catalog.sql().query_row("SELECT MAX(day) FROM usage_days", [] as [i64; 0], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
+    assert!(matches!(&today[..], [d] if d.account == "usr_a" && d.rows_written >= 2 && d.work_us >= 40_000), "{today:?}");
     // Today isn't over, and what was before there were prices costs nothing.
     c.bill().await.unwrap();
     assert!(bills.lock().unwrap().is_empty());

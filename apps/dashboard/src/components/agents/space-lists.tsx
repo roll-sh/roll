@@ -3,7 +3,7 @@ import { BellDot, MoreHorizontal, Play, Plus } from "lucide-react";
 import { memo, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { coming, machineState, reachable, type Machine } from "@/lib/agents-api";
-import { rolling } from "@/lib/agents-graph";
+import { rolling } from "@/lib/agents-rolling";
 import type { AgentsData } from "@/lib/agents-store";
 import { agentsHref, setAgentsView, useAgentsSurface } from "@/lib/agents-surface";
 import { SectionHead, useFolded } from "../workspace/side-section";

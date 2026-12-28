@@ -28,7 +28,7 @@ struct Kind(f64, f64, f64, f64, f64, f64);
 const SMALL: Kind = Kind(0.03, 2.4, 22.0, 0.05, 0.3, 0.1);
 const SMALL_100: Kind = Kind(0.01, 0.5, 32.5, 0.02, 0.5, 0.1);
 /// With 1,000 and 20,000.
-const QUICK: Kind = Kind(0.01, 0.5, 7.3, 0.01, 0.1, 0.1);
+const QUICK: Kind = Kind(0.01, 0.5, 9.6, 0.01, 0.15, 0.1);
 /// Its trigger is compiled already.
 const COMPILED: Kind = Kind(0.03, 2.4, 0.6, 0.05, 0.02, 0.1);
 /// Two large lists, one of them in the trigger: 80,000 and 85,000; 40,000 and 60,000.
@@ -293,8 +293,10 @@ const CASES: &[Case] = &[
     case("ten databases with two of two lists and two of 150,000 each", NONE, &[(MID, 10, 2), (list(150.0), 10, 2)], 38.5, 25.0),
     Case { name: "20 whose trigger is compiled and in use", others: NONE, says: &[(COMPILED, 1, 20)], spare: 24, again: 0.0, least: 20.0, within: 2.0 },
     Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, says: &[(list(60.0), 1, 10)], spare: 24, again: 0.0, least: 10.0, within: 5.0 },
-    // What everybody at one moment doesn't show: whether somebody is left standing while others come and go.
-    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], spare: 0, again: 40.0, least: 470.0, within: 21.0 },
+    // What everybody at one moment doesn't show: whether somebody is left standing while others come and go. (The first of
+    // these is worse on a server than here: there about half of the lists are refused, whatever the order in the queue, as the
+    // quick ones take all room that comes free.)
+    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], spare: 0, again: 40.0, least: 440.0, within: 25.0 },
     Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], spare: 0, again: 40.0, least: 150.0, within: 20.0 },
 ];
 

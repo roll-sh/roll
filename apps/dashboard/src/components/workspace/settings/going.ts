@@ -39,7 +39,7 @@ export type Thing = {
 };
 
 /** What uses something goes before what it uses, and what holds the most goes last. */
-const ORDER: ResourceKind[] = ["service", "mcp_upstream", "tasks", "queue", "stream", "repo", "search", "redis", "sqlite", "nosql", "mysql", "postgres", "bucket"];
+const ORDER: ResourceKind[] = ["ci", "service", "mcp_upstream", "tasks", "queue", "stream", "repo", "search", "redis", "sqlite", "nosql", "mysql", "postgres", "bucket"];
 
 /**
  * Whose it is, for something that isn't this project's alone. Being on its canvas proves nothing: only what
@@ -48,6 +48,7 @@ const ORDER: ResourceKind[] = ["service", "mcp_upstream", "tasks", "queue", "str
 function whose(r: PlacedResource, others: readonly WorkspaceProject[], told: boolean): Pick<Thing, "stays" | "held" | "ask" | "note" | "lone"> | undefined {
   // The code is its owner's, whichever project deploys it.
   if (r.kind === "repo") return { stays: `Stays with ${r.ref.split("/")[0]}` };
+  if (r.kind === "ci") return { stays: "Its jobs go on running on roll" };
   const seen = inToo(r, others).map((p) => p.name);
   const too = seen.length ? `in ${few(seen)} too` : r.shared ? "on another project's canvas too" : undefined;
   if (r.home === "elsewhere") return { stays: seen.length ? `Stays, it's in ${few(seen)}` : `Stays, it's ${too ?? "another project's"}` };
@@ -172,7 +173,7 @@ export async function lockedOf(buckets: readonly string[]): Promise<ReadonlyMap<
 }
 
 /** Each kind's own delete, with its own reasons to say no. A repository has none here: it's never the project's to delete. Loaded before it's asked, so a sign-in it wants knows what it's for. */
-const deletes: Record<Exclude<ResourceKind, "repo">, () => Promise<(ref: string) => Promise<unknown>>> = {
+const deletes: Record<Exclude<ResourceKind, "repo" | "ci">, () => Promise<(ref: string) => Promise<unknown>>> = {
   service: () => import("@/lib/apps-api").then((m) => m.appsApi.remove),
   mcp_upstream: () => import("@/lib/mcp-gateway-api").then((m) => m.gatewayApi.remove),
   tasks: () => import("@/lib/tasks-servers").then((m) => m.tasksServersApi.remove),
@@ -190,6 +191,7 @@ const deletes: Record<Exclude<ResourceKind, "repo">, () => Promise<(ref: string)
 const there = (kind: ResourceKind, ref: string) => workspaceState().inventory.has(resourceKey({ kind, ref }));
 async function remove(kind: ResourceKind, ref: string, title: string) {
   if (kind === "repo") throw new Error("A repository is deleted in its own settings");
+  if (kind === "ci") throw new Error("CI is moved back in the repository's workflows, on GitHub");
   const run = await deletes[kind]();
   if (workspaceState().unread?.has(kind)) throw new Error("roll couldn't read it just now");
   if (!there(kind, ref)) return;

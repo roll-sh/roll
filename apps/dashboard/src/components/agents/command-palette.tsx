@@ -51,7 +51,7 @@ import { isBusy, reachable, type Machine, type Thread } from "@/lib/agents-api";
 import type { Direction } from "@/lib/agents-layout";
 import { byMachine, ALL, HIDEABLE, type Display, type Hideable } from "@/lib/agents-views";
 import { requestView } from "./views";
-import { rolling } from "@/lib/agents-graph";
+import { rolling } from "@/lib/agents-rolling";
 import { agentsPalette, closePalette, noteThreadOpen, threadOpens, usePalette, type PaletteIntent } from "@/lib/agents-palette";
 import { setAgentsView, useAgentsSurface } from "@/lib/agents-surface";
 import { splitSearchText, type SearchMatchHint } from "@/lib/palette-search";

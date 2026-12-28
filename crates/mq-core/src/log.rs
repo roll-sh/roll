@@ -63,6 +63,23 @@ pub trait LogStore: Send + Sync {
     /// entries moved, closing marker written), so the next opener (on another node) finds it
     /// closed cleanly.
     async fn released(&self, _key: &str) {}
+    /// What a log was used for, without opening it. `None`: it was never opened, or the store can't
+    /// tell.
+    async fn last_use(&self, _key: &str) -> anyhow::Result<Option<LastUse>> {
+        Ok(None)
+    }
+}
+
+/// A log's last use.
+#[derive(Clone, Debug)]
+pub struct LastUse {
+    /// When it was first opened.
+    pub since: std::time::SystemTime,
+    /// When an owner of it last wrote there, or opened it.
+    pub at: std::time::SystemTime,
+    /// Whether it has ever held an entry.
+    pub held: bool,
+    pub bytes: u64,
 }
 
 // ── memory ──

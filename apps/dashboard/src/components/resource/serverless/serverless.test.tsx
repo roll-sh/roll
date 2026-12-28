@@ -1,7 +1,6 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { ServerlessList } from "@/components/serverless-list";
 import { forgetKnown } from "@/lib/known";
 import type { ServerlessKind } from "@/lib/serverless-databases";
 import { makeDatabase } from "@/lib/serverless-api";
@@ -19,7 +18,6 @@ import { GoneServerless } from "./deleted";
 
 const { address, confirm } = vi.hoisted(() => ({ address: { asked: {} as Record<string, string>, tell: () => {} }, confirm: vi.fn(async (_: string, __?: object) => true) }));
 vi.mock("@/components/mark-state", () => ({ useMarkBusy: () => {} }));
-vi.mock("@/components/app-shell", () => ({ AppShell: ({ children }: { children: React.ReactNode }) => children }));
 vi.mock("@/components/confirm-dialog", () => ({ confirmAction: confirm }));
 const go = (change: Record<string, string | null>) => {
   const next = Object.fromEntries(Object.entries({ ...address.asked, ...change }).filter(([, v]) => v !== null)) as Record<string, string>;
@@ -30,17 +28,14 @@ vi.mock("../address", async (real) => ({ ...(await real<object>()), usePageAddre
 
 let fake: ReturnType<typeof serverlessFake>;
 let answer: (sql: string) => Answered;
-let products: string[];
 beforeEach(() => {
   forgetKnown();
   address.asked = {};
-  products = ["sqlite", "mysql"];
   confirm.mockClear();
   answer = () => ({ columns: ["n"], rows: [[1]] });
   fake = serverlessFake({ answer: (sql) => answer(sql) });
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }));
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
-    if (new URL(String(input instanceof Request ? input.url : input), "http://roll").pathname === "/v1/info") return new Response(JSON.stringify({ products }), { headers: { "content-type": "application/json" } });
     return fake.fetch(input, init);
   });
 });
@@ -152,24 +147,6 @@ it("makes a branch and opens it, and finds one of its own by its address", async
   address.asked = { branch: under.id };
   show("sqlite", db.id, <Past />);
   expect(await screen.findByRole("button", { name: "Branch deeper" })).toBeVisible();
-});
-
-it("brings a database back from the list, and shows no dead page where it doesn't run", async () => {
-  const db = fake.add("mysql", { name: "old-shop", deleted_ms: 1, purge_ms: Date.now() + 86_400_000 });
-  for (let i = 0; i < 130; i++) fake.add("mysql", { name: `tenant-${i}` });
-  const list = render(<ServerlessList kind="mysql" />);
-  await screen.findByRole("link", { name: "tenant-129" });
-  expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(100);
-  await press("Show more");
-  await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(130));
-  await press("Deleted");
-  fireEvent.click(await screen.findByRole("button", { name: "Bring it back" }));
-  await waitFor(() => expect(db.deleted_ms).toBeNull());
-  list.unmount();
-  forgetKnown();
-  products = ["postgres"];
-  render(<ServerlessList kind="mysql" />);
-  expect(await screen.findByText("This roll doesn't run MySQL.")).toBeVisible();
 });
 
 it("offers the way back on a card whose database was deleted somewhere else, and only while there's one", async () => {

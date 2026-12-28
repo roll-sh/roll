@@ -42,6 +42,7 @@ fn what(kind: Kind) -> &'static str {
         Kind::Repo => "repository",
         Kind::Service => "app",
         Kind::McpUpstream => "MCP server",
+        Kind::Ci => "repository's CI",
     }
 }
 
@@ -61,7 +62,7 @@ fn asks(kind: Kind, id: &str) -> Option<(Product, String)> {
         Kind::Mysql => (Product::Mysql, format!("/v1/mysql/databases/{id}")),
         Kind::Postgres => (Product::Postgres, format!("/v1/projects/{id}")),
         Kind::Bucket => (Product::Storage, format!("/v1/storage/buckets/{id}")),
-        Kind::Repo | Kind::Service | Kind::McpUpstream => return None,
+        Kind::Repo | Kind::Ci | Kind::Service | Kind::McpUpstream => return None,
     })
 }
 

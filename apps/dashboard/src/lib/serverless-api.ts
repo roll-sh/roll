@@ -59,9 +59,11 @@ export interface ServerlessUsage {
   /** Transactions that wrote, and times it was opened from object storage. */
   commits: number;
   wakes: number;
+  /** Processor time that its clients' statements had, no waiting in it. It has no price. */
+  work_ms: number;
   storage_bytes: number;
   /** Days (UTC) without use are left out. */
-  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
+  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[];
   /** Null while there are no prices. */
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null;
   /** What the account that pays for it has of this product, and may have. Null: nothing limits it. */

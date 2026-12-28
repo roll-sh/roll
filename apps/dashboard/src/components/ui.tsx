@@ -225,28 +225,6 @@ export function Offline({ what = "roll", api = ROLL_API, children }: { what?: st
   );
 }
 
-/**
- * A page whose refresh fails while it shows what it read before: one quiet line saying since when
- * what's shown is old, and a way to try now. Not while rolld can't be reached at all: the shell's
- * line says that on every page. It counts from when it first showed.
- */
-export function StaleNote({ onRetry }: { onRetry: () => void }) {
-  const [since] = useState(() => new Date());
-  if (useUnreachableSince() !== null) return null;
-  return (
-    <p role="status" className="rise mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
-      <i aria-hidden className="size-1.5 rounded-full bg-subtle" />
-      Couldn&apos;t refresh: showing what roll said at {since.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-      <button type="button" onClick={onRetry} className="text-fg underline-offset-2 hover:underline">
-        Try again
-      </button>
-    </p>
-  );
-}
-
-/** A product's answer to a signed-in person who isn't roll's admin (403, `operator_only`). */
-export const adminsOnly = (e: unknown) => (e as { status?: unknown } | null)?.status === 403;
-
 /** The gate's sentence to such a person, where a page kept only an error's words (roll-auth's `operator_only`). */
 export const adminsOnlyText = (text: string | null | undefined) => !!text && /this API is for roll's admins/.test(text);
 
