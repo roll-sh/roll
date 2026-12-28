@@ -5,6 +5,7 @@
 //! its own).
 
 use super::*;
+use crate::sql::binder::optimize::{blank_trims, fixes_key};
 
 /// Equivalence classes over a plan's output columns: a union-find, and which classes hold
 /// a constant.
@@ -118,7 +119,12 @@ fn col_of(e: &Expr) -> Option<usize> {
         }
         // (A domain without constraints: a RelabelType once eval_const_expressions drops
         // its CoerceToDomain, which equivalence classes see through.)
-        Expr::CoerceToDomain(x, d) if !d.array && !d.not_null && d.checks.is_empty() => col_of(x),
+        // (One with a collation relabels its value to that: no more the column's order, but where the type has it by itself, a name's.)
+        Expr::CoerceToDomain(x, d)
+            if !d.array && !d.not_null && d.checks.is_empty() && (d.coll.is_none() || d.coll.as_deref() == x.ty().default_collation()) =>
+        {
+            col_of(x)
+        }
         _ => None,
     }
 }
@@ -166,10 +172,18 @@ fn absorb_in(c: &mut Classes, pred: &Expr, coll: &dyn Fn(usize) -> Option<String
         // (An expression equated with a constant, of whatever types.)
         if def.name == "=" && args.len() == 2 && !q.is_volatile() && col_of(&args[0]).is_none() && col_of(&args[1]).is_none() {
             for (e, k) in [(&args[0], &args[1]), (&args[1], &args[0])] {
-                if !e.columns().is_empty() && constant_value(k, ps) {
+                let own = || {
+                    let colls: Vec<Option<String>> = (0..=e.columns().into_iter().max().unwrap_or(0)).map(coll).collect();
+                    crate::sql::paths::result_collation(&colls, e).map(|c| c.0)
+                };
+                if !e.columns().is_empty() && constant_value(k, ps) && fixes_key(def, e, e, own) {
                     c.const_exprs.push(e.clone());
                 }
             }
+            continue;
+        }
+        // (`t::bpchar = ..` says less of a text column than its own equality.)
+        if def.name == "=" && args.iter().any(|a| !a.columns().is_empty() && blank_trims(a)) {
             continue;
         }
         if def.name == "="
@@ -264,7 +278,7 @@ fn member_consts(p: &Plan) -> Vec<Option<Expr>> {
             }
             for q in parts {
                 let Expr::Call(def, args, _) = &q else { continue };
-                if def.name != "=" || args.len() != 2 || q.is_volatile() || def.coll.as_ref().is_some_and(|c| !c.deterministic) {
+                if def.name != "=" || args.len() != 2 || q.is_volatile() || def.coll.as_ref().is_some_and(|c| !c.deterministic) || args.iter().any(|a| blank_trims(a)) {
                     continue;
                 }
                 for (a, b) in [(&args[0], &args[1]), (&args[1], &args[0])] {

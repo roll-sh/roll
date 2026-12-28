@@ -51016,7 +51016,6 @@ RETURN body have their types' own, a domain's: that body was parsed when the fun
 ### A column equated with a constant under another collation (a371-63)
 
 **Rows were missing**: `SELECT DISTINCT p FROM t WHERE p = 'A' COLLATE ci` gave one of `A` and `a`, and `WHERE p::d = 'A' ORDER BY p` (d a domain declared with ci, or a SQL function's body that compares so) came unsorted: the column was taken for
-a constant wherever no COLLATE stood in the clause, in DISTINCT always. `fixes_order` asks the comparison's own collation: one that takes other strings for equal leaves one value only to an order under the same one (`fixed_columns`, `expr_fixed`, `distinct_keys_fixed`, mergeappend.rs).
 Golden a371_constant_collation.
 
 ### An exclusion constraint whose rows conflict after the upgrade (a371-64)
@@ -51029,3 +51028,15 @@ A build before could let rows into an EXCLUDE constraint that conflict under its
 - SQL's `EXECUTE` of a statement that returns a whole row (`SELECT t FROM t`, `row(t)`, `array_agg(t)`) failed with "cached plan must not change result type" after any column was added or renamed: the types were compared field by field. By their
   oids now, as equalRowTypes does (the wire protocol's path did). Golden a371_prepared_rows.
 - A command that waited for a table's lock found it by a schema it lost USAGE on meanwhile (`open_locked`). Both found by the farm's sessions (areas parsed, rights).
+
+a constant wherever no COLLATE stood in the clause, in DISTINCT always. `fixes_order` (`fixes_key` since a371-66) asks the comparison's own collation: one that takes other strings for equal leaves one value only to an order under the same one (`fixed_columns`, `expr_fixed`, `distinct_keys_fixed`, mergeappend.rs).
+
+### What an equality with a constant says of a key (a371-66)
+
+`p = 'A' COLLATE ci` holds for `a` and `A`, `t::bpchar = 'x'` for `x` and `x `: such a clause leaves a key with several values. Found by the review of a371-63 (~/.cache/rv-a371-63: const.py, zn.py, uniq.py, uniqify.py, big63.py). **`fixes_key` is the one place that says when it leaves one**: the
+comparison is the key's own type's, and tells different values apart or goes by the collation the key goes by, for an index's column the index's (`key_column_collation`). Whoever reads a `column = constant` asks it (or `blank_trims`, of an operand).
+- **Rows out of order**: an index scan with an equality on its first column under a nondeterministic collation took all rows as one run of equal keys and gave them by their place in the table (`one_run`, from before entries were keyed under the collation): `(z, n)` lost n's order,
+  min and max with it. It is gone. An index's first column under another collation than the clause's was taken for fixed too (`eq_const`): `ORDER BY n LIMIT` through an index on (p, n).
+- **Rows twice**: IN and EXISTS became plain joins where a unique index's column was "fixed" by such a clause (`reduce_unique`, `inner_unique`), or wasn't made unique (`unique_rel`'s constant), and where the join itself compared text columns as bpchars. **Rows missing**: a LEFT JOIN removed by `t::bpchar = ..`.
+- DISTINCT ON and ORDER BY of an expression or a cast to a domain with a collation (`const_exprs`, `col_of`).
+Golden a371_one_value.
