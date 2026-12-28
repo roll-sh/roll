@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const POINT: &str = "SELECT v FROM d.t WHERE id = 7";
 /// About 5 ms, 25 ms and for ever.
 const SHORT: &str = "SELECT COUNT(*) FROM d.t a JOIN d.t b ON b.id <= 12 WHERE a.v + b.v = -1";

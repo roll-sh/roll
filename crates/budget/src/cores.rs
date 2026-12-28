@@ -385,7 +385,11 @@ impl Cores {
     fn leave(self: &Arc<Self>, who: &Who, place: Place, now: Instant) {
         let mut state = self.state.lock();
         state.counted(who, place.counted, None);
-        state.waited_for(who, place.since, now);
+        // (Whoever tells by themselves what they had asks each slice whether to give it back ([`Runs::yields`]), and keeps it only as
+        // long as they are owed something. If that were a piece, being owed much would make more of it.)
+        if place.counted.is_some() {
+            state.waited_for(who, place.since, now);
+        }
         state.held -= 1;
         self.next(state, place.turn, now);
     }
@@ -1384,6 +1388,56 @@ mod tests {
         over.store(true, Relaxed);
         let longest = busy[1].load(Relaxed);
         assert!(longest < 300, "a command of 5 ms took {longest}");
+    }
+
+    /// A worker of roll sqlite's keeps its place while it's owed something, a slice at a time. That is no long piece, which would make
+    /// it be owed more the next time. (Found by rv-worker.)
+    #[tokio::test]
+    async fn to_be_owed_much_doesnt_make_more_of_it() {
+        async fn works(runs: &Arc<Runs>, slices: usize, slice: u64) {
+            let mut place = None;
+            for _ in 0..slices {
+                if place.is_none() {
+                    place = Some(runs.beside().await.uncounted());
+                }
+                tokio::time::sleep(slice as u32 * MS).await;
+                runs.had(slice as u32 * MS);
+                if runs.yields(5 * MS) {
+                    place = None;
+                }
+            }
+        }
+        let (cores, over) = (Cores::new(1), Arc::new(AtomicBool::new(false)));
+        let longest = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let (runs, over, longest) = (cores.runs(&who("busy", "d")), over.clone(), longest.clone());
+            tokio::spawn(async move {
+                while !over.load(Relaxed) {
+                    let asked = Instant::now();
+                    let place = runs.beside().await.uncounted();
+                    longest.fetch_max(asked.elapsed().as_millis() as usize, Relaxed);
+                    tokio::time::sleep(5 * MS).await;
+                    runs.had(5 * MS);
+                    drop(place);
+                }
+            });
+        }
+        let runs = cores.runs(&who("saves", "d"));
+        let mut all = vec![];
+        for _ in 0..5 {
+            for _ in 0..30 {
+                works(&runs, 1, 4).await;
+                tokio::time::sleep(12 * MS).await;
+            }
+            longest.store(0, Relaxed);
+            works(&runs, 40, 5).await;
+            // (Who still waits says so when they have a place.)
+            tokio::time::sleep(20 * MS).await;
+            all.push(longest.load(Relaxed));
+        }
+        over.store(true, Relaxed);
+        println!("a busy one waited for so many ms in each round: {all:?}");
+        assert!(all.iter().filter(|l| **l > 100).count() <= 1, "a busy one waited for so many ms in each round: {all:?}");
     }
 
     /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.
