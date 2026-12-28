@@ -42346,6 +42346,12 @@ Golden a365_with_fails.
   DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
 Golden a365_set_functions.
 
+## Where a PlaceHolderVar over another one is computed (agent 365, cand/a365-71, 2026-12-29)
+
+- An expression that isn't NULL for NULL, in a sub-select an outer join nulls, is a PlaceHolderVar: computed at the lowest join of what it reads, but not below an outer join of its own sub-select that nulls that (`force` in `outerjoins.rs`' `walk`, its varnullingrels). That was looked at for a table's columns only. Where it read another PlaceHolderVar, a constant or a computed column of a sub-select further in, it was computed where that one is, below the join: `coalesce(y.v, 5)`, y the nullable side of a LEFT JOIN with `1 AS v`, came out NULL. The item it stands for is where the other is evaluated (`phv_eval_at`, `leaves_of`).
+- Random sub-selects with outer joins in each other, two to four deep, with such expressions at every level: 28 of 14,400 gave other rows than 18.6, none now.
+Golden a365_nulled_columns.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
