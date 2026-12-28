@@ -58,3 +58,15 @@ pub fn from_parser_in(e: mysql_parser::ParseError, database: Option<&str>) -> Er
     }
     e
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A statement that finds no room for what it reads begins again: that goes by this code.
+    #[test]
+    fn who_is_refused_the_room_to_read_gets_that_error() {
+        let refused = Error::new(1041, "Out of memory: x");
+        assert_eq!(from_store(kv_store::Error::Reader(refused.clone().into())), refused);
+    }
+}

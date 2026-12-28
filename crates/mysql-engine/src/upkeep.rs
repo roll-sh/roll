@@ -25,12 +25,12 @@ pub async fn row_estimate(db: &Db, t: &Table) -> Result<u64> {
 }
 
 /// Count the different values of each index's first parts, in a sample from its beginning, and
-/// take the rest to be like it.
-pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
+/// take the rest to be like it. `reads`: whose statement is asked for the room of large rows.
+pub async fn sample(db: &Db, t: &Table, most: usize, reads: Option<kv_store::Reads>) -> Result<Stats> {
     let rows = row_estimate(db, t).await?;
     let layout = crate::rows::Rows::new(Arc::new(t.clone()))?;
     let mut out = Stats { rows, sampled: rows, ..Stats::default() };
-    let tx = db.begin(TxOptions::default()).map_err(from_store)?;
+    let tx = db.begin(TxOptions { reads, ..TxOptions::default() }).map_err(from_store)?;
     for (n, i) in t.indexes.iter().enumerate().filter(|(_, i)| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText)) {
         let e = &layout.indexes[n];
         let columns: Vec<usize> = {
@@ -194,7 +194,7 @@ impl Session {
                     if op == "optimize" {
                         say("note", "Table does not support optimize, doing recreate + analyze instead");
                     }
-                    self.engine.catalog.analyze(t).await?;
+                    self.engine.catalog.analyze(t, crate::exec::work::Budget::reads(&self.engine, &self.killer)).await?;
                     say("status", "OK");
                 }
                 T::Repair { .. } => say("note", "The storage engine for the table doesn't support repair"),

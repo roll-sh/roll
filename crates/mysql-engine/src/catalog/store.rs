@@ -141,7 +141,7 @@ impl Catalog {
         if stats.rows < 100 || fits {
             return Ok(stats);
         }
-        let new = sample(&self.db, t, GLANCE).await?;
+        let new = sample(&self.db, t, GLANCE, None).await?;
         // Kept for the next time the database is loaded. Nothing waits for it, or needs it.
         let bytes = serde_json::to_vec(&new).map_err(|e| broken(&e.to_string()))?;
         let (db, key) = (self.db.clone(), keys::stats(t.id));
@@ -170,8 +170,8 @@ impl Catalog {
     }
 
     /// ANALYZE TABLE. Its name is locked for use.
-    pub async fn analyze(&self, t: &Table) -> Result<()> {
-        let stats = sample(&self.db, t, SAMPLE).await?;
+    pub async fn analyze(&self, t: &Table, reads: kv_store::Reads) -> Result<()> {
+        let stats = sample(&self.db, t, SAMPLE, Some(reads)).await?;
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let bytes = serde_json::to_vec(&stats).map_err(|e| broken(&e.to_string()))?;
         tx.load(keys::stats(t.id).into(), Some(bytes.into())).await.map_err(from_store)?;

@@ -461,6 +461,7 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   names them. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them
   where they are, and the commit takes them up one at a time (`LargeWriter::bring`). A file is gone with the last who may
   read it, and all of them count for `spill_bytes` and `spill_bytes_all`. A disk that is full is error 1021.
+  **These files aren't encrypted**, nor are those in which a statement keeps its rows: only rolld's own user can read them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
   84 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
