@@ -24,6 +24,9 @@ const MARKER: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x24];
 /// only with the marker, as they are.
 const PAGES: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x2b];
 
+/// The GIN indexes' page models (`amkeep::gin_encoded`): valid only with the marker, used once.
+const GIN: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x2d];
+
 thread_local! {
     /// A database opened on this thread drops the pages record its last clean close kept, as
     /// a crash leaves none (`with_kept_pages_dropped`).
@@ -124,12 +127,13 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     let ts = store.visible_ts();
     let mut gone: Vec<(Vec<u8>, Option<bytes::Bytes>)> = Vec::new();
     let mut stored = HashSet::new();
-    let mut pages = None;
+    let (mut pages, mut gin) = (None, None);
     match store.get(MARKER, ts)? {
         // (The marker lists the tables kept.)
         Some(m) => {
             stored.extend(m.as_chunks::<4>().0.iter().map(|o| u32::from_be_bytes(*o)));
             gone.push((MARKER.to_vec(), None));
+            gin = store.get(GIN, ts)?;
             pages = store.get(PAGES, ts)?.filter(|_| !DROP_PAGES.with(std::cell::Cell::get)).and_then(|b| super::estpages::Record::decode(&b));
         }
         None => {
@@ -142,6 +146,9 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     // (Used once: deleted with the marker, so a crash after this open leaves none.)
     if store.get(PAGES, ts)?.is_some() {
         gone.push((PAGES.to_vec(), None));
+    }
+    if store.get(GIN, ts)?.is_some() {
+        gone.push((GIN.to_vec(), None));
     }
     if !gone.is_empty() {
         store.commit(gone, |_| Ok(()))?;
@@ -164,6 +171,9 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     }
     for oid in stored {
         db.relfiles.of(oid).write().kept_stored.insert(oid);
+    }
+    if let Some(g) = gin {
+        super::amkeep::gin_restore(db, &g, reset);
     }
     Ok(())
 }
@@ -403,6 +413,7 @@ fn persist_inner(db: &Database) -> Result<()> {
         tracing::info!(db = db.oid, bytes = p.len(), "kept the pages updates past the model changed");
     }
     writes.push((PAGES.to_vec(), pages.map(bytes::Bytes::from)));
+    writes.push((GIN.to_vec(), super::amkeep::gin_encoded(db, &cat).map(bytes::Bytes::from)));
     // (The marker last, listing the tables kept: what is kept is valid only with it.)
     let marker: Vec<u8> = keep.iter().flat_map(|o| o.to_be_bytes()).collect();
     writes.push((MARKER.to_vec(), Some(bytes::Bytes::from(marker))));

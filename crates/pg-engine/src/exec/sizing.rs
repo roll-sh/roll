@@ -25,7 +25,7 @@ use crate::exec::fasthash::{HashMap as FastMap, HashSet as FastSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-mod amkeep;
+pub(crate) mod amkeep;
 pub mod btest;
 pub mod estkeep;
 pub mod estlocks;
@@ -6302,6 +6302,11 @@ fn gin_cleaned(t: &Table, only: Option<u32>, ctx: &ExecCtx) -> Result<()> {
             .iter()
             .any(|ix| only.is_none_or(|o| o == *ix) && rf.gin_built.contains_key(ix))
     };
+    let unrecorded: Vec<u32> = {
+        let rf = ctx.sess.db.relfiles.of(t.oid).read();
+        t.indexes.iter().copied().filter(|ix| only.is_none_or(|o| o == *ix) && !rf.gin_built.contains_key(ix)).collect()
+    };
+    unrecorded.into_iter().for_each(|ix| amkeep::gin_list_emptied(t.oid, ix, &ctx.sess.db));
     if !has {
         return Ok(());
     }

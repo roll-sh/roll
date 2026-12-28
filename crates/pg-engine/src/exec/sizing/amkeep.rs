@@ -179,8 +179,10 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
         history: db.relfiles.of(t.oid).read().gin_built.get(&index).map_or(0, |h| h.len() as u64),
         form: derive::form(t, &bix.index, ctx),
     };
+    let mut was = 0;
     if let Some(st) = db.watch.state(t.oid, slot(index, true)) {
         let mut g = crate::exec::search::held(&st, ctx)?;
+        was = g.downcast_ref::<GinWas>().map_or(0, |w| w.0);
         if let Some(k) = g.downcast_mut::<GinKept>()
             && k.this == this
             && let Some(w) = db.watch.pending_to(t.oid, slot(index, true), &st, k.ts, u64::MAX)
@@ -208,6 +210,7 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
         Ok(mut model) => {
             if let GinMade::Model(m) = &mut model {
                 m.forget_entries();
+                m.at_least(was);
             }
             let kept = GinKept { this, model, ts: pin.ts, rows, missing: 0 };
             let n = kept.sizes();
@@ -219,6 +222,91 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
             Err(e)
         }
     }
+}
+
+/// A clean close is ahead: the kept GIN models take the writes committed since they were last asked, as the next plan would
+/// have had them (`GinKept::follow`). Only indexes on columns: no function runs because the database closes.
+pub fn catch_up(ctx: &ExecCtx) -> Result<()> {
+    let (db, cat) = (&ctx.sess.db, ctx.catalog());
+    for ix in cat.indexes.values().filter(|ix| ix.method == "gin") {
+        let Some(st) = db.watch.state(ix.table, slot(ix.oid, true)) else { continue };
+        let Some(t) = cat.tables.get(&ix.table) else { continue };
+        let indexes = crate::sql::binder::bound_indexes(t, ctx)?;
+        let Some(bix) = indexes.iter().find(|b| b.index.oid == ix.oid).filter(|b| crate::session::maintain::columns_only(b)) else { continue };
+        let mut g = st.lock();
+        let Some(k) = g.downcast_mut::<GinKept>() else { continue };
+        let Some(w) = db.watch.pending_to(t.oid, slot(ix.oid, true), &st, k.ts, u64::MAX) else { continue };
+        if !matches!(k.follow(t, bix, w, ctx), Ok(true)) {
+            *g = Box::new(());
+            db.watch.forget_index(t.oid, slot(ix.oid, true));
+        }
+    }
+    Ok(())
+}
+
+const KEPT: u8 = 1;
+
+/// The GIN models to keep over a clean close: each that has every committed write, by its table and index.
+pub(super) fn gin_encoded(db: &Database, cat: &Catalog) -> Option<Vec<u8>> {
+    let mut out = vec![KEPT];
+    for ix in cat.indexes.values().filter(|ix| ix.method == "gin") {
+        let Some(st) = db.watch.state(ix.table, slot(ix.oid, true)) else { continue };
+        let g = st.lock();
+        let Some(k) = g.downcast_ref::<GinKept>() else { continue };
+        if !db.watch.pending_to(ix.table, slot(ix.oid, true), &st, k.ts, u64::MAX).is_some_and(|w| w.is_empty()) {
+            continue;
+        }
+        let model = match &k.model {
+            GinMade::Model(m) => m.summary(),
+            GinMade::About(pages) => Some([*pages, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            GinMade::Not => None,
+        };
+        let (Some(model), (Some(heap), Some(files))) = (model, k.this.files) else { continue };
+        let head = [ix.table.into(), ix.oid.into(), heap.into(), files.into(), k.this.fastupdate.into(), k.this.form, k.rows as u64, k.missing as u64];
+        head.iter().chain(&model).for_each(|v| out.extend_from_slice(&v.to_be_bytes()));
+    }
+    (out.len() > 1).then_some(out)
+}
+
+/// The database is open and no session has written yet: the models `gin_encoded` kept are asked again, and see every commit from
+/// here on. (Of the tables in `reset`, just emptied, they aren't.)
+pub(super) fn gin_restore(db: &Database, kept: &[u8], reset: &[u32]) {
+    let Some((&KEPT, body)) = kept.split_first() else { return };
+    let cat = db.catalog();
+    let ts = db.store.visible_ts();
+    let (records, []) = body.as_chunks::<{ 18 * 8 }>() else { return };
+    for r in records {
+        let v: Vec<u64> = r.as_chunks::<8>().0.iter().map(|b| u64::from_be_bytes(*b)).collect();
+        let Ok(model) = <[u64; 10]>::try_from(&v[8..]) else { return };
+        let (Ok(table), Ok(index)) = (u32::try_from(v[0]), u32::try_from(v[1])) else { return };
+        let files = (cat.relfilenode(table), cat.relfilenode(index));
+        if reset.contains(&table) || files != (u32::try_from(v[2]).ok(), u32::try_from(v[3]).ok()) {
+            continue;
+        }
+        let model = match model[9] {
+            0 => crate::catalog::ginsim::GinIndex::of_summary(&model).map(GinMade::Model),
+            _ => Some(GinMade::About(model[0])),
+        };
+        let Some(model) = model else { continue };
+        let this = For { files, fastupdate: v[4] == 1, history: 0, form: v[5] };
+        let kept = GinKept { this, model, ts, rows: v[6] as usize, missing: v[7] as usize };
+        db.watch.register(table, slot(index, true), Arc::new(parking_lot::Mutex::new(Box::new(kept))));
+    }
+}
+
+/// In the place of a GIN model that has to be made again: the pages the file had.
+struct GinWas(u32);
+
+/// VACUUM emptied the pending list of GIN index `index` of `table`, which has no record of what its build read
+/// (`RelFiles::gin_built`: none since the database was opened): a kept model with a list is made again.
+pub(super) fn gin_list_emptied(table: u32, index: u32, db: &Database) {
+    let Some(st) = db.watch.state(table, slot(index, true)) else { return };
+    let mut g = st.lock();
+    let was = match g.downcast_ref::<GinKept>() {
+        Some(GinKept { model: GinMade::Model(m), .. }) if m.stats().pending_pages > 0 => m.nblocks() as u32,
+        _ => return,
+    };
+    *g = Box::new(GinWas(was));
 }
 
 impl GinKept {
