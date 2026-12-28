@@ -826,7 +826,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                         .is_deferred(ri.0, (x.deferrable, x.initdeferred))
                 {
                     let d = crate::txn::DeferredTrigger {
-                        trigger: x.oid,
+                        trigger: crate::txn::QueuedTrigger::Key(x.function),
                         table: t.oid,
                         constraint: ri.0,
                         key: ev.key.clone(),
@@ -859,7 +859,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                     ));
                 }
                 let d = crate::txn::DeferredTrigger {
-                    trigger: x.oid,
+                    trigger: crate::txn::QueuedTrigger::Made(x.oid),
                     table: t.oid,
                     constraint: x.oid,
                     key: Vec::new(),
@@ -926,7 +926,12 @@ pub fn fire_deferred(ctx: &ExecCtx, only: Option<&std::collections::HashSet<u32>
                 e.insert((t, Rc::new(trigs)));
             }
             let (t, trigs) = &bound[&d.table];
-            let Some(bt) = trigs.iter().find(|b| b.trig.oid == d.trigger) else {
+            use crate::txn::QueuedTrigger;
+            let queued = |b: &&BoundTrigger| match d.trigger {
+                QueuedTrigger::Made(oid) => b.trig.oid == oid,
+                QueuedTrigger::Key(function) => b.trig.function == function && b.ri.is_some_and(|ri| ri.0 == d.constraint),
+            };
+            let Some(bt) = trigs.iter().find(queued) else {
                 continue;
             };
             // (It runs as the role that queued it.)
@@ -1244,17 +1249,13 @@ fn ri_triggers_from<'a>(
                 add(con.oid + 2, *ref_table, upd, tt::UPDATE, parent(2), u);
             }
             if !derived && only.is_none_or(|o| o == t.oid) {
-                // A clone's check triggers follow it; a key's, its action triggers (or, for
-                // one referencing a partitioned table, its derived constraints).
-                let at = |c: u32, clone: bool| {
-                    if clone {
-                        c
-                    } else {
-                        match check_base(c) {
-                            0 => c + 2,
-                            b => b,
-                        }
-                    }
+                // A clone's check triggers follow it; a key's, its action triggers. Or they are
+                // where `ri_check` says: of one referencing a partitioned table, after its derived
+                // constraints; of a clone that was a key of its own, or the other way round.
+                let at = |c: u32, clone: bool| match (check_base(c), clone) {
+                    (0, true) => c,
+                    (0, false) => c + 2,
+                    (b, _) => b,
                 };
                 let parent = |k: u32| {
                     if clone {
