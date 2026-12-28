@@ -50468,3 +50468,9 @@ random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
   A clause that compares exactly is never merged by a collation that takes other strings for equal.
 - With a370-44c (above, "A merge join over sub-selects an index sorts"): a Sort under a merge join names its clause's collation now, so an ORDER BY above it under the same one needs none. A key compared under a collation is never one the rows come by the
   values of (`keys_by_value`): the outer side of such a join is read to its end, as before. To stop there as 18.6 does, `keys_by_value` would have to know that the rows come in that very collation's order.
+
+### A column equated with a constant under another collation (a371-63)
+
+**Rows were missing**: `SELECT DISTINCT p FROM t WHERE p = 'A' COLLATE ci` gave one of `A` and `a`, and `WHERE p::d = 'A' ORDER BY p` (d a domain declared with ci, or a SQL function's body that compares so) came unsorted: the column was taken for
+a constant wherever no COLLATE stood in the clause, in DISTINCT always. `fixes_order` asks the comparison's own collation: one that takes other strings for equal leaves one value only to an order under the same one (`fixed_columns`, `expr_fixed`, `distinct_keys_fixed`, mergeappend.rs).
+Golden a371_constant_collation.

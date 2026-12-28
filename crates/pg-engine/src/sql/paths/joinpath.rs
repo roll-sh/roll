@@ -1118,7 +1118,7 @@ fn by_order(lt: &FuncDef) -> bool {
 /// The collation `e`'s value has, by name, and whether a COLLATE written in it gives it (assign_collations_walker): from what the
 /// value is made of only, no CASE's conditions, nor what a function or operator without a collatable result reads. None: the
 /// default, or not known.
-fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(String, bool)> {
+pub(crate) fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(String, bool)> {
     if !e.ty().collatable() {
         return None;
     }

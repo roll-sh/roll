@@ -31,6 +31,7 @@ mod pathkeys;
 pub(crate) mod deepen;
 pub use pathkeys::{column_classes, constant_columns};
 mod joinpath;
+pub(crate) use joinpath::result_collation;
 pub mod parallel;
 mod unused;
 /// contain_volatile_functions over a plan (a sub-select counting by what it runs).
