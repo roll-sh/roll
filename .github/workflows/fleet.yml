@@ -21,10 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
-        profile: [debug, recount]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 170
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - run: bash scripts/measure-stacks.sh ${{ matrix.profile }}
+      - run: bash scripts/measure-one.sh
