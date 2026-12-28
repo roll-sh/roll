@@ -317,7 +317,8 @@ impl Access {
             cards.push((SECRETS.into(), "secrets", "project", project.into()));
         }
         cards.extend(p.resources.iter().filter_map(|r| {
-            let product = product_of(r.kind.as_str())?;
+            // (They aren't shown its card either.)
+            let product = product_of(r.kind.as_str()).filter(|p| !(asker.person && self.tried_out(p)))?;
             Some((format!("{}:{}", r.kind.as_str(), r.r#ref), product, crate::reach::kind(product).unwrap_or(""), r.r#ref.clone()))
         }));
         // One that isn't on this canvas is missing, as one that doesn't exist is.

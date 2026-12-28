@@ -2,14 +2,14 @@ name: fleet
 
 # roll cloud end to end (scripts/test-fleet.sh): every product through a local fleet of rolld
 # containers behind HAProxy, under load, through a SIGKILL, a rolling restart and a scale-out.
-# Slow (~20 min with the image build); run on demand.
+# Slow (about half an hour with the image's build); run on demand.
 on:
   workflow_dispatch:
     inputs:
       only:
-        description: One part instead of everything. `confined` answers in minutes, `worker` once there is an image.
+        description: One part instead of everything. `worker` is roll sqlite's confinement, without the fleet.
         type: choice
-        options: [everything, confined, worker, fleet]
+        options: [everything, worker, fleet]
         default: everything
 
 concurrency:
@@ -17,23 +17,20 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 
 jobs:
-  # The image, once: both parts below start from it. rolld is built outside Docker, as the deploy's
-  # is, without debug info and linked with lld. Inside Docker the system's linker takes it, and that
-  # one crate took 46 of a run's 60 minutes on this runner, whose memory it needs all of. (mold, the
-  # deploy's, ends itself on an unoptimised rolld on arm64: "thunk->size() < max_thunk_size".)
-  image:
-    if: inputs.only != 'confined'
+  e2e:
     # arm64, like the fleet (Graviton).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
+      # The compiler on several threads for roll's own crates, stable Rust still (ci.yml).
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
+      # The system's linker takes three quarters of an hour for an unoptimised rolld here, and all of
+      # the memory. (mold, the deploy's, ends itself on one: "thunk->size() < max_thunk_size".)
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v5
@@ -45,91 +42,28 @@ jobs:
         run: scripts/ci-swap.sh
       - name: Build tools
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld
+      # Outside Docker, as the deploy builds it (deploy/cloud/Dockerfile, ROLLD_STAGE): its crates
+      # serve the suite's own build below. `scripts/test-fleet.sh` alone builds all of it in Docker.
       - name: Build rolld
         run: |
-          # What memory and swap did meanwhile, a line a minute.
+          # What memory and swap do meanwhile, a line a minute.
           vmstat -t -S M 60 &
           cargo build --locked -p rolld --bin rolld -p roll-fetch --bin roll-fetch
           kill %1
           mkdir -p deploy/cloud/.prebuilt
           for b in rolld roll-fetch; do strip --strip-debug -o "deploy/cloud/.prebuilt/$b" "target/debug/$b"; done
-          ls -la deploy/cloud/.prebuilt
       # The images deploy/cloud/Dockerfile builds from, as it names them.
       - name: Pull the base images
         run: |
           mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
           scripts/ci-pull.sh "${images[@]}"
-      - run: docker build --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
-      - run: docker save roll-cloud-e2e:dev | zstd -T0 -3 -o image.tar.zst
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fleet-image
-          path: image.tar.zst
-          compression-level: 0
-          retention-days: 3
-
-  # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
-  # confine.rs). Its own tests, in a container as the fleet's: its user, Docker's seccomp profile,
-  # no capability added.
-  confined:
-    if: inputs.only != 'fleet'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - name: Build the tests
-        run: |
-          cargo test --locked --no-run -p sqlite-worker --test confined --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable' >"$RUNNER_TEMP/confined"
-          test -x "$(cat "$RUNNER_TEMP/confined")"
-      - name: Run them in a container
-        run: |
-          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
-          scripts/ci-pull.sh "$image"
-          uname -a && docker info -f '{{.SecurityOptions}}'
-          docker run --rm --user 10001:10001 -v "$(cat "$RUNNER_TEMP/confined"):/confined:ro" "$image" /confined --nocapture --test-threads=2
-      # What the kernel says of a worker, fifty times: it was red here once, by looking before the worker was up.
-      - name: A worker as the kernel sees it, fifty times
-        run: |
-          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
-          docker run --rm --user 10001:10001 -v "$(cat "$RUNNER_TEMP/confined"):/confined:ro" "$image" bash -c '
-            for i in $(seq 50); do /confined --exact a_worker_as_the_kernel_sees_it --nocapture >/tmp/said 2>&1 || { cat /tmp/said; echo "red in run $i"; exit 1; }; done; echo "50 of 50"'
-
-  # And a node of the image itself: a database made, asleep and awake, and its worker as the kernel sees it.
-  worker:
-    if: inputs.only == 'everything' || inputs.only == 'worker'
-    needs: image
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: fleet-image
-      - run: zstd -dc image.tar.zst | docker load
-      - run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
-
-  e2e:
-    if: inputs.only == 'everything' || inputs.only == 'fleet'
-    needs: image
-    # arm64, like the fleet (Graviton).
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: fleet-image
-      - run: zstd -dc image.tar.zst | docker load && rm image.tar.zst
-      - run: scripts/test-fleet.sh --no-build
+      - name: Build the image
+        run: docker build --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
+      # What runs a tenant's SQL, as the kernel sees it in this image: before the suite, so that it answers first.
+      - name: Check roll sqlite's worker
+        run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
+      - if: ${{ !cancelled() && inputs.only != 'worker' }}
+        run: scripts/test-fleet.sh --no-build
         env:
           ROLL_E2E_WORK: ${{ runner.temp }}/fleet
       - if: failure()
@@ -138,3 +72,40 @@ jobs:
           name: fleet-logs
           path: ${{ runner.temp }}/fleet/fleet.log
           if-no-files-found: ignore
+  databases:
+    # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
+    # confine.rs), and everything before this ran on x86-64: the fleet is arm64.
+    if: inputs.only != 'fleet'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control
+      # The confinement again in a container as the fleet's: its user, Docker's seccomp profile, no capability added.
+      # And what the kernel says of a worker fifty times: it was red once, by looking before the worker was up.
+      - name: The confinement, in a container
+        if: ${{ !cancelled() }}
+        run: |
+          confined=$(cargo test --no-run -p sqlite-worker -p sqlite-server -p sqlite-control --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable')
+          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
+          scripts/ci-pull.sh "$image"
+          uname -a && docker info -f '{{.SecurityOptions}}'
+          in_one() { docker run --rm --user 10001:10001 -v "$confined:/confined:ro" "$image" "$@"; }
+          in_one /confined --nocapture --test-threads=2
+          in_one bash -c '
+            for i in $(seq 50); do /confined --exact a_worker_as_the_kernel_sees_it --nocapture >/tmp/said 2>&1 || { cat /tmp/said; echo "red in run $i"; exit 1; }; done; echo "50 of 50"'
+      # roll mysql runs SQL in rolld itself. What bounds it is what it counts, and how deep a statement
+      # may go on its stack, whose frames are of another size here.
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p mysql-server --test memory
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p mysql-engine --test deep --test limits
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p mysql-engine --test deep
+        env:
+          ROLL_STACK: tight
