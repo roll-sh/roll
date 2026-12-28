@@ -7745,13 +7745,14 @@ impl Ddl<'_, '_> {
         if t.is_foreign() {
             return Ok(());
         }
-        // (By the text: a function's body put in its place may not read the column.)
+        // (By the text too: a function's body put in its place may not read the column.)
         let on_them = |name: &str| {
             t.constraints.iter().any(|c| {
-                c.validated && c.name == name && matches!(&c.kind, ConstraintKind::Check { expr, .. } if columns.iter().any(|&i| view_mentions(expr, &t.columns[i].name)))
+                c.validated && c.name == name && matches!(&c.kind, ConstraintKind::Check { expr, .. } if columns.iter().any(|&i| view_mentions(&expr.sql, &t.columns[i].name)))
             })
         };
-        let checks: Vec<_> = rules.checks.iter().filter(|(name, _)| on_them(name)).collect();
+        let valid = |name: &str| t.constraints.iter().any(|c| c.validated && c.name == name && matches!(c.kind, ConstraintKind::Check { .. }));
+        let checks: Vec<_> = rules.checks.iter().filter(|(name, e)| on_them(name) || valid(name) && e.columns().iter().any(|c| columns.contains(c))).collect();
         let domains: Vec<_> = columns.iter().filter_map(|&i| rules.domain_checks[i].as_ref().map(|d| (i, d))).collect();
         if checks.is_empty() && domains.is_empty() {
             return Ok(());
@@ -11378,26 +11379,16 @@ pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Op
     Ok(Some(out))
 }
 
-/// Whether SQL text mentions an identifier (a cheap dependency test).
+/// Whether SQL text mentions an identifier (a cheap dependency test), in any kind of node. (`NodeEnum::nodes` passes over several:
+/// a subscript's or a field selection's argument, COLLATE's, an array's elements, a simple CASE's argument, XML and JSON.)
 pub(super) fn view_mentions(sql: &str, ident: &str) -> bool {
     let Ok(stmts) = crate::sql::parse::parse(&format!("SELECT {sql}"))
         .or_else(|_| crate::sql::parse::parse(sql))
     else {
         return sql.contains(ident);
     };
-    for s in stmts {
-        let Some(ne) = s.stmt.as_ref().and_then(|n| n.node.as_ref()) else {
-            continue;
-        };
-        for (node, _, _, _) in ne.nodes() {
-            if let pg_query::NodeRef::ColumnRef(c) = node
-                && c.fields.iter().any(|f| ast::sval(f) == Some(ident))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let mut names_it = |n: &pb::Node| matches!(&n.node, Some(NodeEnum::ColumnRef(c)) if c.fields.iter().any(|f| ast::sval(f) == Some(ident)));
+    stmts.iter().filter_map(|s| s.stmt.as_deref()).any(|n| crate::sql::nodewalk::any(n, &mut names_it))
 }
 
 /// User columns can't take a system column's name.
