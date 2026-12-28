@@ -57,8 +57,11 @@ const HALF: Duration = Duration::from_millis(200);
 const HEAVY: f32 = 72_000.0;
 /// Who had nobody beside them for so long, in milliseconds, is alone.
 const ALONE: u32 = 10_000;
-/// So much more than who was let in last, in microseconds, may somebody be owed who always asks.
-const OWED: f64 = 2_000_000.0;
+/// Who asks again may be owed as much as so many of the longest pieces that anybody had lately. (They may have waited for some of
+/// those. More has saved up: they asked for less than they could have had, and would keep the others waiting for all of it at once.)
+const OWED: f32 = 3.0;
+/// The longest is taken for no less than this, in microseconds, and is halved after so long.
+const PIECE: (f32, Duration) = (7_000.0, Duration::from_secs(1));
 /// Who neither computed nor waited for so long since they were let in has rested. And when nobody waited for so long, all begin anew.
 const REST: Duration = Duration::from_millis(50);
 /// Less than this is nothing.
@@ -157,10 +160,10 @@ impl Line {
     }
 
     /// It asks, and doesn't wait yet.
-    fn asks(&mut self, percent: u8, last: f64, era: u64, now: Instant) {
+    fn asks(&mut self, percent: u8, last: f64, owed: f64, era: u64, now: Instant) {
         let at = self.stands(percent, last, era, now);
         let rested = self.let_in.is_none_or(|(then, had)| now.saturating_duration_since(then) > Duration::from_micros(self.seen.wrapping_sub(had)) + REST);
-        self.at = at.max(if rested { last } else { last - OWED } - self.with_open(0.0, percent, now));
+        self.at = at.max(if rested { last } else { last - owed } - self.with_open(0.0, percent, now));
     }
 
     /// It is let in. Where it stands.
@@ -189,15 +192,22 @@ impl Lately {
     }
 
     fn get(&self, now: Instant) -> f32 {
+        self.halved(HALF, now)
+    }
+
+    fn halved(&self, half: Duration, now: Instant) -> f32 {
         let was = self.0.load(Relaxed);
         let (had, at) = (f32::from_bits(was as u32), (was >> 32) as u32);
         // (Wraps after 49 days: what was then is long gone, and is halved to nothing.)
         let since = Self::since(now, at);
-        if since == 0 || had == 0.0 { had } else { had * (-(since as f32) / HALF.as_millis() as f32).exp2() }
+        if since == 0 || had == 0.0 { had } else { had * (-(since as f32) / half.as_millis() as f32).exp2() }
     }
 
     fn add(&self, more: Duration, now: Instant) {
-        let had = self.get(now) + more.as_secs_f32() * 1e6;
+        self.set(self.get(now) + more.as_secs_f32() * 1e6, now);
+    }
+
+    fn set(&self, had: f32, now: Instant) {
         self.0.store(u64::from(Self::ms(now)) << 32 | u64::from(had.to_bits()), Relaxed);
     }
 }
@@ -208,6 +218,8 @@ pub struct Cores {
     /// Who asked for something last (their name as a number), and when that was last somebody else than before.
     last: AtomicUsize,
     changed: AtomicU32,
+    /// The longest that anybody had at once lately, as it counts for their plan.
+    longest: Lately,
     places: usize,
 }
 
@@ -278,7 +290,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), longest: Lately::default(), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -331,13 +343,14 @@ impl Cores {
             state.era += 1;
         }
         let (last, era) = (state.last, state.era);
+        let owed = f64::from(OWED * self.longest.halved(PIECE.1, now).max(PIECE.0));
         let owner = state.owners.get_mut(&who.owner).expect("it is there as long as its runs are");
         if owner.asking.is_empty() {
-            owner.line.asks(owner.percent, last, era, now);
+            owner.line.asks(owner.percent, last, owed, era, now);
         }
         let database = owner.databases.get_mut(&who.database).expect("as its owner");
         if database.waiting.is_empty() {
-            database.line.asks(100, owner.last, era, now);
+            database.line.asks(100, owner.last, owed, era, now);
         }
         // (Whoever took nothing for a while has let the runtime do what it wanted.)
         let place = state.free.pop().map(|(turn, since)| if now.saturating_duration_since(since) > RESTED { now } else { rested.map_or(turn, |r| r.max(turn)) });
@@ -672,6 +685,10 @@ impl Runs {
 
     fn add(&self, worked: Duration, at: Instant) {
         self.had.iter().for_each(|h| h.add(worked, at));
+        let piece = worked.as_secs_f32() * 1e8 / f32::from(self.who.percent.max(1));
+        if piece > PIECE.0 && piece > self.cores.longest.halved(PIECE.1, at) {
+            self.cores.longest.set(piece, at);
+        }
     }
 
     /// Its owner and its database had so much more, somewhere this doesn't see (another process, say). It takes no place.
@@ -1243,6 +1260,27 @@ mod tests {
         over.store(true, Relaxed);
         sort.await.unwrap();
         assert!(waited < 2000 * MS, "{waited:?}");
+    }
+
+    /// Who uses less than they could have, with short pauses, saves nothing up: when they begin something long, whoever is busy goes
+    /// on in turn with them. (Found by control and rv-worker.)
+    #[tokio::test]
+    async fn who_asks_for_little_saves_nothing_up() {
+        let (cores, over) = (Cores::new(1), Arc::new(AtomicBool::new(false)));
+        let busy = sleepers(&cores, "busy", 2, 5, &over);
+        let (runs, began) = (cores.runs(&who("saves", "d")), Instant::now());
+        while began.elapsed() < 6000 * MS {
+            let place = runs.beside().await;
+            tokio::time::sleep(5 * MS).await;
+            drop(place);
+            tokio::time::sleep(12 * MS).await;
+        }
+        busy[1].store(0, Relaxed);
+        sleepers(&cores, "saves", 2, 5, &over);
+        tokio::time::sleep(2500 * MS).await;
+        over.store(true, Relaxed);
+        let longest = busy[1].load(Relaxed);
+        assert!(longest < 300, "a command of 5 ms took {longest}");
     }
 
     /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.
