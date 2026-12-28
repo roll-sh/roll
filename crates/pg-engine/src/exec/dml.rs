@@ -7227,6 +7227,7 @@ impl Node for UpdateNode {
             }
             // (A later command's write was looked for just now: nothing ran since.)
             let mode = super::scan::lock_mode(RowMark::NoKeyUpdate);
+            let mut rechecked = false;
             let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Update, false, ctx)? {
                 Locked::Gone | Locked::Skipped => continue,
                 Locked::Later => return Err(triggered_change("updated")),
@@ -7242,6 +7243,7 @@ impl Node for UpdateNode {
                         continue;
                     };
                     super::sizing::scanned_for_change(t.oid, &dkey, super::scan::stored_tid(&bytes), &ctx.sess.db);
+                    rechecked = true;
                     fresh
                 }
             };
@@ -7251,7 +7253,11 @@ impl Node for UpdateNode {
                 None => r.clone(),
             };
             let mut new = old.clone();
-            assign(&mut new, msets, &src, ctx)?;
+            // (The new values come from the plan the row was checked again with.)
+            match rechecked {
+                true => ctx.in_recheck_apart(|| assign(&mut new, msets, &src, ctx))?,
+                false => assign(&mut new, msets, &src, ctx)?,
+            }
             if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                 match trigger::before_row(
                     &rules.triggers,

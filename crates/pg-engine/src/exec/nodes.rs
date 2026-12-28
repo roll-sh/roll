@@ -1192,6 +1192,11 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
                     continue;
                 }
+                // (Nor at a recheck. One that reads the row gives for it what it gave before.)
+                let rechecks = ctx.rechecks_now() && !p.modifies();
+                if rechecks && ctx.ctes.borrow().contains_key(id) && !super::reads_enclosing(p, 0) {
+                    continue;
+                }
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
                 let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
@@ -1203,10 +1208,13 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     dml.push(st.clone());
                     st
                 } else {
-                    let mut node = open(p, ctx)?;
+                    let mut node = if rechecks { ctx.as_statement(|| open(p, ctx))? } else { open(p, ctx)? };
                     let frames = ctx.outer.borrow().clone();
                     if !frames.is_empty() && super::reads_enclosing(p, 0) {
                         node = Box::new(Framed { input: node, frames });
+                    }
+                    if rechecks {
+                        node = Box::new(StatementsNode { input: node });
                     }
                     Rc::new(RefCell::new(CteState {
                         node: Some(node),
@@ -11816,6 +11824,17 @@ impl Node for RightSemiNode {
             self.out = Some(self.run(ctx)?.into_iter());
         }
         Ok(self.out.as_mut().and_then(Iterator::next))
+    }
+}
+
+/// A WITH opened by a recheck, run as the statement's (`ExecCtx::as_statement`).
+struct StatementsNode {
+    input: BoxNode,
+}
+
+impl Node for StatementsNode {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        ctx.as_statement(|| self.input.next(ctx))
     }
 }
 

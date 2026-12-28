@@ -16,6 +16,20 @@ use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, RowMark, Wait};
 use crate::types::Value;
 use std::collections::HashSet;
 
+/// Whether column `at` of `p`'s rows is of the outer side of the full join below it (None: there is none).
+fn full_join_over(p: &crate::sql::plan::Plan, at: usize) -> Option<bool> {
+    use crate::sql::{expr::Expr, plan::{JoinKind, Plan}};
+    match p {
+        Plan::Join { kind: JoinKind::Full, nleft, .. } => Some(at < *nleft),
+        Plan::Project { input, exprs } => match exprs.get(at)? {
+            Expr::Col(c, _) => full_join_over(input, *c),
+            _ => None,
+        },
+        Plan::Filter { input, .. } | Plan::Context { input, .. } => full_join_over(input, at),
+        _ => None,
+    }
+}
+
 pub struct MergeNode {
     plan: Box<MergePlan>,
     /// The source joined with the target, read one row at a time (ExecMerge per tuple): each
@@ -300,25 +314,38 @@ impl MergeNode {
                         if let Some(c) = &p.join_cond {
                             crate::sql::binder::optimize::conjuncts(c.clone(), &mut others);
                         }
-                        let (found, others): (Vec<_>, Vec<_>) = others
+                        let (pulled, apart): (Vec<_>, Vec<_>) = others
                             .into_iter()
-                            .partition(|c| !by_source && super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                            .partition(|c| !by_source && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                        let (found, pulled): (Vec<_>, Vec<_>) = pulled.into_iter().partition(super::epq::finds);
                         let read = (!found.is_empty()).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);
                         let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
                         child_old = member.map(|_| fresh);
                         let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
                         // (As 18.6, a row that had no source row isn't checked again.)
-                        let seen = !has_source || holds(&p.visible)?;
+                        let seen = !has_source || ctx.in_recheck_apart(|| holds(&p.visible))?;
                         if !seen && by_source && !by_target {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
-                        let mut joined = seen
-                            && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
-                            && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
-                        if let (Some(read), true) = (&read, joined) {
-                            joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
+                        let hold = |of: &[crate::sql::expr::Expr]| of.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?));
+                        // (With WHEN NOT MATCHED BY SOURCE the MERGE asks the condition itself, a copy with sub-plans of its own, the statement's
+                        // (ri_MergeJoinCondition). The join run again counts too, but of its rows EvalPlanQual takes the first: a target row
+                        // whatever the condition says, unless the source is the outer side of a full join.)
+                        let returned = by_source && !(by_target && full_join_over(&p.source, kpos) == Some(false));
+                        let mut joined = seen && (returned || ctx.in_recheck_apart(|| hold(&apart))?) && (!by_source || hold(&apart)?);
+                        if joined {
+                            joined = ctx.in_recheck(|| {
+                                Ok::<_, Error>(
+                                    hold(&pulled)?
+                                        && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?
+                                        && match &read {
+                                            Some(read) => found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?,
+                                            None => true,
+                                        },
+                                )
+                            })?;
                         }
                         if has_source && !joined {
                             let mut source_only = row.clone();

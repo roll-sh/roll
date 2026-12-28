@@ -117,30 +117,36 @@ impl Recheck<'_> {
     pub fn newer(&self, src: &mut Row, target: (&Table, Option<&[Option<usize>]>, &[u8]), bytes: &bytes::Bytes, ctx: &ExecCtx) -> Result<Option<Row>> {
         let read = self.asked.quals.iter().any(finds).then(|| src.clone());
         let fresh = put_newer(src, 0, self.sys, target, bytes, ctx)?;
+        // (A policy's sub-selects are never joins: pull_up_sublinks doesn't look at securityQuals.)
         for q in &self.asked.secure {
-            if !eval_bool(q, src, ctx)? {
+            if !ctx.in_recheck_apart(|| eval_bool(q, src, ctx))? {
                 return Ok(None);
             }
         }
+        Ok(ctx.in_recheck(|| self.holds(src, read, target, bytes, ctx))?.then_some(fresh))
+    }
+
+    /// Whether the condition holds for `src` with the newest version in it (`read`: as it was).
+    fn holds(&self, src: &Row, read: Option<Row>, target: (&Table, Option<&[Option<usize>]>, &[u8]), bytes: &bytes::Bytes, ctx: &ExecCtx) -> Result<bool> {
         for q in &self.asked.quals {
             if !holds(q, src, ctx)? {
-                return Ok(None);
+                return Ok(false);
             }
         }
         // (A TID scan's condition, on the new version's TID.)
         if let Some(tid) = super::scan::stored_tid(bytes)
             && super::scan::tid_recheck(self.source, target.0.oid, tid, ctx)? == Some(false)
         {
-            return Ok(None);
+            return Ok(false);
         }
         if let Some(read) = read {
             for q in &self.asked.quals {
                 if !found_again(q, &read, src, ctx)? {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
         }
-        Ok(Some(fresh))
+        Ok(true)
     }
 }
 
@@ -163,6 +169,45 @@ pub(crate) fn joins(s: &Subquery) -> bool {
         && match s.kind {
             SubqueryKind::Any => reads(&s.left) && !s.left.iter().any(crate::sql::paths::expr_volatile_deep),
             SubqueryKind::Exists => reads(&s.params) && !crate::sql::paths::plan_volatile_deep(&s.plan),
+            _ => false,
+        }
+}
+
+/// Whether PostgreSQL makes a join of EXISTS or IN sub-select `s` though a function in its FROM is volatile (`joins` leaves those out): only the
+/// WHERE of an EXISTS counts there (contain_volatile_functions(whereClause)), and nothing of an IN's. The rows of the function are the join's
+/// then: a recheck has the ones that were there (ROW_MARK_COPY).
+pub(super) fn joined_with_rows(s: &Subquery) -> bool {
+    use crate::sql::explain::{node_exprs, plan_inputs};
+    // (contain_volatile_functions walks the whole query of a sub-select, its FROM too. `plan_volatile_deep` doesn't tell a SQL function there.)
+    fn calls(p: &Plan) -> bool {
+        matches!(p, Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v'))
+            || asked(p)
+            || plan_inputs(p).iter().any(|c| calls(c))
+    }
+    fn asked(p: &Plan) -> bool {
+        let mut exprs = Vec::new();
+        node_exprs(p, &mut exprs);
+        exprs.iter().any(|e| {
+            let mut v = crate::sql::paths::expr_volatile_deep(e);
+            e.walk(&mut |x| v |= matches!(x, Expr::Subquery(s) if s.func.is_none() && calls(&s.plan)));
+            v
+        })
+    }
+    fn asks_volatile(p: &Plan) -> bool {
+        match p {
+            Plan::FunctionScan { .. } | Plan::PlCall { .. } => return false,
+            Plan::Join { meta, .. } if meta.from_call.is_some() => return false,
+            _ => {}
+        }
+        asked(p) || plan_inputs(p).iter().any(|c| asks_volatile(c))
+    }
+    let reads = |e: &[Expr]| e.iter().any(|e| !e.columns().is_empty());
+    !matches!(s.joined, Joined::No | Joined::Union)
+        && s.func.is_none()
+        && crate::sql::explain::plan_observable(&s.plan)
+        && match s.kind {
+            SubqueryKind::Any => reads(&s.left) && !s.left.iter().any(crate::sql::paths::expr_volatile_deep),
+            SubqueryKind::Exists => reads(&s.params) && !asks_volatile(&s.plan),
             _ => false,
         }
 }
@@ -255,6 +300,10 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
 /// EvalPlanQual for SELECT ... FOR UPDATE / SHARE: the level's plan run again with `tests`, one for each table with a row
 /// mark, beside the same rows of its other sources (`copies`, in `row`); its semi joins with the rows they had found.
 pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
+    ctx.in_recheck(|| relocked_now(plan, copies, row, tests, ctx))
+}
+
+fn relocked_now(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
     let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::plan_volatile_deep(plan) && !crate::sql::paths::locks_rows(plan);
     let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() else {
         return run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true));
