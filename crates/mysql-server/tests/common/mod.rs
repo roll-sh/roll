@@ -455,7 +455,7 @@ pub struct Server {
     pub addr: SocketAddr,
 }
 
-/// `my-1` is one customer's, `my-2` another's.
+/// `my-1` is one customer's, `my-2` another's, and so on.
 struct Two(Users);
 
 impl Catalog for Two {
@@ -470,10 +470,14 @@ impl Catalog for Two {
 
 /// A node with the real engine and the databases of two customers.
 pub async fn two(cfg: Config) -> SocketAddr {
+    several(cfg, 2).await
+}
+
+pub async fn several(cfg: Config, customers: usize) -> SocketAddr {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
-    for db in ["mysql/my-1", "mysql/my-2"] {
-        store.create(db, Duration::from_secs(3600)).await.unwrap();
+    for n in 1..=customers {
+        store.create(&format!("mysql/my-{n}"), Duration::from_secs(3600)).await.unwrap();
     }
     let users = Users::default();
     let engine = mysql(store, &users);

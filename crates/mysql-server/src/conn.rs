@@ -572,7 +572,7 @@ impl<E: Engine> Conn<E> {
             Ok(command) => {
                 asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
                 // The first three wait for a place on their own: who waits with a statement still listens. And who says goodbye
-                // holds locks that others may wait for.
+                // holds locks that others may wait for. (Whatever else is added here needs a `Gate` of its own.)
                 let has_gate = matches!(command, Command::Query(_) | Command::Execute { .. } | Command::Prepare(_) | Command::Quit);
                 // (Not one future for both: it is large, and what is pinned is moved first.)
                 if has_gate {

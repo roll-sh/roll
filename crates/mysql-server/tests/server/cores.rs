@@ -100,3 +100,72 @@ async fn every_command_has_its_turn() {
     node.shutdown_background();
     assert!(beside < alone * 10 + Duration::from_millis(100), "alone {alone:?}, beside 60 connections of another customer {beside:?}");
 }
+
+/// Statements of every kind, of three customers with eight connections each: sorts beside, long calls, joins, waits for a row's
+/// lock, KILL, and clients that go. Whatever the places, all of them end, and each place is there afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_runs_at_once_all_of_it_ends() {
+    let _alone = ALONE.lock().await;
+    for places in [1, 2, 4] {
+        let cores = budget::cores::Cores::new(places);
+        let addr = several(Config { cores: cores.clone(), ..quick() }, 3).await;
+        let rows = (1..=3000).map(|n| format!("({n}, {})", n * 7919 % 3001)).collect::<Vec<_>>().join(", ");
+        for n in 1..=3 {
+            let mut c = Client::connect(addr, &format!("app.my-{n}")).await;
+            for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, v INT)", &format!("INSERT INTO d.t VALUES {rows}")] {
+                c.query(sql).await.unwrap();
+            }
+        }
+        let ids = std::sync::Arc::new(std::sync::Mutex::new(vec![0; 24]));
+        let mut all = tokio::task::JoinSet::new();
+        for k in 0..24usize {
+            let ids = ids.clone();
+            all.spawn(async move {
+                let db = k % 3;
+                let user = format!("app.my-{}", db + 1);
+                let mut seed = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut dice = move |of: u64| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed % of
+                };
+                let mut c = Client::connect(addr, &user).await;
+                let calls = format!("SELECT SUM(LENGTH({}CONCAT(id, '\\''){})) FROM d.t WHERE id <= 2", "QUOTE(".repeat(17), ")".repeat(17));
+                for _ in 0..8 {
+                    ids.lock().unwrap()[k] = c.id;
+                    let other = ids.lock().unwrap()[(dice(8) * 3) as usize + db];
+                    let sort = "SELECT v FROM d.t ORDER BY v DESC, id";
+                    let commands: &[&str] = match dice(8) {
+                        0 | 1 => &[sort],
+                        2 => &[&calls],
+                        3 => &["SELECT COUNT(*) FROM d.t a JOIN d.t b ON b.id <= 20 WHERE a.v + b.v = -1"],
+                        4 => &["BEGIN", "UPDATE d.t SET v = v + 1 WHERE id = 1", sort, "COMMIT"],
+                        5 => &["SELECT v FROM d.t WHERE id = 7"],
+                        6 => &[&format!("KILL QUERY {other}")],
+                        _ => {
+                            // It goes in the middle of a statement.
+                            c.command(&[b"\x03", sort.as_bytes()].concat()).await;
+                            tokio::time::sleep(Duration::from_millis(dice(20))).await;
+                            c = Client::connect(addr, &user).await;
+                            &[]
+                        }
+                    };
+                    for sql in commands {
+                        c.command(&[b"\x03", sql.as_bytes()].concat()).await;
+                        let last = c.result().await.pop().unwrap();
+                        // (Killed, or whom it should kill has gone.)
+                        assert!(last[0] != 0xff || [1317, 1094].contains(&error(&last).0), "{}: {:?}", &sql[..sql.len().min(40)], error(&last));
+                    }
+                }
+            });
+        }
+        let ended = async { while let Some(r) = all.join_next().await { r.unwrap() } };
+        tokio::time::timeout(Duration::from_secs(60), ended).await.unwrap_or_else(|_| panic!("{places} places: nobody goes on"));
+        let runs = cores.runs(&budget::Who::new("looks", "looks"));
+        let mut there = vec![];
+        for _ in 0..places {
+            there.push(tokio::time::timeout(Duration::from_secs(10), runs.beside()).await.expect("each place comes back"));
+        }
+    }
+}
