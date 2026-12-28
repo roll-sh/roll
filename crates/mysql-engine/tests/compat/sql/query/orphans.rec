@@ -14,12 +14,12 @@
   ok 0
 >>> 03db2623 s1 INSERT INTO posts (id, parent, kind) VALUES (1, 0, 'post'), (2, 1, 'image'), (3, 9, 'image'), (4, 0,
   ok 4 id 4 Records: 4  Duplicates: 0  Warnings: 0
->>> 4a90279b s1 INSERT INTO postmeta (id, post_id, name, value) VALUES (1, 1, 'thumb', '2'), (2, 4, 'thumb', '77'), 
-  ok 8 id 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> 0e2fa892 s1 INSERT INTO postmeta (id, post_id, name, value) VALUES (1, 1, 'thumb', '2'), (2, 4, 'thumb', '77'), 
+  ok 12 id 12 Records: 12  Duplicates: 0  Warnings: 0
 >>> 7d31a0b3 s1 INSERT INTO terms VALUES (1, 'news'), (2, 'old')
   ok 2 Records: 2  Duplicates: 0  Warnings: 0
->>> b19e411a s1 INSERT INTO termmeta VALUES (1, 1, 'order', '3'), (2, 5, 'order', 'last'), (3, 2, 'parent', '1'), (4
-  ok 4 id 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 1763efea s1 INSERT INTO termmeta VALUES (1, 1, 'order', '3'), (2, 5, 'order', 'last'), (3, 2, 'parent', '1'), (4
+  ok 6 id 6 Records: 6  Duplicates: 0  Warnings: 0
 >>> e1913dfd s1 INSERT INTO options (id, name, value) VALUES (1, 'tmp_a', 'x'), (2, 'tmp_timeout_a', '100'), (3, 'tm
   ok 7 id 7 Records: 7  Duplicates: 0  Warnings: 0
 >>> bfe22ad3 s1 INSERT INTO sessions VALUES ('s1', '1', 100, 'a'), ('s2', '7', 9000000000, 'b'), ('s3', 'guest_12', 
@@ -46,7 +46,11 @@
   6
   7
   8
-  rows 7
+  9
+  10
+  11
+  12
+  rows 11
 >>> e8163f2a s1 SELECT id, parent FROM posts ORDER BY id
 # id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.posts
 # parent longlong(20) charset 63 not_null multiple_key unsigned part_key from test.posts
@@ -72,13 +76,17 @@
   6
   7
   8
-  rows 7
+  9
+  10
+  11
+  12
+  rows 11
 >>> de529503 s1 ROLLBACK
   ok 0
 >>> 369f15cb s1 BEGIN
   ok 0
 >>> 858fb5d6 s1 DELETE m FROM postmeta m LEFT JOIN posts p ON p.id = m.value WHERE p.id IS NULL
-  ok 5
+  ok 9
 >>> 62f3fbda s1 SELECT id FROM postmeta ORDER BY id
 # id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.postmeta
   = id
@@ -102,7 +110,11 @@
   6
   7
   8
-  rows 7
+  9
+  10
+  11
+  12
+  rows 11
 >>> e0529829 s1 ROLLBACK
   ok 0
 >>> 3c9f1f3d s1 BEGIN
@@ -119,13 +131,17 @@
   6
   7
   8
-  rows 7
+  9
+  10
+  11
+  12
+  rows 11
 >>> e15299bc s1 ROLLBACK
   ok 0
 >>> 3b9f1daa s1 BEGIN
   ok 0
 >>> c8074bd1 s1 DELETE FROM postmeta WHERE value NOT IN (SELECT id FROM posts)
-  ok 4
+  ok 8
 >>> 5df3f3fb s1 SELECT id FROM postmeta ORDER BY id
 # id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.postmeta
   = id
@@ -139,7 +155,7 @@
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> 4dc867f7 s1 DELETE FROM postmeta WHERE NOT EXISTS (SELECT 1 FROM posts WHERE posts.id = postmeta.value)
-  ok 5
+  ok 9
 >>> 5ef3f58e s1 SELECT id FROM postmeta ORDER BY id
 # id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.postmeta
   = id
@@ -163,7 +179,11 @@
   6
   7
   8
-  rows 7
+  9
+  10
+  11
+  12
+  rows 11
 >>> e4529e75 s1 ROLLBACK
   ok 0
 >>> 309f0c59 s1 BEGIN
@@ -221,7 +241,7 @@
 >>> fb71df04 s1 BEGIN
   ok 0
 >>> 243f58ea s1 UPDATE postmeta m LEFT JOIN posts p ON p.id = m.value SET m.value = '0' WHERE p.id IS NULL
-  ok 5 Rows matched: 5  Changed: 5  Warnings: 0
+  ok 9 Rows matched: 9  Changed: 9  Warnings: 0
 >>> 8eb57047 s1 SELECT id, value FROM postmeta ORDER BY id
 # id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.postmeta
 # value blob(4294967295) charset 255 blob from test.postmeta
@@ -234,13 +254,17 @@
   6 | 0
   7 | 2x3
   8 | 0
-  rows 8
+  9 | 0
+  10 | 0
+  11 | 0
+  12 | 0
+  rows 12
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> d9321ff8 s1 DELETE t FROM termmeta t LEFT JOIN terms p ON p.id = t.value WHERE t.name = 'parent' AND p.id IS NUL
-  ok 1
+  ok 3
 >>> fd376084 s1 SELECT id FROM termmeta ORDER BY id
 # id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.termmeta
   = id
@@ -261,7 +285,9 @@
   2
   3
   4
-  rows 4
+  5
+  6
+  rows 6
 >>> 3300e595 s1 ROLLBACK
   ok 0
 >>> fa71dd71 s1 BEGIN
@@ -364,6 +390,170 @@
   s4
   rows 2
 >>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> ae85d2a3 s1 CREATE TABLE links (id INT PRIMARY KEY, target VARCHAR(255), slug VARCHAR(191), KEY (slug))
+  ok 0
+>>> c134151a s1 INSERT INTO links VALUES (1, '2', '2'), (2, 'a', 'a'), (3, 'red', 'red'), (4, 'blue', 'blue'), (5, '
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> aa8a41d9 s1 DELETE l FROM links l LEFT JOIN posts p ON p.id = l.target WHERE p.id IS NULL
+  ok 7
+>>> 6a1d4288 s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  rows 1
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> 56378247 s1 DELETE l FROM links l LEFT JOIN posts p ON p.id = l.slug WHERE p.id IS NULL
+  ok 7
+>>> 6b1d441b s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  rows 1
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> f3ceb11f s1 DELETE FROM links WHERE target NOT IN (SELECT id FROM posts)
+  ok 6
+>>> 6c1d45ae s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  8
+  rows 2
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> c1001f1b s1 DELETE FROM links WHERE NOT EXISTS (SELECT 1 FROM posts WHERE posts.id = links.target)
+  ok 7
+>>> 6d1d4741 s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  rows 1
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> 62387131 s1 DELETE FROM links WHERE target = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 6e1d48d4 s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> bfa3cc21 s1 DELETE FROM links WHERE id = 3 AND target = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'red'
+>>> 6f1d4a67 s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> b635f101 s1 DELETE FROM links WHERE id <> 4 AND target = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 701d4bfa s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> 21820d21 s1 DELETE FROM links WHERE id = 5 AND target = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'green'
+>>> 711d4d8d s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> c08ccd02 s1 SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')
+  ok 0
+>>> 696fe01d s1 INSERT INTO posts (id, kind) VALUES (0, 'none')
+  ok 1
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> a98a4046 s1 DELETE l FROM links l LEFT JOIN posts p ON p.id = l.target WHERE p.id IS NULL
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 621d35f0 s1 SELECT id FROM links ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.links
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  rows 8
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 868fb769 s1 DELETE m FROM postmeta m LEFT JOIN posts p ON p.id = m.value WHERE p.id IS NULL
+  ok 3
+>>> 58f3ec1c s1 SELECT id FROM postmeta ORDER BY id
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.postmeta
+  = id
+  1
+  3
+  4
+  5
+  7
+  9
+  10
+  11
+  12
+  rows 9
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 85dd7430 s1 DROP TABLE links
   ok 0
 >>> d80a656e s1 DROP TABLE posts, postmeta, terms, termmeta, options, sessions, users
   ok 0

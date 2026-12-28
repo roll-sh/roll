@@ -10,13 +10,13 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 29 | 94 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 30 | 104 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 12 | 29 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 15 | 92 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 16 | 96 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -96,11 +96,11 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 10 | 144 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
-| 0 | 9 | 42 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
+| 0 | 12 | 185 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
+| 0 | 10 | 50 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 8 | 230 | 1292 22007 Incorrect datetime value: '…' | review/refused: `INSERT INTO x (id, i) SELECT t.id + 100, 1 FROM t WHERE t.en >= CONCAT(t.en, GREATEST(t.dt, '1 '))` |
 | 0 | 8 | 139 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
-| 0 | 7 | 104 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
+| 0 | 8 | 109 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
 | 0 | 5 | 13 | 1292 22007 Incorrect date value: '…' | review/refused: `UPDATE t JOIN o ON EXISTS (SELECT 1 FROM o q WHERE q.da = o.bi) SET t.vb = 'hit'` |
 | 0 | 4 | 37 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
@@ -213,7 +213,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 10399 of 11590 answers right (867 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 10562 of 11821 answers right (867 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -221,11 +221,7 @@ What applications meet first comes first (`before_on.txt`).
 
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
-| 0 | 222 | a word in a TEXT or a VARCHAR of more than 255 bytes, read as a number in a change (v = 2, p.id = m.v, clean-ups of orphaned rows): refused with 1292 where MySQL does it | types/words_by_length, query/orphans |
 | 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
-| 4 | 27 | a YEAR beside a text or a date column in a change is refused where MySQL does it (y = '2024-01-01', y = d); a constant YEAR beside a date finds wrong rows | types/year_and_texts |
-| 7 | 16 | GREATEST and LEAST of a date and a constant that is no date, or a number: wrong values and rows, also in UPDATE | types/greatest_of_dates |
-| 39 | 68 | changes that MySQL ends with 1292 and ours makes: a choice between a date column and what is no date, NULLIF, GREATEST/LEAST, a text read as a time, and a constant that no row gets to | types/refused_changes |
 
 ### What the applications' wrong answers are
 
@@ -403,8 +399,8 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/lists_and_loops | 322 | 353 | 0 |
 | query/made_once | 56 | 60 | 14 |
 | query/order | 32 | 32 | 2 |
-| query/orphans | 109 | 109 | 0 |
-| query/orphans_loose | 108 | 110 | 0 |
+| query/orphans | 145 | 154 | 0 |
+| query/orphans_loose | 148 | 155 | 0 |
 | query/rollup | 13 | 14 | 7 |
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
@@ -463,7 +459,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/numbers_beside_dates | 137 | 151 | 0 |
 | types/refused_changes | 29 | 68 | 0 |
 | types/strict | 47 | 49 | 0 |
-| types/words_by_length | 113 | 113 | 0 |
+| types/words_by_length | 200 | 254 | 0 |
 | types/year_and_texts | 23 | 27 | 0 |
 | types/year_beside | 178 | 197 | 14 |
 | types/year_pairs | 750 | 843 | 334 |
