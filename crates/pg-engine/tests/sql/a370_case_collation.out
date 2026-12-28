@@ -1,0 +1,540 @@
+> create schema a370_cc
+-- CREATE SCHEMA
+
+> set search_path = a370_cc
+-- SET
+
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table z(e text collate ci,c text,v varchar collate ci,b char(4) collate ci,a text[] collate ci,n int)
+-- CREATE TABLE
+
+> insert into z values('AA','AA','AA','AA','{AA}',1),('aa','aa','aa','aa','{aa}',2),('b','b','b','b','{b}',3),(null,null,null,null,null,4)
+-- INSERT 0 4
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case e when 'aa' then 1 else 0 end)::text r from z) q
+string_agg:text
+1 1 0 0
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case e when 'b' then 1 when 'Aa' then 2 end)::text r from z) q
+string_agg:text
+2 2 1 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case e collate "C" when 'aa' then 1 end)::text r from z) q
+string_agg:text
+- 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case e when 'aa' collate "C" then 1 end)::text r from z) q
+string_agg:text
+- 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case when e='aa' then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case e when 'x' then 1 when null then 2 when 'AA' then 3 else 4 end)::text r from z) q
+string_agg:text
+3 3 4 4
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case c when e then 1 end)::text r from z) q
+string_agg:text
+1 1 1 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case 'aa' when e then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(nullif(e,'aa'))::text r from z) q
+string_agg:text
+- - b -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e is distinct from 'aa')::text r from z) q
+string_agg:text
+false false true true
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e in ('aa','x'))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e not in ('aa','x'))::text r from z) q
+string_agg:text
+false false true -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e = any(array['aa','x']))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e <> all(array['aa','x']))::text r from z) q
+string_agg:text
+false false true -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e in (select 'aa'))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e = any(select 'aa'))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(row(e,1)=row('aa',1))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(row(e,1)<row('ab',1))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(row(e,1) is distinct from row('aa',1))::text r from z) q
+string_agg:text
+false false true true
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(row(e,1) in (row('aa',1),row('x',1)))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e between 'aa' and 'ab')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e between symmetric 'ab' and 'aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(greatest(e,'Aa'))::text r from z) q
+string_agg:text
+AA aa b Aa
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(least(e,'Ab'))::text r from z) q
+string_agg:text
+AA aa Ab Ab
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e<>'aa')::text r from z) q
+string_agg:text
+false false true -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(array[e]=array['aa'])::text r from z) q
+string_agg:text
+true true false false
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(array_position(array[e],'aa'))::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(array_remove(array[e],'aa'))::text r from z) q
+string_agg:text
+{} {} {b} {NULL}
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,('aa'=any(array[e]))::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(array[e] && array['aa'])::text r from z) q
+string_agg:text
+true true false false
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(array[e] @> array['aa'])::text r from z) q
+string_agg:text
+true true false false
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e like 'aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e ~~ 'AA')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(replace(e,'aa','x'))::text r from z) q
+string_agg:text
+x x b -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(strpos(e,'aa'))::text r from z) q
+string_agg:text
+1 1 0 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(position('aa' in e))::text r from z) q
+string_agg:text
+1 1 0 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(split_part(e,'A',1))::text r from z) q
+string_agg:text
+  b -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(starts_with(e,'aa'))::text r from z) q
+ERROR 0A000: nondeterministic collations are not supported for substring searches
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(string_to_array(e,'aa'))::text r from z) q
+string_agg:text
+{"",""} {"",""} {b} -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(substring(e from 1 for 1)='A')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(upper(e)='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e||''='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(coalesce(e,'q')='aa')::text r from z) q
+string_agg:text
+true true false false
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,((case when true then e end)='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,((select e)='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(min(e) over ())::text r from z) q
+string_agg:text
+aa aa aa aa
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(count(*) over (partition by e))::text r from z) q
+string_agg:text
+2 2 1 1
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(rank() over (order by e))::text r from z) q
+string_agg:text
+1 1 3 4
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e >= 'aa')::text r from z) q
+string_agg:text
+true true true -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(textcat(e,'')='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(concat(e)='aa')::text r from z) q
+string_agg:text
+true true false false
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(e ilike 'aa')::text r from z) q
+ERROR 0A000: nondeterministic collations are not supported for ILIKE
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(translate(e,'a','x'))::text r from z) q
+string_agg:text
+AA xx b -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(array_to_string(array_agg(e) over (),','))::text r from z) q
+string_agg:text
+AA,aa,b AA,aa,b AA,aa,b AA,aa,b
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case v when 'aa' then 1 else 0 end)::text r from z) q
+string_agg:text
+1 1 0 0
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case v when 'b' then 1 when 'Aa' then 2 end)::text r from z) q
+string_agg:text
+2 2 1 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case v collate "C" when 'aa' then 1 end)::text r from z) q
+string_agg:text
+- 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case v when 'aa' collate "C" then 1 end)::text r from z) q
+string_agg:text
+- 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case when v='aa' then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case v when 'x' then 1 when null then 2 when 'AA' then 3 else 4 end)::text r from z) q
+string_agg:text
+3 3 4 4
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case c when v then 1 end)::text r from z) q
+string_agg:text
+1 1 1 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case 'aa' when v then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,((case when true then v end)='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case b when 'aa' then 1 else 0 end)::text r from z) q
+string_agg:text
+1 1 0 0
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case b when 'b' then 1 when 'Aa' then 2 end)::text r from z) q
+string_agg:text
+2 2 1 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case b collate "C" when 'aa' then 1 end)::text r from z) q
+string_agg:text
+- 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case b when 'aa' collate "C" then 1 end)::text r from z) q
+string_agg:text
+- 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case when b='aa' then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case b when 'x' then 1 when null then 2 when 'AA' then 3 else 4 end)::text r from z) q
+string_agg:text
+3 3 4 4
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case c when b then 1 end)::text r from z) q
+string_agg:text
+1 1 1 -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case 'aa' when b then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,((case when true then b end)='aa')::text r from z) q
+string_agg:text
+true true false -
+-- SELECT 1
+
+> select string_agg(coalesce(r,'-'),' ' order by n) from (select n,(case a when array['aa'] then 1 end)::text r from z) q
+string_agg:text
+1 1 - -
+-- SELECT 1
+
+> create view w as select n, case e when 'aa' then 1 else 0 end x from z
+-- CREATE VIEW
+
+> select pg_get_viewdef('w')
+pg_get_viewdef:text
+ SELECT n,
+        CASE e
+            WHEN 'aa'::text THEN 1
+            ELSE 0
+        END AS x
+   FROM z;
+-- SELECT 1
+
+> select * from w order by n
+n:int4 | x:int4
+1 | 1
+2 | 1
+3 | 0
+4 | 0
+-- SELECT 4
+
+> create function f(text) returns int language sql as $$ select case $1 when 'aa' then 1 else 0 end $$
+-- CREATE FUNCTION
+
+> select n, f(e), f(c) from z order by n
+n:int4 | f:int4 | f:int4
+1 | 1 | 0
+2 | 1 | 1
+3 | 0 | 0
+4 | 0 | 0
+-- SELECT 4
+
+> create index on z ((case e when 'aa' then 1 else 0 end))
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> select n from z where (case e when 'aa' then 1 else 0 end) = 1 order by n
+n:int4
+1
+2
+-- SELECT 2
+
+> reset enable_seqscan
+-- RESET
+
+> prepare p as select n from z where case e when $1 then true end order by n
+-- PREPARE
+
+> execute p('aa')
+n:int4
+1
+2
+-- SELECT 2
+
+> execute p('AA')
+n:int4
+1
+2
+-- SELECT 2
+
+> deallocate p
+-- DEALLOCATE
+
+> select case e when c then 1 end from z
+case:int4
+1
+1
+1
+NULL
+-- SELECT 4
+
+> select case c when e then 1 end from z
+case:int4
+1
+1
+1
+NULL
+-- SELECT 4
+
+> select case c when e then 1 end from z where n = 1
+case:int4
+1
+-- SELECT 1
+
+> create table z2 (d text collate "C", e text collate ci)
+-- CREATE TABLE
+
+> insert into z2 values ('AA', 'aa')
+-- INSERT 0 1
+
+> select case d when e then 1 end from z2
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select case d when e collate ci then 1 end from z2
+case:int4
+1
+-- SELECT 1
+
+> create table z3 (p text collate "C", u text collate "en-US-x-icu", e text collate ci, n int)
+-- CREATE TABLE
+
+> insert into z3 values ('AA', 'AA', 'AA', 1), ('aa', 'aa', 'aa', 2), ('b', 'b', 'b', 3)
+-- INSERT 0 3
+
+> select n, case p when case u when 'aa' then 'AA' else 'b' end then 1 else 0 end from z3 order by n
+n:int4 | case:int4
+1 | 0
+2 | 0
+3 | 1
+-- SELECT 3
+
+> select n, case case e when 'aa' then p else 'q' end when 'aa' then 1 else 0 end, case case p when 'aa' then e else 'q' end when 'AA' then 1 else 0 end from z3 order by n
+n:int4 | case:int4 | case:int4
+1 | 0 | 0
+2 | 1 | 1
+3 | 0 | 0
+-- SELECT 3
+
+> select n, (case e when 'aa' then p end) = 'aa', (case p when 'aa' then e end) = 'AA', (case when e = 'aa' then p end) < u collate "C" from z3 order by n
+n:int4 | ?column?:bool | ?column?:bool | ?column?:bool
+1 | f | NULL | f
+2 | t | t | f
+3 | NULL | NULL | NULL
+-- SELECT 3
+
+> select p from z3 order by case u when 'aa' then p else e collate "C" end, n
+p:text
+AA
+aa
+b
+-- SELECT 3
+
+> select count(distinct case p when 'x' then u else e end collate ci) from z3
+count:int8
+2
+-- SELECT 1
+
+> select case p when 'aa' then u else e end = 'aa' from z3
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select n from z3 order by case p when 'aa' then u else e end
+ERROR 42P21: collation mismatch between implicit collations "en-US-x-icu" and "ci" (at 56)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> select case 'AA' collate ci when 'aa' then 1 else 0 end, case 'AA' when 'aa' collate ci then 1 else 0 end, case upper('aa') collate ci when 'aa' then 1 else 0 end
+case:int4 | case:int4 | case:int4
+1 | 1 | 1
+-- SELECT 1
+
+> set client_min_messages = error
+-- SET
+
+> drop schema a370_cc cascade
+-- DROP SCHEMA
+
