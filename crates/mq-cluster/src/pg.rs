@@ -37,6 +37,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mq.mq_meta (kind TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, version BIGINT NOT NULL, PRIMARY KEY (kind, key));
 CREATE INDEX IF NOT EXISTS mq_meta_vhost ON mq.mq_meta (kind, split_part(key, E'\\x1f', 1));
 CREATE TABLE IF NOT EXISTS mq.mq_meta_log (version BIGINT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, value JSONB);
+CREATE INDEX IF NOT EXISTS mq_meta_log_key ON mq.mq_meta_log (kind, key);
 CREATE TABLE IF NOT EXISTS mq.mq_meta_version (id INT PRIMARY KEY CHECK (id = 1), version BIGINT NOT NULL);
 INSERT INTO mq.mq_meta_version (id, version) VALUES (1, 0) ON CONFLICT DO NOTHING;
 DELETE FROM mq.mq_meta WHERE kind IN ('mq_node', 'mq_owner')
@@ -238,6 +239,16 @@ impl MetaStore for PgMeta {
         let changes: Vec<Change> = rows.into_iter().map(|r| Change { version: r.get(0), kind: r.get(1), key: r.get(2), value: r.get(3) }).collect();
         let upto = changes.last().map(|c| c.version).unwrap_or(latest);
         Ok((changes, upto))
+    }
+
+    async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
+        Ok(self.write(kind, key, None, Some(Some(version))).await?.is_some())
+    }
+
+    async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<Value>>> {
+        let c = self.client().await?;
+        let rows = c.query("SELECT value FROM mq.mq_meta_log WHERE kind = $1 AND key = $2 ORDER BY version", &[&kind, &key]).await?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 
     fn changed(&self) -> Option<watch::Receiver<u64>> {

@@ -1794,7 +1794,7 @@ mod tests {
     #[tokio::test]
     async fn classic_queues_keep_serving_while_a_write_is_in_flight() {
         let log = gated(1000);
-        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0 };
+        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0, generation: String::new() };
         let q = spawn(meta, QueueConfig::default(), Some(log.clone() as Arc<dyn Log>), Arc::new(NoHost)).await.unwrap();
 
         let (t, mut confirmed) = ticket();
@@ -1829,7 +1829,7 @@ mod tests {
 
     #[tokio::test]
     async fn acks_skip_the_mailbox_but_stay_ahead_of_what_their_channel_sent_next() {
-        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: false, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0 };
+        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: false, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0, generation: String::new() };
         let q = spawn(meta, QueueConfig::default(), None, Arc::new(NoHost)).await.unwrap();
         let transient = |body: &'static str| Arc::new(Message::new("", "q", Properties::default(), Bytes::from_static(body.as_bytes())));
         q.publish(transient("one"), None).await.unwrap();
@@ -1849,7 +1849,7 @@ mod tests {
     #[tokio::test]
     async fn a_lone_ack_waits_a_moment_for_company_then_reaches_the_log() {
         let log = Arc::new(MemLog::new(1000));
-        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0 };
+        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0, generation: String::new() };
         let q = spawn(meta, QueueConfig::default(), Some(log.clone() as Arc<dyn Log>), Arc::new(NoHost)).await.unwrap();
         let (t, confirmed) = ticket();
         q.publish(persistent("one"), Some(t)).await.unwrap();
@@ -1868,7 +1868,7 @@ mod tests {
     const BODIES: [&str; 6] = ["zero", "one", "two", "three", "four", "five"];
 
     async fn open_on(kind: QueueType, log: Arc<dyn Log>) -> QueueRef {
-        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0 };
+        let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0, generation: String::new() };
         spawn(meta, QueueConfig { kind, ..Default::default() }, Some(log), Arc::new(NoHost)).await.unwrap()
     }
 

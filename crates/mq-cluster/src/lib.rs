@@ -18,6 +18,7 @@
 
 pub mod pg;
 pub use pg::PgMeta;
+mod naming;
 mod router;
 pub mod rpc;
 
@@ -64,11 +65,16 @@ impl Default for ClusterConfig {
     }
 }
 
+/// How long a queue's router waits for the one it replaces.
+const REPLACED_WITHIN: Duration = Duration::from_secs(20);
+
 /// A queue actor running on this node.
 pub(crate) struct OwnedQueue {
     pub inner: QueueRef,
     /// Set during handoff: consumers stop receiving.
     pub paused: Arc<AtomicBool>,
+    /// Names the log it runs on.
+    pub generation: String,
 }
 
 pub(crate) enum Decision {
@@ -391,6 +397,9 @@ impl Cluster {
                     && let Err(e) = broker.apply_change(&ch.kind, &ch.key).await
                 {
                     warn!(kind = %ch.kind, key = %ch.key, error = %e, "failed to apply metadata change");
+                }
+                if ch.kind == mq_core::meta::kind::QUEUE {
+                    self.keep_log(&ch.key).await;
                 }
             }
             self.version.store(latest.max(from) as u64, Ordering::Release);
@@ -875,10 +884,28 @@ impl Placement for ClusterPlacement {
     async fn start(&self, start: QueueStart) -> mq_core::Result<QueueRef> {
         let c = &self.0;
         let key = queue_key(&start.meta.vhost, &start.meta.name, start.partition);
-        if let Some(old) = c.routers.write().remove(&key) {
+        // It stays there until it has ended, for whoever starts the queue should this be given up.
+        let old = c.routers.read().get(&key).cloned();
+        if let Some(old) = old {
             let _ = old.ctl.send(Ctl::Forget { deleted: false });
+            if let Some(q) = old.handle.upgrade() {
+                q.shared.give_up();
+            }
+            // One actor at a time: under one lease none is fenced by the other.
+            let mut ended = old.ended.subscribe();
+            if tokio::time::timeout(REPLACED_WITHIN, ended.wait_for(|e| *e)).await.is_err() {
+                return Err(AmqpError::internal(format!("queue '{}' is still stopping", start.meta.name)));
+            }
         }
         Router::spawn(c, key, start).await
+    }
+
+    fn renamed(&self, vhost: &str, name: &str, generation: &str) {
+        let key = queue_key(vhost, name, 0);
+        let parts = format!("{key}#");
+        for (_, r) in self.0.routers.read().iter().filter(|(k, _)| **k == key || k.starts_with(&parts)) {
+            let _ = r.ctl.send(Ctl::Renamed(generation.into()));
+        }
     }
 
     fn forget(&self, vhost: &str, name: &str) {
