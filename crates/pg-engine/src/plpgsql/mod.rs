@@ -136,13 +136,6 @@ pub(crate) fn record_type(cols: &[OutCol]) -> DataType {
 /// convert_tuples_by_position compares fields as declared. A domain
 /// and its base type differ even if the value meets the constraints.
 fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types::RowType) -> Option<String> {
-    if want.fields.len() != got.fields.len() {
-        return Some(format!(
-            "Number of returned columns ({}) does not match expected column count ({}).",
-            got.fields.len(),
-            want.fields.len()
-        ));
-    }
     let cat = ctx.catalog();
     let want_domains = cat.row_field_domains(want);
     let got_domains = cat.row_field_domains(got);
@@ -151,7 +144,13 @@ fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types:
     let i = want.fields.iter().zip(&got.fields).enumerate().position(|(i, ((_, w), (_, g)))| {
         let base = if w.typmod() >= 0 { w != g } else { w.without_typmod() != g.without_typmod() };
         base || ((got.oid != 0 || got_domains.is_some()) && got_at(i) != want_at(i))
-    })?;
+    });
+    // (The types come first, as far as both have columns.)
+    let Some(i) = i else {
+        return (want.fields.len() != got.fields.len()).then(|| {
+            format!("Number of returned columns ({}) does not match expected column count ({}).", got.fields.len(), want.fields.len())
+        });
+    };
     let (name, w) = &want.fields[i];
     let g = &got.fields[i].1;
     let shown = |t: &DataType, d: Option<u32>| match d {
@@ -1975,7 +1974,7 @@ fn run_trigger(
     };
     // NEW / OLD always have the table's row type; the one that doesn't apply is NULL.
     it.push_var("new", row_ty.clone(), rec(t.new));
-    it.push_var("old", row_ty, rec(t.old));
+    it.push_var("old", row_ty.clone(), rec(t.old));
     it.push_var("tg_name", DataType::Name, text(t.name));
     it.push_var("tg_when", DataType::Text, text(t.when));
     it.push_var("tg_level", DataType::Text, text(t.level));
@@ -2005,10 +2004,36 @@ fn run_trigger(
     }
     ctx.sess
         .set_frame(frame, PlAt::Text(None, "during function exit"));
+    let mut ret_ty = it.ret_ty.take();
+    // `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain. Where one may be, the
+    // types are compared without the domains, and the values are checked.
+    if let (DataType::Row(want), Some(DataType::Row(got))) = (&row_ty, &mut ret_ty)
+        && got.oid == 0
+        && let (Some(w), Some(g)) = (ctx.catalog().row_field_domains(want), &got.domains)
+        && w.iter().zip(g.iter()).any(|(w, g)| w.is_some() && g.is_none())
+    {
+        Arc::make_mut(got).domains = None;
+    }
     match it.ret_val.take() {
+        // (A statement's trigger returns nothing, whatever it says.)
+        _ if t.level != "ROW" => Ok(None),
         None | Some(Value::Null) => Ok(None),
         Some(Value::Record(r)) => {
             let n = live.len();
+            // convert_tuples_by_position: the table's types, column by column. A row of others would be stored as it is.
+            if let (DataType::Row(want), Some(DataType::Row(got))) = (&row_ty, &ret_ty)
+                && let Some(detail) = row_mismatch(ctx, want, got)
+            {
+                return Err(Error::new(
+                    code::DATATYPE_MISMATCH,
+                    "returned row structure does not match the structure of the triggering table",
+                )
+                .detail(detail));
+            }
+            // (A record that doesn't say which of its fields are of a domain, as in `run_routine`.)
+            if matches!(&ret_ty, Some(DataType::Row(got)) if got.oid == 0 && got.domains.is_none()) {
+                it.check_fields(&row_ty, &Value::Record(r.clone()))?;
+            }
             if r.len() != n {
                 return Err(Error::new(
                     code::DATATYPE_MISMATCH,
@@ -3121,11 +3146,15 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// An untyped record was compared by base types only. Still check
     /// the values against the result fields' domain constraints.
     fn check_result_fields(&self, v: &Value) -> Result<()> {
+        self.check_fields(&self.ret, v)
+    }
+
+    fn check_fields(&self, ty: &DataType, v: &Value) -> Result<()> {
         let cx = self.cx();
-        if !matches!(self.ret, DataType::Row(_)) || cx.with_catalog(|c| c.no_field_domains()) {
+        if !matches!(ty, DataType::Row(_)) || cx.with_catalog(|c| c.no_field_domains()) {
             return Ok(());
         }
-        match Binder::new(&cx, Vec::new()).composite_coerce(&self.ret)? {
+        match Binder::new(&cx, Vec::new()).composite_coerce(ty)? {
             Some(dc) => dc.check(v, &cx),
             None => Ok(()),
         }
@@ -4114,7 +4143,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         let (v, ty) = self.eval(e, None)?;
                         self.ret_val = Some(v);
                         self.ret_ty = Some(ty);
-                    } else if let Some(DataType::Row(_)) = &target {
+                    } else if self.ret == DataType::Trigger || matches!(target, Some(DataType::Row(_))) {
                         // A composite as it is: its row type is checked as the function
                         // exits (exec_stmt_return, then convert_tuples_by_position).
                         let (v, ty) = self.eval(e, None)?;
