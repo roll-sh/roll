@@ -21,9 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
-        profile: [debug, fleet]
+        profile: [debug, recount]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 100
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
