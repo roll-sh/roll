@@ -241,7 +241,7 @@ async fn nothing_doubles_with_each_level() {
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
     let mut texts: Vec<String> = [
-        ("(", " BETWEEN 0 AND 1)"), ("((1, ", ") IN ((1, 1), (id, 2)))"), ("(SELECT ", " GROUP BY 1)"), ("(SELECT ", " AS a ORDER BY a)"), ("(SELECT ", " AS a FROM t GROUP BY a HAVING a + 1 > 0 LIMIT 1)"),
+        ("(", " BETWEEN 0 AND 1)"), ("((1, ", ") IN ((1, 1), (id, 2)))"), ("((1, 2) IN ((", ", 2), (3, 4)))"), ("(SELECT (1, 2) IN ((3, 4), (", ", 2)))"), ("(SELECT ", " GROUP BY 1)"), ("(SELECT ", " AS a ORDER BY a)"), ("(SELECT ", " AS a FROM t GROUP BY a HAVING a + 1 > 0 LIMIT 1)"),
         ("(SELECT ", " AS a HAVING a > 0 ORDER BY a)"),
     ].iter().map(|(open, close)| format!("SELECT LENGTH({}) FROM t", around(open, "1", close, 60))).collect();
     texts.push(format!("SELECT 1 FROM t z {} WHERE z.id = 1", (0..60).map(|i| format!("NATURAL RIGHT JOIN t b{i}")).collect::<Vec<_>>().join(" ")));
