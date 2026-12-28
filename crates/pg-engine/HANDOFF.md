@@ -42348,6 +42348,9 @@ Golden a365_with_fails.
   `set_saved` copied all settings for each clause, and a reported one grew the list of the changed each time: a function with SET search_path called for each row was quadratic (8,000 calls 3.8 s, 18.6 15 ms).
 - **Rows ahead:** where nothing tells when a row is made and none depends on what happens between two (`plan_unobserved`: a list of what is KNOWN to be so, built-in immutable functions and built-in types; not of what isn't: a domain's CHECK, a user aggregate's functions and the like are easily forgotten), 1, 2, 4 .. 64 are made at a time; an error waits for its row.
 Goldens a365_sets_row_by_row, a365_set_clauses, a365_rows_one_by_one.
+- **A select list with set-returning calls is computed in its order** (`listed`, ExecProjectSRF): `SELECT f(), g()`, f volatile and no set, called g first. Where a call is inside an expression (`g() + 1`), the others are computed above it, after all the calls.
+- Open: under an ORDER BY the columns beside the sets are computed before the sort, in 18.6 after it when it doesn't read them (make_sort_input_target); two equal volatile sets are one here (cured by cand/a365-47c).
+Goldens a365_sets_row_by_row, a365_list_order.
 
 ## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
 

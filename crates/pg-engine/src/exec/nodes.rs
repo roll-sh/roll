@@ -747,6 +747,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             exprs: exprs.clone(),
             srfs: srfs.clone(),
             cur: None,
+            list: None,
         }),
         // (Grouping sets are a node of their own: none of their code in `AggNode`.)
         Plan::Agg { input, groups, sets: Some(sets), aggs } => {
@@ -4340,6 +4341,32 @@ struct ProjectSetNode {
     srfs: Vec<SrfCall>,
     /// The current input row and its running SRFs.
     cur: Option<(Row, Vec<Set>)>,
+    /// Per expression how its column is made, where no call is inside an expression.
+    list: Option<Option<Vec<Listed>>>,
+}
+
+/// A column of a select list with set-returning calls.
+enum Listed {
+    /// The call's value.
+    Set(usize),
+    /// Volatile, or calls a function of the user's: computed at its place.
+    InOrder,
+    Any,
+}
+
+/// The columns `exprs` over an input row of `width` columns and the values of the calls after
+/// it; None when one computes something of a call's value (it is computed above, once all the
+/// calls gave theirs: split_pathtarget_at_srfs).
+fn listed(exprs: &[Expr], width: usize) -> Option<Vec<Listed>> {
+    exprs
+        .iter()
+        .map(|e| match e {
+            Expr::Col(c, _) if *c >= width => Some(Listed::Set(c - width)),
+            e if e.columns().iter().any(|&c| c >= width) => None,
+            e if crate::sql::paths::expr_volatile_deep(e) || calls_user(e) => Some(Listed::InOrder),
+            _ => Some(Listed::Any),
+        })
+        .collect()
 }
 
 /// A set-returning call of a select list over one input row.
@@ -4417,17 +4444,53 @@ impl Node for ProjectSetNode {
                 self.cur = Some((row, sets));
             }
             let (row, sets) = self.cur.as_mut().unwrap();
+            let list = self.list.get_or_insert_with(|| listed(&self.exprs, row.len()));
             let mut any = false;
-            let mut vals = Vec::with_capacity(sets.len());
-            for (set, call) in sets.iter_mut().zip(&self.srfs) {
-                vals.push(match set.next(call, row, ctx)? {
+            let mut vals: Vec<Option<Value>> = vec![None; sets.len()];
+            let mut value = |i: usize| -> Result<Value> {
+                if let Some(v) = &vals[i] {
+                    return Ok(v.clone());
+                }
+                let call = &self.srfs[i];
+                let v = match sets[i].next(call, row, ctx)? {
                     Some(r) => {
                         any = true;
                         if call.ncols > 1 && r.len() > 1 { Value::Record(Arc::new(r)) } else { r.into_iter().next().unwrap_or(Value::Null) }
                     }
                     None => Value::Null,
-                });
+                };
+                vals[i] = Some(v.clone());
+                Ok(v)
+            };
+            // (ExecProjectSRF: the list's columns in their order, a set's next value like any, all of
+            // them once more when it finds the sets at their end.)
+            if let Some(list) = list {
+                for i in (0..self.srfs.len()).filter(|i| !list.iter().any(|l| matches!(l, Listed::Set(k) if k == i))) {
+                    value(i)?;
+                }
+                let mut out = Vec::with_capacity(list.len());
+                for (l, e) in list.iter().zip(&self.exprs) {
+                    out.push(match l {
+                        Listed::Set(i) => value(*i)?,
+                        Listed::InOrder => eval(e, row, ctx)?,
+                        Listed::Any => Value::Null,
+                    });
+                }
+                if !any {
+                    self.cur = None;
+                    continue;
+                }
+                for ((o, l), e) in out.iter_mut().zip(list.iter()).zip(&self.exprs) {
+                    if let Listed::Any = l {
+                        *o = eval(e, row, ctx)?;
+                    }
+                }
+                return Ok(Some(out));
             }
+            for i in 0..self.srfs.len() {
+                value(i)?;
+            }
+            let vals: Vec<Value> = vals.into_iter().map(|v| v.unwrap_or(Value::Null)).collect();
             if !any {
                 // (ExecProjectSRF finds the sets at their end while it computes a row: the columns
                 // beside them are computed once more.)
