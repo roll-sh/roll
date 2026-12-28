@@ -289,17 +289,32 @@ pub fn body_runs_by_statement(f: &crate::catalog::Function) -> bool {
     })
 }
 
-/// Whether SQL function `f` returns nothing and its one statement is a query that may have several rows: it isn't bound
-/// into the calling query, which would read one row, but runs to its end (fmgr_sql), for every row's effects:
-/// `SELECT pg_notify('c', x) FROM t`. So does a SETOF void function's, whatever it is, which returns no rows.
-pub fn void_query(f: &crate::catalog::Function) -> bool {
+/// Whether SQL function `f` returns nothing and its one statement is a query that may have several rows (one that calls a
+/// set-returning function in its select list too), or it has none: it isn't bound into the calling query, which would read
+/// one row, but runs to its end (fmgr_sql), for every row's effects: `SELECT pg_notify('c', x) FROM t`. So does a SETOF void
+/// function's, whatever it is, which returns no rows.
+pub fn void_query(f: &crate::catalog::Function, cat: &crate::catalog::Catalog) -> bool {
+    // (Whether a function of the name returns a set, not what the name means: any one's word is taken for it.)
+    let _open = crate::catalog::seal::seal(false);
     use pg_query::NodeEnum as N;
+    let srf = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+        Some(N::FuncCall(c)) => match c.funcname.last().and_then(|n| n.node.as_ref()) {
+            Some(N::String(s)) => {
+                super::func::registry().funcs.get(s.sval.as_str()).into_iter().flatten().any(|d| d.is_srf())
+                    || cat.functions_named(&s.sval).any(|f| f.returns_set)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
     f.ret == crate::types::DataType::Void
         && f.language == "sql"
         && parse_body_quiet(f).is_ok_and(|s| {
             let one = s.first().filter(|_| s.len() == 1).and_then(|r| r.stmt.as_deref()).and_then(|n| n.node.as_ref());
-            f.returns_set && one.is_some()
-                || matches!(one, Some(N::SelectStmt(s)) if !s.from_clause.is_empty() || s.values_lists.len() > 1 || s.larg.is_some())
+            s.is_empty()
+                || f.returns_set && one.is_some()
+                || matches!(one, Some(N::SelectStmt(s)) if !s.from_clause.is_empty() || s.values_lists.len() > 1 || s.larg.is_some()
+                    || crate::stack::with_tree_headroom(|| s.target_list.iter().any(|t| super::nodewalk::any(t, &mut |n| srf(n)))))
         })
 }
 

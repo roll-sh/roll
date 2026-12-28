@@ -9372,7 +9372,7 @@ impl Binder<'_, '_> {
         // A void result: what the body returns is thrown away (a SETOF one runs too, and
         // has no rows of its own: `sql_result`).
         if fdef.ret == DataType::Void {
-            let runs = fdef.language != "sql" || crate::sql::parse::void_query(fdef) || crate::sql::parse::body_runs_by_statement(fdef);
+            let runs = fdef.language != "sql" || crate::sql::parse::void_query(fdef, &b.cat) || crate::sql::parse::body_runs_by_statement(fdef);
             let plan = if fdef.returns_set && runs {
                 body
             } else if fdef.returns_set {
