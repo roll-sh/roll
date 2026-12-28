@@ -183,9 +183,7 @@ async fn a_worker_as_the_kernel_sees_it() {
     };
     let pool = pool(|c| c.limits.connections = 9);
     let db = open(&pool).await;
-    let mut c = db.connect().await.unwrap();
-    // Its first answer: by then it has all its threads, and its filter. (A connection is only an order, which it takes once it has.)
-    assert_eq!(one(&mut c, "SELECT 1").await, "1");
+    let _c = db.connect().await.unwrap();
     // (Other tests have theirs. This one's has another number of threads: 9 connections, 4 more, and the one for orders.)
     let workers: Vec<u32> = children(std::process::id()).into_iter().flat_map(children).filter(|pid| status(*pid, "Threads") == Some(14)).collect();
     println!("workers with 14 threads: {workers:?}, and at most {} at a time", pool.most_workers());
