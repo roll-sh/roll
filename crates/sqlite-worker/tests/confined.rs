@@ -183,11 +183,21 @@ async fn a_worker_as_the_kernel_sees_it() {
     };
     let pool = pool(|c| c.limits.connections = 9);
     let db = open(&pool).await;
-    let _c = db.connect().await.unwrap();
+    let mut c = db.connect().await.unwrap();
+    // (A connection is there before its worker is. Once that has answered, all of its threads must be, for its filter is set after them.)
+    run(&mut c, "SELECT 1").await.unwrap();
     // (Other tests have theirs. This one's has another number of threads: 9 connections, 4 more, and the one for orders.)
     let workers: Vec<u32> = children(std::process::id()).into_iter().flat_map(children).filter(|pid| status(*pid, "Threads") == Some(14)).collect();
     println!("workers with 14 threads: {workers:?}, and at most {} at a time", pool.most_workers());
     assert_eq!(workers.len(), 1);
+    // Each of them is held by the filter. (Where the system says so.)
+    for thread in std::fs::read_dir(format!("/proc/{}/task", workers[0])).unwrap().flatten() {
+        let said = std::fs::read_to_string(thread.path().join("status")).unwrap_or_default();
+        for (what, is) in [("NoNewPrivs:", "1"), ("Seccomp:", "2")] {
+            let has = said.lines().find_map(|l| l.strip_prefix(what)).map(str::trim);
+            assert!(has.is_none_or(|h| h == is), "{:?}: {what} {has:?}", thread.file_name());
+        }
+    }
     // (Not every sandbox has it.)
     if std::path::Path::new("/proc/self/oom_score_adj").exists() {
         assert_eq!(std::fs::read_to_string(format!("/proc/{}/oom_score_adj", workers[0])).unwrap().trim(), "1000");
