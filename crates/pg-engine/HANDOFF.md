@@ -51047,3 +51047,13 @@ Golden a371_one_value.
 collation), a RANGE key refused `A` between 'a' and 'b', and two partitions for equal values were accepted. `PartKeyCol::collation` holds what the expression derives now (`KeyCollation`, `Binder::bind_key`), written when the table is
 made, as partcollation is. A table made before has None there and stays under the default collation its rows were placed by; one restored from its dump gets the derived one, as in 18.6.
 pg_get_partkeydef and pg_get_indexdef show COLLATE only where it differs from what the expression derives (`def_key_collation`). Golden a371_partition_key_collation.
+
+### A name after a wait for a lock (a371-68)
+
+**DROP TABLE t dropped the wrong table**: a command that waits for `s1.t` with `search_path = s1, s2` while its caller loses USAGE on s1 went on with `s1.t`, where 18.6 goes on with `s2.t` or says there is none; one that gets
+USAGE on s1 while it waits for `s2.t` goes on with `s1.t` there. GRANT and CREATE VIEW had it too, ALTER, LOCK, TRUNCATE, CREATE INDEX and the others found nothing (a371-65 had closed the schema, not looked further). A command's
+search path (`Ddl::path`, a `LivePath`) is worked out again whenever it takes in what others committed (`refresh_catalog`), so everything it looks up then goes by it, what `Ddl::binder` binds and what a stored definition is
+bound over (`names_over`) too; COPY's lookup does the same. An owner's operation (`as_owner`) has its own. DROP TRIGGER / POLICY / RULE IF EXISTS on a relation that went meanwhile is skipped. GRANT's targets are fixed once their locks are held. Found by the review of a371-65; checked beside 18.6 with ~/.cache/a371/wr/lockpath.py (43 commands, three ways). Test role_locks::a_command_that_waited_looks_its_name_up_as_its_rights_are_then.
+
+EXECUTE of a prepared statement whose result column's collation was changed since goes `cached plan must not change result type`, as equalRowTypes has it (`ResultRow`). Golden a371_result_collation. **Open**: `SELECT * FROM f()` and
+`(c).*` say so too after a column of the row type is added, where 18.6 answers with the columns there were: its query tree isn't analyzed again for a function's row type. That goes with a kept statement keeping what its names meant.

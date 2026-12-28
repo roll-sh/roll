@@ -160,8 +160,8 @@ struct PlanUses {
     /// domain (named by the Parse message, or the type a cast gave it).
     param_oids: Vec<(usize, u32)>,
     /// The result row a Parse described (CompleteCachedPlan's fixed_result): a later binding
-    /// (after DDL) must give the same names and types.
-    fixed_result: Option<Vec<(String, u32, i32)>>,
+    /// (after DDL) must give the same names, types and collations.
+    fixed_result: Option<ResultRow>,
     /// A query made by a Parse message: the types it gave (`litplan::ParamPlans`' key).
     parse_oids: Option<Box<[u32]>>,
     /// Its binding, as the Parse found it (sizes read then), is its custom plan
@@ -235,15 +235,36 @@ pub(crate) fn result_types(cols: &[OutCol]) -> Vec<ResultType> {
     cols.iter().map(|c| (c.ty.clone(), c.domain)).collect()
 }
 
-fn result_row(cols: &[OutCol]) -> Vec<(String, u32, i32)> {
-    cols.iter()
-        .map(|c| (c.name.clone(), c.type_oid(), c.ty.typmod()))
-        .collect()
+/// The row a prepared statement was found to return, as a tuple descriptor has it (equalRowTypes).
+#[derive(Clone)]
+pub(crate) struct ResultRow {
+    cols: Vec<ResultCol>,
+    /// The catalog's version it was found under.
+    version: u64,
 }
 
-/// Whether `cols` are the result row `fixed` (`result_row`) describes.
-fn is_result_row(fixed: &[(String, u32, i32)], cols: &[OutCol]) -> bool {
-    fixed.len() == cols.len() && fixed.iter().zip(cols).all(|((n, t, m), c)| *n == c.name && *t == c.type_oid() && *m == c.ty.typmod())
+#[derive(Clone)]
+struct ResultCol {
+    name: String,
+    ty: u32,
+    typmod: i32,
+    /// The table the column is one of (0: of none), and its collation (0: a type without).
+    table: u32,
+    collation: u32,
+}
+
+impl ResultRow {
+    fn of(cat: &crate::catalog::Catalog, cols: &[OutCol]) -> ResultRow {
+        let col = |c: &OutCol| ResultCol { name: c.name.clone(), ty: c.type_oid(), typmod: c.ty.typmod(), table: c.table, collation: c.collation_oid(cat) };
+        ResultRow { cols: cols.iter().map(col).collect(), version: cat.version }
+    }
+
+    /// Whether `cols`, bound over `cat`, are this row. (The same column's collation is only another by DDL.)
+    fn is(&self, cat: &crate::catalog::Catalog, cols: &[OutCol]) -> bool {
+        let collation = |a: &ResultCol, c: &OutCol| (cat.version == self.version && a.table == c.table) || a.collation == c.collation_oid(cat);
+        self.cols.len() == cols.len()
+            && self.cols.iter().zip(cols).all(|(a, c)| a.name == c.name && a.ty == c.type_oid() && a.typmod == c.ty.typmod() && collation(a, c))
+    }
 }
 
 impl Drop for Prepared {
@@ -2260,7 +2281,7 @@ impl Session {
         // (A Parse's binding: `litplan::ParamPlans` may plan its analysis again.)
         self.last_unplanned = unplanned;
         if let Some(fixed) = &p.plans.lock().fixed_result
-            && !is_result_row(fixed, &b.cols)
+            && !fixed.is(&self.visible_catalog(), &b.cols)
         {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -2395,7 +2416,7 @@ impl Session {
             None => Arc::new(self.bound_custom_afresh(p, stmt, params)?),
         };
         if let Some(fixed) = &p.plans.lock().fixed_result
-            && !is_result_row(fixed, &b.cols)
+            && !fixed.is(&self.visible_catalog(), &b.cols)
         {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
@@ -3144,7 +3165,7 @@ impl Session {
             p.param_types = self.with_ctx(&[], |ctx| {
                 Binder::new(ctx, types).bind_statement(&q).map(|b| b.params)
             })?;
-            p.plans.lock().fixed_result = Some(result_row(&[]));
+            p.plans.lock().fixed_result = Some(ResultRow::of(&self.visible_catalog(), &[]));
         } else if p.is_query()
             && let Some((parsed, version, path, who, custom)) = self.param_parsed(sql, param_oids)
         {
@@ -3215,14 +3236,14 @@ impl Session {
                     plans.param_oids = oids;
                     plans.proc_deferred = b.procs.deferred || b.procs.ends;
                     plans.procs = b.procs.deferred || b.procs.folded;
-                    plans.fixed_result = Some(result_row(&b.cols));
+                    plans.fixed_result = Some(ResultRow::of(&self.visible_catalog(), &b.cols));
                     drop(plans);
                     b.params.clone()
                 }
                 Err(e) => {
                     let (params, cols) = self.analyzed_params(&stmt, &p.param_types, e)?;
                     if !cols.is_empty() {
-                        p.plans.lock().fixed_result = Some(result_row(&cols));
+                        p.plans.lock().fixed_result = Some(ResultRow::of(&self.visible_catalog(), &cols));
                     }
                     params
                 }

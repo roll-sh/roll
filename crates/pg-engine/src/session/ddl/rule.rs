@@ -351,9 +351,11 @@ impl Ddl<'_, '_> {
         }
         // (get_object_address_relobject: ACCESS SHARE; dropping it locks the relation, `drop_objects`.)
         let rv = Self::name_rv(relp);
-        let rel = self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)?.ok_or_else(|| {
-            crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)
-        })?;
+        let rel = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)? {
+            Some(r) => r,
+            None if missing_ok && self.skip_missing_relation(relp) => return Ok(None),
+            None => return Err(crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname)),
+        };
         let (oid, owner, rname) = match &rel {
             Relation::Table(t) => (t.oid, t.owner, t.name.clone()),
             Relation::View(v) => (v.oid, v.owner, v.name.clone()),
