@@ -845,16 +845,22 @@ impl Binder<'_, '_> {
         match e {
             Expr::Outer(1, i, _) if l.inline_args && l.fn_args.is_some() => {
                 let mut p = l.params.get(*i).filter(|p| level_free(p))?;
+                // (In a stored body, of the base type: it was asked about the parameter, of which nothing more is known, as it was made.)
+                let stored = !matches!(self.mode, super::decisions::Mode::Free);
+                let base = |v: Expr| match stored && self.declared_domain(&v).is_some() {
+                    true => Expr::Relabel(Box::new(v), e.ty()),
+                    false => v,
+                };
                 // (A PL/pgSQL variable's value carries the variable's collation.)
                 let Some(Some(c)) = l.param_colls.as_ref().map(|v| v.get(*i).cloned().flatten()) else {
-                    return Some(p.clone());
+                    return Some(base(p.clone()));
                 };
                 // (A SQL function's argument: its value, under the collation the parameter has here, not its own.)
                 while let Expr::Collate(x, ..) = p {
                     p = x;
                 }
                 let its_own = matches!(self.collation_of(p), Ok(super::Coll::Implicit(x)) if x == c);
-                Some(if its_own { p.clone() } else { Expr::Collate(Box::new(p.clone()), c, super::IMPLICIT_COLLATE) })
+                Some(if its_own { base(p.clone()) } else { Expr::Collate(Box::new(base(p.clone())), c, super::IMPLICIT_COLLATE) })
             }
             // (A record variable's field over its constant value: that field, as
             // eval_const_expressions folds a FieldSelect of a constant.)
