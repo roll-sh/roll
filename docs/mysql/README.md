@@ -529,6 +529,18 @@ stands and wherever it comes from. Asked as one table of 12,105 changes. Here so
 BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
 doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00. That isn't copied.
 
+### Indexes over a JSON array
+
+`KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY)))` has an entry for each different element of a row's array, and none for a row
+without one (`array.rs`). `x MEMBER OF (d->'$.z')`, `JSON_CONTAINS(d->'$.z', …)` and `JSON_OVERLAPS` ask it; nothing else does.
+A row that doesn't fit is refused with the errors of 8.4.13, and so is what can't be such an index.
+
+**Not the same**
+- A constant that isn't exactly of the elements' type (`'12'` or `1.5` among integers) looks at the document, without the
+  index. MySQL rounds it, and answers one thing with the index and another without.
+- With a unique one `REPLACE` and `ON DUPLICATE KEY UPDATE` do what they say. MySQL ends them with 1062 and 1032.
+- The converted elements are stored with the row, so they take their room twice.
+
 ### What a function may take
 
 A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in

@@ -112,6 +112,23 @@ async fn a_table_is_written_while_it_is_altered() {
     assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|status|OK");
 }
 
+/// An index over arrays has an entry for each element of the rows that writers change while it's made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_over_arrays_is_made_beside_writers() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20))").await;
+    let w = writers(&s).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let said = c.run("ALTER TABLE t ADD KEY z ((CAST(JSON_ARRAY(ABS(a) % 50, id % 50, id % 50) AS UNSIGNED ARRAY)))").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    w.stop().await;
+    let ask = |hint: &str| format!("SELECT COUNT(*), SUM(id) FROM t {hint} WHERE 7 MEMBER OF (JSON_ARRAY(ABS(a) % 50, id % 50, id % 50))");
+    let (by, without) = (c.run(&ask("FORCE INDEX (z)")).await, c.run(&ask("USE INDEX ()")).await);
+    let (plan, checked) = (c.run(&format!("EXPLAIN {}", ask("FORCE INDEX (z)"))).await, c.run("CHECK TABLE t").await);
+    assert!(said.starts_with("ok") && by == without && plan.contains("|z|") && checked.contains("|OK"), "{said}\n{by}\n{without}\n{plan}\n{checked}");
+}
+
 /// Rows without a key of their own keep their numbers, and the next rows get others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_table_without_a_key_is_copied_beside_its_writers() {
