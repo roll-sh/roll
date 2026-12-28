@@ -599,8 +599,8 @@ pub struct Hot {
     pub min_parallel_pages: (f64, f64),
 }
 
-/// A session's search path (`session_search_path`) for a `$user` and backend id: what every
-/// statement looks names up in, worked out once per change of the settings, user or backend.
+/// A session's search path (`session_search_path`) for a `$user` and proc array slot: what every
+/// statement looks names up in, worked out once per change of the settings, user or slot.
 #[derive(Default)]
 struct PathMemo(parking_lot::Mutex<Option<(String, i32, crate::catalog::names::RawPath)>>);
 
@@ -2733,19 +2733,19 @@ impl Settings {
             .collect()
     }
 
-    /// The search path of backend `pid`'s session: `search_path` with `$user` as `user`, and
+    /// The search path of the session in proc array slot `slot`: `search_path` with `$user` as `user`, and
     /// `pg_temp` as the session's temporary schema (`temp`; first when not listed).
     pub fn session_search_path(
         &self,
         user: &str,
-        pid: i32,
+        slot: i32,
         temp: impl FnOnce() -> String,
     ) -> crate::catalog::names::RawPath {
         let d = self.derived();
         let mut memo = d.path_memo.0.lock();
         if let Some((u, p, path)) = &*memo
             && u == user
-            && *p == pid
+            && *p == slot
         {
             return path.clone();
         }
@@ -2756,7 +2756,7 @@ impl Settings {
             None => path.insert(0, temp),
         }
         let path: crate::catalog::names::RawPath = path.into();
-        *memo = Some((user.to_string(), pid, path.clone()));
+        *memo = Some((user.to_string(), slot, path.clone()));
         path
     }
 

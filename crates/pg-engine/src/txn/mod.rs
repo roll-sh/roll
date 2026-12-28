@@ -232,6 +232,15 @@ impl SeqState {
     }
 }
 
+/// What is known of a proc array slot's temporary schema in a database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempSchema {
+    /// A session has it, or is emptying it: nobody else touches it.
+    Held,
+    /// Nobody has it, and it was empty when the catalog had this version.
+    EmptyAt(u64),
+}
+
 /// (Aligned: the `Arc`'s counts, which sessions write as they take and drop references,
 /// are on a line of their own, not on the one with its first fields.)
 #[repr(align(128))]
@@ -273,10 +282,9 @@ pub struct Database {
     /// Ended sessions still dropping their temporary objects; a new session's login waits
     /// for them, so its first statements don't race their catalog change.
     pub temp_cleanups: AtomicUsize,
-    /// It opened with temporary objects: a crashed server's sessions', which a new session
-    /// in their proc array slot (whose pg_temp_N it is) drops before it starts, as
-    /// InitTempTableNamespace removes them before the namespace is used again.
-    pub temp_leftovers: std::sync::atomic::AtomicBool,
+    /// The temporary schemas (pg_temp_N) by proc array slot N. One that isn't here isn't known to be empty: none is as
+    /// the database opens (`Session::own_schema_is_empty`).
+    pub temp_slots: Mutex<std::collections::HashMap<i32, TempSchema>>,
     /// When it was last used (`touch`), in `active_clock`'s microseconds.
     last_active: AtomicU64,
     /// LISTEN / NOTIFY between this database's sessions.
@@ -433,7 +441,6 @@ impl Database {
             catalog.tables.len() > 2_000
                 || (catalog.tables.ix().rows.temporary > 0) == catalog.tables.values().any(|t| t.temporary)
         );
-        let temp_leftovers = catalog.tables.ix().rows.temporary > 0;
         // Its MultiXactIds: the last one made, and its members and the others' read as asked.
         let multis = {
             let ts = store.visible_ts();
@@ -478,7 +485,7 @@ impl Database {
             next_txn: crate::counter::Padded(AtomicU64::new(1)),
             sessions: AtomicUsize::new(0),
             temp_cleanups: AtomicUsize::new(0),
-            temp_leftovers: std::sync::atomic::AtomicBool::new(temp_leftovers),
+            temp_slots: Default::default(),
             last_active: AtomicU64::new(active_clock()),
             notify: Default::default(),
             lo_oid: Mutex::new(0),

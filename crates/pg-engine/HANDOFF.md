@@ -47470,9 +47470,8 @@ way, both PostgreSQL's order:
   PostgreSQL's socket). Checked: 300 rounds of create a temp table, Terminate, read to EOF, then
   another session's `pg_class` (relpersistence 't') and `pg_stat_activity` counts: 0 of 300
   found either.
-- A session whose temporary objects outlast its 20 cleanup tries now sets the database's
-  `temp_leftovers`, so the next session in its slot drops them before it uses pg_temp_N
-  (InitTempTableNamespace's RemoveTempRelations); they were that session's own tables before.
+- (What a session couldn't remove was left to the next one in its slot, by a DROP that could fail for the same reason: see "Nobody has
+  another session's temporary objects".)
 - `tools/quick-check.sh` keeps a failing regress run's report and engine log
   (`$QC_DIR/kept/regress-<time>/`), so the next once-only difference keeps its error text.
 
@@ -50417,7 +50416,32 @@ its length statistics are made without one, as for a type that has none. Golden 
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
 CASCADE. A table that is a member has no row type listed beside it here, so letting only its type go says "is not a member"; 18.6 does it.
-So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `drop_temp_objects`
-(a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
+So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `ddl::temp`
+(a session's end, DISCARD, what a killed server left) leaves extensions alone (PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+
+## The server's own drops of temporary objects aren't commands (agent 375, cand/a375-4, 2026-12-28)
+
+**What was wrong.** A session's temporary objects went by `DROP ... CASCADE` texts, run and committed one after the other. So event triggers fired, and one that refuses drops left the session's tables there after it (rv-a364). The same trigger failed the COMMIT of
+any transaction with an ON COMMIT DROP table, and the rest of that transaction with it. Kinds nobody had written a DROP for stayed for good: composite types, ranges, shell and base types, operators and their classes, collations, conversions, statistics,
+text search objects; enums and domains too where nothing else was there (rv-a364). `default_transaction_read_only` kept everything. DISCARD TEMP in a string of statements committed those before it.
+**Now** `ddl::temp::drop_temporary` deletes as RemoveTempRelations and PreCommit_on_commit_actions do: `drop_objects_as` with `Deletion::Internal`, of all of `depend::temporary_objects` at once, in the transaction there is. No event trigger, no notice, no
+right asked, and a read-only transaction may (the flag is put back after). `depend::temporary_objects` lists each kind that has a schema: **a new kind has to be added there** (the test makes one of each). Extensions stay but for ON COMMIT DROP.
+Test: `temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say` (tests/ddl_merge.rs).
+
+**Nobody has another session's temporary objects** (a374 found it and made the guard, cand/a374-9; folded into a375-4 2026-12-28). A session's temporary schema is its proc array slot's, `pg_temp_N`, and every lookup finds it by that name. What a session couldn't
+remove was the next one's: `SELECT * FROM secret` read the rows of an ended session's table (same role, or a superuser; table rights hold). A role's `default_transaction_read_only`, `lock_timeout` or `statement_timeout` was enough, or somebody's lock.
+- `Session::own_schema_is_empty` (session/temp.rs): no session goes on in a slot whose schema isn't known to be empty. It is emptied if nobody has a lock there, else the session takes another slot (`Engine::settle_slot`), before the role's settings and the first message. Both ways to
+  a session do it, `connect` and `internal_session` (which removes nothing). 18.6 empties the schema at a session's first temporary object, and doesn't know `pg_temp` before.
+- `Database::temp_slots`: a slot is `Held` (a session has it, or is emptying it), `EmptyAt` a catalog version, or not there: not known. "Empty" holds only for that version: after any DDL, whoever's, it is looked at again. So a superuser's function made in `pg_temp_5` isn't slot 5's next session's.
+- The database's last session empties what nobody holds, and holds it meanwhile. (It took all `pg_temp_*` when it counted itself alone: a session that connected just then lost its own.)
+- The removal has a transaction with its own options and waits (`empty_slots_once`; the first statement of a transaction arms them from the settings, `waits_armed`). It waits for a lock as long as it takes, as 18.6; logins wait for the first three tries only (`temp_cleanups`).
+  A cancel or pg_terminate_backend wakes it and it waits again (rv-a375-4: it gave up); only the server's own end stops it. Nothing else may end `empty_slots` early.
+- DISCARD TEMP of a relation marks the transaction (`temp_used`): PREPARE TRANSACTION refuses it, or the prepared one had the session's schema. Of types and functions alone it doesn't, in 18.6 either: the session's end then waits for the prepared transaction.
+- COMMIT holds or closes its cursors, then runs the ON COMMIT actions (`finish_txn`, PreCommit_Portals first): beside a cursor that was open on such a table it failed, and the transaction was lost.
+- What is kept with a temporary schema's name in it is kept by the slot, not by the backend's pid (`SessionState::path_memo`, `Settings::session_search_path`): a session may change its slot as it connects. The server lets the refused one go (`server.rs`), or `pg_locks` has two for one backend.
+- ON COMMIT DELETE ROWS too goes in a read-only transaction: it failed at its COMMIT.
+Tests: tests/temp_objects.rs (a374's five and two more), `session::temp::tests`, `a_sessions_end_is_not_stopped_while_it_waits` and `commit_and_prepare_beside_temporary_tables` (tests/ddl_merge.rs).
+Open, older: DROP EXTENSION .. CASCADE (any DROP that reaches it) beside the removal of a function or a type that is its member is 40001 "concurrent schema change", 18.6 waits for the object's lock (AcquireDeletionLock of each object found; ours locks relations only).
+Nothing is lost, and the removal at a session's end tries again. DISCARD in a function is 0A000.
