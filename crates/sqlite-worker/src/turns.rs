@@ -230,7 +230,8 @@ impl Drop for LookedAfter {
 async fn turns(worker: Weak<Worker>, awaken: Arc<Notify>, seats: Arc<Seats>, payer: Payer) {
     let mut looked_after = LookedAfter(worker.clone(), true);
     let mut places: Option<Places> = None;
-    let (mut before, mut began) = (0, Instant::now());
+    // (Not the first who looks after it, if the one before failed: what was counted then is over.)
+    let (mut before, mut began) = (worker.upgrade().map_or(0, |w| w.had()), Instant::now());
     let (mut who, mut asked, mut exact) = (payer(), began, false);
     loop {
         // (Another place counts as soon as it's there.)
