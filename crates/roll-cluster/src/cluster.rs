@@ -528,6 +528,11 @@ impl Inner {
         self.health.lock().renew_ok_sent.is_none_or(|t| t + half <= clock::now())
     }
 
+    /// Whether this node's last renewal is so long ago that its leases have run out: there is nothing to give back.
+    fn lapsed(&self) -> bool {
+        self.health.lock().renew_ok_sent.is_none_or(|t| t + self.cfg.lease_ttl <= clock::now())
+    }
+
     /// Take `key` for somebody who waits for it. `wait`: how long at most for this node's other lease writes, and for its
     /// renewal if it is [`Inner::late`] (a while without one); then it answers `Ok(None)`.
     fn acquire_one(&self, key: &str, wait: Option<Duration>) -> Result<Option<HashMap<String, i64>>> {
@@ -690,8 +695,13 @@ impl Inner {
     fn progress_handoffs(&self) -> (bool, bool) {
         let now = clock::now();
         let ready = |h: &Held| h.handoff.is_some_and(|t| h.tenure.inflight.load(Ordering::Acquire) == 0 || now >= t + self.cfg.handoff_timeout);
+        let lapsed = self.lapsed();
         {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
+            if lapsed {
+                // (They're in `release`, should a renewal find them still ours.)
+                st.giving.clear();
+            }
             if st.giving.is_empty() && !st.handoffs.iter().filter_map(|k| st.held.get(k)).any(ready) {
                 return (!st.handoffs.is_empty(), false);
             }
@@ -945,7 +955,7 @@ impl Inner {
             return;
         }
         // (Nothing else is due any more. Unless the backend is gone: then nobody waits for each of them.)
-        let (mut left, mut in_vain) = (&rows[..], 0);
+        let (mut left, mut in_vain) = (if self.lapsed() { &[] } else { &rows[..] }, 0);
         while !left.is_empty() && in_vain < 3 {
             let (asked, worked) = self.give_back(&left[..left.len().min(PIECE)], false);
             left = &left[asked.max(1)..];

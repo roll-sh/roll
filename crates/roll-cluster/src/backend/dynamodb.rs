@@ -933,7 +933,10 @@ impl Backend for DynamoDb {
             }
         }
         self.state.lock().rel_due = true;
-        self.tell_released();
+        // (If none of them worked, this hardly would.)
+        if given.failed.len() < given.asked {
+            self.tell_released();
+        }
         Ok(given)
     }
 
