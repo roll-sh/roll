@@ -2908,6 +2908,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 None
             }
             Expr::Col(i, _) => depth.checked_sub(1).map(|l| (l, *i)),
+            Expr::CaseTest(_) if let Some(c) = expr::case_test_collation() => return Ok(Coll::Implicit(c)),
             // A composite's field: the collation it is declared with (FieldSelect's
             // resultcollid, the attcollation).
             Expr::Field(inner, k, ty) if ty.collatable() => {

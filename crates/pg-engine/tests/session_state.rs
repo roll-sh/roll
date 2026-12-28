@@ -521,6 +521,7 @@ fn panic_leaves_no_state() {
         ("optimize::QUERY_RLS", "SET ROLE ru", "SELECT * FROM r WHERE a < 5"),
         ("sublink::EXISTS_SUBLINKS", "", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = t.a)"),
         ("expr::CASE_TEST_DOMAIN", "", "SELECT CASE a WHEN 1 THEN 'one' END FROM t"),
+        ("expr::CASE_TEST_COLLATION", "", "SELECT CASE a::text WHEN '1' THEN 'one' END FROM t"),
         ("ruleutils::NO_INDENT", "", "EXPLAIN SELECT * FROM t WHERE a = 1"),
         ("ruleutils::RTABLES", "", "SELECT pg_get_viewdef('v')"),
         ("ddl::TOP_LEVEL", "", "CREATE TABLE z2 (a int)"),
