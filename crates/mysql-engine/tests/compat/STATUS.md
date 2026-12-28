@@ -96,7 +96,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 19 | 417 | answer: affected rows, id or info | query/calculated_digits: `UPDATE o JOIN vt s ON o.id = s.id SET o.y = s.x, o.t = s.x, o.d = s.x` |
+| 0 | 19 | 475 | answer: affected rows, id or info | query/calculated_digits: `UPDATE o JOIN vt s ON o.id = s.id SET o.y = s.x, o.t = s.x, o.d = s.x` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
 | 0 | 13 | 124 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 12 | 223 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
@@ -243,7 +243,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 26803 of 29677 answers right (1616 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 27428 of 30360 answers right (1616 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -446,7 +446,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/any_value | 17 | 17 | 8 |
 | query/calculated_digits | 2889 | 3064 | 268 |
 | query/calculated_digits_by_plan | 1431 | 1494 | 114 |
-| query/calculated_digits_of_groups | 709 | 812 | 4 |
+| query/calculated_digits_of_groups | 1334 | 1495 | 4 |
 | query/calculated_digits_of_unions | 81 | 81 | 32 |
 | query/date_ranges_sent | 26 | 30 | 0 |
 | query/day_of_a_query | 35 | 91 | 0 |
