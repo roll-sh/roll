@@ -11,7 +11,7 @@ use crate::catalog::{
     Relation, Table,
 };
 use crate::error::{Error, Result, code};
-use crate::sql::binder::Clause;
+use crate::sql::binder::{Clause, KeyCollation};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
 use crate::sql::expr::{Expr, eval};
 use crate::types::{DataType, Value};
@@ -197,7 +197,7 @@ impl Ddl<'_, '_> {
                 let node = pe.expr.as_deref().unwrap();
                 let mut b = self.binder();
                 // transformPartitionSpec's parse state has no query text: no positions.
-                let (e, no_collation) = b
+                let (e, derived) = b
                     .bind_key(&ta, node, Clause::PartitionKey)
                     .map_err(|e| e.without_position())?;
                 // CheckAttributeType (CHKATYPE_IS_PARTKEY), before anything else.
@@ -218,7 +218,7 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                if no_collation {
+                if derived == KeyCollation::Conflict {
                     return Err(Error::new(
                         code::INVALID_TABLE_DEFINITION,
                         format!("no collation was derived for partition key column {} with collatable type {}", cols.len() + 1, ety.without_typmod().display()),
@@ -280,7 +280,12 @@ impl Ddl<'_, '_> {
                             col: None,
                             expr: Some(self.store_at(Place::Key(&ta), x)?),
                             ty: e.ty(),
-                            collation,
+                            // (What the expression derives goes with the key, as partcollation: rows are placed by it.
+                            // None in a table from before that: the default's, its rows were placed so.)
+                            collation: collation.or(match derived {
+                                KeyCollation::Of(c) => Some(c),
+                                _ => None,
+                            }),
                             opclass,
                         }
                     }
