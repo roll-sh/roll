@@ -230,7 +230,7 @@ async fn definitions_of_tables_are_counted_and_the_oldest_go() {
     let (live, held) = ((LIVE.load(Relaxed) - live) / MB as isize, (room.0.held() - held) / MB);
     println!("{live} MB more, {held} MB counted, {:?}", s.engine.kept());
     assert!(room.0.held() <= SHARE && held > SHARE / MB / 2, "{held} MB are counted");
-    assert!(live <= held as isize + 24, "{live} MB are held, {held} MB counted");
+    assert!(live <= held as isize + 8, "{live} MB are held, {held} MB counted");
 }
 
 /// A snapshot from before another connection's ALTER sees its own rows, or 1412: the same whether the table's old and new
