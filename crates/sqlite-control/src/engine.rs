@@ -297,7 +297,7 @@ impl Engine {
         let who = who(id, payer);
         let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
-            usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
+            usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), work_us: count(u.work_us), ..Default::default() });
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
         if let Some(c) = self.control.get().and_then(Weak::upgrade) {

@@ -102,6 +102,10 @@ pub fn worker_main() -> ! {
                 -1 => {}
                 pid => {
                     workers.insert(id, pid);
+                    // (Said here and not by the worker, which a tenant's code can be in: rolld reads that process's clock.)
+                    if std::io::Write::write_all(&mut &orders, &control::forked(id, pid as u32)).is_err() {
+                        break;
+                    }
                 }
             },
             (Order::End { id }, _) => {
@@ -191,10 +195,21 @@ fn has_memory(limits: &Limits) -> Result<(), String> {
 /// The whole life of a worker.
 fn work(orders: UnixStream, limits: Limits, nursery: u32) -> ! {
     match prepare(&limits, nursery) {
-        Ok(jobs) => obey(orders, limits, jobs),
+        Ok(jobs) => {
+            // (Before its first order: no tenant's code has run here yet, so rolld can believe it. It takes the first of these only.)
+            let _ = std::io::Write::write_all(&mut &orders, &control::began(process_us()));
+            obey(orders, limits, jobs)
+        }
         Err(why) => say(&orders, &why),
     }
     unsafe { libc::_exit(0) }
+}
+
+/// The processor time this process has had, in microseconds.
+fn process_us() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } == 0;
+    if read { t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000 } else { 0 }
 }
 
 /// [`worker_main`] for tests of the confinement: SQL has a function `roll_probe(text)`, which calls `probe`.

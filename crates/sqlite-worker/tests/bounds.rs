@@ -63,6 +63,9 @@ fn probe(what: &str) -> String {
             let rows = [1u8, 0, 0, 0, 0].repeat(12_000);
             if (0..2000).all(|_| say(&[5, 0], &rows)) { "sent" } else { "stopped" }.into()
         }
+        "spin" => loop {
+            std::hint::spin_loop();
+        },
         // It ends its request itself, and says what that cost: 2^64 - 1 rows read, and as many written.
         "bill" => {
             let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0];
@@ -72,6 +75,15 @@ fn probe(what: &str) -> String {
             }
             say(&message, &[]);
             std::thread::sleep(Duration::from_millis(500));
+            String::new()
+        }
+        // It ends its request itself, at no cost, and works on.
+        "works on" => {
+            say(&[6, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[]);
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(1) {
+                std::hint::spin_loop();
+            }
             String::new()
         }
         "threads" => {
@@ -239,6 +251,133 @@ async fn a_worker_cannot_write_its_own_bill() {
     let r = run(&mut c, "SELECT roll_probe('bill')").await.map(|_| ());
     println!("bill: {r:?}; {} rows", billed.load(Relaxed));
     assert!(billed.load(Relaxed) < 20_000_000_000, "{}", billed.load(Relaxed));
+}
+
+/// What a statement works for counts, however few rows it reads, also when it's stopped or its client leaves, who is counted for the
+/// rows too. What it waits for doesn't.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn working_time_is_counted_and_waiting_is_not() {
+    let _turn = TURN.lock().await;
+    let used = Arc::new(std::sync::Mutex::new((0, 0)));
+    let sum = used.clone();
+    let db = Db::open(&pool(|_| {}), common::database().await, move |u| {
+        let mut s = sum.lock().unwrap();
+        *s = (s.0 + u.work_us / 1000, s.1 + u.rows_read);
+    })
+    .unwrap();
+    // (Milliseconds of work, and rows, since the last time.)
+    let since = || std::mem::take(&mut *used.lock().unwrap());
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "SELECT 1").await.unwrap();
+    let first = since();
+    println!("the first statement of a worker: {first:?}");
+    assert!(first.0 < 40, "its start counts: {} ms", first.0);
+    run(&mut c, "CREATE TABLE t(a)").await.unwrap();
+    since();
+
+    let long = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(replace(hex(randomblob(1000000)), '0', 'ab'))) FROM s";
+    let began = std::time::Instant::now();
+    run(&mut c, long).await.unwrap();
+    let (took, (worked, rows)) = (began.elapsed().as_millis() as u64, since());
+    println!("a long function over few rows: {took} ms, worked {worked} ms, {rows} rows");
+    assert!(worked >= 100 && worked <= took + 50 && rows < 1000, "{worked} of {took} ms, {rows} rows");
+
+    let stopped = c.execute(Statement::new("SELECT roll_probe('spin')", vec![]), Bounds { time_ms: 300, ..BOUNDS }).await;
+    let (worked, _) = since();
+    println!("one that was ended: worked {worked} ms");
+    assert!(stopped.is_err() && worked >= 300, "{worked} ms");
+
+    let mut leaves = db.connect().await.unwrap();
+    let endless = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s";
+    let _ = tokio::time::timeout(Duration::from_millis(600), run(&mut leaves, endless)).await;
+    drop(leaves);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (worked, rows) = since();
+    println!("one whose client left: worked {worked} ms, {rows} rows");
+    assert!(worked >= 100 && rows > 1000, "{worked} ms, {rows} rows");
+
+    let (mut writes, mut waits) = (db.connect().await.unwrap(), db.connect().await.unwrap());
+    run(&mut writes, "BEGIN IMMEDIATE").await.unwrap();
+    since();
+    let began = std::time::Instant::now();
+    assert!(run(&mut waits, "INSERT INTO t VALUES (1)").await.is_err(), "the lock is another's");
+    let (took, (worked, _)) = (began.elapsed().as_millis() as u64, since());
+    println!("one that waited: {took} ms, worked {worked} ms");
+    assert!(took >= 1000 && worked < took / 5, "{worked} of {took} ms");
+}
+
+/// However a worker ends, what it had worked until then counts: its database is closed under its statements (deleted, restored, moved),
+/// or a tenant's code worked on after its last answer. Once its nursery is gone, its number may be somebody else's: nothing does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn working_time_is_counted_to_a_workers_end() {
+    let _turn = TURN.lock().await;
+    let open = async || {
+        let billed = Arc::new(AtomicUsize::new(0));
+        let sum = billed.clone();
+        let db = Db::open(&pool(|_| {}), common::database().await, move |u| _ = sum.fetch_add(u.work_us as usize, Relaxed)).unwrap();
+        let mut c = db.connect().await.unwrap();
+        run(&mut c, "SELECT 1").await.unwrap();
+        billed.store(0, Relaxed);
+        (db, c, billed)
+    };
+    let (db, mut c, billed) = open().await;
+    let running = tokio::spawn(async move { run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s").await.is_err() });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    db.close();
+    assert!(running.await.unwrap());
+    assert!(billed.load(Relaxed) >= 400_000, "closed: {} us", billed.load(Relaxed));
+
+    let (db, mut c, billed) = open().await;
+    assert!(run(&mut c, "SELECT roll_probe('works on')").await.is_err());
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(db.try_close());
+    assert!(billed.load(Relaxed) >= 400_000, "worked on: {} us", billed.load(Relaxed));
+
+    let (_db, mut c, billed) = open().await;
+    let parent = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit(')').next()?.split_whitespace().nth(1)?.parse::<u32>().ok());
+    let mine: Vec<u32> = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|p| parent(*p) == Some(std::process::id())).collect();
+    let [nursery] = mine[..] else { panic!("one nursery: {mine:?}") };
+    // (A child of this test's own, which nobody has reaped.)
+    unsafe { libc::kill(nursery as libc::pid_t, libc::SIGKILL) };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(run(&mut c, "SELECT 1").await.is_err());
+    assert_eq!(billed.load(Relaxed), 0, "nobody knows whose clock that would be");
+}
+
+/// Whenever a client leaves, also in the moment in which its commit is answered: a row that is there was counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_written_is_counted_whenever_its_client_leaves() {
+    /// Polled so many times, and then given up when it's woken once more.
+    struct GivenUp<F>(std::pin::Pin<Box<F>>, usize);
+    impl<F: Future> Future for GivenUp<F> {
+        type Output = Option<F::Output>;
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+            if self.1 == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            self.1 -= 1;
+            self.0.as_mut().poll(cx).map(Some)
+        }
+    }
+    let _turn = TURN.lock().await;
+    let billed = Arc::new(AtomicUsize::new(0));
+    let sum = billed.clone();
+    let db = Db::open(&pool(|_| {}), common::database().await, move |u| _ = sum.fetch_add(u.rows_written as usize, Relaxed)).unwrap();
+    let mut keep = db.connect().await.unwrap();
+    run(&mut keep, "CREATE TABLE t(n)").await.unwrap();
+    billed.store(0, Relaxed);
+    let mut left = 0;
+    for polls in (0..5).flat_map(|_| 1..=14) {
+        let mut c = db.connect().await.unwrap();
+        left += GivenUp(Box::pin(run(&mut c, "INSERT INTO t VALUES (1)")), polls).await.is_none() as usize;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let Value::Integer(there) = run(&mut keep, "SELECT count(*) FROM t").await.unwrap().rows[0][0] else { panic!() };
+    println!("{left} left, {there} rows are there");
+    assert!(left > 10 && billed.load(Relaxed) == there as usize, "{there} rows, {} counted, {left} left", billed.load(Relaxed));
 }
 
 /// Nor the node's threads.
