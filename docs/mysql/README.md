@@ -562,6 +562,7 @@ columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
 | `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
 | `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
 | `NULLIF(da, 2) <> v` | 2 is no date |
+| `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
 | `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
 | a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
 | `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
