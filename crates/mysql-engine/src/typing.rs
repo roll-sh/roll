@@ -309,7 +309,8 @@ impl Typing<'_> {
     /// What chooses an ENUM, as its position: beside a number, or as a condition. Anything else as it is.
     pub fn as_position(self, e: Expr) -> Result<Expr> {
         let chooses = |e: &Expr| matches!(e.kind, ExprKind::Case { .. } | ExprKind::Switch { .. }) || matches!(&e.kind, ExprKind::Call { function, .. } if function.0.name() == "if" || is_extreme(function.0.name()));
-        if e.ty.is_string() && (may_be(&e, is_enum) || chooses(&e) && may_be(&e, Type::is_temporal)) { self.as_number(e) } else { Ok(e) }
+        let has_year = |e: &Expr| matches!(&e.kind, ExprKind::Call { function, args } if is_extreme(function.0.name()) && args.iter().any(|a| a.ty.kind == Kind::Year));
+        if e.ty.is_string() && (may_be(&e, is_enum) || chooses(&e) && may_be(&e, Type::is_temporal) || has_year(&e)) { self.as_number(e) } else { Ok(e) }
     }
 
     /// Whether a name is a built-in's, as a call may have it.

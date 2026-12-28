@@ -504,7 +504,7 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
                 env.strict(1292, format!("Truncated incorrect time value: '{s}'"))?;
             }
             // (A text past the end is the end.)
-            Ok(Some(c).filter(|_| c == x || !t.is_numeric()))
+            Ok((c == x || !t.is_numeric()).then_some(c))
         }
         None if v.is_null() => Ok(None),
         None if matches!(v, Value::Json(_)) => json_is_no_date(env).map(|_| None),
@@ -637,6 +637,15 @@ pub fn text_type(bytes: u32, c: Collation) -> Type {
 /// those of one inside an expression do.)
 pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
     cast_as(v, from, to, "(null)", env)
+}
+
+/// [`cast`] of what a row has. A constant is cast before: `CAST(1e20 AS SIGNED)` is the end of BIGINT without a word.
+pub fn cast_of_a_row(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
+    if let Value::Real(r) = v && to.is_integer() && from.kind == Kind::Double && r.abs() >= 9_223_372_036_854_775_808.0 {
+        let text = shown(&to_text(v, from, env), from);
+        env.strict(1292, format!("Truncated incorrect INTEGER value: '{text}'"))?;
+    }
+    cast(v, from, to, env)
 }
 
 /// [`cast`]; `what` is the expression, for messages that name it.

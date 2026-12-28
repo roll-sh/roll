@@ -768,7 +768,7 @@ async fn assigned(cx: &mut Cx<'_>, expressions: &mut Expressions, at: usize, giv
         Given::Value(e) => {
             let v = expressions.value(cx, e, row).await?;
             // (`SET d = d` keeps what a stricter mode refuses, a zero date.)
-            let v = if v == row[at] && e.ty == *ty { v } else { cast::store(&v, &e.ty, ty, &c.name, cx.env)? };
+            let v = if matches!(e.kind, crate::plan::ExprKind::Slot(_)) && v == row[at] && e.ty == *ty { v } else { cast::store(&v, &e.ty, ty, &c.name, cx.env)? };
             // A trigger may still give it another.
             if me.fires(true, RowEvent::Update) { Ok(v) } else { not_null(v, c, ty, false, cx.env) }
         }

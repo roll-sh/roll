@@ -31,15 +31,7 @@ pub(super) static DEFS: &[Def] = &[
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
     def("any_value", 1, 1, |c, e| { unified(c, &[0], e)?; c.ty = c.ty.clone().counted(); Ok(()) }, |c, a, e| give(c, a, 0, e)).nulls(),
     def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |c, a, e| give(c, a, 1, e)).nulls(),
-    def("cast", 1, 1, |_, _| Ok(()), |c, a, e| {
-        let to = c.data::<Type>().expect("cast_to binds it");
-        // (A constant is the end of BIGINT without a word.)
-        if let Value::Real(r) = &a[0] && to.is_integer() && c.args[0].value.is_none() && c.arg(0).kind == Kind::Double && r.abs() >= 9_223_372_036_854_775_808.0 {
-            let text = cast::shown(&cast::to_text(&a[0], c.arg(0), e), c.arg(0));
-            e.strict(1292, format!("Truncated incorrect INTEGER value: '{text}'"))?;
-        }
-        cast::cast_as(&a[0], c.arg(0), to, &c.text, e)
-    }).nulls(),
+    def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
     def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)?), false)))),
     def("sha1", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)?), false)))),
@@ -225,8 +217,8 @@ fn extreme_number(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Resul
         };
     }
     let mut best = cast::to_f64(&a[0], c.arg(0), env)?;
-    for i in 1..a.len() {
-        let r = cast::to_f64(&a[i], c.arg(i), env)?;
+    for (i, v) in a.iter().enumerate().skip(1) {
+        let r = cast::to_f64(v, c.arg(i), env)?;
         if r.partial_cmp(&best) == Some(want) {
             best = r;
         }
