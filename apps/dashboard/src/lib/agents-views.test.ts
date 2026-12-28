@@ -218,7 +218,7 @@ describe("display options", () => {
   const idle = (id: string) => id === "thr_3" || id === "thr_f";
   it("leave off terminals and idle threads; an idle thread stays for what's under it", () => {
     const g = deriveGraph(sample());
-    expect(applyDisplay(g, {}, { idle })).toBe(g);
+    expect(applyDisplay(g, { group: "machine" }, { idle })).toBe(g);
     const noTerm = applyDisplay(g, { hide: ["terminals"] }, { idle });
     expect([...noTerm.nodes.values()].some((n) => n.kind === "terminal")).toBe(false);
     const quiet = applyDisplay(g, { hide: ["idle"] }, { idle });

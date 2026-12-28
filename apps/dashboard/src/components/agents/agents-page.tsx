@@ -1,25 +1,28 @@
 import { HorizonMark, useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { Archive, ArrowLeft, ChevronDown, ChevronUp, MoreHorizontal, Pin, PinOff, Plus, RotateCw, Search, Server, Settings, Share2, X, Zap } from "lucide-react";
+import { createPortal } from "react-dom";
 import { memo, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ShellMenu } from "../shell-context";
 import { Link } from "@/components/link";
-import { isBusy, reachable, type Thread } from "@/lib/agents-api";
+import { isBusy, reachable, type Request, type Thread } from "@/lib/agents-api";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { setActiveClient, type AgentsClient } from "@/lib/agents-client";
 import { absorbChildren, deriveGraph, foldCommands, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
 import { emptyData, runsOf, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import type { Direction, Size } from "@/lib/agents-layout";
 import { closePalette, noteThreadOpen, openPalette, togglePalette } from "@/lib/agents-palette";
+import { useSayHere } from "@/lib/use-here";
 import { useKeyboard } from "@/lib/keyboard-inset";
 import { lastInputWasKeyboard } from "@/lib/input-modality";
 import type { AgentsServices } from "@/lib/agents-services";
-import { hideAgents, isNewAgentKey, newAgentHint, setAgentsView, threadOfView, useAgentsSurface, type AgentsView, type AutomationsView } from "@/lib/agents-surface";
+import { hideAgents, isNewAgentKey, newAgentHint, closeAgentsView, isPage, openedFromPage, SPACE, setAgentsView, threadOfView, useAgentsSurface, type AgentsView, type AutomationsView, type SpacePage } from "@/lib/agents-surface";
 import { isBuilder } from "@/lib/automations-nav";
-import { ALL, applyDisplay, applyView, deleteView, directionOf, focusOn, isPinned, keepProject, loadFocused, pinKey, setFocused as setFocusedIn, pinnedConversations, pinOf, projectOf, viewStorageKey, withDirection, type Pin as PinRec } from "@/lib/agents-views";
+import { ALL, applyDisplay, applyView, byMachine, deleteView, directionOf, focusOn, isEmptyFilter, isPinned, keepProject, machineCards, pinKey, pinnedConversations, pinOf, projectOf, viewStorageKey, withDirection, type Pin as PinRec, type StatusFilter } from "@/lib/agents-views";
 import { desktop, onDesktopDeepLink, useDesktop } from "@/lib/desktop";
 import { LINK_PARAMS, type IntegrationsLink } from "@/lib/integrations-api";
 import { useModelPrefsSync, useOwnerSettings } from "@/lib/owner-settings";
+import { useTitle } from "@/lib/use-title";
 import { useMarkState, useMarkStateValue } from "../mark-state";
 import { SignIn, TokenButton } from "../code/sign-in";
 import { btn } from "../ui";
@@ -27,7 +30,7 @@ import { CenterNote, Trouble } from "./center-note";
 import { AddMachineDialog, type Way as AddWay } from "./add-machine";
 import { AccessNode, AccessProvider, AddMenu, useAccess } from "./access";
 import { withAccess } from "@/lib/agents-access";
-import { AgentsCanvas, type CanvasHandle } from "./agents-canvas";
+import { AgentsCanvas, type CanvasHandle, type CanvasLink } from "./agents-canvas";
 import { AutomationsSheet } from "./automations/sheet";
 import { Notices, useUnseenNotices } from "./automations/notices";
 import { CommandPalette, type PaletteHost } from "./command-palette";
@@ -56,7 +59,11 @@ import { useFocusRescue } from "./focus-rescue";
 import { showCommand } from "./commands";
 import { CloseTerminal, FoldTerminal, showTerminal, TerminalNode } from "./terminal";
 import { threadDone } from "./thread-status";
+import { saySpace } from "@/lib/agents-space";
+import { MachineLists } from "./space-lists";
+import { pageTitle, PlaceBar, placeOf, up, usePlace } from "./space-place";
 import { SidebarToggle, ThreadsSidebar, useSidebarOpen } from "./threads-sidebar";
+import { whereWords } from "./where";
 import { AgentsContext, useAgents, useAgentsSnapshot, useHold, useMarkDriver, type AgentsCtx } from "./use-agents";
 import { useAgentsConnection } from "./use-connection";
 import { apiHost, STUCK_MS } from "@/lib/agents-load";
@@ -139,7 +146,7 @@ export function AgentsPage({
           {!standalone && (
             <div className="absolute inset-x-2 top-2 z-10 flex items-center">
               {menu}
-              <span className="ml-auto">
+              <span className="ml-auto md:hidden">
                 <IconButton label="Close" onClick={hideAgents}><X className="size-4" /></IconButton>
               </span>
             </div>
@@ -222,7 +229,7 @@ export function AgentsSurface({
   const phone = usePhone();
   const sandboxes = useSandboxes(services, client.owner, data);
   const admin = signedInAsAdmin && !demo;
-  const { view } = useAgentsSurface();
+  const { view, page } = useAgentsSurface();
   const [adding, setAdding] = useState<false | AddWay | "any">(false);
   const [showArchived, setShowArchived] = useState(false);
   const [sidebar, setSidebar] = useSidebarOpen(phone);
@@ -231,7 +238,11 @@ export function AgentsSurface({
   const dock = useRef<HTMLDivElement>(null);
   // And the canvas's zoom bar: the prompt bar keeps clear of that.
   const [zoomBar, setZoomBar] = useState<HTMLDivElement | null>(null);
-  const views = useCanvasViews(services.canvas, client.owner, data.canvas?.revision ?? 0);
+  // The page is the canvas with only what it's about (`usePlace`).
+  const place = usePlace(client, page, data);
+  const onlyMachine = page.kind === "machines" ? page.machine : undefined;
+  const focused = page.kind === "project" ? page.project : null;
+  const views = useCanvasViews(services.canvas, client.owner, data.canvas?.revision ?? 0, place);
   const root = useRef<HTMLDivElement | null>(null);
   useFocusRescue(root);
   // The same element as state: the launcher portals into it.
@@ -246,9 +257,16 @@ export function AgentsSurface({
   // A conversation that's gone (deleted, or never loaded here) falls back to the canvas.
   const gone = useGone(view.kind === "thread" ? view.thread : null, !!threadOpen, snap.conn === "live");
   useEffect(() => {
-    if (gone) setAgentsView({ kind: "canvas" });
+    if (gone) closeAgentsView();
   }, [gone]);
-  const shown: AgentsView = gone ? { kind: "canvas" } : view;
+  const shown: AgentsView = gone ? page : view;
+  // In the dashboard the sidebar has the places and the lists; the page keeps one quiet line of its own.
+  const dashboard = chrome === "dashboard";
+  const quiet = dashboard && !phone;
+  // The tab says what's open, and a bot asked beside it is told (`lib/use-here.ts`).
+  const where = dashboard && snap.loaded !== false && (isPage(shown) || threadOpen) ? whereWords(data, page, threadOpen?.value.id) : null;
+  useTitle(where && (threadOpen || page.kind !== "canvas") ? `${where.name} · ${SPACE}` : null);
+  useSayHere(where?.name ?? null, where?.what);
   // The launcher chooses its project and draft once. A direct link can arrive before the first snapshot.
   const launcher = useKept(shown.kind === "new" && snap.loaded !== false && shown);
   const addMachine = useKept(adding);
@@ -304,7 +322,7 @@ export function AgentsSurface({
     if (inSheet?.keys.includes(`t:${thread}`)) setAgentsView({ ...inSheet.view, thread });
     else setAgentsView({ kind: "thread", thread });
   }, []);
-  const close = useCallback(() => setAgentsView({ kind: "canvas" }), []);
+  const close = closeAgentsView;
 
   // Focus comes back to the canvas when a conversation, settings or the launcher closes from the
   // keyboard (it was lost with the panel): the card of what was open, else what had focus on the
@@ -322,7 +340,7 @@ export function AgentsSurface({
   useEffect(() => {
     const before = wasShown.current;
     wasShown.current = shown;
-    if (shown.kind !== "canvas" || before.kind === "canvas") return;
+    if (!isPage(shown) || isPage(before)) return;
     // A touch screen shows the tapped card's finger-sized tools (globals.css, `data-tapped`): the
     // tap that opened what just closed (Escape, ×, Back) did its job, so the canvas comes back clear.
     const touch = window.matchMedia("(hover: none)").matches;
@@ -355,12 +373,12 @@ export function AgentsSurface({
         showCommand(key.slice(2));
       }
       pendingFocus.current = key;
-      setAgentsView({ kind: "canvas" });
+      setAgentsView(placeOf(client.data, agentsSurface.get().page, key));
       // Again once the canvas has the node (and has measured it). A command opens on its machine's
       // card: that only has to be in view.
       for (const ms of [80, 420]) setTimeout(() => (key.startsWith("x:") ? canvas.current?.reveal(key) : canvas.current?.focus(key)), ms);
     },
-    [openThread],
+    [client, openThread],
   );
   // The desktop app's Agents window: status for the tray, and its links.
   useDesktop(chrome === "window" && !demo ? data : null, focus);
@@ -376,20 +394,12 @@ export function AgentsSurface({
     [chrome, startNew],
   );
 
-  // "Focus on this project only": the canvas, the sidebar and the counts scoped to one project,
-  // remembered per view on this device, until Escape or the chip's ×.
-  const viewId = views.current.id;
-  const [focusedBy, setFocusedBy] = useState<Record<string, string>>(() => loadFocused(client.owner));
-  const focused = focusedBy[viewId] ?? null;
-  const focusProject = useCallback(
-    (project: string | null) => {
-      setFocusedBy((all) => setFocusedIn(client.owner, all, viewId, project));
-      if (project) setAgentsView({ kind: "canvas" });
-      // The tap that drilled in did its job: its card's finger-sized tools would cover the next view.
-      for (const el of document.querySelectorAll("[data-card][data-tapped]")) el.removeAttribute("data-tapped");
-    },
-    [client.owner, viewId],
-  );
+  // "Focus on this project only": the project's own page, until Escape or the way back in the bar.
+  const focusProject = useCallback((project: string | null) => {
+    setAgentsView(project ? { kind: "project", project } : { kind: "canvas" });
+    // The tap that drilled in did its job: its card's finger-sized tools would cover the next view.
+    for (const el of document.querySelectorAll("[data-card][data-tapped]")) el.removeAttribute("data-tapped");
+  }, []);
   // Stable, for the memoised sidebar.
   const showAll = useCallback(() => focusProject(null), [focusProject]);
   const openAddMachine = useCallback(() => setAdding("any"), []);
@@ -398,10 +408,12 @@ export function AgentsSurface({
     window.addEventListener(ADD_MACHINE_EVENT, openAddMachine);
     return () => window.removeEventListener(ADD_MACHINE_EVENT, openAddMachine);
   }, [openAddMachine]);
-  const focusedGone = focused !== null && data.projects.size > 0 && !data.projects.has(focused);
+  // Its machine or project was removed: back to where the others are.
+  const missing = onlyMachine ? !data.machines.has(onlyMachine) : !!focused && !data.projects.has(focused);
+  const pageGone = useGone(onlyMachine ?? focused, !missing, snap.conn === "live" && snap.loaded !== false);
   useEffect(() => {
-    if (focusedGone) focusProject(null);
-  }, [focusedGone, focusProject]);
+    if (pageGone) setAgentsView(onlyMachine ? { kind: "machines" } : { kind: "canvas" });
+  }, [pageGone, onlyMachine]);
   const prefs = useOwnerSettings(services?.settings, client.owner, data.settings?.revision ?? 0);
   // The model picker's favourites and recent models follow the owner (a share's replay has no services).
   useModelPrefsSync(prefs, services ? prefs.save : null);
@@ -482,8 +494,9 @@ export function AgentsSurface({
 
   // Escape: back to the canvas, and from the canvas back to the previous page. Not while typing, except in
   // an empty composer (it has focus in a conversation, so Escape would never leave otherwise). A
-  // page opened straight into a conversation (a change page's link) goes back to that page.
-  const enteredAt = useRef(onClose && shown.kind === "thread" ? shown.thread : null);
+  // page opened straight into a conversation (a change page's link) goes back to that page; one that was
+  // opened from the canvas and reloaded is still the canvas's.
+  const enteredAt = useRef(onClose && shown.kind === "thread" && !openedFromPage() ? shown.thread : null);
   if (enteredAt.current && !(shown.kind === "thread" && shown.thread === enteredAt.current)) enteredAt.current = null;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -502,7 +515,8 @@ export function AgentsSurface({
       // The automations sheet goes up one level; from its list, it closes.
       if (shown.kind === "automations") (sheetBack.current ?? close)();
       else if (enteredAt.current) onClose?.();
-      else if (shown.kind !== "canvas") close();
+      else if (!isPage(shown)) close();
+      else if (shown.kind !== "canvas") setAgentsView(up(shown));
       else onClose?.();
     };
     window.addEventListener("keydown", onKey);
@@ -536,10 +550,13 @@ export function AgentsSurface({
 
   const all = rolling(data);
   // Focused on one project: its counts only.
-  const inFocus = (thread: string) => !focused || data.threads.get(thread)?.value.project === focused;
-  const working = focused ? all.busy.filter((t) => t.project === focused) : all.busy;
-  const requests = focused ? all.requests.filter((r) => inFocus(r.thread)) : all.requests;
-  const toggleAutomations = useCallback(() => setAgentsView(shown.kind === "automations" ? { kind: "canvas" } : { kind: "automations" }), [shown.kind]);
+  const inFocus = (thread: string) => {
+    const r = data.threads.get(thread);
+    return focused ? r?.value.project === focused : !onlyMachine || r?.machine === onlyMachine;
+  };
+  const working = all.busy.filter((t) => inFocus(t.id));
+  const requests = all.requests.filter((r) => inFocus(r.thread));
+  const toggleAutomations = useCallback(() => shown.kind === "automations" ? closeAgentsView() : setAgentsView({ kind: "automations" }), [shown.kind]);
   // Notices nobody saw (A12): the automations button says so and opens them.
   const unseen = useUnseenNotices(client, services.automations);
   const newNotices = unseen > 0 ? `${unseen} new notice${unseen === 1 ? "" : "s"}` : "";
@@ -563,7 +580,7 @@ export function AgentsSurface({
   const display = views.current.display;
   const bots = useSandboxBots(demo ? null : client.owner, data.machines, chrome === "window");
   // Count each bot once, just as it appears on its machine. Its requests open in chat.
-  const botCount = (status: "running" | "waiting") => focused ? 0 : botsInView(data, bots, { status: [status] }, display, Date.now()).count;
+  const botCount = (status: "running" | "waiting") => focused ? 0 : botsInView(data, bots, { ...views.only, status: [status] }, display, Date.now()).count;
   const running = working.filter((t) => t.status !== "waiting").length + botCount("running");
   const asking = botCount("waiting");
   const direction = directionOf(display, phone);
@@ -594,17 +611,19 @@ export function AgentsSurface({
     [showArchived, archived, views, direction, setDirection, display, setDisplay, focused, focusProject, nextNeedsMe, bulk.run],
   );
   const hint = useSyncExternalStore(noSubscribe, () => newAgentHint(navigator.platform), () => "⌘N");
+  // On a machine's or a project's page, there.
+  const on = onlyMachine && reachable(data.machines.get(onlyMachine)?.value) ? onlyMachine : undefined;
   const end = (
     <>
       <button
-        onClick={() => startNew()}
+        onClick={() => startNew(focused ?? undefined, on ? { machine: on } : undefined)}
         className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg pr-2.5 pl-2 @max-[640px]/agents-header:ml-0.5 @max-[640px]/agents-header:w-7 @max-[640px]/agents-header:justify-center @max-[640px]/agents-header:px-0 text-[12.5px] font-medium tracking-[-0.01em] text-bg shadow-card inset-shadow-[0_1px_0_rgb(255_255_255/0.25)] transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97]"
-        title={`New agent (${hint})`}
+        title={on || focused ? `New agent ${focused ? "in" : "on"} ${place?.name}` : `New agent (${hint})`}
       >
         <Plus className="size-3.5" strokeWidth={2} />
         <span className="@max-[640px]/agents-header:sr-only">New agent</span>
       </button>
-      {onClose && (
+      {onClose && phone && (
         <>
           <span className="mx-1 h-4 w-px bg-line-2 max-sm:hidden" aria-hidden />
           <IconButton label="Close (Esc)" onClick={onClose}>
@@ -615,18 +634,56 @@ export function AgentsSurface({
     </>
   );
 
+  const status = ((): [dot: string, label: string] => {
+    // "All idle" only when it's true: not beside something waiting, not with every machine offline.
+    const anyOnline = [...data.machines.values()].some((r) => reachable(r.value));
+    if (snap.conn === "error") return ["bg-danger", snap.loaded === false ? "Not loaded" : (snap.error ?? "Can't reach roll")];
+    if (snap.conn !== "live") return ["bg-subtle", "Reconnecting…"];
+    if (running) return ["pulse-dot bg-accent", `${running} running`];
+    if (asking) return ["bg-accent", phone ? "Waiting" : asking === 1 ? "1 bot needs you" : `${asking} bots need you`];
+    if (!data.machines.size) return ["bg-subtle", "No machines yet"];
+    if (!anyOnline) return ["bg-subtle", data.machines.size === 1 ? "Machine offline" : "Machines offline"];
+    return ["bg-ok", requests.length ? "Nothing running" : "All idle"];
+  })();
+  const more = (
+    <Menu
+      label="More"
+      trigger={<MoreHorizontal className="size-4" strokeWidth={1.75} />}
+      items={[
+        phone && { label: shown.kind === "automations" ? "Close automations" : newNotices ? `Automations · ${newNotices}` : "Automations", icon: <Zap />, onSelect: openAutomations },
+        (phone || quiet) && { label: "Add a machine", icon: <Server />, onSelect: () => setAdding("any") },
+        phone && { label: "Settings", icon: <Settings />, onSelect: () => setAgentsView({ kind: "settings", target: "owner" }) },
+        archived > 0 && { label: `${showArchived ? "Hide" : "Show"} archived (${archived})`, icon: <Archive />, onSelect: () => setShowArchived((s) => !s) },
+        // In the agents' own settings (it was a page outside the agents, the general dashboard's).
+        !demo && !quiet && { label: "Shared links", icon: <Share2 />, onSelect: () => openSettings("owner", "Shared links") },
+      ]}
+    />
+  );
+  // What the dashboard's sidebar says beside its places (`agents-space.ts`).
+  const loaded = snap.loaded !== false;
+  const team = [...bots.values()].flat();
+  const needsCount = all.requests.length + team.filter((b) => b.kind === "asks").length;
+  const runningCount = all.busy.filter((t) => t.status !== "waiting").length + team.filter((b) => b.kind === "working").length;
+  useLayoutEffect(() => {
+    if (dashboard) saySpace(loaded ? { needs: needsCount, running: runningCount, machines: data.machines.size, notices: unseen } : { needs: undefined, running: undefined, machines: undefined, notices: undefined });
+  }, [dashboard, loaded, needsCount, runningCount, data.machines.size, unseen]);
+  const lists = useMemo(() => <MachineLists data={data} onAdd={setAdding} />, [data]);
+  // The canvas's own controls stand in the page's one line, between its name and New agent.
+  const [bar, setBar] = useState<HTMLElement | null>(null);
+
   return (
     <AgentsLayer><AgentsContext.Provider value={ctx}>
       <div ref={attachRoot} className="relative flex h-full min-h-0 flex-col bg-bg text-fg">
         {/* The full window drives the logo itself (in the dashboard, the shell already does). */}
         {chrome === "window" && <MarkDriver client={client} />}
         <div className="flex min-h-0 flex-1 flex-col">
+          {!quiet && (
           <header className="@container/agents-header chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region data-titlebar>
             <span className="flex shrink-0 items-center gap-2.5 max-sm:gap-1.5">
               {menu}
-              <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />
-              {chrome === "window" ? <WindowHome /> : <HeaderMark className={admin ? "@max-[23rem]/agents-header:hidden" : undefined} />}
-              <h2 className="text-[14px] font-[590] tracking-[-0.02em]">Agents</h2>
+              {!dashboard && <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />}
+              {!dashboard && <WindowHome />}
+              <h2 className="min-w-0 truncate text-[14px] font-[590] tracking-[-0.02em]">{page.kind === "canvas" && !dashboard ? SPACE : pageTitle(page, data)}</h2>
               {admin && (
                 <span data-nodrag>
                   <OwnerSwitcher owner={client.owner} className="w-36 @max-[1010px]/agents-header:w-auto" />
@@ -638,28 +695,10 @@ export function AgentsSurface({
                 anything: the search shortens (1100), the owner is their picture (1010), what waits is its number (910), the
                 search is its icon (820), the words show only whole (715: else on a second line, clipped), New agent is its + (640). */}
             <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted @max-[715px]/agents-header:h-[22px] @max-[715px]/agents-header:flex-1 @max-[715px]/agents-header:flex-wrap @max-[715px]/agents-header:overflow-y-clip">
-              {(() => {
-                // "All idle" only when it's true: not beside something waiting, not with every machine offline.
-                const anyOnline = [...data.machines.values()].some((r) => reachable(r.value));
-                const status = () => {
-                  if (snap.conn === "error") return ["bg-danger", snap.loaded === false ? "Not loaded" : (snap.error ?? "Can't reach roll")];
-                  if (snap.conn !== "live") return ["bg-subtle", "Reconnecting…"];
-                  if (running) return ["pulse-dot bg-accent", `${running} running`];
-                  if (asking) return ["bg-accent", phone ? "Waiting" : asking === 1 ? "1 bot needs you" : `${asking} bots need you`];
-                  if (!data.machines.size) return ["bg-subtle", "No machines yet"];
-                  if (!anyOnline) return ["bg-subtle", data.machines.size === 1 ? "Machine offline" : "Machines offline"];
-                  return ["bg-ok", requests.length ? "Nothing running" : "All idle"];
-                };
-                const [dot, label] = status();
-                return (
-                  <>
-                    <span className="flex h-[22px] shrink-0 items-center" title={label}>
-                      <span className={`size-1.5 rounded-full ${dot}`} aria-hidden />
-                    </span>
-                    <span className="truncate @max-[715px]/agents-header:order-1">{label}</span>
-                  </>
-                );
-              })()}
+              <span className="flex h-[22px] shrink-0 items-center" title={status[1]}>
+                <span className={`size-1.5 rounded-full ${status[0]}`} aria-hidden />
+              </span>
+              <span className="truncate @max-[715px]/agents-header:order-1">{status[1]}</span>
               {requests.length > 0 && (
                 <button
                   onClick={() => openThread(requests[0].thread)}
@@ -696,41 +735,51 @@ export function AgentsSurface({
                 <IconButton label="Add a machine" onClick={() => setAdding("any")}>
                   <Server className="size-4" strokeWidth={1.75} />
                 </IconButton>
-                <IconButton label="Agents settings (⌘,)" onClick={() => setAgentsView({ kind: "settings", target: "owner" })}>
+                <IconButton label="Settings (⌘,)" onClick={() => setAgentsView({ kind: "settings", target: "owner" })}>
                   <Settings className="size-4" strokeWidth={1.75} />
                 </IconButton>
               </span>
-              <Menu
-                label="More"
-                trigger={<MoreHorizontal className="size-4" strokeWidth={1.75} />}
-                items={[
-                  phone && { label: shown.kind === "automations" ? "Close automations" : newNotices ? `Automations · ${newNotices}` : "Automations", icon: <Zap />, onSelect: openAutomations },
-                  phone && { label: "Add a machine", icon: <Server />, onSelect: () => setAdding("any") },
-                  phone && { label: "Agents settings", icon: <Settings />, onSelect: () => setAgentsView({ kind: "settings", target: "owner" }) },
-                  archived > 0 && { label: `${showArchived ? "Hide" : "Show"} archived (${archived})`, icon: <Archive />, onSelect: () => setShowArchived((s) => !s) },
-                  // In the agents' own settings (it was a page outside the agents, the general dashboard's).
-                  !demo && { label: "Shared links", icon: <Share2 />, onSelect: () => openSettings("owner", "Shared links") },
-                ]}
-              />
+              {more}
               {end}
             </span>
           </header>
+          )}
           <div className="relative flex min-h-0 flex-1">
-            <ThreadsSidebar data={data} open={sidebar} setOpen={setSidebar} phone={phone} openThread={shown.kind === "thread" ? shown.thread : null} only={focused} onShowAll={showAll} onAddMachine={openAddMachine} />
+            <ThreadsSidebar data={data} open={sidebar} setOpen={setSidebar} phone={phone} openThread={shown.kind === "thread" ? shown.thread : null} only={dashboard ? null : focused} onShowAll={showAll} onAddMachine={openAddMachine} inline={dashboard} below={lists} here={focused ?? undefined} />
             {/* The canvas and the right sheet beside it; the sheet slides in past its right edge. */}
             <div className="relative flex min-h-0 min-w-0 flex-1 overflow-x-clip">
             {/* The working area: an inset panel one step up from the chrome (Linear's inverted L). It
                 folds to nothing (still mounted) under a maximized builder, as the sheet grows over it. */}
             <div
-              data-waiting={(phone && shown.kind === "canvas" && layoutOf(display) === "canvas" && requests.length > 0) || undefined}
+              data-waiting={(phone && isPage(shown) && layoutOf(display) === "canvas" && requests.length > 0) || undefined}
               data-folded={wide || undefined}
               inert={wide}
               aria-hidden={wide || undefined}
-              className={`relative min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas ${phone ? "" : `mb-2 rounded-xl border-line transition-[margin,border-width,opacity] duration-[260ms] ease-(--ease-drawer) motion-reduce:transition-none ${wide ? "mx-0 border-0 opacity-0" : "mx-2 border"}`}`}
+              className={`relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas ${phone ? "" : quiet ? (wide ? "opacity-0" : "") : `mb-2 rounded-xl border-line transition-[margin,border-width,opacity] duration-[260ms] ease-(--ease-drawer) motion-reduce:transition-none ${wide ? "mx-0 border-0 opacity-0" : "mx-2 border"}`}`}
             >
+              {quiet && (
+                <header className="@container/agents-header relative z-10 flex min-h-[43px] shrink-0 items-start border-b border-line" data-drag-region data-titlebar>
+                  <div ref={setBar} className="flex min-w-0 flex-1" />
+                  <span className="flex h-[43px] shrink-0 items-center gap-0.5 pr-2 pl-1 text-muted" data-nodrag>
+                    {snap.conn !== "live" && (
+                      <span aria-live="polite" className="mr-1.5 flex max-w-56 items-center gap-2 text-[12px]">
+                        <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${status[0]}`} />
+                        <span className="truncate">{status[1]}</span>
+                      </span>
+                    )}
+                    {admin && <OwnerSwitcher owner={client.owner} className="mr-1 w-36 @max-[1010px]/agents-header:w-auto" />}
+                    <IconButton label="Command palette" title="Search, run an action, or say what to do (⌘K)" onClick={() => openPalette()}>
+                      <Search className="size-4" strokeWidth={1.75} />
+                    </IconButton>
+                    {more}
+                    {end}
+                  </span>
+                </header>
+              )}
               {/* Live beside the automations sheet; hidden (still mounted) under a maximized builder. */}
-              <div className="contents">
+              <div className="min-h-0 flex-1">
                     <CanvasView
+                      bar={quiet ? bar : undefined}
                       canvasRef={canvas}
                       data={data}
                       bots={bots}
@@ -738,6 +787,7 @@ export function AgentsSurface({
                       views={views}
                       direction={direction}
                       onDirection={setDirection}
+                      page={page}
                       focused={focused}
                       onFocus={focusProject}
                       pendingFocus={pendingFocus}
@@ -751,6 +801,7 @@ export function AgentsSurface({
                       bulk={bulk}
                       onAddMachine={snap.loaded !== false && data.machines.size === 0 && snap.conn !== "connecting" ? openAddMachine : undefined}
                       onAdd={setAdding}
+                      onElsewhere={focus}
                     />
               </div>
               {snap.loaded === false && (
@@ -761,11 +812,12 @@ export function AgentsSurface({
               <AnimatePresence initial={false}>{launchError && <LaunchError key={launchError} text={launchError} />}</AnimatePresence>
               {/* Beside an open conversation too (the canvas narrows; the draft stays); on a phone, under what's waiting. */}
               {/* A phone's "Waiting for you" rides over the canvas; a list or board has them under Needs you (it covered 40% of them). */}
-              {data.machines.size > 0 && <PromptBar ref={dock} zoomBar={zoomBar} above={phone && shown.kind === "canvas" && layoutOf(display) === "canvas" && requests.length > 0 && <PhoneWaiting client={client} />} />}
+              {data.machines.size > 0 && <PromptBar ref={dock} zoomBar={zoomBar} on={{ machine: onlyMachine ?? (focused ? data.projects.get(focused)?.machine : undefined), project: focused ?? undefined }} above={phone && isPage(shown) && layoutOf(display) === "canvas" && requests.length > 0 && <PhoneWaiting client={client} requests={requests} />} />}
             </div>
             <RightDock
               phone={phone}
               wide={wide}
+              top={quiet}
               pane={
                 shown.kind === "thread" && threadOpen
                   ? {
@@ -875,16 +927,6 @@ function LaunchError({ text }: { text: string }) {
     >
       {text}
     </motion.p>
-  );
-}
-
-/** The dashboard surface's logo: the Horizon mark, following the shared state. */
-function HeaderMark({ className = "" }: { className?: string }) {
-  const state = useMarkStateValue();
-  return (
-    <span className={`flex items-center ${className}`} aria-hidden>
-      <HorizonMark state={state} size={22} label="" />
-    </span>
   );
 }
 
@@ -1053,6 +1095,8 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
 });
 
 function CanvasViewBody({
+  bar,
+  page,
   canvasRef,
   data,
   bots,
@@ -1073,7 +1117,12 @@ function CanvasViewBody({
   bulk,
   onAddMachine,
   onAdd,
+  onElsewhere,
 }: {
+  /** In the dashboard: where its controls stand (the page's one line); `null` until that's there. Unset: over the canvas. */
+  bar?: HTMLElement | null;
+  /** Which of the space's places the canvas is. */
+  page: SpacePage;
   canvasRef: React.RefObject<CanvasHandle | null>;
   data: AgentsClient["data"];
   bots: SandboxBots;
@@ -1098,12 +1147,18 @@ function CanvasViewBody({
   onAddMachine?: () => void;
   /** The toolbar's "+ Add": a machine, opening on the way picked. */
   onAdd?: (way: AddWay) => void;
+  /** Show a card this place doesn't have where it is. */
+  onElsewhere: (key: string) => void;
 }) {
   const { client, owner, readOnly } = useAgents();
   const view = views.current;
+  const machine = page.kind === "machines" ? page.machine : undefined;
+  // The machines alone, every one a card.
+  const cards = page.kind === "machines" && !machine;
   // Deferred: the field updates at once and the canvas follows in an interruptible render (each
   // key re-laid out every card: ~150 ms a key at 200 threads).
-  const filter = useDeferredValue(views.filter);
+  const picked = useMemo(() => (views.only ? { ...views.filter, ...views.only } : views.filter), [views.filter, views.only]);
+  const filter = useDeferredValue(picked);
   // The same threads as a list or a board (the view's layout). The canvas isn't mounted under them:
   // kept hidden it rendered every card again on each record of the stream (at 1000 threads that
   // was most of every frame); its frame is remembered per view, so it comes back where it was.
@@ -1154,7 +1209,10 @@ function CanvasViewBody({
   useEffect(() => revealProject(null), [view.id, display.hide?.includes("emptyProjects")]);
   const viewed = useMemo(() => {
     const now = Date.now();
+    if (cards) return machineCards(whole, data, filter);
     const g = applyView(whole, data, { filter, pins: view.pins }, now, focused ? [] : visibleBots.keys());
+    // The machines what's shown runs on; Everything has the others too.
+    const used = new Set(g.edges.filter((e) => e.from.startsWith("m:") && e.to.startsWith("p:")).map((e) => e.from.slice(2)));
     return applyDisplay(g, display, {
       keepProject: (id) => id === focused || id === revealedProject || !!filter.projects?.includes(id) || !!data.projects.get(id)?.value.clone_status,
       // Idle: nothing going on and nothing unseen (a finished run you haven't opened stays).
@@ -1165,9 +1223,12 @@ function CanvasViewBody({
         const last = t.active_run ? data.runs.get(t.active_run)?.value : runs[runs.length - 1];
         return !isBusy(t.status) && t.status !== "error" && t.pending_requests === 0 && !threadDone(t, last);
       },
+      keepMachine: (id) => page.kind === "canvas" || visibleBots.has(id) || used.has(id),
       name: (k) => data.projects.get(k.slice(2))?.value.name ?? k,
     });
-  }, [whole, data, filter, view.pins, display, focused, revealedProject, visibleBots]);
+  }, [whole, data, filter, view.pins, display, focused, revealedProject, visibleBots, cards, page.kind]);
+  // Arranged by project: a machine's card has no projects on it, they stand on their own.
+  const loose = !byMachine(display);
   const narrowed = useMemo(() => (focused ? focusOn(viewed, `p:${focused}`) : viewed), [viewed, focused]);
   // The canvas at scale (docs/code/agents.md, "Canvas"): the overview shows each project's work
   // that matters now and folds its quiet threads into one card; drilled into a project (its space,
@@ -1217,8 +1278,11 @@ function CanvasViewBody({
         }),
       drill: (project) => onFocus(project),
       drilled: focused,
+      enter: (id) => setAgentsView({ kind: "machines", machine: id }),
+      entered: machine,
+      loose,
     }),
-    [folds.folded, onFocus, focused],
+    [folds.folded, onFocus, focused, machine, loose],
   );
   const folded = folds.graph;
   // What Fit frames when everything is too much to read: work going on, waiting on you or failed.
@@ -1244,13 +1308,17 @@ function CanvasViewBody({
   // Where machines reach models: cards in a column of their own, lines from the machines that use
   // them (`components/agents/access.tsx`). Not inside one project's space.
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
-  const access = useAccess(machines, (k) => canvasRef.current?.reveal(k));
+  const access = useAccess(machines, (k) => (shaped.current?.nodes.has(k) ? canvasRef.current?.reveal(k) : onElsewhere(k)));
   // The commands on a machine show on its card too, not as cards that come and go.
   const folding = useMemo(() => foldCommands(absorbed.graph), [absorbed.graph]);
   const host = useSameMap(useMemo(() => new Map([...absorbed.host, ...folding.host]), [absorbed.host, folding.host]));
-  const withCards = useMemo(() => (focused || !canvasShown ? folding.graph : withAccess(folding.graph, access.cards)), [folding.graph, access.cards, focused, canvasShown]);
+  // Everything and Machines have all of them; anywhere else, only what the machines there go through or host.
+  const accessCards = useMemo(() => (page.kind === "canvas" || cards ? access.cards : access.cards.filter((c) => access.links.some((l) => l.to === c.key && folding.graph.nodes.has(l.from)))), [access.cards, access.links, page.kind, cards, folding.graph]);
+  const withCards = useMemo(() => (canvasShown ? withAccess(folding.graph, accessCards) : folding.graph), [folding.graph, accessCards, canvasShown]);
   const graph = useMemo(() => (shaped.current = sameGraph(shaped.current, withCards)), [withCards]);
-  const links = useMemo(() => access.links.filter((l) => graph.nodes.has(l.from) && graph.nodes.has(l.to)), [access.links, graph]);
+  // By project no tree says where a project runs: a line to its machine does.
+  const runs = useMemo(() => (loose ? whole.edges.flatMap((e): CanvasLink[] => (e.from.startsWith("m:") && e.to.startsWith("p:") ? [{ key: `${e.to}>${e.from}`, from: e.to, to: e.from, kind: "runs", state: "on", tint: e.tint }] : [])) : []), [whole.edges, loose]);
+  const links = useMemo(() => [...runs, ...access.links].filter((l) => graph.nodes.has(l.from) && graph.nodes.has(l.to)), [runs, access.links, graph]);
   const inside = useMemo(() => insideRows(data, absorbed.inside), [data, absorbed.inside]);
   useLayoutEffect(() => {
     latestInside.current = inside;
@@ -1290,12 +1358,17 @@ function CanvasViewBody({
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [visible, focused, viewed, onFocus]);
-  // Enter on a machine or project card opens its settings beside the canvas.
-  const onOpen = useCallback((key: string) => {
-    if (!key.startsWith("m:") && !key.startsWith("p:")) return false;
-    setAgentsView({ kind: "settings", target: key });
-    return true;
-  }, []);
+  // Enter on a machine or project card goes into it, as a click does; in its own place, its settings.
+  const onOpen = useCallback(
+    (key: string) => {
+      const id = key.slice(2);
+      if (key.startsWith("m:")) setAgentsView(id === machine ? { kind: "settings", target: key } : { kind: "machines", machine: id });
+      else if (key.startsWith("p:")) setAgentsView(id === focused ? { kind: "settings", target: key } : { kind: "project", project: id });
+      else return false;
+      return true;
+    },
+    [machine, focused],
+  );
   // Pinned conversations and diffs need their thread's detail.
   const followed = view.pins
     .filter((p) => p.kind !== "terminal" && data.threads.has(p.id))
@@ -1318,6 +1391,8 @@ function CanvasViewBody({
     const t = setTimeout(() => canvasRef.current?.reveal(added[added.length - 1]), 320);
     return () => clearTimeout(t);
   }, [view.id, view.pins, canvasRef]);
+  // Sent to its own place once: not again if it isn't there either.
+  const elsewhere = useRef<string | null>(null);
   // Show a node asked for before the canvas had it (a deep link, a new sandbox).
   useEffect(() => {
     const k = pendingFocus.current;
@@ -1334,7 +1409,7 @@ function CanvasViewBody({
         return;
       }
       // Not in this view: All has everything.
-      if (view.id !== ALL && whole.nodes.has(k)) views.select(ALL);
+      if (whole.nodes.has(k) && pendingFocus.current !== elsewhere.current) onElsewhere((elsewhere.current = k));
       return;
     }
     pendingFocus.current = null;
@@ -1370,9 +1445,10 @@ function CanvasViewBody({
   const empty = graph.nodes.size === 0 && whole.nodes.size > 0;
   // What this layout shows: the bulk bar says how many selected threads it doesn't.
   const shownIds = useMemo(() => new Set(layout === "canvas" ? [...graph.nodes.values()].filter((n) => n.kind === "thread").map((n) => n.id) : collection.rows.map((r) => r.id)), [layout, graph, collection.rows]);
+  const viewsBar = <ViewsBar place={page.kind === "canvas" ? undefined : <PlaceBar page={page} data={data} phone={phone} />} title={bar === undefined ? undefined : "Everything"} views={views} data={data} bots={bots} active={visible} phone={phone} reveal={(k) => canvasRef.current?.reveal(k)} focused={focused ?? undefined} />;
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <ViewsBar views={views} data={data} bots={bots} active={visible} phone={phone} reveal={(k) => canvasRef.current?.reveal(k)} focused={focused ? { id: focused, name: data.projects.get(focused)?.value.name ?? "project", clear: () => onFocus(null) } : undefined} />
+      {bar === undefined ? viewsBar : bar && createPortal(viewsBar, bar)}
       <BulkBar data={data} bulk={bulk} phone={phone} visible={shownIds} />
       <div className="relative min-h-0 flex-1">
         {layout !== "canvas" && (
@@ -1389,6 +1465,8 @@ function CanvasViewBody({
             ref={canvasRef}
             graph={graph}
             storageKey={viewStorageKey(owner, view.id)}
+            fleeting={page.kind === "needs" || page.kind === "running"}
+            hosted={loose && !cards}
             order={view.order}
             onOrder={views.setOrder}
             fitKey={`${JSON.stringify(filter)}|${focused ?? ""}|${display.group ?? ""}|${display.hide?.join() ?? ""}|${display.density ?? ""}`}
@@ -1411,7 +1489,7 @@ function CanvasViewBody({
             onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}
             onDisconnect={access.ctx.editable ? access.onDisconnect : undefined}
             tools={onAdd && !readOnly && <AddMenu onMachine={onAdd} hasGateway={access.cards.some((c) => c.kind === "gateway")} onPool={access.addPool} hasPool={access.hasPool} onModelAccess={access.addModelAccess} />}
-            overlay={empty && <EmptyView name={view.id === ALL ? null : view.name} waitingOnly={filter.status?.length === 1 && filter.status[0] === "waiting"} onAll={() => (view.id === ALL ? views.setFilter({}) : views.select(ALL))} />}
+            overlay={empty && <EmptyView name={view.id === ALL ? null : view.name} only={filter.status?.length === 1 ? filter.status[0] : undefined} filtered={!!views.only && !isEmptyFilter(views.filter)} onAll={() => (view.id === ALL || (views.only && !isEmptyFilter(views.filter)) ? views.setFilter({}) : views.select(ALL))} />}
           />
           </CanvasFoldsProvider>
         </CanvasProjectsProvider>
@@ -1433,14 +1511,21 @@ function useSameMap(next: ReadonlyMap<string, string>): ReadonlyMap<string, stri
 const EMPTY_DATA = emptyData();
 
 /** A view that picks nothing right now: say so calmly, and the way back to everything. */
-function EmptyView({ name, waitingOnly, onAll }: { name: string | null; waitingOnly: boolean; onAll: () => void }) {
+function EmptyView({ name, only, filtered, onAll }: { name: string | null; only?: StatusFilter; filtered: boolean; onAll: () => void }) {
+  const [says, how] = filtered
+    ? ["Nothing here matches the filter", "Agents show up here as soon as they match."]
+    : only === "waiting"
+      ? ["Nothing is waiting on you", "Requests show up here the moment an agent asks."]
+      : only === "running"
+        ? ["Nothing is running", "Agents show up here the moment they start working."]
+        : [name ? `Nothing in ${name} right now` : "No threads match the filter", "Threads show up here as soon as they match."];
   return (
     <div className="fade-in pointer-events-none absolute inset-0 grid place-items-center px-6 text-center">
       <div className="pointer-events-auto space-y-2">
-        <p className="text-[13.5px] font-medium tracking-[-0.01em]">{waitingOnly ? "Nothing is waiting on you" : name ? `Nothing in ${name} right now` : "No threads match the filter"}</p>
-        <p className="text-[12.5px] text-subtle">{waitingOnly ? "Requests show up here the moment an agent asks." : "Threads show up here as soon as they match."}</p>
+        <p className="text-[13.5px] font-medium tracking-[-0.01em]">{says}</p>
+        <p className="text-[12.5px] text-subtle">{how}</p>
         <button onClick={onAll} className="text-[12.5px] text-accent hover:underline">
-          {name ? "Show all" : "Clear the filter"}
+          {name && !filtered ? "Show all" : "Clear the filter"}
         </button>
       </div>
     </div>
@@ -1507,10 +1592,9 @@ function defaultSize(n: GraphNode): Size {
   }
 }
 
-/** A phone: the oldest request waiting for an answer, answerable right here with one tap. */
-function PhoneWaiting({ client }: { client: AgentsClient }) {
+/** A phone: the oldest of the requests waiting where the canvas is, answerable right here with one tap. */
+function PhoneWaiting({ client, requests }: { client: AgentsClient; requests: Request[] }) {
   const data = client.data;
-  const { requests } = rolling(data);
   const [folded, setFolded] = useState(false);
   const keyboard = useKeyboard();
   const q = requests[0];

@@ -1,6 +1,8 @@
-import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, LoaderCircle, Square } from "lucide-react";
+import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, Eye, LoaderCircle, Square, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Link } from "@/components/link";
 import { useDraft } from "@/lib/drafts";
+import { saidFrom, type Here } from "@/lib/here";
 import { Markdown } from "@/components/code/markdown";
 import { CopyButton, useCopy } from "@/components/ui";
 import { useReducedMotion, type MarkState } from "@roll/brand";
@@ -157,10 +159,17 @@ const timeWord = (at: number) => {
   return sameDay(d, new Date()) ? t : `${d.toLocaleDateString(undefined, { day: "numeric", month: "short" })}, ${t}`;
 };
 
-function Mine({ children }: { children: ReactNode }) {
+/** The person's words, and under them the page they were on when they wrote them. */
+function Mine({ children }: { children: string }) {
+  const { text, from } = saidFrom(children);
   return (
-    <div className="bot-arrive flex justify-end" role="group" aria-label="You said">
-      <p className="max-w-[85%] rounded-2xl rounded-br-md bg-fg/[0.07] px-3.5 py-2 text-[14px] leading-relaxed wrap-anywhere whitespace-pre-wrap text-fg">{children}</p>
+    <div className="bot-arrive flex flex-col items-end" role="group" aria-label="You said">
+      <p className="max-w-[85%] rounded-2xl rounded-br-md bg-fg/[0.07] px-3.5 py-2 text-[14px] leading-relaxed wrap-anywhere whitespace-pre-wrap text-fg">{text}</p>
+      {from && (
+        <Link href={from.href} title={from.what} className="mt-1 max-w-[85%] truncate rounded px-1 text-[11.5px] text-subtle outline-none transition-colors hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60">
+          on {from.name}
+        </Link>
+      )}
     </div>
   );
 }
@@ -590,6 +599,8 @@ export function Composer({
   autoFocus = false,
   fill,
   draft,
+  here,
+  onForget,
 }: {
   running: boolean;
   question?: string;
@@ -605,6 +616,9 @@ export function Composer({
   fill?: { text: string; at: number } | null;
   /** What it's a message to: a message typed and not sent is still there when the panel or page comes back. */
   draft?: string;
+  /** The page it's told about with the next message; `onForget` sends without it. */
+  here?: Here | null;
+  onForget?: () => void;
 }) {
   const own = useId();
   const [{ text, sending }, setDraft] = useDraft<MessageDraft>(`bot-message:${draft ?? own}`, () => ({ text: "" }));
@@ -665,6 +679,17 @@ export function Composer({
   const said = error ?? note;
   return (
     <div>
+      {here && !disabled && !question && (
+        <p className="fade-in mb-1.5 flex min-w-0 items-center gap-1.5 px-4 text-[11.5px] text-subtle">
+          <Eye aria-hidden className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate" title={here.what}>
+            Knows you&apos;re on <span className="text-muted">{here.name}</span>
+          </span>
+          <button type="button" onClick={onForget} aria-label={`Don't mention ${here.name}`} title="Don't mention it" className="grid size-5 shrink-0 place-items-center rounded-md outline-none transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60">
+            <X aria-hidden className="size-3.5" />
+          </button>
+        </p>
+      )}
       <form
         onSubmit={(e) => {
           e.preventDefault();

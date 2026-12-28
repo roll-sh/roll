@@ -427,7 +427,8 @@ impl Router {
                 }
                 Decision::Wait => {}
             }
-            if c.stopped() {
+            // Whoever asks it to stop waits for the router's answer.
+            if c.stopped() || self.shared.is_stopping() {
                 return Err(AmqpError::internal("cluster stopped"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -443,6 +444,11 @@ impl Router {
         let inner = s.spawn_local(c.broker_logs().as_ref(), epoch.max(0) as u64).await?;
         if !guard.is_valid() {
             inner.stop().await;
+            drop(inner);
+            // The lease goes with the guard: the next owner finds the log closed.
+            if self.start.durable {
+                let _ = tokio::time::timeout(Duration::from_secs(10), c.broker_logs().released(&self.start.log_key)).await;
+            }
             return Err(AmqpError::internal(format!("queue '{}' moved while it started", self.start.meta.name)));
         }
         let owned = Arc::new(OwnedQueue { inner, paused: Arc::new(AtomicBool::new(false)) });
