@@ -24,7 +24,7 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
-    handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+    handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
     let internal = mysql_control::api::router(node.mysql.clone())
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
         .merge(router(Signer::new(SECRET).unwrap(), handlers))
@@ -134,4 +134,48 @@ async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_r
             assert!(fair(&e), "{e:?}");
         }
     }
+}
+
+/// Silent through long calls, by the node that has the database and by the other one, while others come and go there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_client_of_another_node_isnt_taken_for_gone() {
+    let (shared, store) = (Shared::new("rv7_silent"), MemoryStore::new());
+    let (a, _ca) = join(&shared, &store, "node-a").await;
+    let (b, _cb) = join(&shared, &store, "node-b").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, url) = a.create("d").await;
+    let mut c = a.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE s (n INT PRIMARY KEY)").await.unwrap();
+    c.query_drop("INSERT INTO s VALUES (1), (2), (3)").await.unwrap();
+    let calls = format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM s", "QUOTE(".repeat(20), ")".repeat(20));
+    let want: u64 = c.query_first(&calls).await.unwrap().unwrap();
+    let mut all = vec![];
+    for node in [&a, &b, &a, &b] {
+        let mut c = node.connect(&url).await.unwrap();
+        let calls = calls.clone();
+        all.push(tokio::spawn(async move {
+            let (began, mut n) = (std::time::Instant::now(), 0);
+            c.query_drop("SET @mine = 7").await.unwrap();
+            while began.elapsed() < Duration::from_secs(8) {
+                assert_eq!(c.query_first::<u64, _>(&calls).await.unwrap(), Some(want));
+                assert_eq!(c.query_first::<u64, _>("SELECT @mine").await.unwrap(), Some(7));
+                n += 1;
+            }
+            n
+        }));
+    }
+    let mut others = 0;
+    while !all.iter().all(|t| t.is_finished()) {
+        for node in [&a, &b] {
+            let mut c = node.connect(&url).await.unwrap();
+            c.query_drop("SELECT 1 + 1").await.unwrap();
+            drop(c);
+            others += 1;
+        }
+    }
+    let mut n = vec![];
+    for t in all {
+        n.push(t.await.unwrap());
+    }
+    println!("{n:?} answers each by nodes a, b, a, b, while {others} others came and went");
 }
