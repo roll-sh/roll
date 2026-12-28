@@ -1,0 +1,157 @@
+> create role a369o_u
+-- CREATE ROLE
+
+> create schema a369o_s
+-- CREATE SCHEMA
+
+> grant usage, create on schema a369o_s to a369o_u
+-- GRANT
+
+> set search_path = a369o_s
+-- SET
+
+> create function own(int, int) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create function pub(int, int) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create function est(internal, oid, internal, integer) returns float8 language internal as 'eqsel'
+-- CREATE FUNCTION
+
+> create function jest(internal, oid, internal, smallint, internal) returns float8 language internal as 'eqjoinsel'
+-- CREATE FUNCTION
+
+> revoke execute on function own(int, int) from public
+-- REVOKE
+
+> set role a369o_u
+-- SET
+
+> create operator %%! (leftarg = int, rightarg = int, function = own)
+ERROR 42501: permission denied for function own
+
+> create operator %%! (leftarg = int, rightarg = int, function = a369o_s.own)
+ERROR 42501: permission denied for function a369o_s.own
+
+> create operator %%! (rightarg = text, function = pg_ls_dir)
+ERROR 42501: permission denied for function pg_ls_dir
+
+> create operator %%! (rightarg = text, function = pg_catalog.pg_ls_dir)
+ERROR 42501: permission denied for function pg_catalog.pg_ls_dir
+
+> create operator %%! (leftarg = int, rightarg = int, function = pub)
+-- CREATE OPERATOR
+
+> create operator %%! (rightarg = text, function = upper)
+-- CREATE OPERATOR
+
+> create operator %%# (leftarg = int, rightarg = int, function = int4eq, restrict = est)
+ERROR 42501: must be superuser to specify a non-built-in restriction estimator function
+
+> create operator %%# (leftarg = int, rightarg = int, function = int4eq, join = a369o_s.jest)
+ERROR 42501: must be superuser to specify a non-built-in join estimator function
+
+> create operator %%# (leftarg = int, rightarg = int, function = int4eq, restrict = eqsel, join = eqjoinsel)
+-- CREATE OPERATOR
+
+> alter operator %%# (int, int) set (restrict = est)
+ERROR 42501: must be superuser to specify a non-built-in restriction estimator function
+
+> alter operator %%# (int, int) set (join = jest)
+ERROR 42501: must be superuser to specify a non-built-in join estimator function
+
+> alter operator %%# (int, int) set (restrict = none)
+-- ALTER OPERATOR
+
+> create aggregate a1(int) (sfunc = own, stype = int)
+ERROR 42501: permission denied for function own
+
+> create aggregate a1(int) (sfunc = a369o_s.own, stype = int)
+ERROR 42501: permission denied for function own
+
+> create aggregate a2(int) (sfunc = pub, stype = int, combinefunc = own)
+ERROR 42501: permission denied for function own
+
+> create aggregate a2(int) (sfunc = pub, stype = int)
+-- CREATE AGGREGATE
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> revoke execute on function int4pl(int, int), eqsel(internal, oid, internal, integer), eqjoinsel(internal, oid, internal, smallint, internal), iso8859_1_to_utf8(integer, integer, cstring, internal, integer, boolean) from public
+-- REVOKE
+
+> set local role a369o_u
+-- SET
+
+> savepoint a
+-- SAVEPOINT
+
+> create operator %%@ (leftarg = int, rightarg = int, function = int4pl)
+ERROR 42501: permission denied for function int4pl
+
+> rollback to a
+-- ROLLBACK
+
+> create aggregate a3(int) (sfunc = int4pl, stype = int)
+ERROR 42501: permission denied for function int4pl
+
+> rollback to a
+-- ROLLBACK
+
+> create aggregate a3(int) (sfunc = pub, stype = int, finalfunc = pg_catalog.int4um, combinefunc = pg_catalog.int4pl)
+ERROR 42501: permission denied for function int4pl
+
+> rollback to a
+-- ROLLBACK
+
+> create operator %%@ (leftarg = int, rightarg = int, function = int4eq, restrict = eqsel)
+ERROR 42501: permission denied for function eqsel
+
+> rollback to a
+-- ROLLBACK
+
+> alter operator %%# (int, int) set (join = eqjoinsel)
+ERROR 42501: permission denied for function eqjoinsel
+
+> rollback to a
+-- ROLLBACK
+
+> create conversion c1 for 'LATIN1' to 'UTF8' from iso8859_1_to_utf8
+ERROR 42501: permission denied for function iso8859_1_to_utf8
+
+> rollback
+-- ROLLBACK
+
+> create operator %%@ (leftarg = int, rightarg = int, function = int4eq, restrict = est, join = jest)
+-- CREATE OPERATOR
+
+> select oprname, oprcode, oprrest, oprjoin from pg_operator where oprnamespace = 'a369o_s'::regnamespace order by 1, 2
+oprname:name | oprcode:regproc | oprrest:regproc | oprjoin:regproc
+%%! | pg_catalog.upper | - | -
+%%! | pub | - | -
+%%# | int4eq | - | eqjoinsel
+%%@ | int4eq | est | jest
+-- SELECT 4
+
+> select oid::regprocedure from pg_proc where pronamespace = 'a369o_s'::regnamespace and prokind = 'a' order by 1
+oid:2202
+a2(integer)
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369o_s cascade
+-- DROP SCHEMA
+
+> drop role a369o_u
+-- DROP ROLE
+
