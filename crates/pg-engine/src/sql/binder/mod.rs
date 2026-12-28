@@ -1201,6 +1201,9 @@ pub struct Binder<'b, 'a> {
     pub(crate) rule_src: Option<rules::RuleSource>,
     /// (relation, event) of the rules being applied, outermost first (to catch recursion).
     pub(crate) rule_events: Vec<(u32, char)>,
+    /// How many of `rule_events` are of the statements around the one being bound (a rule's action has some); the rest
+    /// are its own, and none of a statement's in its WITH (RewriteQuery does those first, with the former).
+    pub(crate) events_around: usize,
     /// Binding an INSERT's rows for its relation's rules: the relation (a view too) is
     /// written as itself.
     pub(crate) rule_target: Option<u32>,
@@ -1460,6 +1463,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             view_raised: Vec::new(),
             rule_src: None,
             rule_events: Vec::new(),
+            events_around: 0,
             rule_target: None,
             written_through: Default::default(),
             rule_validate: false,

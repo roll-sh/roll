@@ -42476,6 +42476,13 @@ Golden a365_nulled_columns.
   a name that both WITHs have is accepted (18.6: 42601); an INSERT's rule whose RETURNING reads the statement's WITH is refused.
 Golden a365_with_and_rules.
 
+## What a WITH writes beside a statement on a view with rules (agent 365, cand/a365-67, 2026-12-28)
+
+- **A WITH's statements are none of the statement's** (`with_ctes_inner`): RewriteQuery rewrites them first, by themselves. While an INSERT's rows are bound for the rules of its view (`statement_rows`), a write to that view is the view's own (`rule_target`). Its WITH was bound under the same mark, so an UPDATE or DELETE there through the same view, one with an INSERT rule, wrote nothing and said nothing. The mark is taken off for the WITH, and so are the rules being applied (`rule_events` from `events_around` on: those before it are of the statements around a rule's action), which refused a WITH's write to the statement's own ruled relation as infinite recursion.
+- **A WITH query that a rule makes a SELECT, and nothing reads, isn't run** (SS_process_ctes; `writes_itself`), nor what the WITH of the rule's own action writes.
+- Open: `INSERT INTO t WITH q AS (UPDATE ..) SELECT ..` runs; 18.6 refuses it (a writing WITH has to be the statement's).
+Golden a365_with_rules.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

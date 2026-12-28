@@ -1,0 +1,765 @@
+> SET client_min_messages = error
+-- SET
+
+> CREATE SCHEMA a365wr
+-- CREATE SCHEMA
+
+> SET search_path = a365wr
+-- SET
+
+> create table b(id int, x text)
+-- CREATE TABLE
+
+> create table lg(t text)
+-- CREATE TABLE
+
+> create view vi as select * from b
+-- CREATE VIEW
+
+> create rule i as on insert to vi do instead insert into lg values ('i ' || new.id)
+-- CREATE RULE
+
+> create rule u as on update to vi do instead insert into lg values ('u ' || old.id)
+-- CREATE RULE
+
+> create rule d as on delete to vi do instead insert into lg values ('d ' || old.id)
+-- CREATE RULE
+
+> create view w as select * from vi
+-- CREATE VIEW
+
+> insert into b values (1, 'a'), (2, 'b')
+-- INSERT 0 2
+
+> create table t(id int, x text)
+-- CREATE TABLE
+
+> create rule ti as on insert to t do also insert into lg values ('t ' || new.id)
+-- CREATE RULE
+
+> create view tv as select * from t
+-- CREATE VIEW
+
+> begin
+-- BEGIN
+
+> with q as (insert into vi values (8, 'x')) insert into vi values (9, 'y')
+-- INSERT 0 1
+
+> select * from lg
+t:text
+i 8
+i 9
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (insert into vi values (8, 'x')) insert into vi select 9, 'y'
+-- INSERT 0 1
+
+> select * from lg
+t:text
+i 8
+i 9
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (insert into w values (8, 'x')) insert into w values (9, 'y')
+-- INSERT 0 1
+
+> select * from lg
+t:text
+i 8
+i 9
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (delete from vi where id = 1) update vi set x = 'z' where id = 2
+-- UPDATE 0
+
+> select * from lg
+t:text
+d 1
+u 2
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (update w set x = 'z' where id = 1) update w set x = 'z' where id = 2
+-- UPDATE 0
+
+> select * from lg
+t:text
+u 1
+u 2
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (update vi set x = 'z' where id = 1) insert into w values (9, 'y')
+-- INSERT 0 1
+
+> select * from lg
+t:text
+i 9
+u 1
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (insert into t values (7)) insert into vi values (9, 'y')
+ERROR 0A000: DO ALSO rules are not supported for data-modifying statements in WITH
+
+> select * from lg
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (insert into t values (7)) select 1
+ERROR 0A000: DO ALSO rules are not supported for data-modifying statements in WITH
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (insert into t values (7) returning id) update vi set x = 'z' from q
+ERROR 0A000: DO ALSO rules are not supported for data-modifying statements in WITH
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (insert into tv values (7)) delete from w
+ERROR 0A000: DO ALSO rules are not supported for data-modifying statements in WITH
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> with q as (delete from w where id = 1), r as (delete from vi where id = 2) delete from w
+-- DELETE 0
+
+> select * from lg
+t:text
+d 1
+d 1
+d 2
+d 2
+-- SELECT 4
+
+> rollback
+-- ROLLBACK
+
+> create table a(i int)
+-- CREATE TABLE
+
+> create table c(i int)
+-- CREATE TABLE
+
+> create view va as select * from a
+-- CREATE VIEW
+
+> create rule ra as on insert to va do instead (insert into c values (new.i))
+-- CREATE RULE
+
+> create rule rb as on insert to c do instead with q as (insert into va values (new.i + 1) returning i) insert into a select i from q
+ERROR 0A000: cannot refer to NEW within WITH query
+
+> insert into va values (1)
+-- INSERT 0 1
+
+> create rule rc as on delete to va do instead with q as (delete from a returning i) insert into lg select 'gone ' || i from q
+-- CREATE RULE
+
+> insert into a values (1), (2)
+-- INSERT 0 2
+
+> delete from va
+-- DELETE 0
+
+> select * from a
+i:int4
+-- SELECT 0
+
+> select * from lg
+t:text
+gone 1
+gone 2
+-- SELECT 2
+
+> DROP SCHEMA a365wr CASCADE
+-- DROP SCHEMA
+
+> CREATE SCHEMA a365wq
+-- CREATE SCHEMA
+
+> SET search_path = a365wq
+-- SET
+
+> create table a(i int)
+-- CREATE TABLE
+
+> create table b(i int)
+-- CREATE TABLE
+
+> create view va as select * from a
+-- CREATE VIEW
+
+> create view vb as select * from b
+-- CREATE VIEW
+
+> create rule r1 as on insert to va do instead insert into vb values (new.i + 1)
+-- CREATE RULE
+
+> create rule r2 as on insert to vb do instead insert into va values (new.i + 1)
+-- CREATE RULE
+
+> insert into va values (1)
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> with q as (insert into va values (1)) insert into vb values (2)
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> with q as (insert into va values (1)) select 1
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> drop rule r2 on vb
+-- DROP RULE
+
+> create rule r3 as on insert to vb do instead with q as (delete from va returning i) insert into a select i from q
+-- CREATE RULE
+
+> create rule r4 as on delete to va do instead insert into va values (old.i)
+-- CREATE RULE
+
+> insert into a values (1)
+-- INSERT 0 1
+
+> insert into va values (5)
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> delete from va
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> with q as (delete from va) delete from va
+ERROR 42P17: infinite recursion detected in rules for relation "va"
+
+> select * from a
+i:int4
+1
+-- SELECT 1
+
+> DROP SCHEMA a365wq CASCADE
+-- DROP SCHEMA
+
+> CREATE SCHEMA a365wv
+-- CREATE SCHEMA
+
+> SET search_path = a365wv
+-- SET
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1,'a'),(2,'b'),(3,'c')
+-- INSERT 0 3
+
+> CREATE TABLE l(n serial, t text)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE RULE i AS ON INSERT TO v DO INSTEAD INSERT INTO l(t) VALUES ('i' || new.id || new.x)
+-- CREATE RULE
+
+> CREATE VIEW vv AS SELECT * FROM v
+-- CREATE VIEW
+
+> CREATE VIEW c AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE RULE i AS ON INSERT TO c DO INSTEAD WITH w AS (SELECT 1 k) UPDATE b SET x = b.x || new.x WHERE id = 2
+-- CREATE RULE
+
+> CREATE VIEW u AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE RULE r AS ON UPDATE TO u DO INSTEAD INSERT INTO l(t) VALUES ('u' || old.id || new.x)
+-- CREATE RULE
+
+> CREATE VIEW d AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE RULE r AS ON DELETE TO d DO INSTEAD INSERT INTO l(t) VALUES ('d' || old.id)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE v SET x = 'q') INSERT INTO v VALUES (9, 'n')
+-- INSERT 0 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+2 | q
+3 | q
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i9n
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (DELETE FROM v WHERE id = 1) INSERT INTO v SELECT 9, 'n'
+-- INSERT 0 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+2 | b
+3 | c
+-- SELECT 2
+
+> SELECT t FROM l ORDER BY n
+t:text
+i9n
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE v SET x = 'q' WHERE id = 1 RETURNING id, x) INSERT INTO v SELECT * FROM q
+-- INSERT 0 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i1q
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE v SET x = 'q' WHERE id = 1 RETURNING *) INSERT INTO vv SELECT * FROM q
+-- INSERT 0 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i1q
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE vv SET x = 'q' WHERE id = 1 RETURNING *) INSERT INTO v SELECT * FROM q
+-- INSERT 0 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i1q
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE c SET x = 'q' RETURNING id) INSERT INTO c SELECT id + 20, 'm' FROM q WHERE id = 1
+-- INSERT 0 0
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+2 | bm
+3 | q
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE v SET x = 'q' WHERE id = 1), r AS (DELETE FROM v WHERE id = 2), s AS (INSERT INTO v VALUES (5, 's')) INSERT INTO v VALUES (6, 'z'), (7, 'y')
+-- INSERT 0 2
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+3 | c
+-- SELECT 2
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i7y
+i5s
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (INSERT INTO u VALUES (7,'q') RETURNING *) UPDATE u SET x = 'z' FROM q WHERE u.id = 1
+-- UPDATE 0
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+7 | q
+-- SELECT 4
+
+> SELECT t FROM l ORDER BY n
+t:text
+u1z
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE d SET x = 'q' WHERE id = 1) DELETE FROM d WHERE id = 1
+-- DELETE 0
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | q
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+d1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> PREPARE p AS WITH q AS (UPDATE v SET x = 'q' || x WHERE id = 1) INSERT INTO v VALUES (6, 'z')
+-- PREPARE
+
+> EXECUTE p
+-- INSERT 0 1
+
+> EXECUTE p
+-- INSERT 0 1
+
+> DEALLOCATE p
+-- DEALLOCATE
+
+> DO $x$ BEGIN WITH q AS (UPDATE v SET x = 'q' || x WHERE id = 1) INSERT INTO v VALUES (6, 'z'); END $x$
+-- DO
+
+> SELECT id, x FROM b ORDER BY id
+id:int4 | x:text
+1 | qqqa
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) WITH q AS (UPDATE v SET x = 'q') INSERT INTO v VALUES (9, 'n')
+QUERY PLAN:text
+Insert on l
+  CTE q
+    ->  Update on b
+          ->  Seq Scan on b
+  ->  Result
+-- EXPLAIN
+
+> CREATE VIEW s AS SELECT * FROM b
+-- CREATE VIEW
+
+> CREATE RULE u AS ON UPDATE TO s DO INSTEAD WITH w AS (UPDATE b SET x = 'rule' RETURNING id) SELECT id, 'x' AS x FROM w
+-- CREATE RULE
+
+> CREATE RULE d AS ON DELETE TO s DO INSTEAD WITH w AS (DELETE FROM b RETURNING id) UPDATE b SET x = 'up' WHERE id = old.id
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO s DO INSTEAD SELECT new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> UPDATE s SET x = 'q'
+id:int4 | x:text
+1 | x
+2 | x
+3 | x
+-- UPDATE 0
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | rule
+2 | rule
+3 | rule
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE s SET x = 'q') SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | qqqa
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE s SET x = 'q') INSERT INTO b VALUES (9, 'n')
+-- INSERT 0 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | qqqa
+2 | b
+3 | c
+9 | n
+-- SELECT 4
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE s SET x = 'q' RETURNING id) SELECT * FROM q
+ERROR 0A000: cannot perform UPDATE RETURNING on relation "s"
+HINT: You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.
+
+> SELECT id, x FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT t FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE s SET x = 'q'), r AS (UPDATE v SET x = 'r' WHERE id = 1) INSERT INTO s VALUES (9, 'n')
+id:int4
+9
+-- INSERT 0 0
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | r
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (DELETE FROM s WHERE id = 1) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | up
+-- SELECT 1
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (INSERT INTO s VALUES (9, 'n')) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT id, x FROM b ORDER BY id, x
+id:int4 | x:text
+1 | qqqa
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT t FROM l ORDER BY n
+t:text
+i6z
+i6z
+i6z
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> EXPLAIN (COSTS OFF) WITH q AS (UPDATE s SET x = 'q') SELECT 1
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) WITH q AS (DELETE FROM s) SELECT 1
+QUERY PLAN:text
+Result
+  CTE q
+    ->  Update on b b_1
+          CTE w
+            ->  Delete on b
+                  ->  Seq Scan on b
+          ->  Merge Join
+                Merge Cond: (b_1.id = b_2.id)
+                ->  Sort
+                      Sort Key: b_1.id
+                      ->  Seq Scan on b b_1
+                ->  Sort
+                      Sort Key: b_2.id
+                      ->  Seq Scan on b b_2
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365wv CASCADE
+-- DROP SCHEMA
+
