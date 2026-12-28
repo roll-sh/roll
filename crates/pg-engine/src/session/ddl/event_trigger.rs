@@ -966,11 +966,11 @@ fn commands(ctx: &ExecCtx, node: &NodeEnum, tag: &str, before: &Catalog, after: 
     out
 }
 
-/// Collect COMMENT's resolved object even when removing an absent comment changes no row.
-pub(super) fn collect_comment(cat: &Catalog, kind: pb::ObjectType, oid: u32, sub: i32) {
+/// The system catalog objects of `kind` are in (None: a shared one, or a kind without comments).
+pub(super) fn class_of_kind(kind: pb::ObjectType) -> Option<u32> {
     use crate::catalog::depend::*;
     use pb::ObjectType as O;
-    let class = match kind {
+    Some(match kind {
         O::ObjectTable | O::ObjectView | O::ObjectMatview | O::ObjectSequence
         | O::ObjectIndex | O::ObjectForeignTable | O::ObjectColumn => REL,
         O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => PROC,
@@ -1000,8 +1000,13 @@ pub(super) fn collect_comment(cat: &Catalog, kind: pb::ObjectType, oid: u32, sub
         O::ObjectConversion => CONVERSION,
         O::ObjectTransform => TRANSFORM,
         O::ObjectLargeobject => 2613,
-        _ => return,
-    };
+        _ => return None,
+    })
+}
+
+/// Collect COMMENT's resolved object even when removing an absent comment changes no row.
+pub(super) fn collect_comment(cat: &Catalog, kind: pb::ObjectType, oid: u32, sub: i32) {
+    let Some(class) = class_of_kind(kind) else { return };
     STATES.with_borrow_mut(|s| {
         if let Some(st) = s.last_mut().filter(|st| st.tag == "COMMENT") {
             st.commands.extend(command(cat, (class, oid, sub), "COMMENT"));

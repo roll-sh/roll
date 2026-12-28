@@ -1,0 +1,96 @@
+-- COMMENT takes the type that is named: an array, multirange or row type has its own, which goes with it. And built-in
+-- operators and casts.
+create schema a375tc;
+set search_path = a375tc;
+create type en as enum ('a');
+create type ra as range (subtype = int4);
+create table tab (a int);
+create view vw as select 1 as a;
+create domain dm as int constraint pos check (value > 0);
+create view all_comments as
+  select classoid::regclass, pg_describe_object(classoid, objoid, objsubid) as object, description from pg_description
+  where objoid >= 16384 and description like 'c: %';
+comment on type en is 'c: en';
+comment on type en[] is 'c: en[]';
+comment on type _en is 'c: en[], again';
+comment on type ra_multirange is 'c: the multirange';
+comment on type ra_multirange[] is 'c: its array';
+comment on type tab is 'c: row type';
+comment on table tab is 'c: table';
+comment on type tab[] is 'c: row type''s array';
+comment on type vw is 'c: view''s row type';
+comment on type dm[] is 'c: domain''s array';
+comment on constraint pos on domain dm is 'c: constraint';
+comment on domain dm[] is 'c: no';
+comment on domain tab is 'c: no';
+comment on type nosuch[] is 'c: no';
+select * from all_comments order by description;
+select obj_description('en[]'::regtype, 'pg_type'), obj_description('en'::regtype, 'pg_type'), obj_description('tab'::regclass, 'pg_class');
+comment on type en[] is null;
+comment on type tab is '';
+select * from all_comments order by description;
+-- They go with what they belong to.
+alter domain dm add constraint small check (value < 9);
+comment on constraint small on domain dm is 'c: other constraint';
+alter domain dm drop constraint small;
+alter domain dm set not null;
+comment on constraint dm_not_null on domain dm is 'c: not null';
+alter domain dm drop not null;
+select object from all_comments where description like '%constraint' or description like '%not null';
+drop type en, ra;
+drop table tab;
+drop view vw;
+drop domain dm;
+select count(*) from pg_description where description like 'c: %';
+-- Built-in ones.
+begin;
+comment on operator + (int, int) is 'c: plus';
+comment on operator pg_catalog.- (none, int) is 'c: minus';
+comment on cast (int as bigint) is 'c: cast';
+comment on type int4[] is 'c: int4[]';
+comment on type int4 is null;
+comment on operator + (int, text) is 'c: no';
+rollback;
+begin;
+comment on operator + (int, int) is 'c: plus';
+comment on operator pg_catalog.- (none, int) is 'c: minus';
+comment on cast (int as bigint) is 'c: cast';
+comment on type int4[] is 'c: int4[]';
+comment on type int4 is null;
+select classoid::regclass, pg_describe_object(classoid, objoid, objsubid) as object, description from pg_description where description like 'c: %' order by description;
+select obj_description(551, 'pg_operator'), obj_description('int4'::regtype, 'pg_type');
+comment on operator + (int, int) is null;
+comment on cast (int as bigint) is null;
+select classoid::regclass, pg_describe_object(classoid, objoid, objsubid) as object, description from pg_description where description like 'c: %' order by description;
+rollback;
+select obj_description(551, 'pg_operator'), obj_description('int4'::regtype, 'pg_type');
+-- Whose they are.
+create role a375_tc_owner;
+create role a375_tc_other;
+grant usage, create on schema a375tc to a375_tc_owner, a375_tc_other;
+set role a375_tc_owner;
+create type en as enum ('a');
+create table tab (a int);
+comment on type en[] is 'c: owner''s';
+comment on type tab is 'c: owner''s';
+set role a375_tc_other;
+comment on type en[] is 'c: no';
+comment on type tab is 'c: no';
+comment on type tab[] is 'c: no';
+comment on operator + (int, int) is 'c: no';
+comment on type int4[] is 'c: no';
+reset role;
+-- A cast without a function of an array.
+create type co as (a int);
+create cast (en[] as text) without function;
+create cast (text as en[]) without function;
+create cast (co[] as text) without function;
+create cast (en[] as int) without function;
+create domain da as text;
+create cast (da[] as text) without function;
+create cast (da as int4) without function;
+create function any_int(anyarray) returns int language sql as 'select 7';
+create cast (en[] as int) with function any_int(anyarray);
+select '{a}'::en[]::int;
+drop schema a375tc cascade;
+drop role a375_tc_owner, a375_tc_other;

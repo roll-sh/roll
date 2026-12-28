@@ -50449,7 +50449,10 @@ Open, older: `UPDATE pg_settings SET setting = ..` is 42501; 18.6's rule makes i
 that used it, without CASCADE a type nothing used. Now they take the type that is named (`type_named`: any there is, a built-in, an array, multirange or row type too) and `drop_objects` refuses what goes only with another object, whose dependencies had these types all along.
 So DROP TYPE of a table's row type is 2BP01 (it was 42704, and nothing at all with IF EXISTS), and a built-in type's too. A command on types uses `type_named`; `type_oid` is for names that can't be an array. An array type's owner is its element's (`type_owner`): CREATE and DROP CAST on
 en[] by the owner of en were 42501. Golden a375_type_names.
-Open, older: `_t`, the array type of table t by its name, isn't found (42704), here or in a query. COMMENT ON TYPE t[] comments t (next).
+Open, older: `_t`, the array type of table t by its name, isn't found (42704), here or in a query.
+**COMMENT takes the type and the operator that are named** (cand/a375-16): COMMENT ON TYPE t[] commented t, a row type and a built-in operator weren't found. The comments are kept by oid, and `class_of` tells the catalog; it knows array, multirange and row types now, and they go with their type or
+relation (`types_of`). A built-in object's comment is kept with its catalog, by what the command says it is (`class_of_kind`): a built-in cast may have the oid of a type, and COMMENT ON CAST was that type's. CREATE CAST ... WITHOUT FUNCTION took an array of a user type for text (`data_type` has them). Golden a375_type_comments.
+Open, older: COMMENT ON TABLE and COLUMN of a system catalog is 42P01, GRANT on a table's row type 42809.
 
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without

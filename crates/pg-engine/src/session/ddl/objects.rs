@@ -1982,7 +1982,9 @@ impl Ddl<'_, '_> {
         {
             let v = view;
             self.cat.remove_name(v.schema, &v.name);
-            self.cat.drop_comments(oid);
+            for o in [oid, v.rowtype, v.array_type()] {
+                self.cat.drop_comments(o);
+            }
             if let Some(st) = &v.storage {
                 crate::exec::dml::drop_storage(st, self.ctx)?;
                 let mut txn = self.ctx.txn.borrow_mut();
@@ -5178,9 +5180,9 @@ impl Ddl<'_, '_> {
                 let Some(NodeEnum::TypeName(tn)) = obj.and_then(inner) else {
                     return Ok(Done::unchanged("COMMENT"));
                 };
-                let oid = self.type_oid(&tn.names)?;
+                let oid = self.type_named(tn)?;
                 if kind == O::ObjectDomain && !self.cat.domains.contains_key(&oid) {
-                    return Err(crate::catalog::wrong_kind(&names(&tn.names).join("."), "domain"));
+                    return Err(crate::catalog::wrong_kind(&shown_type(tn), "domain"));
                 }
                 (oid, 0, None)
             }
@@ -5311,9 +5313,12 @@ impl Ddl<'_, '_> {
                 (oid, 0, Some(self.ts_require_owner(k, oid, &parts.join("."))?))
             }
             O::ObjectOperator => match s.object.as_deref().and_then(inner) {
-                Some(NodeEnum::ObjectWithArgs(owa)) => match self.operator_object(owa, false)? {
-                    Some(o) => (o.oid, 0, None),
-                    None => return Ok(Done::unchanged("COMMENT")),
+                Some(NodeEnum::ObjectWithArgs(owa)) => match self.builtin_operator_named(owa) {
+                    Some((oid, owner)) => (oid, 0, Some(self.require_owner(owner, "operator", &names(&owa.objname).join("."))?)),
+                    None => match self.operator_object(owa, false)? {
+                        Some(o) => (o.oid, 0, None),
+                        None => return Ok(Done::unchanged("COMMENT")),
+                    },
                 },
                 _ => return Ok(Done::unchanged("COMMENT")),
             },
@@ -5402,10 +5407,17 @@ impl Ddl<'_, '_> {
                 self.object_right(kind, oid, &shown)?
             }
         };
-        self.cat.drop_comment(oid, sub);
-        // An empty comment on a built-in object hides the one Postgres ships with it.
-        if !s.comment.is_empty() || oid < crate::catalog::FIRST_USER_OID {
-            self.cat.set_comment(oid, sub, s.comment.clone());
+        // (A built-in one's by its catalog: a cast may have the oid of a type. An empty comment hides the one Postgres ships.)
+        let builtin = super::event_trigger::class_of_kind(kind).filter(|_| oid < crate::catalog::FIRST_USER_OID);
+        match builtin {
+            Some(class) if s.comment.is_empty() => self.cat.remove_description(oid, class, sub),
+            Some(class) => self.cat.put_description(oid, class, sub, s.comment.clone()),
+            None => {
+                self.cat.drop_comment(oid, sub);
+                if !s.comment.is_empty() || oid < crate::catalog::FIRST_USER_OID {
+                    self.cat.set_comment(oid, sub, s.comment.clone());
+                }
+            }
         }
         self.save()?;
         super::event_trigger::collect_comment(&self.cat, kind, oid, sub);
@@ -6393,6 +6405,9 @@ impl Ddl<'_, '_> {
         {
             self.cat.remove_name(t.schema, &ix.name);
         }
+        for o in [t.rowtype, t.array_type()] {
+            self.cat.drop_comments(o);
+        }
         // Constraints referencing itself go with it; other tables' FKs were handled.
         self.cat.drop_table(t.oid);
         self.cat.triggers.retain(|_, x| x.table != t.oid);
@@ -6716,6 +6731,7 @@ impl Ddl<'_, '_> {
                         .map(|(_, c)| c)
                         .collect();
                     if nd.checks.len() != d.checks.len() || nd.not_null != d.not_null {
+                        self.cat.drop_comments(oid);
                         self.cat.domains.insert(d.oid, Arc::new(nd));
                     }
                 }
@@ -6856,6 +6872,10 @@ impl Ddl<'_, '_> {
     }
 
     fn remove_type(&mut self, oid: u32) {
+        let constraints = self.cat.domains.get(&oid).map(|d| d.con_oids.iter().map(|x| x.1).collect()).unwrap_or_default();
+        for o in [self.types_of(oid), constraints].concat() {
+            self.cat.drop_comments(o);
+        }
         self.cat.enums.remove(&oid);
         self.cat.composites.remove(&oid);
         self.cat.domains.remove(&oid);

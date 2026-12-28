@@ -317,6 +317,9 @@ impl Ddl<'_, '_> {
             _ => return Err(crate::error::unsupported("this ALTER DOMAIN")),
         }
         nd.assign_con_oids(&mut self.cat);
+        for x in d.con_oids.iter().filter(|x| !nd.con_oids.contains(x)) {
+            self.cat.drop_comments(x.1);
+        }
         self.cat.domains.insert(nd.oid, Arc::new(nd));
         self.save()?;
         Ok(TAG.into())

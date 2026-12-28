@@ -1,0 +1,315 @@
+> create schema a375tc
+-- CREATE SCHEMA
+
+> set search_path = a375tc
+-- SET
+
+> create type en as enum ('a')
+-- CREATE TYPE
+
+> create type ra as range (subtype = int4)
+-- CREATE TYPE
+
+> create table tab (a int)
+-- CREATE TABLE
+
+> create view vw as select 1 as a
+-- CREATE VIEW
+
+> create domain dm as int constraint pos check (value > 0)
+-- CREATE DOMAIN
+
+> create view all_comments as
+>   select classoid::regclass, pg_describe_object(classoid, objoid, objsubid) as object, description from pg_description
+>   where objoid >= 16384 and description like 'c: %'
+-- CREATE VIEW
+
+> comment on type en is 'c: en'
+-- COMMENT
+
+> comment on type en[] is 'c: en[]'
+-- COMMENT
+
+> comment on type _en is 'c: en[], again'
+-- COMMENT
+
+> comment on type ra_multirange is 'c: the multirange'
+-- COMMENT
+
+> comment on type ra_multirange[] is 'c: its array'
+-- COMMENT
+
+> comment on type tab is 'c: row type'
+-- COMMENT
+
+> comment on table tab is 'c: table'
+-- COMMENT
+
+> comment on type tab[] is 'c: row type''s array'
+-- COMMENT
+
+> comment on type vw is 'c: view''s row type'
+-- COMMENT
+
+> comment on type dm[] is 'c: domain''s array'
+-- COMMENT
+
+> comment on constraint pos on domain dm is 'c: constraint'
+-- COMMENT
+
+> comment on domain dm[] is 'c: no'
+ERROR 42809: "dm[]" is not a domain
+
+> comment on domain tab is 'c: no'
+ERROR 42809: "tab" is not a domain
+
+> comment on type nosuch[] is 'c: no'
+ERROR 42704: type "nosuch[]" does not exist
+
+> select * from all_comments order by description
+classoid:regclass | object:text | description:text
+pg_constraint | constraint pos | c: constraint
+pg_type | type dm[] | c: domain's array
+pg_type | type en | c: en
+pg_type | type en[] | c: en[], again
+pg_type | type ra_multirange[] | c: its array
+pg_type | type tab | c: row type
+pg_type | type tab[] | c: row type's array
+pg_class | table tab | c: table
+pg_type | type ra_multirange | c: the multirange
+pg_type | type vw | c: view's row type
+-- SELECT 10
+
+> select obj_description('en[]'::regtype, 'pg_type'), obj_description('en'::regtype, 'pg_type'), obj_description('tab'::regclass, 'pg_class')
+obj_description:text | obj_description:text | obj_description:text
+c: en[], again | c: en | c: table
+-- SELECT 1
+
+> comment on type en[] is null
+-- COMMENT
+
+> comment on type tab is ''
+-- COMMENT
+
+> select * from all_comments order by description
+classoid:regclass | object:text | description:text
+pg_constraint | constraint pos | c: constraint
+pg_type | type dm[] | c: domain's array
+pg_type | type en | c: en
+pg_type | type ra_multirange[] | c: its array
+pg_type | type tab[] | c: row type's array
+pg_class | table tab | c: table
+pg_type | type ra_multirange | c: the multirange
+pg_type | type vw | c: view's row type
+-- SELECT 8
+
+> alter domain dm add constraint small check (value < 9)
+-- ALTER DOMAIN
+
+> comment on constraint small on domain dm is 'c: other constraint'
+-- COMMENT
+
+> alter domain dm drop constraint small
+-- ALTER DOMAIN
+
+> alter domain dm set not null
+-- ALTER DOMAIN
+
+> comment on constraint dm_not_null on domain dm is 'c: not null'
+-- COMMENT
+
+> alter domain dm drop not null
+-- ALTER DOMAIN
+
+> select object from all_comments where description like '%constraint' or description like '%not null'
+object:text
+constraint pos
+-- SELECT 1
+
+> drop type en, ra
+-- DROP TYPE
+
+> drop table tab
+-- DROP TABLE
+
+> drop view vw
+-- DROP VIEW
+
+> drop domain dm
+-- DROP DOMAIN
+
+> select count(*) from pg_description where description like 'c: %'
+count:int8
+0
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> comment on operator + (int, int) is 'c: plus'
+-- COMMENT
+
+> comment on operator pg_catalog.- (none, int) is 'c: minus'
+-- COMMENT
+
+> comment on cast (int as bigint) is 'c: cast'
+-- COMMENT
+
+> comment on type int4[] is 'c: int4[]'
+-- COMMENT
+
+> comment on type int4 is null
+-- COMMENT
+
+> comment on operator + (int, text) is 'c: no'
+ERROR 42883: operator does not exist: integer + text
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> comment on operator + (int, int) is 'c: plus'
+-- COMMENT
+
+> comment on operator pg_catalog.- (none, int) is 'c: minus'
+-- COMMENT
+
+> comment on cast (int as bigint) is 'c: cast'
+-- COMMENT
+
+> comment on type int4[] is 'c: int4[]'
+-- COMMENT
+
+> comment on type int4 is null
+-- COMMENT
+
+> select classoid::regclass, pg_describe_object(classoid, objoid, objsubid) as object, description from pg_description where description like 'c: %' order by description
+classoid:regclass | object:text | description:text
+pg_cast | cast from integer to bigint | c: cast
+pg_type | type integer[] | c: int4[]
+pg_operator | operator -(NONE,integer) | c: minus
+pg_operator | operator +(integer,integer) | c: plus
+-- SELECT 4
+
+> select obj_description(551, 'pg_operator'), obj_description('int4'::regtype, 'pg_type')
+obj_description:text | obj_description:text
+c: plus | NULL
+-- SELECT 1
+
+> comment on operator + (int, int) is null
+-- COMMENT
+
+> comment on cast (int as bigint) is null
+-- COMMENT
+
+> select classoid::regclass, pg_describe_object(classoid, objoid, objsubid) as object, description from pg_description where description like 'c: %' order by description
+classoid:regclass | object:text | description:text
+pg_type | type integer[] | c: int4[]
+pg_operator | operator -(NONE,integer) | c: minus
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> select obj_description(551, 'pg_operator'), obj_description('int4'::regtype, 'pg_type')
+obj_description:text | obj_description:text
+add | -2 billion to 2 billion integer, 4-byte storage
+-- SELECT 1
+
+> create role a375_tc_owner
+-- CREATE ROLE
+
+> create role a375_tc_other
+-- CREATE ROLE
+
+> grant usage, create on schema a375tc to a375_tc_owner, a375_tc_other
+-- GRANT
+
+> set role a375_tc_owner
+-- SET
+
+> create type en as enum ('a')
+-- CREATE TYPE
+
+> create table tab (a int)
+-- CREATE TABLE
+
+> comment on type en[] is 'c: owner''s'
+-- COMMENT
+
+> comment on type tab is 'c: owner''s'
+-- COMMENT
+
+> set role a375_tc_other
+-- SET
+
+> comment on type en[] is 'c: no'
+ERROR 42501: must be owner of type en
+
+> comment on type tab is 'c: no'
+ERROR 42501: must be owner of type tab
+
+> comment on type tab[] is 'c: no'
+ERROR 42501: must be owner of type tab
+
+> comment on operator + (int, int) is 'c: no'
+ERROR 42501: must be owner of operator +
+
+> comment on type int4[] is 'c: no'
+ERROR 42501: must be owner of type integer
+
+> reset role
+-- RESET
+
+> create type co as (a int)
+-- CREATE TYPE
+
+> create cast (en[] as text) without function
+ERROR 42P17: array data types are not binary-compatible
+
+> create cast (text as en[]) without function
+ERROR 42P17: array data types are not binary-compatible
+
+> create cast (co[] as text) without function
+ERROR 42P17: source and target data types are not physically compatible
+
+> create cast (en[] as int) without function
+ERROR 42P17: source and target data types are not physically compatible
+
+> create domain da as text
+-- CREATE DOMAIN
+
+> create cast (da[] as text) without function
+ERROR 42P17: array data types are not binary-compatible
+
+> create cast (da as int4) without function
+WARNING 42809: cast will be ignored because the source data type is a domain
+ERROR 42P17: source and target data types are not physically compatible
+
+> create function any_int(anyarray) returns int language sql as 'select 7'
+-- CREATE FUNCTION
+
+> create cast (en[] as int) with function any_int(anyarray)
+-- CREATE CAST
+
+> select '{a}'::en[]::int
+int4:int4
+7
+-- SELECT 1
+
+> drop schema a375tc cascade
+NOTICE 00000: drop cascades to 7 other objects
+DETAIL: drop cascades to view all_comments
+DETAIL: drop cascades to type en
+DETAIL: drop cascades to table tab
+DETAIL: drop cascades to type co
+DETAIL: drop cascades to type da
+DETAIL: drop cascades to function any_int(anyarray)
+DETAIL: drop cascades to cast from en[] to integer
+-- DROP SCHEMA
+
+> drop role a375_tc_owner, a375_tc_other
+-- DROP ROLE
+

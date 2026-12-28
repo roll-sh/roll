@@ -97,6 +97,24 @@ impl Ddl<'_, '_> {
             .or_else(|| cat.ranges.values().find(|r| r.multi_array_oid == oid).map(|r| r.multi_oid))
     }
 
+    /// The types that go with type `oid`: its array type, a range's multirange and that one's array.
+    pub(super) fn types_of(&self, oid: u32) -> Vec<u32> {
+        let cat = &self.cat;
+        (cat.enums.get(&oid).map(|e| vec![e.array_oid]))
+            .or_else(|| cat.composites.get(&oid).map(|c| vec![c.array_oid]))
+            .or_else(|| cat.domains.get(&oid).map(|d| vec![d.array_oid]))
+            .or_else(|| cat.ranges.get(&oid).map(|r| vec![r.array_oid, r.multi_oid, r.multi_array_oid]))
+            .or_else(|| cat.base_types.get(&oid).map(|b| vec![b.ty.array_oid]))
+            .unwrap_or_default()
+    }
+
+    /// Type `oid`, a user type's array type too.
+    fn data_type(&self, oid: u32) -> Option<DataType> {
+        (self.cat.user_data_type(oid).or_else(|| self.cat.domains.get(&oid).map(|d| d.base.clone())))
+            .or_else(|| DataType::from_oid(oid))
+            .or_else(|| Some(DataType::Array(self.data_type(self.array_element(oid)?)?.into())))
+    }
+
     /// The owner of a type (the bootstrap superuser for Postgres's own), of a row type its relation's, of an array type
     /// its element's.
     pub(super) fn type_owner(&self, oid: u32) -> u32 {
@@ -128,7 +146,7 @@ impl Ddl<'_, '_> {
         if src == target {
             return Some(0);
         }
-        let st = self.cat.user_data_type(src).or_else(|| DataType::from_oid(src));
+        let st = self.data_type(src);
         match (target, &st) {
             (2277 | 5078, Some(t)) if t.is_array() => return Some(0),
             (2776 | 5079, Some(t)) if !t.is_array() => return Some(0),
@@ -245,11 +263,7 @@ impl Ddl<'_, '_> {
                 ));
             }
             let phys = |o: u32| {
-                let t = self
-                    .cat
-                    .user_data_type(o)
-                    .or_else(|| DataType::from_oid(o))
-                    .unwrap_or(DataType::Text);
+                let t = self.data_type(o).unwrap_or(DataType::Text);
                 (t.typlen(), t.by_value(), crate::catalog::system::align(&t))
             };
             if phys(src) != phys(dst) {
@@ -258,12 +272,7 @@ impl Ddl<'_, '_> {
             if st == 'c' || tt == 'c' {
                 return Err(invalid("composite data types are not binary-compatible"));
             }
-            let is_array = |o: u32| {
-                self.cat
-                    .user_data_type(o)
-                    .or_else(|| DataType::from_oid(o))
-                    .is_some_and(|t| t.is_array())
-            };
+            let is_array = |o: u32| self.data_type(o).is_some_and(|t| t.is_array());
             if is_array(src) || is_array(dst) {
                 return Err(invalid("array data types are not binary-compatible"));
             }

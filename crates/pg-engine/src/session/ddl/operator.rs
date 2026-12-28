@@ -530,6 +530,11 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// The built-in operator `owa` names: its oid and owner.
+    pub(super) fn builtin_operator_named(&self, owa: &pb::ObjectWithArgs) -> Option<(u32, u32)> {
+        self.builtin_named(owa).map(|b| (b.oid, b.owner))
+    }
+
     /// The owner of the built-in operator `owa` names.
     pub(super) fn builtin_operator_owner(&self, owa: &pb::ObjectWithArgs) -> Option<u32> {
         self.builtin_named(owa).map(|b| b.owner)

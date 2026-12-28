@@ -2011,6 +2011,17 @@ pub fn procedure_description(cat: &Catalog, oid: u32, sp: &[String]) -> Option<S
     Some(format!("{name}({})", args.join(",")))
 }
 
+fn builtin_operator_signature(cat: &Catalog, sp: &[String], oid: u32) -> Option<String> {
+    use super::static_rows::{oid_at, rows, text_at};
+    let all = rows(super::system::SysTable::PgOperator);
+    let r = all.iter().find(|r| oid_at(r, 0) == oid)?;
+    let ty = |i| match oid_at(r, i) {
+        0 => Some("NONE".to_string()),
+        t => crate::sql::func::system::format_type_oid(t, -1, cat, sp),
+    };
+    Some(format!("{}({},{})", text_at(r, 1), ty(7)?, ty(8)?))
+}
+
 /// `getObjectDescription`: `None` for an object that doesn't exist.
 pub fn describe(cat: &Catalog, sp: &[String], (class, oid, sub): Addr) -> Option<String> {
     match class {
@@ -2038,7 +2049,7 @@ pub fn describe(cat: &Catalog, sp: &[String], (class, oid, sub): Addr) -> Option
                     cat.format_type(&DataType::Unknown, Some(oid), sp)
                 ));
             }
-            DataType::from_oid(oid).map(|t| format!("type {}", t.display()))
+            crate::sql::func::system::format_type_oid(oid, -1, cat, sp).map(|t| format!("type {t}"))
         }
         PROC => Some(format!("function {}", procedure_description(cat, oid, sp)?)),
         NAMESPACE => Some(format!(
@@ -2178,7 +2189,9 @@ pub fn describe(cat: &Catalog, sp: &[String], (class, oid, sub): Addr) -> Option
         OPERATOR => cat
             .operators
             .get(&oid)
-            .map(|o| format!("operator {}", cat.operator_signature(o, sp))),
+            .map(|o| cat.operator_signature(o, sp))
+            .or_else(|| builtin_operator_signature(cat, sp, oid))
+            .map(|o| format!("operator {o}")),
         TSCONFIG | TSDICT | TSPARSER | TSTEMPLATE => {
             let kind = ts_kind(class)?;
             Some(format!(

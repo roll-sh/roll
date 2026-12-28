@@ -3015,7 +3015,8 @@ impl Catalog {
             PUBLICATION
         } else if self.subscriptions.contains_key(&oid) {
             SUBSCRIPTION
-        } else if self.base_types.contains_key(&oid) {
+        } else if self.base_types.contains_key(&oid) || self.user_type_name(oid).is_some() {
+            // (Array, multirange and row types too.)
             TYPE
         } else if self.extensions.iter().any(|e| e.0 == oid)
             || oid == crate::sql::func::system::PLPGSQL_EXT_OID
