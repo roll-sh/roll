@@ -304,6 +304,7 @@ async fn what_is_tried_out_is_there_for_admins_alone() {
     let m = ok(ask(&root, Method::POST, "/v1/mysql/databases", None, json!({ "name": "ours" })).await);
     for (kind, r, field, on) in [("sqlite", id, "token", false), ("mysql", m["id"].as_str().unwrap(), "url", true)] {
         ok(ask(&root, Method::PUT, &format!("/v1/workspace/projects/{hers}/homes/{kind}/{r}"), None, Value::Null).await);
+        ok(ask(&root, Method::PUT, &format!("/v1/workspace/projects/{hers}/resources/{kind}/{r}"), None, json!({ "x": 0, "y": 0 })).await);
         let link = json!({ "ops": [{ "op": "set", "key": "DB", "link": { "kind": kind, "ref": r, "field": field, "mode": "managed" } }] });
         let changes = format!("/v1/secrets/projects/{hers}/environments/development/changes");
         let (status, v) = ask(&ada, Method::POST, &changes, None, link).await;

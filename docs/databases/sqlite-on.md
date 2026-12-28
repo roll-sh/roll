@@ -129,6 +129,16 @@ Checks, in this order:
 
    Then the same `SELECT` with a libSQL client on the database's URL, from outside. A 503 `unavailable` means that no worker starts:
    go back.
+
+   While it's in use, look at its worker on the node that has it (`aws ssm start-session --target <instance>`, as root). There are
+   two processes named `roll-sqlite-workers`. The one with the many threads has to show this, else go back:
+
+   ```sh
+   for p in $(pgrep -f '^roll-sqlite-workers'); do grep -E '^(Uid|CapEff|NoNewPrivs|Seccomp|Threads)' /proc/$p/status; ls -l /proc/$p/fd; grep -E 'open files|file size|core' /proc/$p/limits; done
+   ```
+
+   `Uid` 10001, `CapEff` 0, `NoNewPrivs` 1, `Seccomp_filters` 2 (with 1 it's Docker's alone), only sockets open, and the limits 256, 0
+   and 0. The other one, their parent, has one thread, one filter and `NoNewPrivs` 0.
 5. The same `SELECT` after twenty minutes without use: it wakes. Then `roll sqlite restore switch-test --at 10m`, and
    `roll sqlite delete switch-test --forever`.
 6. After an hour: every alarm is OK, `StoreWait` (README.md, "What to watch") is some milliseconds, no line says
