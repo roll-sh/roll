@@ -717,7 +717,7 @@ impl Binder<'_> {
             },
             _ => plan::Words::Compared,
         };
-        Ok(self.types.quantified(op, all, left, &right, query, words, indexed)?)
+        Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
     }
 
     /// Bind a query inside this block's expression: its place, and what it answers.

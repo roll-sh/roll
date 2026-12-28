@@ -851,8 +851,9 @@ impl Typing<'_> {
         Ok(Some(Arc::new(out)))
     }
 
-    /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
-    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], query: usize, words: Words, indexed: bool) -> Result<Expr> {
+    /// `(left…) op ANY or ALL (query)`, whose columns are `right`. (The query's number, and whether an index can be asked for what
+    /// it answers.)
+    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], (query, indexed): (usize, bool), words: Words) -> Result<Expr> {
         left.iter_mut().zip(right).for_each(|(a, b)| self.year(a, b));
         // An empty answer decides without a value; one that isn't can meet a NULL.
         let nullable = left.iter().chain(right).any(|e| e.nullable);
