@@ -51061,3 +51061,8 @@ EXECUTE of a prepared statement whose result column's collation was changed sinc
 ### Small errors (a371-69)
 
 Found by the farm's area types: pg_lsn + and - NaN are 0A000, overlay of a bit string whose place and length pass an integer fails, a nested array or object among json_to_tsvector's flags is `unexpected end of flag array`. Golden a371_small_errors.
+
+### The engine's own sessions take no backend slot (a371-70)
+
+A database that closes when idle has a session of the engine's own since a371-26, which reads the last commits into the GIN models it keeps (`keep_models`). It took a client's slot (`procs`), so the next clients' virtual
+transaction ids and temporary schemas were two numbers further than PostgreSQL's: wire::virtual_transaction_ids failed. `proc_of(0)` gives such a session one of the slots outside the server's.
