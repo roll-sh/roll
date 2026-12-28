@@ -1033,6 +1033,26 @@ alter extension hstore add function pg_catalog.now()
     lo cr ow mem noi so: 42501 must be owner of function pg_catalog.now
 alter extension hstore add type int4
     lo cr ow mem noi so: 42501 must be owner of type integer
+alter extension hstore add type sc.t
+    lo cr noi so: 42501 must be owner of type sc.t
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.mv
+    lo cr noi so: 42501 must be owner of type sc.mv
+    ow mem: ALTER EXTENSION
+alter extension hstore add type pg_catalog.pg_class
+    lo cr ow mem noi so: 42501 must be owner of type pg_class
+alter extension hstore add operator +(int, int)
+    lo cr ow mem noi so: 42501 must be owner of operator +
+alter extension hstore add operator pg_catalog.=(text, text)
+    lo cr ow mem noi so: 42501 must be owner of operator pg_catalog.=
+alter extension hstore add operator -(none, int)
+    lo cr ow mem noi so: 42501 must be owner of operator -
+alter extension hstore add operator +(int, text)
+    lo cr ow mem noi so: 42883 operator does not exist: integer + text
+alter extension hstore add operator +(nosuch, int)
+    lo cr ow mem noi so: 42704 type "nosuch" does not exist
+alter extension hstore add operator +(int, nosuch)
+    lo cr ow mem noi so: 42704 type "nosuch" does not exist
 alter extension hstore add type int4[]
     lo cr ow mem noi so: 42501 must be owner of type integer
 alter extension hstore add domain sc.en
@@ -1188,6 +1208,26 @@ alter extension hstore drop function pg_catalog.now()
     lo cr ow mem noi so: 42501 must be owner of function pg_catalog.now
 alter extension hstore drop type int4
     lo cr ow mem noi so: 42501 must be owner of type integer
+alter extension hstore drop type sc.t
+    lo cr noi so: 42501 must be owner of type sc.t
+    ow mem: 55000 type sc.t is not a member of extension "hstore"
+alter extension hstore drop type sc.mv
+    lo cr noi so: 42501 must be owner of type sc.mv
+    ow mem: 55000 type sc.mv is not a member of extension "hstore"
+alter extension hstore drop type pg_catalog.pg_class
+    lo cr ow mem noi so: 42501 must be owner of type pg_class
+alter extension hstore drop operator +(int, int)
+    lo cr ow mem noi so: 42501 must be owner of operator +
+alter extension hstore drop operator pg_catalog.=(text, text)
+    lo cr ow mem noi so: 42501 must be owner of operator pg_catalog.=
+alter extension hstore drop operator -(none, int)
+    lo cr ow mem noi so: 42501 must be owner of operator -
+alter extension hstore drop operator +(int, text)
+    lo cr ow mem noi so: 42883 operator does not exist: integer + text
+alter extension hstore drop operator +(nosuch, int)
+    lo cr ow mem noi so: 42704 type "nosuch" does not exist
+alter extension hstore drop operator +(int, nosuch)
+    lo cr ow mem noi so: 42704 type "nosuch" does not exist
 alter extension hstore drop type int4[]
     lo cr ow mem noi so: 42501 must be owner of type integer
 alter extension hstore drop domain sc.en

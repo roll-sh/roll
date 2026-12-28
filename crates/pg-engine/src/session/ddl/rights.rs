@@ -7,7 +7,7 @@
 
 use super::Ddl;
 use crate::catalog::Table;
-use crate::catalog::acl::{self, ObjKind};
+use crate::catalog::acl;
 use crate::error::{Error, Result, code};
 
 /// The session's role was found to have the right to what follows.
@@ -135,8 +135,7 @@ impl Ddl<'_, '_> {
 
     /// Ownership of a type, named as aclcheck_error_type does (a domain is a type there).
     pub(super) fn require_type_owner(&self, oid: u32) -> Result<Checked> {
-        let owner = self.cat.obj_owner(ObjKind::Type, oid, self.db_owner()).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
-        self.require_owner(owner, "type", &self.type_text(oid))
+        self.require_owner(self.type_owner(oid), "type", &self.type_text(oid))
     }
 
     /// ALTER DOMAIN of a type of another kind.

@@ -234,6 +234,8 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/ci/runs/{run}/cancel"),
         repo("POST", "/ci/runs/{run}/rerun"),
         repo("GET", "/ci/runners"),
+        repo("GET", "/ci/actions"),
+        repo("POST", "/ci/actions"),
         repo("GET", "/audit"),
         change("PATCH", ""),
         change("POST", "/second-look"),

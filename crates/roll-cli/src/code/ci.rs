@@ -106,12 +106,17 @@ pub enum CiCmd {
     /// Throw away what CI keeps for owner/repo (build outputs and caches of landed runs): the next
     /// checks start from the default branch's tree. Whoever manages the repo.
     Reset { repo: String },
-    /// GitHub Actions on roll's machines: whether an owner's GitHub organisations use them, what
-    /// runs now, and what a size costs. A job goes there by saying `runs-on: roll`.
+    /// GitHub Actions on roll's machines. For owner/repo: which of its jobs can run there, and with
+    /// `--open` the pull request that moves them. For an owner: whether its GitHub organisations use
+    /// them, what runs now, and what a size costs.
     Actions {
-        /// The owner whose GitHub organisation it is.
-        owner: String,
-        /// Turn it on, or off again (jobs going end where they are).
+        /// owner/repo, or the owner whose GitHub organisation it is.
+        of: String,
+        /// Open the pull request on GitHub that changes the jobs' `runs-on` lines, and turn it on for
+        /// the organisation.
+        #[arg(long, conflicts_with = "state")]
+        open: bool,
+        /// Turn it on for an owner, or off again (jobs going end where they are).
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
         /// The organisation's name on GitHub, when several are connected.
@@ -547,7 +552,21 @@ pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Re
             }
             println!("run {} · {} · {} (follow it: roll code ci logs {repo} {} -f)", v["number"], printable(&s(&v["check"])), s(&v["status"]), v["number"]);
         }
-        CiCmd::Actions { owner, state, org } => {
+        CiCmd::Actions { of, open, state, .. } if of.contains('/') => {
+            if state.is_some() {
+                bail!("on and off are an owner's: roll ci actions {} on", of.split('/').next().unwrap_or(&of));
+            }
+            let path = format!("{}/ci/actions", Spec::parse(&of)?.path());
+            let v = if open { c.post(&path, json!({})).await? } else { c.get(&path).await? };
+            if json_out {
+                return out(&v);
+            }
+            moves_view(&of, &v);
+        }
+        CiCmd::Actions { of: owner, open, state, org } => {
+            if open {
+                bail!("--open is a repository's: roll ci actions {owner}/<repo> --open");
+            }
             let path = format!("/v1/code/owners/{}/ci/actions", enc(&owner));
             let mut v = c.get(&path).await?;
             if let Some(state) = state {
@@ -672,6 +691,33 @@ async fn follow_log(c: &Client<'_>, json_out: bool, base: &str, tail: Option<u64
     }
 }
 
+/// Which of a repository's GitHub Actions jobs move, and what's next.
+fn moves_view(of: &str, v: &Value) {
+    let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+    for m in list("moves") {
+        let price = m["nanos_per_minute"].as_f64().unwrap_or(0.0) / 1e9;
+        println!("  {}:{}  {}  {} -> {}  ${price:.4} a minute", printable(&s(&m["workflow"])), m["line"], printable(&s(&m["job"])), printable(&s(&m["from"])), s(&m["to"]));
+    }
+    for k in list("stays") {
+        println!("  {}  {}  stays: {}", printable(&s(&k["workflow"])), printable(&s(&k["job"])), printable(&s(&k["why"])));
+    }
+    if let Some(here) = v["here"].as_u64().filter(|n| *n > 0) {
+        println!("{here} of its jobs say roll already");
+    }
+    if let Some(url) = v["change"]["github_url"].as_str() {
+        println!("the pull request is open: {}", printable(url));
+    } else if let Some(why) = v["needs_because"].as_str() {
+        println!("not yet: {}", printable(why));
+        if let Some(url) = v["approve_url"].as_str() {
+            println!("approve it at {}", printable(url));
+        }
+    } else if list("moves").is_empty() {
+        println!("no GitHub Actions job to move");
+    } else {
+        println!("open the pull request: roll ci actions {of} --open");
+    }
+}
+
 fn actions_view(owner: &str, v: &Value) {
     if let Some(why) = v["unavailable_because"].as_str() {
         println!("not available: {why}");
@@ -704,7 +750,7 @@ fn actions_view(owner: &str, v: &Value) {
         println!("  runs-on: {:<8} {:>2} vCPU, {:>2} GB  ${price:.4} a minute  {} running, {} starting", s(&z["label"]), s(&z["vcpus"]), s(&z["memory_gb"]), s(&z["running"]), s(&z["starting"]));
     }
     if !on && !organisations.is_empty() {
-        println!("turn it on: roll ci actions {owner} on");
+        println!("move a repository's jobs here, which turns it on: roll ci actions {owner}/<repo> --open");
     }
 }
 

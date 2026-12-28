@@ -670,14 +670,16 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
         } else {
             Vec::new()
         };
+        // Key `j`, where it is a column. (Not an expression that comes to one when it is simplified, a function of it that gives it
+        // back: check_index_only goes by indexkeys, 0 there, and an index-only scan gives no such column.)
+        let stored = |j: usize| match ix.columns.get(j).map(|c| &c.key) {
+            Some(crate::catalog::IndexKey::Column(c)) => Some(*c),
+            _ => None,
+        };
         let mut canreturn = Vec::new();
         match am {
             Am::Btree => {
-                for k in &b.keys {
-                    if let Expr::Col(c, _) = k {
-                        canreturn.push(*c);
-                    }
-                }
+                canreturn.extend((0..b.keys.len()).filter_map(stored));
                 canreturn.extend(ix.include.iter().copied());
             }
             // gistcanreturn / spgcanreturn: a column whose operator class can give its
@@ -687,15 +689,13 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
                 let has = |c: &crate::catalog::userobj::ClassInfo, n: i16| {
                     cat.opmembers_of(true, c.family).iter().any(|m| m.left == c.intype && m.right == c.intype && m.number == n)
                 };
-                for (k, c) in b.keys.iter().zip(&classes) {
+                for (j, c) in classes.iter().enumerate().take(b.keys.len()) {
                     let Some(c) = c else { continue };
                     let ok = match am {
                         Am::Gist => has(c, 9) || !has(c, 3),
                         _ => c.oid != 10087,
                     };
-                    if let (true, Expr::Col(col, _)) = (ok, k) {
-                        canreturn.push(*col);
-                    }
+                    canreturn.extend(stored(j).filter(|_| ok));
                 }
                 canreturn.extend(ix.include.iter().copied());
             }

@@ -18,6 +18,9 @@ Don't keep data in it that you can't lose.
 - A newer build upgrades each database at its first login, before anybody gets in. The log says what it rebuilds and what it left
   as it was, and why. There is no way back to the older build after that: keep a copy, or a dump, until you are sure.
 - `tools/damaged-tables.sql`, run in each database, names what older builds let in and PostgreSQL wouldn't, with the way to mend it.
+- Before you drop an extension or rely on a dump, run `tools/extension-members.sql` in each database, as a superuser. Older builds could
+  record an object of yours as an extension's: it then goes with `DROP EXTENSION`, and `pg_dump` leaves it out, a table's rows too. The
+  script only reads, names such objects and gives the statement that lets each one go. Make a new dump afterwards.
 - A dump that stops at `ADD CONSTRAINT` with `data type point has no default operator class for access method "btree"`: older builds took a
   PRIMARY KEY or UNIQUE on such a type (point, box, xml and others), PostgreSQL and newer builds don't. The table goes on working where it
   is and its rows load, but the constraint has to be replaced: `EXCLUDE USING gist (col WITH ~=)` for a point, box, circle or polygon,

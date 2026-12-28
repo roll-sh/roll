@@ -109,6 +109,22 @@ thread_local! {
     static TOP_LEVEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Whether a REINDEX on this thread is `building_unchecked`.
     static BUILD_UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While the server drops temporary objects (`keeping_extensions`).
+    static KEEP_EXTENSIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, whose DROP ... CASCADEs are the server's own of a session's temporary objects: one that is an extension's
+/// member goes without the extension (PERFORM_DELETION_SKIP_EXTENSIONS, RemoveTempRelations). Else the session's
+/// end drops the extension, and with it the columns of its types in everybody's tables.
+pub(crate) fn keeping_extensions<T>(f: impl FnOnce() -> T) -> T {
+    let _g = crate::scoped::set(&KEEP_EXTENSIONS, true, "ddl::KEEP_EXTENSIONS");
+    f()
+}
+
+/// Whether the DROP that is running leaves the extensions of its objects alone. (Not one in a function it runs, an
+/// event trigger's.)
+pub(crate) fn keeps_extensions() -> bool {
+    KEEP_EXTENSIONS.get() && TOP_LEVEL.get().is_some()
 }
 
 /// Run `f`, whose REINDEX of a unique index builds it with the duplicates its rows hold and leaves
@@ -136,6 +152,9 @@ pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
     extension::unsettled(out);
     if TOP_LEVEL.get().is_some() {
         out.push("ddl::TOP_LEVEL");
+    }
+    if KEEP_EXTENSIONS.get() {
+        out.push("ddl::KEEP_EXTENSIONS");
     }
     if BUILD_UNCHECKED.get() {
         out.push("ddl::BUILD_UNCHECKED");

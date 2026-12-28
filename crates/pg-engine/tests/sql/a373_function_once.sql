@@ -1,0 +1,24 @@
+-- A volatile SQL function in FROM of a sub-select runs once for the statement, before the first row is changed, and its rows are kept
+CREATE TABLE b (id int, x int);
+INSERT INTO b SELECT i, i FROM generate_series(1, 20) i;
+CREATE FUNCTION sv() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT 21 - x FROM b';
+CREATE FUNCTION sa(n int) RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT n - x FROM b';
+CREATE FUNCTION tv() RETURNS TABLE (p int, q int) LANGUAGE sql VOLATILE AS 'SELECT 21 - x, id FROM b';
+BEGIN;
+WITH d AS (DELETE FROM b WHERE EXISTS (SELECT 1 FROM sv() v WHERE v = b.x) RETURNING 1) SELECT count(*) FROM d;
+ROLLBACK;
+BEGIN;
+WITH d AS (UPDATE b SET x = 100 WHERE EXISTS (SELECT 1 FROM sa(21) v WHERE v = b.x) RETURNING 1) SELECT count(*) FROM d;
+ROLLBACK;
+BEGIN;
+WITH d AS (DELETE FROM b WHERE EXISTS (SELECT 1 FROM sv() v WHERE v = b.x AND random() < 2) RETURNING 1) SELECT count(*) FROM d;
+ROLLBACK;
+BEGIN;
+WITH d AS (UPDATE b SET x = x + 100 WHERE EXISTS (SELECT 1 FROM tv() v JOIN b c ON c.id = v.q WHERE v.p = b.x AND random() < 2) RETURNING 1) SELECT count(*) FROM d;
+ROLLBACK;
+BEGIN;
+WITH d AS (DELETE FROM b WHERE NOT EXISTS (SELECT 1 FROM sv() v WHERE v = b.x AND v < 11) RETURNING 1) SELECT count(*) FROM d;
+ROLLBACK;
+BEGIN;
+WITH d AS (DELETE FROM b WHERE (SELECT count(*) FROM sv() v WHERE v = b.x) = 1 RETURNING 1) SELECT count(*) FROM d;
+ROLLBACK;
