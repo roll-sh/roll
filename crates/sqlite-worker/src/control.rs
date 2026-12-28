@@ -38,22 +38,31 @@ pub fn began(us: u64) -> [u8; 9] {
 /// What [`began`] said, if it has arrived.
 pub fn start(from: &UnixStream) -> Option<u64> {
     let mut said = [0; 9];
-    match rustix::net::recv(from, &mut said[..], RecvFlags::DONTWAIT) {
-        Ok((9, _)) if said[0] == 0 => Some(u64::from_le_bytes(said[1..].try_into().unwrap())),
+    // (Why it can't begin stays there for whoever reads that.)
+    match rustix::net::recv(from, &mut said[..], RecvFlags::DONTWAIT | RecvFlags::PEEK) {
+        Ok((9, _)) if said[0] == 0 => {
+            let _ = rustix::net::recv(from, &mut said[..], RecvFlags::DONTWAIT);
+            Some(u64::from_le_bytes(said[1..].try_into().unwrap()))
+        }
         _ => None,
     }
 }
 
-/// What [`forked`] says that has arrived, of `bytes`, which keeps the beginning of the next one.
-pub fn processes(from: &UnixStream, bytes: &mut Vec<u8>) -> Vec<(u64, u32)> {
+/// What [`forked`] says that has arrived, of `bytes`, which keeps the beginning of the next one; and whether the nursery has ended.
+pub fn processes(from: &UnixStream, bytes: &mut Vec<u8>) -> (Vec<(u64, u32)>, bool) {
     let mut piece = [0; 1024];
-    while let Ok((n, _)) = rustix::net::recv(from, &mut piece[..], RecvFlags::DONTWAIT)
-        && n > 0
-    {
-        bytes.extend(&piece[..n]);
-    }
+    let ended = loop {
+        match rustix::net::recv(from, &mut piece[..], RecvFlags::DONTWAIT) {
+            Ok((0, _)) => break true,
+            Ok((n, _)) => {
+                bytes.extend(&piece[..n]);
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => break e != rustix::io::Errno::AGAIN,
+        }
+    };
     let whole = bytes.len() / 16 * 16;
-    bytes.drain(..whole).collect::<Vec<_>>().as_chunks::<16>().0.iter().map(|b| u128::from_le_bytes(*b)).map(|n| (n as u64, (n >> 64) as u32)).collect()
+    (bytes.drain(..whole).collect::<Vec<_>>().as_chunks::<16>().0.iter().map(|b| u128::from_le_bytes(*b)).map(|n| (n as u64, (n >> 64) as u32)).collect(), ended)
 }
 
 /// Waits as long as the socket lets it: a process that doesn't take its orders is as good as gone.

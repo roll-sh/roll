@@ -670,7 +670,7 @@ The record is `usage_days` in each product's catalog: a database has a row for a
 which what it stores or who pays for it changed. A row holds until the next one, so a database that sleeps has none, and
 costs nothing for it.
 
-- **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
+- **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, and its next close says the number.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
@@ -728,7 +728,7 @@ two products only once there are prices.
 - **Working time is counted and has no price**, as nothing has one yet. It is the processor time that a database's statements had on
   roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
   client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
-  merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
+  merges, uploads. Both products mean the same by it, but roll mysql doesn't count it yet and says 0. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
   aren't in it.
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is

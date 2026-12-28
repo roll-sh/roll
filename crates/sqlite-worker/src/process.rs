@@ -7,7 +7,7 @@ use crate::wire::{FRAME, MAX_ROW};
 use crate::worker::READY;
 use crate::{Limits, MARK};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -196,7 +196,8 @@ impl Pool {
         self.running.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn take(self: &Arc<Self>, who: &Who) -> Result<Worker, Error> {
+    /// `tell` hears of the working time that nobody asked about when the worker ends.
+    pub(crate) async fn take(self: &Arc<Self>, who: &Who, tell: Tell) -> Result<Worker, Error> {
         let slot = self.workers.wait(who, 1, Instant::now() + self.cfg.wait).await.map_err(Error::Full)?;
         let mut kept = self.nursery.lock().await;
         kept.started += 1;
@@ -233,7 +234,7 @@ impl Pool {
                 });
             }
         }
-        worker.slot = Some(slot);
+        (worker.slot, worker.tell) = (Some(slot), Some(tell));
         Ok(worker)
     }
 }
@@ -287,7 +288,14 @@ struct Nursery {
 struct Processes {
     of: HashMap<u64, u32>,
     said: Vec<u8>,
+    /// Workers that ended before it said theirs.
+    over: HashSet<u64>,
+    /// It's gone, and its workers with it: their numbers may be anybody's.
+    ended: bool,
 }
+
+/// Told of processor time, in microseconds.
+pub(crate) type Tell = Arc<dyn Fn(u64) + Send + Sync>;
 
 impl Nursery {
     fn start(cfg: &Config, running: Arc<AtomicUsize>) -> io::Result<Self> {
@@ -321,13 +329,18 @@ impl Nursery {
         self.running.fetch_add(1, Ordering::Relaxed);
         // (So that what it says is never too much for its socket.)
         drop(self.hear());
-        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, worked: Mutex::new(None) })
+        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, tell: None, worked: Mutex::new(None) })
     }
 
     fn hear(&self) -> parking_lot::MutexGuard<'_, Processes> {
         let mut p = self.processes.lock();
-        let more = control::processes(&self.orders, &mut p.said);
-        p.of.extend(more);
+        let (more, ended) = control::processes(&self.orders, &mut p.said);
+        for (id, pid) in more {
+            if !p.over.remove(&id) {
+                p.of.insert(id, pid);
+            }
+        }
+        p.ended |= ended;
         p
     }
 }
@@ -371,6 +384,7 @@ pub(crate) struct Worker {
     nursery: Arc<Nursery>,
     dead: AtomicBool,
     slot: Option<Hold>,
+    tell: Option<Tell>,
     /// Its process, and how much of its processor time is counted, in microseconds, once somebody looked. The process's number is its
     /// own while this is held and it isn't `dead`.
     worked: Mutex<Option<(u32, u64)>>,
@@ -381,18 +395,22 @@ impl Worker {
     /// that crashed: it's reaped only when it's told to end.) Its start isn't in it: that belongs to the wake. Several statements that
     /// run at once are one count: whoever looks has what is new for all of them.
     ///
-    /// Where the kernel doesn't say, it's `passed`, the time since whoever asks began: too much rather than nothing.
+    /// What isn't known yet is in the next look: which process it is, or what its start took. Whoever ends it looks last
+    /// ([`Worker::kill`]). Where the kernel doesn't say, it's `passed`, the time since whoever asks began: too much rather than nothing.
     pub fn worked(&self, passed: Duration) -> u64 {
         let mut counted = self.worked.lock();
-        if self.dead() {
-            return 0;
-        }
+        if self.dead() { 0 } else { self.look(&mut counted, passed) }
+    }
+
+    fn look(&self, counted: &mut Option<(u32, u64)>, passed: Duration) -> u64 {
         if counted.is_none() {
-            let pid = self.nursery.hear().of.get(&self.id).copied();
-            *counted = pid.map(|pid| (pid, control::start(&self.orders).unwrap_or(0)));
+            let Some(pid) = self.nursery.hear().of.get(&self.id).copied() else { return 0 };
+            *counted = control::start(&self.orders).map(|start| (pid, start));
         }
-        let now = counted.and_then(|(pid, _)| processor_us(pid));
-        more(counted.as_mut().map(|c| &mut c.1), now, passed)
+        let Some((pid, before)) = counted else { return 0 };
+        let now = processor_us(*pid);
+        // (Its socket ends before its workers do, so as long as it's there the number was the worker's.)
+        if self.nursery.hear().ended { 0 } else { more(before, now, passed) }
     }
 
     pub fn order(&self, order: Order, socket: Option<BorrowedFd<'_>>) -> io::Result<()> {
@@ -407,16 +425,27 @@ impl Worker {
         tokio::net::UnixStream::from_std(ours)
     }
 
-    /// End it, now. Nothing it says counts any more.
+    /// End it, now. Nothing it says counts any more. What it worked since the last look does, for whoever its database's meter tells.
     pub fn kill(&self) {
-        let counted = self.worked.lock();
-        if self.dead.swap(true, Ordering::Relaxed) {
+        let mut counted = self.worked.lock();
+        if self.dead() {
             return;
         }
+        let rest = self.look(&mut counted, Duration::ZERO);
+        self.dead.store(true, Ordering::Relaxed);
+        let began = counted.is_some();
         drop(counted);
-        self.nursery.hear().of.remove(&self.id);
-        // (It says something only if it couldn't begin.)
-        if self.orders.set_nonblocking(true).is_ok()
+        if rest > 0 && let Some(tell) = &self.tell {
+            tell(rest);
+        }
+        let mut p = self.nursery.hear();
+        if p.of.remove(&self.id).is_none() && !p.ended {
+            p.over.insert(self.id);
+        }
+        drop(p);
+        // (Why it couldn't begin. What one says that has begun is a tenant's word, and nobody's to read.)
+        if !began
+            && self.orders.set_nonblocking(true).is_ok()
             && let Ok(why) = line(&self.orders)
             && !why.is_empty()
             && !why.starts_with('\0')
@@ -436,9 +465,9 @@ impl Worker {
 }
 
 /// What is new since `before`, which it is then. Without a clock, `passed`.
-fn more(before: Option<&mut u64>, now: Option<u64>, passed: Duration) -> u64 {
+fn more(before: &mut u64, now: Option<u64>, passed: Duration) -> u64 {
     static SAID: std::sync::Once = std::sync::Once::new();
-    let (Some(before), Some(now)) = (before, now) else {
+    let Some(now) = now else {
         SAID.call_once(|| tracing::warn!("this system doesn't say how much processor time SQLite's processes had: working time (work_ms) counts the time that statements took instead, their waiting too"));
         return passed.as_micros() as u64;
     };
@@ -485,8 +514,8 @@ mod tests {
     #[test]
     fn working_time_is_what_is_new_and_without_a_clock_what_passed() {
         let (mut before, passed) = (1_000, Duration::from_micros(700));
-        assert_eq!([Some(5_000), Some(5_000), Some(5_600)].map(|now| more(Some(&mut before), now, passed)), [4_000, 0, 600]);
-        assert_eq!((more(Some(&mut before), None, passed), more(None, Some(9_000), passed), before), (700, 700, 5_600));
+        assert_eq!([Some(5_000), Some(5_000), Some(5_600)].map(|now| more(&mut before, now, passed)), [4_000, 0, 600]);
+        assert_eq!((more(&mut before, None, passed), before), (700, 5_600));
     }
 
     #[test]
