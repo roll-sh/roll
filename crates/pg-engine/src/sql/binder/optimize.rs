@@ -5196,12 +5196,24 @@ pub fn pseudo_constant(e: &Expr) -> bool {
     !vars
 }
 
+/// Whether equality `d` with a constant leaves one value to an order or a grouping under the collation `own` names, the operand's:
+/// not where it takes other strings for equal and they don't.
+pub(crate) fn fixes_order(d: &crate::sql::func::FuncDef, own: impl FnOnce() -> Option<String>) -> bool {
+    d.coll.as_ref().is_none_or(|c| c.deterministic || own().as_deref() == Some(c.name.as_str()))
+}
+
+/// The collation, by name, `e` over `plan`'s output derives. None: the default, or not known.
+fn derived_over(plan: &Plan, e: &Expr) -> Option<String> {
+    let colls: Vec<Option<String>> = (0..super::plan_width(plan)).map(|i| output_collation(plan, i)).collect();
+    crate::sql::paths::result_collation(&colls, e).map(|c| c.0)
+}
+
 /// The output columns of `plan` a WHERE clause equates to a constant: an equivalence class
 /// with a constant, so they order nothing (Postgres drops such sort keys).
 pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
-    fn from_pred(e: &Expr, out: &mut Vec<usize>) {
+    fn from_pred(e: &Expr, own: &dyn Fn(usize) -> Option<String>, out: &mut Vec<usize>) {
         match e {
-            Expr::And(list) => list.iter().for_each(|x| from_pred(x, out)),
+            Expr::And(list) => list.iter().for_each(|x| from_pred(x, own, out)),
             // (An equality under an explicit COLLATE is another equivalence class than the
             // column's ordering: it fixes nothing the sort sees.)
             Expr::Call(d, args, _)
@@ -5215,9 +5227,9 @@ pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
                     },
                     _ => None,
                 };
-                if let Some(i) = col(&args[0]).filter(|_| pseudo_constant(&args[1])) {
-                    out.push(i);
-                } else if let Some(i) = col(&args[1]).filter(|_| pseudo_constant(&args[0])) {
+                if let Some(i) = col(&args[0]).filter(|_| pseudo_constant(&args[1])).or_else(|| col(&args[1]).filter(|_| pseudo_constant(&args[0])))
+                    && fixes_order(d, || own(i))
+                {
                     out.push(i);
                 }
             }
@@ -5229,13 +5241,13 @@ pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
         Plan::Filter { input, pred } => {
             // (A HAVING fixes nothing: no equivalence classes of its own.)
             if !matches!(&**input, Plan::Agg { .. }) {
-                from_pred(pred, &mut out);
+                from_pred(pred, &|i| output_collation(input, i), &mut out);
             }
             out.extend(fixed_columns(input));
         }
         Plan::Scan(s) => {
             if let Some(f) = &s.filter {
-                from_pred(f, &mut out);
+                from_pred(f, &|i| output_collation(plan, i), &mut out);
             }
         }
         Plan::Project { input, exprs } => {
@@ -5281,6 +5293,7 @@ fn expr_fixed(plan: &Plan, e: &Expr) -> bool {
                         && !args.iter().any(|a| matches!(a, Expr::Collate(..)))
                         && ((pseudo_constant(&args[1]) && args[0].same_as(e))
                             || (pseudo_constant(&args[0]) && args[1].same_as(e)))
+                        && fixes_order(d, || derived_over(input, e))
                     {
                         return true;
                     }
