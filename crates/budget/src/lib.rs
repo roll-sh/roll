@@ -82,6 +82,8 @@ struct Waiting {
     who: Who,
     n: usize,
     to: oneshot::Sender<Hold>,
+    /// A statement's place: behind those of its database who are [`Stays`].
+    place: bool,
 }
 
 /// A bound was reached.
@@ -163,10 +165,13 @@ impl Budget {
     /// `n` of it, as soon as there is so much, but no later than `until`. Those of the same owner or database get it in the order
     /// they asked in; only who asks for next to nothing doesn't stand behind the others.
     pub async fn wait(self: &Arc<Self>, who: &Who, n: usize, until: Instant) -> Result<Hold, Full> {
+        self.wait_as(who, n, until, false).await
+    }
+
+    async fn wait_as(self: &Arc<Self>, who: &Who, n: usize, until: Instant, place: bool) -> Result<Hold, Full> {
         let mut got = {
             let mut h = self.held.lock();
-            // (Whoever waits in the middle comes first.)
-            let first = !h.middle.contains_key(&who.database);
+            let first = !place || !h.middle.contains_key(&who.database);
             if first && (h.waiting.is_empty() || n <= self.small) && self.add(&mut h, who, n).is_ok() {
                 return Ok(self.hold(who, n));
             }
@@ -180,7 +185,7 @@ impl Budget {
             if h.waiting.len() >= all || until <= Instant::now() || theirs() >= each {
                 return self.add(&mut h, who, n).map(|()| self.hold(who, n));
             }
-            h.waiting.push_back(Waiting { who: who.clone(), n, to });
+            h.waiting.push_back(Waiting { who: who.clone(), n, to, place });
             InLine { of: self, got, waits: true }
         };
         self.grant();
@@ -271,7 +276,8 @@ impl Budget {
     }
 
     /// Give those who wait what is free. Nobody gets something that one before them waits for: of the same database or owner, or
-    /// one to whom at least as much of the node is open. Nor anybody of whose database somebody waits with what they have.
+    /// one to whom at least as much of the node is open. Nor does a statement get a place
+    /// while somebody of its database waits with what they have; whoever stands behind it doesn't wait for that.
     fn grant(self: &Arc<Self>) {
         let mut granted = vec![];
         {
@@ -296,7 +302,7 @@ impl Budget {
                 if w.to.is_closed() {
                     continue;
                 }
-                if h.middle.contains_key(&w.who.database) {
+                if w.place && h.middle.contains_key(&w.who.database) {
                     h.waiting.push_back(w);
                     continue;
                 }
@@ -421,6 +427,12 @@ impl Hold {
         self.budget.wait(&self.who, n, until).await
     }
 
+    /// The same for a statement that is to begin again and keeps next to nothing: it lets those of its database go first who wait
+    /// with what they have ([`Stays`]).
+    pub async fn wait_for_place(&self, n: usize, until: Instant) -> Result<Hold, Full> {
+        self.budget.wait_as(&self.who, n, until, true).await
+    }
+
     /// One that is to hold `n` in all would go past somebody of the same database or owner who waits. (Never for next
     /// to nothing.)
     pub fn goes_past(&self, n: usize) -> bool {
@@ -445,13 +457,13 @@ impl Hold {
         node.into_iter().max().unwrap_or(0).min(owners.saturating_sub(owner)).min(its.saturating_sub(database))
     }
 
-    /// How many of this one's database are in the queue.
+    /// How many of this one's database are in the queue for a place.
     pub fn in_queue(&self) -> usize {
-        self.budget.held.lock().waiting.iter().filter(|w| w.who.database == self.who.database && !w.to.is_closed()).count()
+        self.budget.held.lock().waiting.iter().filter(|w| w.place && w.who.database == self.who.database && !w.to.is_closed()).count()
     }
 
-    /// For one who has to wait for more and keep what they have. Until it is dropped nobody of the same database who stands in
-    /// the queue gets a place.
+    /// For one who has to wait for more and keep what they have. Until it is dropped no statement of the same database
+    /// that stands in the queue gets a place.
     pub fn stays(&self) -> Stays {
         *self.budget.held.lock().middle.entry(self.who.database.clone()).or_default() += 1;
         Stays { budget: self.budget.clone(), who: self.who.clone(), n: 0 }

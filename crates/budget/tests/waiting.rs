@@ -27,6 +27,8 @@ struct Kind(f64, f64, f64, f64, f64, f64);
 /// `INSERT … SELECT` with a list of 5,000 numbers and a trigger with one of 60,000; with 1,000 and 100,000.
 const SMALL: Kind = Kind(0.03, 2.4, 22.0, 0.05, 0.3, 0.1);
 const SMALL_100: Kind = Kind(0.01, 0.5, 32.5, 0.02, 0.5, 0.1);
+/// With 1,000 and 20,000.
+const QUICK: Kind = Kind(0.01, 0.5, 7.3, 0.01, 0.1, 0.1);
 /// Its trigger is compiled already.
 const COMPILED: Kind = Kind(0.03, 2.4, 0.6, 0.05, 0.02, 0.1);
 /// Two large lists, one of them in the trigger: 80,000 and 85,000; 40,000 and 60,000.
@@ -59,6 +61,8 @@ struct Statement<'a> {
     lacks: usize,
     tries: u32,
     waited: f64,
+    /// When it came, until it's counted.
+    came: Option<f64>,
 }
 
 impl Statement<'_> {
@@ -113,7 +117,10 @@ struct Case {
     says: &'static [(Kind, usize, usize)],
     /// In use by others all the while, in the first database.
     spare: usize,
-    /// So many are answered on average, and the last one after so many seconds at most.
+    /// Each connection says it again and again for so many seconds.
+    again: f64,
+    /// So many are answered on average, and the last one after so many seconds at most: of those who ask again whoever takes
+    /// longest, answered or refused.
     least: f64,
     within: f64,
 }
@@ -122,7 +129,7 @@ fn mb(n: f64) -> usize {
     (n * MB) as usize
 }
 
-/// How many were answered, and how long the last one took.
+/// How many were answered, and how long the last one took, or whoever took longest.
 async fn run(case: &Case, seed: u64) -> (usize, f64) {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     (0..5).for_each(|_| _ = random.next());
@@ -139,17 +146,31 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
         for database in (0..databases).flat_map(|d| (0..each).map(move |_| d)) {
             let kind = Kind(k.0, random.about(k.1, 0.05), random.about(k.2, 0.05), random.about(k.3, 0.4), random.about(k.4, 0.4), k.5);
             let who = who(database);
-            all.push(Statement { kind, database, has: node.nothing(&who), who, does: Does::Comes(random.next() * 0.05), kept: None, waits: None, since: 0.0, lacks: 0, tries: 0, waited: 0.0 });
+            all.push(Statement { kind, database, has: node.nothing(&who), who, does: Does::Comes(random.next() * 0.05), kept: None, waits: None, since: 0.0, lacks: 0, tries: 0, waited: 0.0, came: None });
         }
     }
-    let (began, mut t, mut last) = (Instant::now(), 0.0, 0.0);
-    while all.iter().any(|s| !matches!(s.does, Does::Over(_))) {
+    let (began, mut t, mut last, mut answered) = (Instant::now(), 0.0, 0.0f64, 0);
+    while all.iter().any(|s| s.came.is_some() || !matches!(s.does, Does::Over(_))) {
         assert!(t < 200.0, "{}: somebody is left over", case.name);
         others.retain(|o| case.others.1 == 0.0 || o.1 > t);
         let busy = all.iter().filter(|s| matches!(s.does, Does::Computes(..))).count();
         let rate = (4.0 / busy.max(1) as f64).min(1.0);
         let mut order: Vec<usize> = (0..all.len()).collect();
         (1..order.len()).rev().for_each(|i| order.swap(i, (random.next() * (i + 1) as f64) as usize));
+        for s in &mut all {
+            if let (Does::Over(ok), Some(came)) = (&s.does, s.came) {
+                answered += usize::from(*ok);
+                s.came = None;
+                if case.again > 0.0 {
+                    last = last.max(t - came);
+                } else if *ok {
+                    last = t;
+                }
+                if t < case.again {
+                    (s.does, s.tries, s.waited) = (Does::Comes(t), 0, 0.0);
+                }
+            }
+        }
         for i in order {
             let database = all[i].database;
             let line = &lines[database];
@@ -159,6 +180,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
             match &mut s.does {
                 Does::Comes(at) if *at <= t => {
                     if s.has.grow(mb(text)).is_ok() {
+                        s.came = Some(t);
                         s.does = Does::Computes(false, 0.0);
                     }
                 }
@@ -203,7 +225,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                         let asks = line.asks(refused, &s.has, theirs - before + text);
                         let room = node.nothing(&s.who);
                         let until = tokio::time::Instant::now() + Duration::from_secs_f64((IN_ALL - s.waited).min(ONE));
-                        s.does = Does::Queues { waits: line.queue(text, asks), got: Box::pin(async move { room.wait_more(asks, until).await }), since: t, looks: t };
+                        s.does = Does::Queues { waits: line.queue(text, asks), got: Box::pin(async move { room.wait_for_place(asks, until).await }), since: t, looks: t };
                     }
                 }
                 Does::Queues { got, waits, since, looks } => match got.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
@@ -230,10 +252,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                         s.does = Does::Computes(true, 0.0);
                     }
                 }
-                Does::Sleeps(until) if *until <= t => {
-                    last = t;
-                    s.is_over(true);
-                }
+                Does::Sleeps(until) if *until <= t => s.is_over(true),
                 _ => {}
             }
         }
@@ -242,13 +261,13 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
     }
     drop((others, spare));
     assert_eq!(node.held(), 0);
-    (all.iter().filter(|s| matches!(s.does, Does::Over(true))).count(), last)
+    (answered, last)
 }
 
 const NONE: (usize, f64) = (0, 0.0);
 
 const fn case(name: &'static str, others: (usize, f64), says: &'static [(Kind, usize, usize)], least: f64, within: f64) -> Case {
-    Case { name, others, says, spare: 0, least, within }
+    Case { name, others, says, spare: 0, again: 0.0, least, within }
 }
 
 /// `least` is a little under what the rule of 28 Dec 2026 does with the first eight seeds, and `within` a fifth over it. The one
@@ -272,8 +291,11 @@ const CASES: &[Case] = &[
     case("ten databases with a list of 185,000 each", NONE, &[(list(185.0), 10, 1)], 10.0, 7.0),
     case("ten databases with three of two large lists each", NONE, &[(TWO, 10, 3)], 24.0, 43.0),
     case("ten databases with two of two lists and two of 150,000 each", NONE, &[(MID, 10, 2), (list(150.0), 10, 2)], 38.5, 25.0),
-    Case { name: "20 whose trigger is compiled and in use", others: NONE, says: &[(COMPILED, 1, 20)], spare: 24, least: 20.0, within: 2.0 },
-    Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, says: &[(list(60.0), 1, 10)], spare: 24, least: 10.0, within: 5.0 },
+    Case { name: "20 whose trigger is compiled and in use", others: NONE, says: &[(COMPILED, 1, 20)], spare: 24, again: 0.0, least: 20.0, within: 2.0 },
+    Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, says: &[(list(60.0), 1, 10)], spare: 24, again: 0.0, least: 10.0, within: 5.0 },
+    // What everybody at one moment doesn't show: whether somebody is left standing while others come and go.
+    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], spare: 0, again: 40.0, least: 470.0, within: 21.0 },
+    Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], spare: 0, again: 40.0, least: 150.0, within: 20.0 },
 ];
 
 #[test]
@@ -289,6 +311,7 @@ fn no_fewer_are_answered_than_when_the_rule_was_made() {
                     let runs: Vec<(usize, f64)> = (1..=seeds).map(|seed| runtime.block_on(run(case, seed))).collect();
                     let mean = |f: fn(&(usize, f64)) -> f64| runs.iter().map(f).sum::<f64>() / seeds as f64;
                     let (answered, last, of) = (mean(|r| r.0 as f64), mean(|r| r.1), case.says.iter().map(|s| s.1 * s.2).sum::<usize>());
+                    let of = if case.again > 0.0 { "all who came".into() } else { of.to_string() };
                     let said = format!("{answered:>5.1} of {of} answered, the last after {last:.1} s, and expected are {} within {} s: {}", case.least, case.within, case.name);
                     println!("{said}");
                     if answered < case.least || last > case.within {
