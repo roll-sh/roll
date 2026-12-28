@@ -194,7 +194,8 @@ fn div(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return if y == 0.0 { by_zero(env) } else { real(c, x / y) };
     }
     let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
-    match x.div(&y, digits_of_quotient(&x, &y, c.ty.scale, env)) {
+    // (One that goes straight into a text column has no more digits than its operands give it.)
+    match x.div(&y, digits_of_quotient(&x, &y, if c.kept { 0 } else { c.ty.scale }, env)) {
         None => by_zero(env),
         Some(r) => r.map(Value::Decimal).map_err(|_| c.out_of_range("DECIMAL")),
     }

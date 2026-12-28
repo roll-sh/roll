@@ -36,6 +36,8 @@ fn may_be_number(e: &Expr) -> bool {
 #[derive(Clone, Copy)]
 pub struct Typing<'a> {
     pub env: &'a Env,
+    /// What is bound goes straight into a text column: a call of constants alone keeps the digits it has too ([`with_its_digits`]).
+    pub kept: bool,
 }
 
 /// Where a constant stands beside what it is compared with.
@@ -189,19 +191,28 @@ pub fn with_its_digits(e: &mut Expr) {
     }
 }
 
-/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own, and so have columns and aggregates.)
+/// The first argument whose digits a function hands on, if it does.
+fn hands_on_from(name: &str) -> Option<usize> {
+    match name {
+        "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => Some(0),
+        "if" => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own.)
 fn hands_on(e: &mut Expr) -> bool {
     if e.ty.kind != Kind::Decimal {
         return false;
     }
-    let of = |e: &mut Expr| drop(crate::walk::deeper(|| hands_on(e)));
+    let of = |e: &mut Expr| {
+        crate::walk::deeper(|| hands_on(e));
+    };
     match &mut e.kind {
+        // (A constant may have been calculated here already: `Typing::kept`. A slot has what somebody else calculated.)
+        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) => {}
         ExprKind::Call { function, args } => {
-            let from = match function.0.name() {
-                "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => 0,
-                "if" => 1,
-                _ => return false,
-            };
+            let Some(from) = hands_on_from(function.0.name()) else { return false };
             Arc::make_mut(&mut function.0).kept = true;
             args.iter_mut().skip(from).for_each(of);
         }
@@ -231,7 +242,8 @@ impl Typing<'_> {
             let c = args.remove(0);
             args.insert(0, self.as_position(c)?);
         }
-        let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        let mut bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        bound.kept = self.kept && hands_on_from(bound.name()).is_some();
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
             _ => None,

@@ -126,7 +126,8 @@ impl<'a> Cx<'a> {
         self.collect(q, true)
     }
 
-    /// The rows that UPDATE and DELETE change: the tables' own, which the query's columns say nothing of.
+    /// Its rows as they are: those that UPDATE and DELETE change, which are the tables' own and the query's columns say nothing of, and those
+    /// of a table that MySQL would make part of the query around it.
     pub fn joined<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
         self.collect(q, false)
     }
@@ -435,7 +436,7 @@ impl Cursor {
                     None => {
                         // Inside, this row is the next one out.
                         cx.outer.push(self.base.clone());
-                        let rows = cx.all(query).await;
+                        let rows = if query.is_merged() { cx.joined(query).await } else { cx.all(query).await };
                         cx.outer.pop();
                         let rows = rows?;
                         // The plan holds the query, so the address stays its own while the statement runs.
@@ -840,8 +841,15 @@ fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
     let Op::Project { exprs, .. } = &input.op else { unreachable!("DISTINCT stands on a projection") };
     let mut out = Vec::new();
     row.iter_mut().zip(exprs).try_for_each(|(v, e)| {
-        stored(v, &e.ty);
-        one_key(v, &e.ty, &mut out)
+        // (A quotient keeps the digits that aren't looked at: it may go into a column.)
+        let more = matches!(v, Value::Decimal(d) if d.scale() > e.ty.scale);
+        let mut shown = v.clone();
+        stored(&mut shown, &e.ty);
+        one_key(&shown, &e.ty, &mut out)?;
+        if !more {
+            *v = shown;
+        }
+        Ok::<_, Error>(())
     })?;
     Ok(out)
 }
