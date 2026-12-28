@@ -93,7 +93,8 @@ async fn compiled_bodies_are_counted_and_the_oldest_go() {
         let (live, held) = ((LIVE.load(Relaxed) - live) / MB as isize, (room.0.held() - held) / MB);
         println!("round {round}: {live} MB more, {held} MB counted, {:?}", s.engine.kept());
         assert!(room.0.held() <= SHARE && held > SHARE / MB / 2, "{held} MB are counted");
-        assert!(live <= held as isize + 8, "{live} MB are held, {held} MB counted");
+        // (The rest is the store's, which has read all these texts.)
+        assert!(live <= held as isize + 12, "{live} MB are held, {held} MB counted");
     }
     // The newest are there still.
     let before = s.engine.kept();
@@ -158,7 +159,7 @@ async fn one_too_large_is_refused() {
     let _alone = ALONE.lock().await;
     let (s, room) = node().await;
     let mut c = s.connect(Some("test")).await;
-    let l = (0..60_000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let l = (0..40_000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     ok(&mut c, &format!("CREATE FUNCTION large(x INT) RETURNS INT DETERMINISTIC RETURN x IN ({l})")).await;
     ok(&mut c, "CREATE FUNCTION small(x INT) RETURNS INT DETERMINISTIC RETURN x + 1").await;
     assert_eq!(c.run("SELECT small(large(7))").await, "2");

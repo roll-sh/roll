@@ -226,6 +226,14 @@ fn compile(b: &impl Body, source: &[u8], tree: &mut Kept) -> Result<(Steps, u32,
     Ok((steps, height, measure.held() + size_of::<Program>()))
 }
 
+/// What is stored reads as what was written. The statement that makes it counts its own tree three times, and has no plan:
+/// so this is counted already.
+pub(crate) fn check(b: &impl Body) -> Result<()> {
+    let (steps, height, _) = compile(b, &b.source(), &mut Kept::default())?;
+    crate::walk::tall(height, || drop(steps));
+    Ok(())
+}
+
 impl Session {
     /// What a routine or a trigger does, compiled if it isn't there any more, or wasn't yet.
     pub(crate) async fn compiled(&self, b: &impl Body) -> Result<Arc<Program>> {
@@ -252,20 +260,25 @@ impl Session {
         };
         let bytes = bytes + source.capacity();
         // From here on it is counted as large as it is: for itself if there is room, or else as the statement's.
-        tree.is(bytes);
+        if bytes < tree.bytes() {
+            tree.is(bytes);
+        }
+        if tries > 1 {
+            self.has_room_enough();
+        }
         let shelf = &self.engine.catalog.kept;
+        let hold = shelf.room_for(bytes);
         let program = |counted| Arc::new(Program { steps, source, height, bytes, _counted: counted });
-        let out = match shelf.room_for(bytes) {
+        Ok(match hold {
             Some(hold) => {
                 drop(tree);
                 shelf.put_body(b.compiled(), program(Counted::Kept(hold)))
             }
-            None => program(Counted::Statement(tree)),
-        };
-        if tries > 1 {
-            self.has_room_enough();
-        }
-        Ok(out)
+            None => {
+                tree.set(bytes)?;
+                program(Counted::Statement(tree))
+            }
+        })
     }
 
     /// The same for what a statement calls, maybe for each of its rows.
