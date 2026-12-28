@@ -30,7 +30,7 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt};
-use mq_core::log::{Log, LogStore, crc32};
+use mq_core::log::{LastUse, Log, LogStore, crc32};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use parking_lot::Mutex;
@@ -174,6 +174,22 @@ impl LogStore for S3ExpressStore {
 
     fn describe(&self) -> String {
         format!("object log ({}/{})", self.ctx.cfg.store, self.ctx.cfg.prefix)
+    }
+
+    async fn last_use(&self, key: &str) -> anyhow::Result<Option<LastUse>> {
+        let dir = tier::log_dir(&self.ctx.cfg.prefix, key)?;
+        self.ctx.requests.list();
+        let objects: Vec<_> = self.ctx.cfg.store.list(Some(&dir)).try_collect().await.with_context(|| format!("list {dir}"))?;
+        // Only its owner writes markers, links and `epoch`. Entries are also copied here by whoever
+        // drains a dead node's stream, however long after.
+        let owners = objects.iter().filter(|m| m.location.filename() == Some("epoch") || matches!(m.size as usize, HEADER_LEN | LINK_LEN));
+        let written = || owners.clone().map(|m| m.last_modified);
+        let (Some(since), Some(at)) = (written().min(), written().max()) else { return Ok(None) };
+        // An opening leaves a fence marker each, at the next index. With nothing else beside them, and
+        // no index left out, no entry was ever there (what's cut is gone, but had its indices).
+        let fences: Vec<u64> = objects.iter().filter(|m| m.size as usize == HEADER_LEN).filter_map(|m| m.location.filename()?.parse().ok()).collect();
+        let held = objects.iter().filter(|m| m.location.filename() != Some("epoch")).count() > fences.len() || fences.iter().any(|&i| i >= fences.len() as u64);
+        Ok(Some(LastUse { since: since.into(), at: at.into(), held, bytes: objects.iter().map(|m| m.size).sum() }))
     }
 
     async fn released(&self, key: &str) {
