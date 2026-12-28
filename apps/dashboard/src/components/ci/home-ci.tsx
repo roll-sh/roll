@@ -1,10 +1,9 @@
 import { ArrowRight, Plus } from "lucide-react";
 import { Link } from "@/components/link";
 import { formatUsd } from "@/lib/billing-api";
-import { CI_RAN, minutesSaid, type CiRan } from "@/lib/ci-ran";
+import { CI_MINUTE, CI_RAN, minutesSaid, type CiRan } from "@/lib/ci-ran";
 import type { CiUsage } from "@/lib/code-api";
 import { useKnown } from "@/lib/known";
-import { CI_MINUTE } from "@/lib/marketing";
 import { callQuiet } from "@/lib/roll-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { cardHref } from "../resource/address";

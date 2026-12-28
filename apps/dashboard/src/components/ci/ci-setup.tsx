@@ -1,10 +1,9 @@
 import { ArrowUpRight, LoaderCircle, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { CI_RAN, type CiRan } from "@/lib/ci-ran";
+import { CI_MINUTE, CI_RAN, type CiRan } from "@/lib/ci-ran";
 import { codeApi, type OwnerGithub, type OwnerRepoActions, type RepoActions } from "@/lib/code-api";
 import { githubReturn, leaveFor, tidyGithubReturn } from "@/lib/github-trip";
 import { useKnown } from "@/lib/known";
-import { CI_MINUTE } from "@/lib/marketing";
 import { More } from "../code/ci-receipt";
 import { GitHubMark } from "../code/shared";
 import { Select } from "../agents/ui/select";

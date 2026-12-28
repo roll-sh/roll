@@ -75,8 +75,6 @@ export const ASLEEP_FREE_GB = [
   { plan: "Scale", gb: 1000 },
 ];
 
-/** A CI minute on 2 vCPUs and 8 GB, in dollars ($0.0006 a vCPU-minute, crates/roll-billing/src/ci.rs). */
-export const CI_MINUTE = 0.0012;
 
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 

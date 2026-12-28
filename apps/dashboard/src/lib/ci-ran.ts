@@ -30,6 +30,8 @@ export interface CiRan {
   repos: CiRepo[];
 }
 export const CI_RAN = "/v1/code/ci/repos";
+/** A CI minute on 2 vCPUs and 8 GB, in dollars ($0.0006 a vCPU-minute, crates/roll-billing/src/ci.rs). */
+export const CI_MINUTE = 0.0012;
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 /** A repository's own part of it, and who it belongs to on roll, also when nothing of it ran yet. */
