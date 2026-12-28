@@ -306,6 +306,8 @@ Known, and left as they are (whoever finds them again needn't report them):
   - An integer key beside 0.5 in an outer join (0.5 = t.id) finds the row 1 there.
   - A constant that is no number in a list (i IN (1, NULL, 'x')) of a statement that changes rows: which rows get as far as it, and so the error
     1292, seems to change with an index there. Here it's the same with and without one.
+  - A word in a TEXT column where a function wants a whole number, in a change: x | 0, x << 1, LEFT('abc', x), ELT(x, 'a', 'b') and
+    '2024-01-01' + INTERVAL x DAY are 1292 here and done there. (Of a VARCHAR both refuse it.) Nothing is changed.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
