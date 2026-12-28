@@ -5,6 +5,12 @@ name: fleet
 # Slow (about half an hour with the image's build); run on demand.
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: One part instead of everything. `worker` is roll sqlite's confinement, without the fleet.
+        type: choice
+        options: [everything, worker, fleet]
+        default: everything
 
 concurrency:
   group: fleet-${{ github.ref }}
@@ -53,7 +59,11 @@ jobs:
           scripts/ci-pull.sh "${images[@]}"
       - name: Build the image
         run: docker build --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
-      - run: scripts/test-fleet.sh --no-build
+      # What runs a tenant's SQL, as the kernel sees it in this image: before the suite, so that it answers first.
+      - name: Check roll sqlite's worker
+        run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
+      - if: ${{ !cancelled() && inputs.only != 'worker' }}
+        run: scripts/test-fleet.sh --no-build
         env:
           ROLL_E2E_WORK: ${{ runner.temp }}/fleet
       - if: failure()
@@ -65,6 +75,7 @@ jobs:
   databases:
     # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
     # confine.rs), and everything before this ran on x86-64: the fleet is arm64.
+    if: inputs.only != 'fleet'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -74,6 +85,21 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control
+      # The confinement again in a container as the fleet's: its user, Docker's seccomp profile, no capability added.
+      # And what the kernel says of a worker fifty times: it was red once, by looking before the worker was up.
+      - name: The confinement, in a container
+        if: ${{ !cancelled() }}
+        run: |
+          confined=$(cargo test --no-run -p sqlite-worker -p sqlite-server -p sqlite-control --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable')
+          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
+          scripts/ci-pull.sh "$image"
+          uname -a && docker info -f '{{.SecurityOptions}}'
+          in_one() { docker run --rm --user 10001:10001 -v "$confined:/confined:ro" "$image" "$@"; }
+          in_one /confined --nocapture --test-threads=2
+          # shellcheck disable=SC2016 # the shell in the container expands them
+          in_one bash -c '
+            for i in $(seq 50); do /confined --exact a_worker_as_the_kernel_sees_it --nocapture >/tmp/said 2>&1 || { cat /tmp/said; echo "red in run $i"; exit 1; }; done; echo "50 of 50"'
       # roll mysql runs SQL in rolld itself. What bounds it is what it counts, and how deep a statement
       # may go on its stack, whose frames are of another size here.
       - if: ${{ !cancelled() }}
