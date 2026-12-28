@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Swap for a GitHub runner that builds rolld: 12 GB, unless it has 8 already. Building rolld takes
 # more than the runner's 16 GB of memory (deploy/cloud/Dockerfile prints a build's peak).
-# From .github/workflows/deploy.yml, "Swap".
+# deploy.yml has its own copy of this ("Swap"): switch it over the next time deploy.yml changes for
+# another reason, since a change to that file alone rebuilds rolld and deploys.
 set -euo pipefail
 
 free -m

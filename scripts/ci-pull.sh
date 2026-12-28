@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # scripts/ci-pull.sh IMAGE...: pull images before a build needs them, with retries. AWS's mirror
-# sometimes refuses a pull ("toomanyrequests"), and `docker build` tries once, then uses the image
-# that's already here. From .github/workflows/deploy.yml, "Pull BuildKit".
+# sometimes refuses a pull ("toomanyrequests"), and a build that pulls for itself tries once.
+# deploy.yml has its own copy of this ("Pull BuildKit"): switch it over the next time deploy.yml
+# changes for another reason, since a change to that file alone rebuilds rolld and deploys.
 set -euo pipefail
 
 [ $# -gt 0 ] || { echo "usage: $0 IMAGE..." >&2; exit 2; }
