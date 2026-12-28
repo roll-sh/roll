@@ -1,0 +1,194 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create collation kci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create collation kai (provider = icu, locale = 'und-u-ks-level1', deterministic = false)
+-- CREATE COLLATION
+
+> create table k1(k text, n int, exclude using gist(((k collate kci) || '') with =))
+-- CREATE TABLE
+
+> insert into k1 values ('e', 1)
+-- INSERT 0 1
+
+> insert into k1 values ('E', 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "k1_expr_excl"
+DETAIL: Key (((k COLLATE kci) || ''::text))=(E) conflicts with existing key (((k COLLATE kci) || ''::text))=(e).
+OBJECTS: schema=public table=k1 constraint=k1_expr_excl
+
+> insert into k1 values ('E', 3) on conflict do nothing
+-- INSERT 0 0
+
+> update k1 set k = 'E'
+-- UPDATE 1
+
+> select * from k1
+k:text | n:int4
+E | 1
+-- SELECT 1
+
+> create table k2(k text, z text collate kci, w text collate "C")
+-- CREATE TABLE
+
+> create unique index on k2 (((k collate kci) || ''))
+-- CREATE INDEX
+
+> create unique index on k2 ((case when z = 'q' then w else k end))
+-- CREATE INDEX
+
+> insert into k2 values ('a', 'a', 'a')
+-- INSERT 0 1
+
+> insert into k2 values ('A', 'b', 'b')
+ERROR 23505: duplicate key value violates unique constraint "k2_expr_idx"
+DETAIL: Key (((k COLLATE kci) || ''::text))=(A) already exists.
+OBJECTS: schema=public table=k2 constraint=k2_expr_idx
+
+> insert into k2 values ('b', 'a', 'a'), ('C', 'q', 'c') on conflict do nothing
+-- INSERT 0 2
+
+> insert into k2 values ('d', 'Q', 'C')
+-- INSERT 0 1
+
+> insert into k2 values ('f', 'Q', 'A')
+-- INSERT 0 1
+
+> insert into k2 values ('B', 'q', 'zz') on conflict (((k collate kci) || '')) do update set w = 'hit'
+-- INSERT 0 1
+
+> select * from k2 order by k collate "C"
+k:text | z:text | w:text
+C | q | c
+a | a | a
+b | a | hit
+d | Q | C
+f | Q | A
+-- SELECT 5
+
+> create table k3(k text, z text collate kci)
+-- CREATE TABLE
+
+> create unique index on k3 ((lower(k)), (coalesce(z, '')))
+-- CREATE INDEX
+
+> insert into k3 values ('a', 'x')
+-- INSERT 0 1
+
+> insert into k3 values ('A', 'y')
+-- INSERT 0 1
+
+> insert into k3 values ('b', 'X'), ('c', 'X')
+-- INSERT 0 2
+
+> insert into k3 values ('C ', null)
+-- INSERT 0 1
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select * from k2 where (k collate kci) || '' = 'A'
+QUERY PLAN:text
+Index Scan using k2_expr_idx on k2
+  Index Cond: (((k)::text || ''::text) = 'A'::text)
+-- EXPLAIN
+
+> select count(*) from k2 where (k collate kci) || '' = 'A'
+count:int8
+1
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> create table k4(a text collate kci, b text collate kai, c text)
+-- CREATE TABLE
+
+> create index on k4 ((coalesce(a, b)))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create index on k4 using hash ((coalesce(a, b)))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create index on k4 using gist ((coalesce(a, b)))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create index on k4 using brin ((coalesce(a, b)))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create index on k4 ((coalesce(a, b) || ''))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create index on k4 ((coalesce(a, b)) collate "C")
+-- CREATE INDEX
+
+> create index on k4 ((length(coalesce(a, b))))
+-- CREATE INDEX
+
+> create index on k4 using gin ((array[a, b]))
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create unique index on k4 ((case when a = 'x' then b end))
+-- CREATE INDEX
+
+> alter table k4 add exclude using gist ((coalesce(a, b)) with =)
+ERROR 42P22: could not determine which collation to use for index expression
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create table k5(a text collate kci, b text collate kai) partition by range ((coalesce(a, b)))
+ERROR 42P16: no collation was derived for partition key column 1 with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create table k5(a text collate kci, b text collate kai) partition by list ((coalesce(a, b)))
+ERROR 42P16: no collation was derived for partition key column 1 with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create table k5(a text collate kci, b text collate kai) partition by hash (a, (coalesce(a, b)))
+ERROR 42P16: no collation was derived for partition key column 2 with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> create table k5(a text collate kci, b text collate kai) partition by range ((coalesce(a, b)) collate "C")
+ERROR 42P16: no collation was derived for partition key column 1 with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select indexrelid::regclass, pg_get_indexdef(indexrelid) from pg_index where indrelid in ('k1'::regclass, 'k2'::regclass, 'k3'::regclass, 'k4'::regclass) order by 1
+indexrelid:regclass | pg_get_indexdef:text
+k1_expr_excl | CREATE INDEX k1_expr_excl ON public.k1 USING gist ((((k COLLATE kci) || ''::text)))
+k2_expr_idx | CREATE UNIQUE INDEX k2_expr_idx ON public.k2 USING btree ((((k COLLATE kci) || ''::text)))
+k2_k_idx | CREATE UNIQUE INDEX k2_k_idx ON public.k2 USING btree ((
+CASE
+    WHEN (z = 'q'::text) THEN w
+    ELSE k
+END))
+k3_lower_coalesce_idx | CREATE UNIQUE INDEX k3_lower_coalesce_idx ON public.k3 USING btree (lower(k), COALESCE(z, ''::text))
+k4_coalesce_idx | CREATE INDEX k4_coalesce_idx ON public.k4 USING btree (COALESCE(a, b) COLLATE "C")
+k4_length_idx | CREATE INDEX k4_length_idx ON public.k4 USING btree (length(COALESCE(a, b)))
+k4_case_idx | CREATE UNIQUE INDEX k4_case_idx ON public.k4 USING btree ((
+CASE
+    WHEN (a = 'x'::text) THEN b
+    ELSE NULL::text
+END))
+-- SELECT 7
+
+> set client_min_messages = warning
+-- SET
+
+> drop table if exists k1, k2, k3, k4, k5
+-- DROP TABLE
+
+> drop collation kci, kai
+-- DROP COLLATION
+
+> drop extension btree_gist
+-- DROP EXTENSION
+
+> reset client_min_messages
+-- RESET
+

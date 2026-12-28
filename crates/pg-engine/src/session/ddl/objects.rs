@@ -764,6 +764,8 @@ impl Ddl<'_, '_> {
             };
             let mut top_coll = None;
             let mut top_coll_at = -1;
+            // (An expression whose columns' collations conflict.)
+            let mut no_collation = false;
             let (key, key_ty) = if !e.name.is_empty() {
                 if t.column_index(&e.name).is_none() && is_system_column(&e.name) {
                     return Err(system_column_index());
@@ -799,7 +801,8 @@ impl Ddl<'_, '_> {
                     if mentions_system_column(x, t) {
                         return Err(system_column_index());
                     }
-                    let bx = b.bind_over_table(&ta, x, Clause::IndexExpr)?;
+                    let (bx, none) = b.bind_key(&ta, x, Clause::IndexExpr)?;
+                    no_collation = none;
                     if bx.columns().into_iter().any(virtual_col) {
                         return Err(virtual_err(false));
                     }
@@ -823,6 +826,10 @@ impl Ddl<'_, '_> {
                 }
             };
             let collation = names(&e.collation).last().cloned().or(top_coll);
+            if no_collation && collation.is_none() {
+                return Err(Error::new(code::INDETERMINATE_COLLATION, "could not determine which collation to use for index expression")
+                    .hint("Use the COLLATE clause to set the collation explicitly."));
+            }
             // (As an error names it: format_type_be of the column's, a domain by its name. Only
             // the operator class is looked up in the session's search path.)
             let shown_ty = |d: &Self, path: &[String]| {

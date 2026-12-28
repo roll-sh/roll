@@ -1961,6 +1961,16 @@ impl<'b, 'a> Binder<'b, 'a> {
         self.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n)))
     }
 
+    /// `bind_over_table` of an index's or a partition's key; `.1`: it is of a string type and derives no collation, as its
+    /// columns' conflict.
+    pub fn bind_key(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<(Expr, bool)> {
+        self.apart(Scope { rels: vec![table_rel(t, &t.name, None)] }, |b| {
+            let e = b.in_clause(clause, |b| b.bind_expr(n))?;
+            let none = e.ty().collatable() && matches!(b.collation_of(&e)?, Coll::None | Coll::Conflict(..));
+            Ok((e, none))
+        })
+    }
+
     // ── coercion ──
 
     /// coerce_record_to_complex: in a cast or an INSERT / UPDATE target as written, only a
