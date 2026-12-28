@@ -1586,7 +1586,9 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         // (With outer joins in the group: a class of its own, as each side of an outer join's
         // clause has. The class of the column a clause equates it with is that column's, whose
         // order isn't the expression's once an outer join has nulled one of the two.)
-        if !self.classes_hold() {
+        // (So has an expression that is no member of a class, one of two items' columns say: no join below makes it equal
+        // to the class's others.)
+        if !self.classes_hold() || self.mem_id(e).is_none() {
             let sides = self.clauses.iter().filter(|c| c.mergeable).filter_map(|c| c.eq.as_ref());
             return sides.flat_map(|(a, b, _, _)| [a, b]).position(|x| x.same_as(e)).map(|k| OWN_CLASS + k);
         }
@@ -1623,6 +1625,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
                 if key_col(x).is_none()
                     && key_col(y).is_some_and(|g| self.ec[g] == ec)
                     && x.columns().iter().all(|g| layout.contains(g))
+                    && self.mem_id(x).is_some()
                 {
                     return Some(x.clone());
                 }
