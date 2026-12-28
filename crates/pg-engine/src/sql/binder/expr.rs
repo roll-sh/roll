@@ -10122,12 +10122,13 @@ fn resolve_polymorphic(
             _ => None,
         };
         match &p.1 {
+            // (A type, of no length: `f(v, 'long')` over a varchar(2) isn't cut to it.)
             D::AnyElement | D::AnyNonArray | D::AnyEnum => {
-                elem.get_or_insert(t);
+                elem.get_or_insert(t.without_typmod());
             }
             D::AnyArray => {
                 if let Some(e) = t.elem() {
-                    elem.get_or_insert(e.clone());
+                    elem.get_or_insert(e.without_typmod());
                 }
             }
             D::AnyRange | D::AnyMultirange => {
@@ -10137,11 +10138,11 @@ fn resolve_polymorphic(
                 }
             }
             D::AnyCompatible | D::AnyCompatibleNonArray => {
-                compat.get_or_insert(t);
+                compat.get_or_insert(t.without_typmod());
             }
             D::AnyCompatibleArray => {
                 if let Some(e) = t.elem() {
-                    compat.get_or_insert(e.clone());
+                    compat.get_or_insert(e.without_typmod());
                 }
             }
             _ => {
