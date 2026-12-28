@@ -39,6 +39,11 @@ impl Session {
     /// a database's default_transaction_read_only, lock_timeout or statement_timeout kept the objects there). `wait`: how
     /// long for a lock somebody has on one of them (None: as long as it takes).
     fn empty_slots_once(&mut self, slots: &[i32], wait: Option<Duration>) -> Result<()> {
+        // (A connection's thread that is left early, by a panic say, drops its session with the client's end still known.)
+        crate::exec::without_client(|| self.empty_slots_now(slots, wait))
+    }
+
+    fn empty_slots_now(&mut self, slots: &[i32], wait: Option<Duration>) -> Result<()> {
         if self.txn.is_some() {
             let _ = self.finish_txn(false);
         }

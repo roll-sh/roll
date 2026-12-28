@@ -544,6 +544,7 @@ fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
     let there = |ctl: &mut Session| rows(ctl, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()") == ["1"];
     let sending = |ctl: &mut Session, db: &str, sql: &str| {
         let mut c = connect(db);
+        c.simple_query("CREATE TEMP TABLE left_here (a int); CREATE TYPE pg_temp.left_type AS ENUM ('a')").unwrap();
         c.send_query(sql).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert!(there(ctl), "{sql}");
@@ -564,6 +565,12 @@ fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
         assert!(there(&mut ctl), "a cancel ended it: {sql}");
         signal(&mut ctl, "pg_terminate_backend");
         gone(&mut ctl, sql);
+        // (Its temporary objects too: that commit isn't the client's.)
+        let started = Instant::now();
+        while rows(&mut ctl, "SELECT count(*) FROM pg_type WHERE typname LIKE 'left%'") != ["0"] {
+            assert!(started.elapsed() < Duration::from_secs(10), "its temporary objects stay: {sql}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(c);
     }
     let c = sending(&mut ctl, "unread", SENDS[0]);
@@ -581,5 +588,121 @@ fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(c);
+    e.shutdown();
+}
+
+/// A statement's rows and notices go to the client before its transaction commits. A session terminated meanwhile commits
+/// nothing, in no way: later statements of the string, a handler and a procedure's COMMIT included. If the client has gone, a
+/// notice that can't be sent ends the session too; rows that can't only end it at the next statement. A cancel meanwhile is an
+/// error, but for rows that were all made before. (Each is 18.6's: it committed most of them.)
+#[test]
+fn what_the_client_was_not_sent_is_not_committed() {
+    const WIDE: &str = "repeat('x', 30000000)";
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let auth = pg_engine::server::AuthMethod::Trust;
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", pg_engine::server::ServerOptions { auth }).unwrap().to_string();
+    let mut ctl = e.connect(1_000_000, "postgres", "postgres", "ctl").unwrap();
+    let raise = |then: &str| format!("DECLARE m text := {WIDE}; BEGIN {then} END");
+    let said = "INSERT INTO t VALUES (1); RAISE NOTICE '%', m;";
+    rows(&mut ctl, &format!("CREATE TABLE t (i int); CREATE TABLE d (i int);
+        CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ {} $$;
+        CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ {} $$;
+        CREATE CONSTRAINT TRIGGER c AFTER INSERT ON d DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()",
+        raise(&format!("{said} COMMIT; INSERT INTO t VALUES (2);")), raise("RAISE NOTICE '%', m; RETURN new;")));
+    let caught = "EXCEPTION WHEN others OR query_canceled OR admin_shutdown THEN NULL; END; INSERT INTO t VALUES (1);";
+    rows(&mut ctl, "SELECT pg_advisory_lock(7)");
+    let cases = [
+        ("INSERT INTO t SELECT g FROM generate_series(1, 30000) g RETURNING repeat('x', 1000)".to_string(), "0", "0", "30000"),
+        (format!("INSERT INTO t VALUES (1) RETURNING {WIDE}; INSERT INTO t VALUES (2)"), "0", "0", "2"),
+        (format!("WITH w AS (INSERT INTO t VALUES (1) RETURNING i) SELECT {WIDE} FROM w"), "0", "1", "1"),
+        (format!("DO $$ {} $$", raise(said)), "0", "0", "0"),
+        (format!("DO $$ {} $$", raise("BEGIN RAISE NOTICE '%', m; EXCEPTION WHEN others OR query_canceled THEN NULL; END; INSERT INTO t VALUES (1);")), "0", "0", "1"),
+        (format!("BEGIN; DO $$ {} $$; COMMIT", raise(said)), "0", "0", "0"),
+        (format!("INSERT INTO t VALUES (1), (2) RETURNING {WIDE}"), "0", "0", "2"),
+        (format!("SELECT {WIDE}; INSERT INTO t VALUES (1); DROP TABLE IF EXISTS nope"), "0", "0", "0"),
+        // (Its client has gone when the notice comes, and nothing looks after that.)
+        ("SELECT repeat('x', 100000); INSERT INTO t VALUES (1); SELECT pg_sleep(0.7); DROP TABLE IF EXISTS nope".into(), "0", "0", "0"),
+        // (Nothing is being sent: the client's going isn't seen.)
+        (format!("DO $$ BEGIN BEGIN PERFORM pg_sleep(0.7); {caught} END $$"), "0", "1", "1"),
+        (format!("SET lock_timeout = 700; DO $$ BEGIN BEGIN PERFORM pg_advisory_lock(7); {caught} END $$"), "0", "1", "1"),
+        ("CALL p()".into(), "0", "0", "0"),
+        ("INSERT INTO d VALUES (1)".into(), "0", "0", "0"),
+    ];
+    for (sql, terminated, gone, canceled) in &cases {
+        for (end, want) in [("pg_terminate_backend", terminated), ("", gone), ("pg_cancel_backend", canceled)] {
+            let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
+            c.send_query(sql).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            if !end.is_empty() {
+                rows(&mut ctl, &format!("SELECT {end}(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if end == "pg_cancel_backend" {
+                c.results().unwrap();
+            }
+            drop(c);
+            let started = Instant::now();
+            while e.client_backends() > 0 {
+                assert!(started.elapsed() < Duration::from_secs(10), "{end:?}: {sql}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(rows(&mut ctl, "SELECT (SELECT count(*) FROM t) + (SELECT count(*) FROM d)"), [*want], "{end:?}: {sql}");
+            rows(&mut ctl, "TRUNCATE t, d");
+        }
+    }
+    // One wide row: the cancel comes when it has gone out.
+    for sql in [format!("SELECT {WIDE}"), format!("COPY (SELECT {WIDE}) TO STDOUT")] {
+        let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
+        c.send_query(&sql).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        rows(&mut ctl, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()");
+        assert!(matches!(c.results().unwrap().last(), Some(common::Event::Error(f)) if f.code == "57014"), "{sql}");
+    }
+    drop(ctl);
+    e.shutdown();
+}
+
+/// Who notifies doesn't wait for a listener whose client doesn't read. That gets every notification once it does, in order, and
+/// before the answer to what it asks then.
+#[test]
+fn a_notifier_does_not_wait_for_a_listeners_client() {
+    const N: usize = 4000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let auth = pg_engine::server::AuthMethod::Trust;
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", pg_engine::server::ServerOptions { auth }).unwrap().to_string();
+    let connect = || PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
+    let mut from = connect();
+    let listen = |sql: &str| {
+        let mut c = connect();
+        c.simple_query(sql).unwrap();
+        c
+    };
+    let (mut reads, gone, terminated) = (listen("LISTEN a"), listen("LISTEN a"), listen("LISTEN a"));
+    from.set_timeout(Some(Duration::from_secs(20))).unwrap();
+    for part in 0..2 {
+        // (Two transactions, and many: 32 MB in all, more than the sockets hold.)
+        let sql = match part {
+            0 => format!("SELECT pg_notify('a', rpad(g || '_', 7900, '0')) FROM generate_series(1, {}) g", N / 2),
+            _ => (N / 2 + 1..=N).map(|g| format!("NOTIFY a, '{:0<7900}'; COMMIT;", format!("{g}_"))).collect(),
+        };
+        let got = from.simple_query(&sql).unwrap();
+        assert!(!got.iter().any(|e| matches!(e, common::Event::Error(_))), "part {part}");
+    }
+    let mut ctl = e.connect(1_000_000, "postgres", "postgres", "ctl").unwrap();
+    drop(gone);
+    rows(&mut ctl, "SELECT pg_terminate_backend(max(pid)) FROM pg_stat_activity WHERE backend_type = 'client backend' AND query = 'LISTEN a'");
+    let started = Instant::now();
+    while e.client_backends() > 2 {
+        assert!(started.elapsed() < Duration::from_secs(10), "a listener's end waits for its client");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(terminated);
+    reads.send_query("SELECT 1").unwrap();
+    let got = reads.notifications(N).unwrap();
+    assert!(got.iter().enumerate().all(|(i, p)| p.len() == 7900 && p.starts_with(&format!("{}_0", i + 1))), "out of order, or not whole");
+    assert!(matches!(&reads.results().unwrap()[..], [common::Event::Result { rows, .. }] if rows.len() == 1));
+    drop((reads, from, ctl));
     e.shutdown();
 }
