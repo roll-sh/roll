@@ -7,6 +7,7 @@
 //! side, that join's: Postgres 15's check_outerjoin_delay).
 
 use super::*;
+use std::collections::HashMap;
 
 /// A non-inner join of the group (SpecialJoinInfo).
 #[derive(Clone, Debug)]
@@ -161,6 +162,9 @@ fn walk(
     {
         let j0 = joins.len();
         let (m, inner) = walk(input, off, virt, leaves, joins, laterals, phvs, frame, flat, limit, jl);
+        // (Where the PlaceHolderVars below are evaluated: asked for by the first that reads one.)
+        let below: std::cell::OnceCell<HashMap<usize, u32>> = std::cell::OnceCell::new();
+        let known = phvs.len();
         for (i, e) in exprs.iter().enumerate() {
             let e = subst_frame(e.clone().shift_cols(off as isize), frame);
             // (A column an outer join below nulls is read above that join: the
@@ -170,10 +174,10 @@ fn walk(
                 // (Another PlaceHolderVar's column: nulled by a join over the items that one is evaluated at.)
                 let at = match leaves.iter().position(|(lp, o)| g >= *o && g < o + crate::sql::binder::plan_width(lp)) {
                     Some(l) => 1u32 << l.min(31),
-                    None => match phvs.iter().any(|(c, ..)| *c == g) {
-                        true => phv_eval_at(phvs, &leaves_of(leaves)).iter().find(|(c, _)| *c == g).map_or(0, |x| x.1),
-                        false => 0,
-                    },
+                    None => {
+                        let below = below.get_or_init(|| phv_eval_at(&phvs[..known], &leaves_of(leaves)).into_iter().collect());
+                        below.get(&g).copied().unwrap_or(0)
+                    }
                 };
                 for j in &joins[j0..] {
                     if j.kind != JoinKind::Inner && j.r & at != 0 {
@@ -825,13 +829,14 @@ fn leaves_of(leaves: &[(Plan, usize)]) -> Vec<usize> {
 /// Each PlaceHolderVar's column and the items it is evaluated at (ph_eval_at): those its
 /// expression reads (another PlaceHolderVar's own), else its syntactic scope.
 pub(super) fn phv_eval_at(phvs: &[(usize, Expr, u32, u32)], leaf_of: &[usize]) -> Vec<(usize, u32)> {
-    let mut out: Vec<(usize, u32)> = Vec::new();
+    let mut out: Vec<(usize, u32)> = Vec::with_capacity(phvs.len());
+    let mut of: HashMap<usize, u32> = HashMap::with_capacity(phvs.len());
     for (c, e, scope, force) in phvs {
         let mut m = *force;
         for g in e.columns() {
             match leaf_of.get(g) {
                 Some(&l) if l != usize::MAX && l < 32 => m |= 1u32 << l,
-                _ => m |= out.iter().find(|(x, _)| *x == g).map_or(0, |x| x.1),
+                _ => m |= of.get(&g).copied().unwrap_or(0),
             }
         }
         // (find_placeholder_info: ph_eval_at is what it reads within its syntactic scope
@@ -840,7 +845,9 @@ pub(super) fn phv_eval_at(phvs: &[(usize, Expr, u32, u32)], leaf_of: &[usize]) -
         if *scope != 0 {
             m &= *scope;
         }
-        out.push((*c, if m == 0 { *scope } else { m }));
+        let at = if m == 0 { *scope } else { m };
+        of.entry(*c).or_insert(at);
+        out.push((*c, at));
     }
     out
 }
