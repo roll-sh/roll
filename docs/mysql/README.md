@@ -620,6 +620,10 @@ column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`),
 number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
 `tests/compat/sql/review`, and listed in `pending.txt`.
 
+**An UPDATE that reads its own table in a derived table's sub-select** is done here, with the values the table had before it:
+`UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open
+the table a second time there. Without the inner sub-select both do it.
+
 ### What a function may take
 
 A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
