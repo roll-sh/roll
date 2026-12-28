@@ -966,8 +966,8 @@ pub struct Binder<'b, 'a> {
     /// After `unify` failed: which of its expressions could not be matched with those before
     /// it (select_common_type's error position, `unmatched_at`).
     pub(crate) unmatched: Option<usize>,
-    /// Folded string constants whose collation isn't their type's default (keyed by their
-    /// text's address; the value keeps it alive): Postgres's folded Const keeps the
+    /// Folded string constants, and arrays of them, whose collation isn't their type's default (keyed by their
+    /// text's or array's address; the value keeps it alive): Postgres's folded Const keeps the
     /// collation its expression derived.
     pub(crate) const_colls: HashMap<usize, (Value, Coll)>,
     /// Scalar subqueries (by id) whose column is a table column with a collation other
@@ -3636,8 +3636,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             {
                 return Ok(Coll::Implicit(c));
             }
-            Expr::Const(Value::Text(t), _) => {
-                if let Some((_, c)) = self.const_colls.get(&(t.as_ptr() as usize)) {
+            Expr::Const(v @ (Value::Text(_) | Value::Array(_)), _) => {
+                if let Some((_, c)) = const_key(v).and_then(|k| self.const_colls.get(&k)) {
                     return Ok(c.clone());
                 }
                 None
@@ -3775,6 +3775,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         for c in kids {
             let k = kid(c)?;
             merged = merged.merge(k)?;
+        }
+        if matches!(e, Expr::Cast(_, from, to, _) if array_to_names(from, to)) {
+            merged = merged.merge(Coll::Implicit("C".to_string()))?;
         }
         if !ty.collatable() {
             return Ok(Coll::None);
@@ -3931,7 +3934,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// `folded`, the constant `e` folds into, keeps the collation `e` derives when that
     /// isn't its type's default (a name's C through a cast to text, say).
     pub(crate) fn note_const_coll(&mut self, e: &Expr, folded: &Expr) {
-        if !matches!(folded, Expr::Const(Value::Text(_), ty) if ty.collatable()) {
+        if !matches!(folded, Expr::Const(Value::Text(_) | Value::Array(_), ty) if ty.collatable()) || array_to_names(&e.ty(), &folded.ty()) {
             return;
         }
         if let Ok(c) = self.collation_of(e) {
@@ -3941,9 +3944,10 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// `folded`, a constant, keeps the collation `c` when that isn't its type's default.
     pub(crate) fn note_coll_of(&mut self, folded: &Expr, c: Coll) {
-        let Expr::Const(v @ Value::Text(t), ty) = folded else {
+        let Expr::Const(v, ty) = folded else {
             return;
         };
+        let Some(key) = const_key(v) else { return };
         if !ty.collatable() {
             return;
         }
@@ -3952,7 +3956,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             return;
         }
         self.const_colls
-            .insert(t.as_ptr() as usize, (v.clone(), c));
+            .insert(key, (v.clone(), c));
     }
 
     /// Explicit cast (`::`, CAST).
@@ -4370,6 +4374,21 @@ fn reg_class_of(t: &DataType) -> Option<u32> {
 /// The location of a COLLATE the binder adds to carry a collation of implicit strength (a
 /// virtual generated column's own).
 pub(crate) const IMPLICIT_COLLATE: i32 = -2;
+
+/// The address of a constant's text or array, by which `const_colls` knows it.
+fn const_key(v: &Value) -> Option<usize> {
+    match v {
+        Value::Text(t) => Some(t.as_ptr() as usize),
+        Value::Array(a) => Some(Arc::as_ptr(a) as usize),
+        _ => None,
+    }
+}
+
+/// Whether an array is cast to names from another type: each element goes through a function whose result has name's own
+/// collation, C, which the array's derives beside its own (assign_collations: ArrayCoerceExpr's elemexpr).
+fn array_to_names(from: &DataType, to: &DataType) -> bool {
+    matches!((from, to), (DataType::Array(f), DataType::Array(t)) if matches!(**t, DataType::Name) && !matches!(**f, DataType::Name))
+}
 
 /// A derived collation (parse_collate.c's strength and collation).
 #[derive(Clone, Debug, PartialEq)]
