@@ -2916,8 +2916,9 @@ fn oj_class_clauses(above: Vec<Expr>, nleft: usize, all: &[Expr]) -> (Vec<Expr>,
         t => t.without_typmod(),
     };
     let pair = |e: &Expr| -> Option<(Expr, Expr)> {
-        let Expr::Call(_, args, _) = e else { return None };
-        if !ec_clause(e) || fam(&args[0].ty()) != fam(&args[1].ty()) {
+        let Expr::Call(def, args, _) = e else { return None };
+        // (One that takes other strings for equal says nothing of the others' equalities: checked as written.)
+        if !ec_clause(e) || fam(&args[0].ty()) != fam(&args[1].ty()) || def.coll.as_ref().is_some_and(|c| !c.deterministic) {
             return None;
         }
         (member(&args[0]) && member(&args[1]) && !args[0].same_as(&args[1])).then(|| (args[0].clone(), args[1].clone()))
@@ -4076,23 +4077,29 @@ fn leaf_ranges(p: &Plan, off: usize) -> Vec<(usize, usize)> {
 /// first member of its class (generate_join_implied_equalities_normal), a same-side
 /// equality before it making the class's first member another column.
 fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
-    // Members: columns and non-null constants of `=` clauses of one type family.
-    let operands = |e: &Expr| -> Option<(Expr, Expr)> {
+    // Members: columns and non-null constants of `=` clauses of one type family, each under its clause's collation: one
+    // column is a member of two classes by `a = b` and `a = c COLLATE ci` (process_equivalence keeps them apart).
+    type Member = (Expr, Option<String>);
+    let same = |a: &Member, b: &Member| a.0.same_as(&b.0) && a.1 == b.1;
+    let operands = |e: &Expr| -> Option<(Member, Member)> {
         let Expr::Call(def, args, _) = e else { return None };
         if def.name != "=" || args.len() != 2 || !ec_clause(e) || !def.strict {
             return None;
         }
         let ok = |x: &Expr| matches!(x, Expr::Col(..)) || matches!(x, Expr::Const(v, _) if !v.is_null());
         (ok(&args[0]) && ok(&args[1]) && args[0].ty().without_typmod() == args[1].ty().without_typmod())
-            .then(|| (args[0].clone(), args[1].clone()))
+            .then(|| {
+                let coll = def.coll.as_ref().filter(|c| c.oid != crate::types::collation::DEFAULT_OID).map(|c| c.name.clone());
+                ((args[0].clone(), coll.clone()), (args[1].clone(), coll))
+            })
     };
-    let mut members: Vec<Expr> = Vec::new();
+    let mut members: Vec<Member> = Vec::new();
     let mut class: Vec<usize> = Vec::new();
     // Per class: its place (creation order) and how many source clauses it has.
     let mut place: Vec<usize> = Vec::new();
     let mut sources: Vec<usize> = Vec::new();
-    let member = |e: &Expr, members: &mut Vec<Expr>, class: &mut Vec<usize>| -> usize {
-        members.iter().position(|m| m.same_as(e)).unwrap_or_else(|| {
+    let member = |e: &Member, members: &mut Vec<Member>, class: &mut Vec<usize>| -> usize {
+        members.iter().position(|m| same(m, e)).unwrap_or_else(|| {
             members.push(e.clone());
             class.push(usize::MAX);
             members.len() - 1
@@ -4102,7 +4109,7 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
     let mut next_place = 0;
     for (i, p) in parts.iter().enumerate() {
         let Some((a, b)) = operands(p) else { continue };
-        if matches!(a, Expr::Const(..)) && matches!(b, Expr::Const(..)) {
+        if matches!(a.0, Expr::Const(..)) && matches!(b.0, Expr::Const(..)) {
             continue;
         }
         let ia = member(&a, &mut members, &mut class);
@@ -4151,10 +4158,10 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
             continue;
         }
         // (Its class now: after any merge.)
-        let Some(c) = members.iter().position(|m| m.same_as(&a)).map(|k| class[k]) else { continue };
-        let (col, k, flipped) = match (&a, &b) {
-            (Expr::Col(..), Expr::Const(..)) => (a.clone(), b.clone(), false),
-            (Expr::Const(..), Expr::Col(..)) => (b.clone(), a.clone(), true),
+        let Some(c) = members.iter().position(|m| same(m, &a)).map(|k| class[k]) else { continue };
+        let (col, k, flipped) = match (&a.0, &b.0) {
+            (Expr::Col(..), Expr::Const(..)) => (a.0.clone(), b.0.clone(), false),
+            (Expr::Const(..), Expr::Col(..)) => (b.0.clone(), a.0.clone(), true),
             _ => continue,
         };
         let generated = size(c) > 2 || sources[c] > 1;
@@ -4186,35 +4193,36 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
         if !classed[i] {
             continue;
         }
-        let Expr::Call(_, args, _) = p else { continue };
-        let (Expr::Col(x, _), Expr::Col(y, _)) = (&args[0], &args[1]) else { continue };
+        let Some((l, r)) = operands(p) else { continue };
+        let (Expr::Col(x, _), Expr::Col(y, _)) = (&l.0, &r.0) else { continue };
         if (*x < nleft) != (*y < nleft) {
             continue;
         }
         let (Some(a), Some(b)) = (
-            members.iter().position(|m| m.same_as(&args[0])),
-            members.iter().position(|m| m.same_as(&args[1])),
+            members.iter().position(|m| same(m, &l)),
+            members.iter().position(|m| same(m, &r)),
         ) else {
             continue;
         };
         let (ra, rb) = (root(&mut side, a), root(&mut side, b));
         side[rb] = ra;
     }
-    let mut first_of = |e: &Expr| {
-        let k = members.iter().position(|m| m.same_as(e))?;
+    let mut first_of = |e: &Member| {
+        let k = members.iter().position(|m| same(m, e))?;
         let r = root(&mut side, k);
-        (0..members.len()).find(|&j| root(&mut side, j) == r).map(|j| members[j].clone())
+        (0..members.len()).find(|&j| root(&mut side, j) == r).map(|j| members[j].0.clone())
     };
     for (i, p) in parts.iter_mut().enumerate() {
         if !classed[i] {
             continue;
         }
+        let Some((l, r)) = operands(p) else { continue };
         let Expr::Call(def, args, ty) = &*p else { continue };
         let (Expr::Col(x, _), Expr::Col(y, _)) = (&args[0], &args[1]) else { continue };
         if (*x < nleft) == (*y < nleft) {
             continue;
         }
-        let (Some(a), Some(b)) = (first_of(&args[0]), first_of(&args[1])) else { continue };
+        let (Some(a), Some(b)) = (first_of(&l), first_of(&r)) else { continue };
         if a.same_as(&args[0]) && b.same_as(&args[1]) {
             continue;
         }
@@ -4223,7 +4231,7 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
     members
         .iter()
         .zip(&class)
-        .filter_map(|(m, &c)| match m {
+        .filter_map(|(m, &c)| match &m.0 {
             Expr::Col(i, _) if c != usize::MAX => Some((*i, place[c])),
             _ => None,
         })
