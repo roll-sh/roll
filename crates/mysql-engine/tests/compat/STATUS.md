@@ -16,7 +16,7 @@ In capitals: rows that are wrong.
 | 5 | 11 | 28 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 12 | 38 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 12 | 42 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -181,7 +181,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5161 of 5298 answers right (297 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5162 of 5303 answers right (297 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -189,17 +189,8 @@ What applications meet first comes first (`before_on.txt`).
 
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
-| 12 | 440 | information_schema.KEYWORDS, which Connector/J asks for: without it Hibernate doesn't start, so no Spring Boot application with JPA | apps/hibernate |
-| 0 | 21 | numbers that arrive as texts (PHP's, Node's decimals and large ids) are calculated with as floating point: WRONG DATA is stored past 15 digits, and ROUND('2.5') is 2 | session/parameters_exact |
-| 2 | 17 | a parameter beside a date that is no date ('', '2024-02-30') isn't NULL: d <=> ? must not find the rows with NULL, s < ? finds those before | session/parameters_dates |
-| 0 | 16 | LAG(x, ?, ?) and NTH_VALUE(x, ?) refuse an offset that arrives as a text, as from PHP | session/prepared_forms |
-| 1 | 24 | CREATE TABLE ... SELECT with parameters: they were NULL (silently wrong tables) | session/prepared_makes_tables |
-| 0 | 17 | ANY_VALUE(column) with GROUP BY: how applications live with ONLY_FULL_GROUP_BY | query/any_value |
-| 0 | 10 | SELECT DISTINCT over a window function, sorted by it: the connection was lost | query/distinct_windows |
-| 3 | 22 | what a driver's parameter is: '2.5' where a whole number belongs, NaN and Infinity stored as 0, '-1' in a LIMIT, the type of a column made from one, errors' words; and at prepare each is described as a text, whatever it stands beside, which Node's driver looks at | session/parameters |
-| 0 | 24 | ENUM and SET in CASE, IF, COALESCE, NULLIF and LAG sort by their position, beside UPPER(NULL) they are binary: other rows with a LIMIT | query/enum_in_expressions |
-| 0 | 24 | a job queue's locks: whom a worker with SKIP LOCKED makes wait | txn/job_queue |
-| 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY), and paths that MySQL takes | types/json |
+| 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
+| 6 | 22 | the number 0 as a parameter beside a DATE or DATETIME (d > ?, d BETWEEN ? AND ?): nothing is found (two others there are known, random.txt) | session/parameters_dates |
 
 ### What the applications' wrong answers are
 
@@ -225,7 +216,7 @@ The applications' answers that differ in more than a column's description, sorte
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-27, engine of e748baf584, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-27, engine of 909cf48a7c, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -238,9 +229,9 @@ GORM                    works
 Rails (Active Record)   works
 Laravel                 works
 WordPress               works
-WooCommerce, Yoast SEO, Redirection, WP Statistics (engine of ce6b5a45fa)
+WooCommerce, Yoast SEO, Redirection, WP Statistics (engine of fe6ca3e438)
                         work: the same output as on MySQL, line by line
-Hibernate 7.4           works (engine of b10a254620), with statements as texts and prepared on the server
+Hibernate 7.4           works (engine of fe6ca3e438), with statements as texts and prepared on the server
 phpMyAdmin              works; 17 of 26 pages say the same as on MySQL, all those of a database or table among them. The 8 about the
                         server list what each has, such as its own users, engines and variables. The export
                         page wasn't tested: the script's request fails on MySQL too
@@ -258,31 +249,16 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-27, engine of c3b23be290: 10,160 statements over random schemas (seeds from 151000 and 152000 as customers write them, 153600, 153700
-and 153800 anything the grammar allows), 1,385 of them writes. 4,225 queries answered rows, 682,375 in all. MySQL has its binary log on.
-20 differ (0.2%); 40 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
-After every write all tables are compared, and each index of ours with its table: no index disagreed.
+2026-12-28, engine of 909cf48a7c (seeds from 191000, 192000 and 193000) and of fe6ca3e438 (199000, 200000, 201000): 16,527 statements over random
+schemas, customers' and anything the grammar allows, 2,368 of them writes. 39 differ (0.2%); 47 more aren't counted, as MySQL answers them
+differently itself. After every write all tables are compared, and each index of ours with its table: no index disagreed.
+None of the 39 is a wrong row of ours. They are, one by one or as a kind, below or in docs/mysql: which rows a SELECT ... FOR UPDATE locks,
+which collation error is said, how many decimals are shown, and errors of a constant that is no number or date.
 
-  1  WRONG: a UNION told 'ABC' and 'abc' apart: an ENUM beside a text function of NULL is binary here (query/enum_in_expressions)
-  4  which rows a SELECT ... ORDER BY ... LIMIT ... FOR UPDATE locks: some more or fewer; the rows it answers are right
-  8  collations in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
-  5  how many decimals IF and CASE show
-  2  known: a constant that is no number in a statement that changes rows (1292), a DELETE of two tables with a cascade
-
-One run of this round broke off, as its client couldn't read an answer: a statement that is stopped (max_execution_time) while its client takes
-the rows slowly gets a part of them twice. 24 of 198 such answers were broken, of MySQL's none of 156. It was made up for by the last three seeds.
-
-Words in the languages' collations (random/words.rs), the same engine: 5,188 statements over 103 collations, 621 of them writes; 3,830
-answered rows, 66,531 in all. None differs; 2 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
-
-Through Node's mysql2 and its execute(), which sends us numbers as DOUBLE (as we describe each parameter as a text), bigints as texts: rounded bounds of nine number types, 24,768 questions,
-ours the same with and without an index in every one; 329 differ from MySQL's (numbers past 2^53, the largest unsigned one, a YEAR beside a small
-parameter, 1e300 beside a FLOAT). NULL and texts as parameters beside columns of four collations, 1,512: right but for the label of a NULL
-and what `ENUM` above does. The rows that a job queue locks, 357 questions: the rows answered are the same in all, 23 lock more, 21 fewer.
-
-The scripts prepared, their literals as parameters (ROLL_COMPAT=params), engine of e748baf584: 2,606 statements each with numbers as texts and as
-integers; 113 and 110 differ, 57 more as they do unprepared. Half of them are warnings and errors of a constant in a list that is no number (1292);
-what is wrong otherwise is in before_on.txt.
+Each query prepared, its literals as parameters (ROLL_RANDOM_PARAMS), 909cf48a7c: 5,066 statements, 838 of them writes, 11 differ. One of
+three runs was cut off by its time and isn't counted. Found: the number 0 beside a DATE or DATETIME.
+Words in the languages' collations, 909cf48a7c: 7,174 statements over 103 collations, 830 of them writes; one differs, a FIND_IN_SET as below.
+The scripts with their literals as parameters (ROLL_COMPAT=params), 909cf48a7c: 2,940 statements; 22 differ with numbers as texts, 19 as integers.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -329,6 +305,16 @@ Known, and left as they are (whoever finds them again needn't report them):
     time of day ('2023-12-31 23:59:59.6'); here it stays nothing. Written into the text both find them.
   - SELECT COALESCE(e, NULL) r ... UNION SELECT NULL ORDER BY r of an ENUM or SET (IF and CASE beside NULL too): MySQL sorts by the member's
     position there, though it sorts the same expression as a text without the UNION. Here it's a text in both.
+  - t BETWEEN 20240101 AND '2024-02-29 12:00:00.1226' of a DATETIME(3), a number and a text: MySQL rounds the end to the column's decimals and
+    finds .123 too. With two texts it doesn't, and here never.
+  - i = ? with the text '2.5' beside an INT: MySQL makes it 3 and finds 3. Here nothing is 2.5.
+  - DATETIME(3) = NULLIF(itself, ...) is false there for a value with decimals, true here.
+  - LIMIT ?, ROWS ? PRECEDING and NTILE(?) take a DOUBLE here (older versions of Node's driver send one); 1210 there.
+  - CREATE TABLE ... SELECT ? with a text makes a VARCHAR here, a TEXT there. CREATE TABLE ... REPLACE SELECT says 1235 here.
+  - 1e-320 beside a whole number counts as 0 here, and 2^64 as a DOUBLE as the largest BIGINT UNSIGNED. A BIGINT beside 9007199254740993e0 is
+    compared exactly here, as DOUBLEs there.
+  - INSERT IGNORE of several rows, a trigger sets a NOT NULL column of one to NULL: MySQL stops there without a word, leaves the rows after it out
+    too and says that none was stored. Here 0 is stored with a warning, as IGNORE does it without a trigger. UPDATE IGNORE likewise.
 ```
 
 | script | right | of | wrong columns only |
@@ -391,7 +377,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | session/locked_programs | 32 | 33 | 3 |
 | session/old_names | 86 | 86 | 11 |
 | session/parameters | 19 | 22 | 2 |
-| session/parameters_dates | 15 | 17 | 0 |
+| session/parameters_dates | 16 | 22 | 0 |
 | session/parameters_exact | 21 | 21 | 2 |
 | session/prepared_forms | 16 | 16 | 11 |
 | session/prepared_makes_tables | 23 | 24 | 2 |
