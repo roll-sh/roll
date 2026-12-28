@@ -6113,9 +6113,8 @@ impl Binder<'_, '_> {
             } else {
                 super::expr::FnPlace::Scalar
             };
-            if fdef.language == "plpgsql" {
-                b.call_collation(&args)?;
-            }
+            // (Explicit collations that disagree: assign_collations, whatever the function does with them.)
+            b.call_collation(&args)?;
             let at = b.sql_fn_at(&fdef, &args, place);
             // OUT parameters returned as one row value: expanded (and checked) outside the
             // function, as the scan reads its result.
@@ -6692,9 +6691,8 @@ impl Binder<'_, '_> {
             (true, false) => super::expr::FnPlace::Run,
             (false, _) => super::expr::FnPlace::Scalar,
         };
-        if fdef.language == "plpgsql" {
-            self.call_collation(&args)?;
-        }
+        // (Explicit collations that disagree: assign_collations, whatever the function does with them.)
+        self.call_collation(&args)?;
         let at = self.sql_fn_at(fdef, &args, place);
         // OUT parameters returned as one row value: expanded (and checked) outside the
         // function, as the scan reads its result.
