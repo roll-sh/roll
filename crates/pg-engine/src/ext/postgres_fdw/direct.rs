@@ -217,6 +217,8 @@ fn join_row(jb: &JoinBack, vals: Vec<Option<String>>, ctx: &ExecCtx) -> Result<R
 /// The running statement: sent at the first row asked for, then its RETURNING rows.
 struct DirectNode {
     table: Arc<Table>,
+    /// As `TableRules::write_as`.
+    write_as: Option<u32>,
     direct: Direct,
     returning: Vec<Expr>,
     rows: Option<std::vec::IntoIter<Row>>,
@@ -229,10 +231,11 @@ struct DirectNode {
 }
 
 impl DirectNode {
-    fn start(table: Arc<Table>, direct: Direct, returning: Vec<Expr>, triggers: Vec<crate::sql::plan::BoundTrigger>, event: u16, set_cols: Vec<usize>, ctx: &ExecCtx) -> Result<BoxNode> {
+    #[allow(clippy::too_many_arguments)]
+    fn start((table, write_as): (Arc<Table>, Option<u32>), direct: Direct, returning: Vec<Expr>, triggers: Vec<crate::sql::plan::BoundTrigger>, event: u16, set_cols: Vec<usize>, ctx: &ExecCtx) -> Result<BoxNode> {
         let deferred = ctx.defer_after.replace(false);
         crate::exec::trigger::statement(&triggers, &table, true, event, &set_cols, ctx)?;
-        Ok(Box::new(DirectNode { table, direct, returning, rows: None, triggers, event, set_cols, deferred }))
+        Ok(Box::new(DirectNode { table, write_as, direct, returning, rows: None, triggers, event, set_cols, deferred }))
     }
 }
 
@@ -247,7 +250,7 @@ pub fn open_update(up: &UpdatePlan, ctx: &ExecCtx) -> Result<Option<BoxNode>> {
     let Some(direct) = update(up, &ctx.catalog(), ctx.fmt()) else { return Ok(None) };
     crate::exec::dml::update_targets(up, ctx)?;
     let set_cols = crate::exec::dml::updated_cols(&up.rules, &up.sets);
-    DirectNode::start(t.clone(), direct, up.returning.clone(), up.rules.triggers.clone(), tt::UPDATE, set_cols, ctx).map(Some)
+    DirectNode::start((t.clone(), up.rules.write_as), direct, up.returning.clone(), up.rules.triggers.clone(), tt::UPDATE, set_cols, ctx).map(Some)
 }
 
 /// The node of a DELETE sent whole, when it is one.
@@ -258,7 +261,7 @@ pub fn open_delete(dp: &DeletePlan, ctx: &ExecCtx) -> Result<Option<BoxNode>> {
     }
     let Some(direct) = delete(dp, &ctx.catalog(), ctx.fmt()) else { return Ok(None) };
     crate::exec::dml::delete_targets(dp, ctx)?;
-    DirectNode::start(dp.table.clone(), direct, dp.returning.clone(), dp.triggers.clone(), tt::DELETE, Vec::new(), ctx).map(Some)
+    DirectNode::start((dp.table.clone(), dp.write_as), direct, dp.returning.clone(), dp.triggers.clone(), tt::DELETE, Vec::new(), ctx).map(Some)
 }
 
 impl Node for DirectNode {
@@ -275,7 +278,7 @@ impl Node for DirectNode {
 
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if self.rows.is_none() {
-            let m = super::scan::mapping_for(&self.table, None, ctx)?;
+            let m = super::scan::mapping_for(&self.table, self.write_as, ctx)?;
             let key = connection::get_connection(ctx, &m, false)?;
             let intr = crate::remote::interrupts(ctx);
             let sql = self.direct.sql.clone();
@@ -538,11 +541,12 @@ pub fn is_member_key(key: &[u8]) -> bool {
 /// its RETURNING rows as the member's scan returns rows (columns, `member_key`).
 pub fn open_member(s: &ScanPlan, dm: &crate::sql::plan::DirectMember, ctx: &ExecCtx) -> Result<BoxNode> {
     let (sql, params) = member_sql(s, dm, &ctx.catalog(), ctx.fmt());
-    Ok(Box::new(MemberNode { table: s.table.clone(), sql, params, returned: dm.returned.clone(), returning: dm.returning, sys: s.sys, rows: None }))
+    Ok(Box::new(MemberNode { table: s.table.clone(), check_as: s.check_as, sql, params, returned: dm.returned.clone(), returning: dm.returning, sys: s.sys, rows: None }))
 }
 
 struct MemberNode {
     table: Arc<Table>,
+    check_as: Option<u32>,
     sql: String,
     params: Vec<Expr>,
     returned: Vec<usize>,
@@ -566,7 +570,7 @@ impl MemberNode {
             };
             sql = sql.replace(&format!("${}::", i + 1), &format!("{lit}::"));
         }
-        let m = super::scan::mapping_for(&self.table, None, ctx)?;
+        let m = super::scan::mapping_for(&self.table, self.check_as, ctx)?;
         let key = connection::get_connection(ctx, &m, false)?;
         let intr = crate::remote::interrupts(ctx);
         let r = connection::with_conn(ctx, key, |c| {

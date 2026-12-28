@@ -20,8 +20,6 @@ thread_local! {
     static BACK: std::cell::RefCell<Option<Back>> = const { std::cell::RefCell::new(None) };
     /// The remote ctid of the row the last INSERT / UPDATE stored, when it came back.
     static LAST_CTID: std::cell::Cell<Option<(u32, u16)>> = const { std::cell::Cell::new(None) };
-    /// Rows of batched INSERTs not sent yet (postgresExecForeignBatchInsert).
-    static PENDING: std::cell::RefCell<Vec<Pending>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The running INSERT routes rows into partitions while capturing transition tables.
     static ROUTED_CAPTURE: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
     /// The root's columns (by name) a routing INSERT's RETURNING list and check options
@@ -258,14 +256,14 @@ fn text_params(t: &Table, row: &[Value], cols: &[usize], ctx: &ExecCtx) -> Vec<O
         .collect()
 }
 
-/// Run a remote modification with parameters; its RETURNING row, if it has one.
-fn run(t: &Table, sql: &str, params: &[Option<String>], ctx: &ExecCtx) -> Result<Option<Vec<Option<String>>>> {
-    Ok(run_result(t, sql, params, ctx)?.rows.into_iter().next())
+/// Run a remote modification with parameters, as `user` (None: the current one); its RETURNING row, if it has one.
+fn run(t: &Table, user: Option<u32>, sql: &str, params: &[Option<String>], ctx: &ExecCtx) -> Result<Option<Vec<Option<String>>>> {
+    Ok(run_result(t, user, sql, params, ctx)?.rows.into_iter().next())
 }
 
-/// Run a remote modification with parameters: its result.
-fn run_result(t: &Table, sql: &str, params: &[Option<String>], ctx: &ExecCtx) -> Result<crate::remote::conn::PgResult> {
-    let m = super::scan::mapping_for(t, None, ctx)?;
+/// Run a remote modification with parameters, as `user` (None: the current one): its result.
+fn run_result(t: &Table, user: Option<u32>, sql: &str, params: &[Option<String>], ctx: &ExecCtx) -> Result<crate::remote::conn::PgResult> {
+    let m = super::scan::mapping_for(t, user, ctx)?;
     let key = connection::get_connection(ctx, &m, true)?;
     let intr = crate::remote::interrupts(ctx);
     let r = connection::with_conn(ctx, key, |c| {
@@ -310,8 +308,8 @@ pub fn insert_sql(cat: &crate::catalog::Catalog, t: &Table) -> (String, Vec<usiz
 
 /// INSERT of `row` into foreign table `t`: the stored row, as the remote server returned it
 /// when the statement takes it back; None when ON CONFLICT DO NOTHING (`do_nothing`) kept
-/// it out.
-pub fn insert(t: &Table, row: Row, do_nothing: bool, ctx: &ExecCtx) -> Result<Option<Row>> {
+/// it out. As `user`, `TableRules::write_as`.
+pub fn insert(t: &Table, user: Option<u32>, row: Row, do_nothing: bool, ctx: &ExecCtx) -> Result<Option<Row>> {
     let cat = ctx.catalog();
     let (mut sql, cols) = insert_sql(&cat, t);
     let back = back();
@@ -321,17 +319,20 @@ pub fn insert(t: &Table, row: Row, do_nothing: bool, ctx: &ExecCtx) -> Result<Op
     let batch = batch_size(&cat, t, false, false, &[]).min(65535 / cols.len().max(1)).max(1);
     if batch > 1 && !do_nothing && back.as_ref().is_none_or(|b| b.cols.is_empty() && !b.ctid) && !row_insert_triggers(&cat, t) {
         let params = text_params(t, &row, &cols, ctx);
-        let full = PENDING.with_borrow_mut(|ps| {
-            let i = match ps.iter().position(|p| p.table.oid == t.oid) {
+        let user = user.unwrap_or_else(|| ctx.started_as());
+        let full = {
+            let mut abroad = ctx.abroad.borrow_mut();
+            let ps = &mut abroad.pending;
+            let i = match ps.iter().position(|p| p.table.oid == t.oid && p.user == user) {
                 Some(i) => i,
                 None => {
-                    ps.push(Pending { table: t.clone(), rows: Vec::new() });
+                    ps.push(Pending { table: t.clone(), user, rows: Vec::new() });
                     ps.len() - 1
                 }
             };
             ps[i].rows.push(params);
             (ps[i].rows.len() >= batch).then(|| ps.remove(i))
-        });
+        };
         if let Some(p) = full {
             send_batch(p, ctx)?;
         }
@@ -345,7 +346,7 @@ pub fn insert(t: &Table, row: Row, do_nothing: bool, ctx: &ExecCtx) -> Result<Op
         sql.push_str(&b.sql(t));
     }
     LAST_CTID.set(None);
-    let r = run_result(t, &sql, &text_params(t, &row, &cols, ctx), ctx)?;
+    let r = run_result(t, user, &sql, &text_params(t, &row, &cols, ctx), ctx)?;
     // (store_returning_result; "INSERT 0 0": the row conflicted.)
     if do_nothing && r.rows.is_empty() && r.cmd_status.ends_with(" 0") {
         return Ok(None);
@@ -356,9 +357,10 @@ pub fn insert(t: &Table, row: Row, do_nothing: bool, ctx: &ExecCtx) -> Result<Op
     }
 }
 
-/// Rows waiting to go to one table in one INSERT.
-struct Pending {
+/// Rows waiting to go to one table in one INSERT, as `user`.
+pub struct Pending {
     table: Table,
+    user: u32,
     rows: Vec<Vec<Option<String>>>,
 }
 
@@ -374,7 +376,7 @@ fn send_batch(p: Pending, ctx: &ExecCtx) -> Result<()> {
     let (sql, _) = insert_sql(&cat, t);
     let Some(at) = sql.find(" VALUES (") else {
         for r in &p.rows {
-            run(t, &sql, r, ctx)?;
+            run_result(t, Some(p.user), &sql, r, ctx)?;
         }
         return Ok(());
     };
@@ -400,23 +402,17 @@ fn send_batch(p: Pending, ctx: &ExecCtx) -> Result<()> {
     }
     let sql = format!("{head}{}", groups.join(", "));
     let params: Vec<Option<String>> = p.rows.into_iter().flatten().collect();
-    run(t, &sql, &params, ctx).map(|_| ())
+    run_result(t, Some(p.user), &sql, &params, ctx).map(|_| ())
 }
 
 /// ExecPendingInserts: send the batched rows not sent yet (the end of a data-modifying
 /// node).
 pub fn flush_pending(ctx: &ExecCtx) -> Result<()> {
-    let ps = PENDING.with_borrow_mut(std::mem::take);
+    let ps = std::mem::take(&mut ctx.abroad.borrow_mut().pending);
     for p in ps {
         send_batch(p, ctx)?;
     }
     Ok(())
-}
-
-/// Rows of a statement that failed: never sent.
-pub fn discard_pending() {
-    PENDING.with_borrow_mut(|p| p.clear());
-    forget_member_rows();
 }
 
 /// A member's whole row as its target scan returned it, for the DML node (`member_row`).
@@ -429,7 +425,7 @@ pub fn take_member_row(key: &[u8]) -> Option<Row> {
     MEMBER_ROWS.with_borrow_mut(|m| if m.is_empty() { None } else { m.remove(key) })
 }
 
-/// The kept rows no DML node took (a join above dropped them; the node's end).
+/// The kept rows no DML node took (a join above dropped them; the node's end, a failed statement).
 pub fn forget_member_rows() {
     MEMBER_ROWS.with_borrow_mut(|m| {
         if !m.is_empty() {
@@ -485,11 +481,11 @@ pub fn update_sql(cat: &crate::catalog::Catalog, t: &Table, cols: &[usize]) -> S
 /// row's remote ctid into `row` (PostgreSQL's member scan returns the member's whole row
 /// for its row triggers and for an UPDATE sending every column; the engine's scan returns
 /// the named table's columns). A row gone meanwhile leaves them NULL.
-pub fn fill_member_row(t: &Table, row: &mut [Value], missing: &[usize], key: &[u8], ctx: &ExecCtx) -> Result<()> {
+pub fn fill_member_row(t: &Table, user: Option<u32>, row: &mut [Value], missing: &[usize], key: &[u8], ctx: &ExecCtx) -> Result<()> {
     let cat = ctx.catalog();
     let names: Vec<String> = missing.iter().map(|i| quote_ident(&column_name(t, *i))).collect();
     let sql = format!("SELECT {} FROM {} WHERE ctid = $1", names.join(", "), relation_name(&cat, t));
-    if let Some(vals) = run(t, &sql, &[Some(key_ctid(key))], ctx)? {
+    if let Some(vals) = run(t, user, &sql, &[Some(key_ctid(key))], ctx)? {
         for (k, &i) in missing.iter().enumerate() {
             if let (Some(Some(s)), Some(slot)) = (vals.get(k), row.get_mut(i)) {
                 *slot = crate::types::text::parse_value(s, &t.columns[i].ty, ctx.fmt())?;
@@ -501,7 +497,7 @@ pub fn fill_member_row(t: &Table, row: &mut [Value], missing: &[usize], key: &[u
 
 /// UPDATE of the row at remote ctid `key` to `new`: the stored row, as the remote server
 /// returned it when the statement takes it back.
-pub fn update(t: &Table, key: &[u8], old: &[Value], new: Row, ctx: &ExecCtx) -> Result<Row> {
+pub fn update(t: &Table, user: Option<u32>, key: &[u8], old: &[Value], new: Row, ctx: &ExecCtx) -> Result<Row> {
     let cat = ctx.catalog();
     let cols: Vec<usize> = SET_COLS.with_borrow(|c| c.clone()).unwrap_or_else(|| {
         (0..t.columns.len()).filter(|i| !t.columns[*i].dropped && old.get(*i) != new.get(*i)).collect()
@@ -518,7 +514,7 @@ pub fn update(t: &Table, key: &[u8], old: &[Value], new: Row, ctx: &ExecCtx) -> 
     let mut params = vec![Some(key_ctid(key))];
     let values: Vec<usize> = cols.iter().copied().filter(|i| t.columns[*i].generated.is_none()).collect();
     params.extend(text_params(t, &new, &values, ctx));
-    match (back, run(t, &sql, &params, ctx)?) {
+    match (back, run(t, user, &sql, &params, ctx)?) {
         (Some(b), Some(vals)) => b.row(t, &vals, ctx),
         _ => Ok(new),
     }
@@ -561,7 +557,7 @@ pub fn truncate(rels: &[std::sync::Arc<Table>], cascade: bool, restart: bool, ct
         }
     }
     // (The connection is the first table's user mapping's, for the current user.)
-    let m = super::scan::mapping_for(first, None, ctx)?;
+    let m = super::scan::mapping_for(first, Some(ctx.current_user()), ctx)?;
     let key = connection::get_connection(ctx, &m, false)?;
     let names: Vec<String> = rels.iter().map(|t| relation_name(&cat, t)).collect();
     let sql = format!(
@@ -586,14 +582,14 @@ pub fn truncate(rels: &[std::sync::Arc<Table>], cascade: bool, restart: bool, ct
 
 /// DELETE of the row at remote ctid `key`: the deleted row as the remote server returned
 /// it, when the statement takes it back.
-pub fn delete(t: &Table, key: &[u8], ctx: &ExecCtx) -> Result<Option<Row>> {
+pub fn delete(t: &Table, user: Option<u32>, key: &[u8], ctx: &ExecCtx) -> Result<Option<Row>> {
     let cat = ctx.catalog();
     let back = back();
     let mut sql = delete_sql(&cat, t);
     if let Some(b) = &back {
         sql.push_str(&b.sql(t));
     }
-    match (back, run(t, &sql, &[Some(key_ctid(key))], ctx)?) {
+    match (back, run(t, user, &sql, &[Some(key_ctid(key))], ctx)?) {
         (Some(b), Some(vals)) => Ok(Some(b.row(t, &vals, ctx)?)),
         _ => Ok(None),
     }

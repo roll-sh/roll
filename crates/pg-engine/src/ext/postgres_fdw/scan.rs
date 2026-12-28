@@ -145,10 +145,10 @@ pub fn spec_with(s: &ScanPlan, need: Option<&[bool]>, cat: &Catalog, fmt: &crate
     Spec { sql, retrieved, ctid, local, remote, params }
 }
 
-/// The user a scan connects as: the view owner it is checked as, else the current user.
+/// The user a scan or a change connects as: the view owner it is checked as, else the current user as its statement started.
 pub fn mapping_for(t: &Table, check_as: Option<u32>, ctx: &ExecCtx) -> Result<connection::Mapping> {
     let f = t.foreign.as_ref().ok_or_else(|| crate::error::internal("not a foreign table"))?;
-    let user = check_as.unwrap_or_else(|| ctx.current_user());
+    let user = check_as.unwrap_or_else(|| ctx.started_as());
     connection::user_mapping(&ctx.catalog(), user, f.server)
 }
 
@@ -628,7 +628,7 @@ fn first_row(ctx: &ExecCtx, key: u32, sql: &str) -> Result<Vec<Option<String>>> 
 /// time, so only the caller's sample is held.
 pub fn remote_sample(t: &Table, ctx: &ExecCtx, targrows: usize, offer: &mut dyn FnMut(Row)) -> Result<RemoteSample> {
     let cat = ctx.catalog();
-    let m = mapping_for(t, None, ctx)?;
+    let m = mapping_for(t, Some(ctx.current_user()), ctx)?;
     let key = connection::get_connection(ctx, &m, false)?;
     let rel = relation_name(&cat, t);
     let lit = super::deparse::string_literal(&rel);

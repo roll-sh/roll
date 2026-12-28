@@ -679,6 +679,11 @@ pub struct RoutesNow {
     pub found: HashMap<u64, Vec<Rc<crate::sql::plan::PartLeaf>>>,
 }
 
+/// `Abroad::started_as` of a statement that starts now.
+fn user_abroad(cat: &Catalog, sess: &SessionState) -> Option<u32> {
+    (!cat.servers.is_empty()).then(|| sess.current_role(cat))
+}
+
 /// Everything a statement's execution needs.
 pub struct ExecCtx<'a> {
     pub txn: &'a RefCell<Txn>,
@@ -825,6 +830,7 @@ pub struct ExecCtx<'a> {
     /// The partitions rows were routed to that had changed by the time they were locked (`dml::route_row`).
     /// (None: none had, as in most statements.)
     pub routes_now: RefCell<Option<Box<RoutesNow>>>,
+    pub abroad: RefCell<Abroad>,
     /// A routing (`PartRouting::id`) and which of its first 64 leaves the statement has locked and looked at.
     pub leaves_held: Cell<(u64, u64)>,
     /// EvalPlanQual: while a LockRows rechecks a row a concurrent update changed, the test
@@ -1150,6 +1156,21 @@ pub struct Run {
     moved: std::collections::HashSet<Vec<u8>>,
     sys_rescans: HashMap<u32, Rc<nodes::SysRescan>>,
     sys_rel_scans: HashMap<u32, u32>,
+    abroad: Abroad,
+}
+
+/// What a run of a statement has on other servers (postgres_fdw).
+#[derive(Default)]
+pub struct Abroad {
+    /// The current user as it started (ExecutorStart begins every scan and target then, whatever role what they call sets
+    /// later; a cursor's is who opened it). None: the database has no servers.
+    started_as: Option<u32>,
+    /// The current user as the first row reached a foreign partition (ExecInitRoutingInfo), by `PartRouting::id` and the
+    /// partition.
+    leaves: HashMap<(u64, u32), u32>,
+    /// Its rows not sent yet (es_insert_pending_result_relations): no nested statement sends them, nor loses them with a
+    /// subtransaction of its own.
+    pub pending: Vec<crate::ext::postgres_fdw::modify::Pending>,
 }
 
 /// What correlated SubPlans keep between their runs in a statement (`ExecCtx::subplans`).
@@ -1411,6 +1432,7 @@ impl<'a> ExecCtx<'a> {
         });
         drop(settings);
         fmt.clock = crate::types::datetime::Clock { now: txn_time };
+        let started_as = user_abroad(&catalog, sess);
         fmt.names = Some(Arc::new(CatalogNames::new(catalog, search_path.clone())));
         ExecCtx {
             txn,
@@ -1474,6 +1496,7 @@ impl<'a> ExecCtx<'a> {
             closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
+            abroad: RefCell::new(Abroad { started_as, ..Default::default() }),
             leaves_held: Cell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
@@ -1570,12 +1593,16 @@ impl<'a> ExecCtx<'a> {
             self.swap_run(run.get_or_insert_default());
         }
         let _back = Back(self, run, self.reruns.replace(false));
+        if self.abroad.borrow().started_as.is_none() {
+            self.abroad.borrow_mut().started_as = self.with_catalog(|cat| user_abroad(cat, self.sess));
+        }
         f()
     }
 
     /// Whether nothing of what a `Run` has is kept.
     fn keeps_nothing(&self) -> bool {
-        self.subq_cache.borrow().is_empty()
+        self.abroad.borrow().started_as.is_none()
+            && self.subq_cache.borrow().is_empty()
             && self.bound_calls.borrow().is_empty()
             && self.enclosing_cache.borrow().is_empty()
             && self.gate_cache.borrow().is_empty()
@@ -1615,6 +1642,7 @@ impl<'a> ExecCtx<'a> {
         std::mem::swap(&mut *self.moved.borrow_mut(), &mut run.moved);
         std::mem::swap(&mut *self.sys_rescans.borrow_mut(), &mut run.sys_rescans);
         std::mem::swap(&mut *self.sys_rel_scans.borrow_mut(), &mut run.sys_rel_scans);
+        std::mem::swap(&mut *self.abroad.borrow_mut(), &mut run.abroad);
     }
 
     /// Take what a running plan keeps in this context (see `Kept`).
@@ -1701,6 +1729,7 @@ impl<'a> ExecCtx<'a> {
             closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
+            abroad: RefCell::new(Abroad { started_as: self.with_catalog(|cat| user_abroad(cat, self.sess)), ..Default::default() }),
             leaves_held: Cell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
@@ -1803,6 +1832,24 @@ impl<'a> ExecCtx<'a> {
     /// current_user's oid.
     pub fn current_user(&self) -> u32 {
         self.sess.current_role(&self.catalog())
+    }
+
+    /// The current user as the running statement started (`Abroad::started_as`).
+    pub fn started_as(&self) -> u32 {
+        self.abroad.borrow().started_as.unwrap_or_else(|| self.current_user())
+    }
+
+    /// A row goes to `part`, a foreign partition, by `routing`: the first one settles whose (`Abroad::leaves`).
+    pub fn reached_abroad(&self, routing: u64, part: u32) {
+        if !self.abroad.borrow().leaves.contains_key(&(routing, part)) {
+            let user = self.current_user();
+            self.abroad.borrow_mut().leaves.insert((routing, part), user);
+        }
+    }
+
+    /// Whose the rows of `rules`' table are on its server; None: `started_as`.
+    pub fn writes_as(&self, rules: &crate::sql::plan::TableRules) -> Option<u32> {
+        rules.write_as.or_else(|| self.abroad.borrow().leaves.get(&(rules.routed?, rules.table.oid)).copied())
     }
 
     /// session_user's oid.

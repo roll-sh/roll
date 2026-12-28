@@ -48,13 +48,9 @@ pub(super) fn merge_targets(plan: &MergePlan, ctx: &ExecCtx) -> Result<()> {
         let tables = std::iter::once(&plan.rules.table)
             .chain(plan.members.iter().map(|m| &m.rules.table));
         for t in tables {
-            // (A foreign table among them: no MERGE, whatever the wrapper. Not when a
-            // constant false join condition leaves only the dummy root result relation.)
-            let excluded = matches!(
-                &plan.join_cond,
-                Some(crate::sql::expr::Expr::Const(crate::types::Value::Bool(false) | crate::types::Value::Null, _))
-            );
-            if t.foreign.is_some() && !excluded {
+            // (A foreign table among those planning left: no MERGE, whatever the wrapper and wherever its rows go. One
+            // that was pruned is no result relation: a new row may be routed to it.)
+            if t.foreign.is_some() && (t.oid == plan.rules.table.oid || plan.foreign.contains(&t.oid)) {
                 return Err(crate::error::Error::new(
                     crate::error::code::FEATURE_NOT_SUPPORTED,
                     format!("cannot execute MERGE on relation \"{}\"", t.name),
@@ -480,7 +476,7 @@ impl MergeNode {
                         return Ok(None);
                     }
                     self_modified_check(&dkey, ctx)?;
-                    delete_row(&t, &rules.indexes, &dkey, &old, ctx)?;
+                    delete_row(&t, rules.write_as, &rules.indexes, &dkey, &old, ctx)?;
                     self.touched.insert(dkey.clone());
                     if self.trans {
                         self.captured.push(AfterRow {
@@ -621,6 +617,8 @@ impl Node for MergeNode {
             let Some(row) = self.source.next(ctx)? else {
                 self.done = true;
                 super::dml::check_statement_rechecks(ctx)?;
+                // (ExecPendingInserts: the rows of a foreign partition's batch that isn't full.)
+                crate::ext::postgres_fdw::modify::flush_pending(ctx)?;
                 trigger::batch(ctx, || self.finish(ctx))?;
                 return Ok(None);
             };
