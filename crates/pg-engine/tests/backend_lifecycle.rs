@@ -633,7 +633,13 @@ fn what_the_client_was_not_sent_is_not_committed() {
         for (end, want) in [("pg_terminate_backend", terminated), ("", gone), ("pg_cancel_backend", canceled)] {
             let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
             c.send_query(sql).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
+            // (Until it sends: a cancel before that is one of the statement. Those that wait for something do for 0.7 s.)
+            if sql.contains("0.7") || sql.contains("lock_timeout") {
+                std::thread::sleep(Duration::from_millis(300));
+            } else {
+                assert!(c.readable_within(Duration::from_secs(20)).unwrap(), "{sql}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if !end.is_empty() {
                 rows(&mut ctl, &format!("SELECT {end}(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"));
                 std::thread::sleep(Duration::from_millis(50));
