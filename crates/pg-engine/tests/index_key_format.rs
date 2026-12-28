@@ -1321,3 +1321,42 @@ fn an_index_that_compares_under_a_collation_is_built_again() {
     let named: Vec<&str> = text.lines().filter(|l| l.contains("stored generated columns are left as they are")).collect();
     assert!(named.len() == 1 && named[0].contains("public.t") && named[0].contains("\"g\"") && !named[0].contains("\"h\""), "{text}");
 }
+
+/// Rows a build before let into an exclusion constraint conflict under its keys now: it takes new rows and refuses further
+/// conflicts, as a unique index does, and is whole again once the owner has deleted them and says REINDEX.
+#[test]
+fn an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE EXTENSION btree_gist; CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+    s.query("CREATE FUNCTION f(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$").unwrap();
+    for m in ["btree", "gist"] {
+        s.query(&format!("CREATE TABLE {m}_t (i int, z text, CONSTRAINT {m}_x EXCLUDE USING {m} (f(z) WITH =)); INSERT INTO {m}_t VALUES (1, 'a'), (2, 'A'), (3, 'b')")).unwrap();
+    }
+    s.query("CREATE OR REPLACE FUNCTION f(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT lower($1) $$").unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", 5).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    for m in ["btree", "gist"] {
+        assert_eq!(rows(&mut s, &format!("SELECT indisvalid FROM pg_index WHERE indexrelid = '{m}_x'::regclass")), ["Bool(false)"], "{m}");
+        s.query(&format!("INSERT INTO {m}_t VALUES (4, 'new')")).unwrap();
+        for z in ["NEW", "B"] {
+            let e = s.query(&format!("INSERT INTO {m}_t VALUES (5, '{z}')")).unwrap_err();
+            assert_eq!(e.code, "23P01", "{m} {z}: {}", e.message);
+        }
+        assert_eq!(s.query(&format!("REINDEX INDEX {m}_x")).unwrap_err().code, "23P01", "{m}");
+        s.query(&format!("DELETE FROM {m}_t WHERE i = 2; REINDEX INDEX {m}_x")).unwrap();
+        assert_eq!(rows(&mut s, &format!("SELECT indisvalid FROM pg_index WHERE indexrelid = '{m}_x'::regclass")), ["Bool(true)"], "{m}");
+        assert_eq!(s.query(&format!("INSERT INTO {m}_t VALUES (6, 'A')")).unwrap_err().code, "23P01", "{m}");
+    }
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    for m in ["btree", "gist"] {
+        let line = text.lines().find(|l| l.contains("index left INVALID") && l.contains(&format!("constraint {m}_x"))).unwrap_or_else(|| panic!("{m}: {text}"));
+        assert!(line.contains("delete the ones the detail names") && line.contains("REINDEX") && !line.contains("search_path"), "{line}");
+    }
+}
