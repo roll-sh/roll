@@ -36,6 +36,10 @@ pub enum Error {
     /// didn't become less in time. Nothing was committed, and the transaction is rolled back.
     #[error("Out of memory: {0}. The transaction was rolled back")]
     NotCommitted(budget::Full),
+    /// 1041 of a commit: storage doesn't take the log fast enough for more to be put into it. Nothing was committed, and the
+    /// transaction is rolled back.
+    #[error("Out of resources: storage is behind with what was committed before. The transaction was rolled back")]
+    Behind,
     /// All databases' open transactions together changed more than the node keeps. This one is to be
     /// rolled back, and may go through later.
     #[error("this server has no room for a large transaction at the moment")]

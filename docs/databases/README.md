@@ -478,8 +478,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
 - **A commit takes its room in memory before it is made** (`kv-store/src/unflushed.rs`), until its rows are in tables: of
   the node's twice `memtables_bytes`, an owner may have a quarter. When storage is behind, a transaction waits up to 10
-  seconds before its first lock or change, and at its commit, where others may wait for its locks, 2 seconds. Then it is
-  rolled back with error 1041, which says so. An owner whose tables storage doesn't take fills only their own part. It would
+  seconds before its first lock or change, and at its commit, where others may wait for its locks, 2 seconds; for room in
+  the log (64 MB on its way for all databases) 10. Then it is rolled back with error 1041, which says so. An owner whose tables storage doesn't take fills only their own part. It would
   take three of them to hold up others' large commits, and small ones still go on. What a long reader keeps of rows
   that are written out isn't counted, nor are the 1,000 rows a statement's plan looks at by itself.
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large

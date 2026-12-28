@@ -4,6 +4,9 @@
 //! - **Where a transaction waits**: before its first lock or change, when nobody waits for it, as long as storage is behind
 //!   and up to [`BEFORE`]. That slows down whoever writes faster than storage takes it. At its commit it has locks: it waits
 //!   for [`AT_COMMIT`] and is refused then ([`Error::NotCommitted`]). Nothing was appended until there.
+//! - **The log** has a bound of its own on what isn't stored (`max_pending_bytes`): that is waited for at the same two
+//!   places, at the commit for [`FOR_THE_LOG`] ([`Error::Behind`]). Once a commit is in the log it waits until it's stored
+//!   or the database is lost, and nobody says that it was rolled back.
 //! - **What it waits for** is a flush, which needs neither locks nor room here: what a flush adds itself is counted without
 //!   being asked for.
 //! - **Who can fill it**: an owner has at most a quarter. Three of them, whose tables storage doesn't take, leave a quarter
@@ -18,6 +21,8 @@ use tokio::time::Instant;
 
 /// As long as a statement whose transaction has locks waits for memory elsewhere.
 const AT_COMMIT: Duration = Duration::from_secs(2);
+/// And so long for the log, which is all databases' together.
+pub const FOR_THE_LOG: Duration = Duration::from_secs(10);
 const BEFORE: Duration = Duration::from_secs(10);
 /// How often whoever waits looks for something else to write out.
 const LOOKS: Duration = Duration::from_millis(100);
@@ -68,7 +73,7 @@ impl DbInner {
         let all = &self.store.unflushed;
         let fits = |who: &Who| {
             let left = all.left(who);
-            left >= all.share().database / 4 || left >= next_to_nothing(all.share()) && self.unflushed() == 0
+            (left >= all.share().database / 4 || left >= next_to_nothing(all.share()) && self.unflushed() == 0) && self.log_has_room()
         };
         let who = self.whose();
         if fits(&who) {

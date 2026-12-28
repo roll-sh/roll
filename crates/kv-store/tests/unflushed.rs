@@ -182,3 +182,35 @@ async fn what_is_larger_than_its_part_and_what_is_replayed() {
     db.flush().await.unwrap();
     assert_eq!(two.stats().unflushed_bytes, 0);
 }
+
+/// Storage takes nothing of the log either. What is appended waits until it's stored, however long; who comes after that
+/// is told that nothing was committed, and that is so.
+#[tokio::test(start_paused = true)]
+async fn a_log_that_is_behind_refuses_before_it_appends_and_never_after() {
+    let bucket = Bucket::new(1, Faults::default());
+    let log = tenant_log::Log::start("test", bucket.objects(), tenant_log::LogConfig { max_pending_bytes: MB, ..bucket::quick() }).await.unwrap();
+    let store = Store::new(log, StoreOptions { memtables_bytes: 64 * MB, memtable_bytes: 16 * MB, ..options() }).unwrap();
+    let db = open(&store, "mysql/a", "a").await;
+    bucket.hold(Some("dblog/"));
+    let appended: Vec<_> = (0..3).map(|n| { let db = db.clone(); tokio::spawn(async move { commit(&db, 100 + n, 600 * KB).await }) }).collect();
+    sleep(SECOND).await;
+    let began = Instant::now();
+    let late = commit(&db, 200, KB).await;
+    assert!(matches!(late, Err(Error::Behind)), "{late:?}");
+    // Before its first lock and at its commit.
+    assert!((SECOND * 19..SECOND * 22).contains(&began.elapsed()), "{:?}", began.elapsed());
+    assert!(timeout(SECOND, begin(&db).get_locked(&index(), &key(1200), LockMode::Exclusive, OnLocked::Wait)).await.is_err(), "it waits for the log before its lock too");
+    sleep(SECOND * 60).await;
+    assert!(appended.iter().filter(|a| !a.is_finished()).count() >= 2, "a commit that is in the log was given up");
+    bucket.hold(None);
+    let mut there = 0;
+    for a in appended {
+        match a.await.unwrap() {
+            Ok(_) => there += 1,
+            Err(e) => assert!(matches!(e, Error::Behind), "{e}"),
+        }
+    }
+    assert!(there >= 2);
+    assert_eq!(all(&begin(&db)).await.len(), 5 + there);
+    commit(&db, 200, KB).await.unwrap();
+}

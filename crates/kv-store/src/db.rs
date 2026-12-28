@@ -13,7 +13,7 @@ use crate::writes::OwnDrop;
 use crate::*;
 use anyhow::Context;
 use budget::{Budget, Hold, Who};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
@@ -661,9 +661,18 @@ impl DbInner {
         self.store.unflushed.nothing(&self.whose())
     }
 
-    /// Wait while the log is behind with writing.
+    /// Wait while the log is behind with writing, but not for ever: whoever commits has locks.
     pub async fn ready(&self) -> Result<()> {
-        self.tenant()?.ready().await.map_err(|e| self.fail(&e.to_string()))
+        let tenant = self.tenant()?;
+        match tokio::time::timeout(crate::unflushed::FOR_THE_LOG, tenant.ready()).await {
+            Ok(r) => r.map_err(|e| self.fail(&e.to_string())),
+            Err(_) => Err(Error::Behind),
+        }
+    }
+
+    /// Whether the log would take a commit now. (Of one that can't take any more the commit is told.)
+    pub fn log_has_room(&self) -> bool {
+        self.tenant().is_ok_and(|t| t.ready().now_or_never().is_some())
     }
 
     /// Commit `body` (a [`Commit`]'s pieces), whose rows and drops are `rows` and `drops`: it is in
