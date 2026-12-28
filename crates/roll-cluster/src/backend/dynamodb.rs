@@ -29,6 +29,14 @@
 //!   each other). A renewal that lands late can't extend a lease taken meanwhile: the takeover
 //!   bumped `gen`, so the renewal's condition fails and the node re-reads which leases are still
 //!   its own before it renews again.
+//! - **A node that finds its `gen` changed** first writes a new `hb` whatever `gen` is, so that takeovers of the leases it
+//!   has left end (their condition), and then reads which those are and renews as always. That write is no renewal: it
+//!   extends no deadline and confirms no lease. Once one is stored, there is none until a renewal went through, and none
+//!   later than `lease_ttl` after the first try: the leases of a node that gets no further may be taken `lease_ttl` after
+//!   the last of them, as after any `hb`.
+//! - **Conflicts.** DynamoDB refuses a write whose item is part of a transaction at that moment, and a takeover is one on the
+//!   holder's node item. Nothing was written then, whatever the condition: such a write is made again a few times, after a
+//!   random pause ([`DynamoDb::patiently`]).
 //! - **Acquisitions** ride on the node's last confirmed renewal (contenders watch the same
 //!   `hb`), and aren't tried once that's past its validity.
 //! - Conditional-check failures are outcomes (a race lost, a lease that moved), not errors. The
@@ -95,6 +103,10 @@ struct State {
     generation: i64,
     /// When the last successful renewal (or registration) was sent.
     confirmed: Option<Duration>,
+    /// Since the last renewal that went through ([`DynamoDb::say_alive`]): when it first tried to say that it's there, and
+    /// whether that is stored.
+    alive_from: Option<Duration>,
+    said_alive: bool,
     /// Leases naming this incarnation, as far as we know, with their epochs.
     mine: HashMap<String, i64>,
     /// Keys whose last write of ours has an unknown outcome: read again at the next renewal.
@@ -106,6 +118,8 @@ struct State {
     found: bool,
     last_scan: Option<Duration>,
     cursor: Option<Item>,
+    /// The takeable leases of the last page a sweep read, until they're taken.
+    page: HashMap<String, Item>,
 }
 
 struct Me {
@@ -179,9 +193,15 @@ fn token() -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Done,
-    /// A condition didn't hold, or a transaction ran into another: an expected answer.
+    /// A condition didn't hold: an expected answer.
     Refused,
+    /// Its item is part of a transaction at that moment: nothing was written, and the condition says nothing.
+    Busy,
 }
+
+/// How often a write that met a transaction is made again, and how long it waits at most before the first of these.
+const AGAIN: u32 = 5;
+const PAUSE_MS: u64 = 12;
 
 fn sdk<E: ProvideErrorMetadata + std::fmt::Debug, R: std::fmt::Debug>(what: &str, e: SdkError<E, R>) -> Error {
     let detail = match e.as_service_error() {
@@ -199,8 +219,10 @@ fn outcome<T, E: ProvideErrorMetadata + std::fmt::Debug, R: std::fmt::Debug>(wha
         None => (String::new(), String::new()),
     };
     match code.as_str() {
-        "ConditionalCheckFailedException" | "TransactionConflictException" => Ok(Outcome::Refused),
-        "TransactionCanceledException" if msg.contains("ConditionalCheckFailed") || msg.contains("TransactionConflict") => Ok(Outcome::Refused),
+        "ConditionalCheckFailedException" => Ok(Outcome::Refused),
+        "TransactionConflictException" => Ok(Outcome::Busy),
+        "TransactionCanceledException" if msg.contains("ConditionalCheckFailed") => Ok(Outcome::Refused),
+        "TransactionCanceledException" if msg.contains("TransactionConflict") => Ok(Outcome::Busy),
         _ => Err(sdk(what, e)),
     }
 }
@@ -211,6 +233,11 @@ fn run_on<T: Send + 'static>(rt: &tokio::runtime::Runtime, f: impl Future<Output
         let _ = tx.send(f.await);
     });
     rx.recv().expect("the DynamoDB backend's runtime stopped")
+}
+
+/// A write that met a transaction each time.
+fn busy() -> Error {
+    Error::Backend("dynamodb: the item was part of a transaction at every try".into())
 }
 
 fn build_err(e: aws_sdk_dynamodb::error::BuildError) -> Error {
@@ -262,6 +289,8 @@ impl DynamoDb {
                 inc: token(),
                 generation: 0,
                 confirmed: None,
+                alive_from: None,
+                said_alive: false,
                 mine: HashMap::new(),
                 doubt: HashSet::new(),
                 seen: HashMap::new(),
@@ -269,6 +298,7 @@ impl DynamoDb {
                 found: false,
                 last_scan: None,
                 cursor: None,
+                page: HashMap::new(),
             }),
         };
         if cfg.create_table {
@@ -415,35 +445,38 @@ impl DynamoDb {
         )
     }
 
+    /// Make `write` until it met no transaction, a few times.
+    fn patiently(&self, write: impl Fn() -> Result<Outcome>) -> Result<Outcome> {
+        for n in 1..=AGAIN {
+            match write()? {
+                Outcome::Busy => {}
+                o => return Ok(o),
+            }
+            let most = PAUSE_MS * u64::from(n);
+            std::thread::sleep(Duration::from_millis(1 + u64::from_str_radix(&token()[..8], 16).unwrap_or(0) % most));
+        }
+        write()
+    }
+
     /// A conditional update. `names` maps `#x` placeholders.
     fn update(&self, pk: &str, sk: &str, set: &str, cond: &str, vals: Item, names: &[(&str, &str)]) -> Result<Outcome> {
-        let (c, table, k) = (self.client.clone(), self.table.clone(), key(pk, sk));
-        let (set, cond) = (set.to_string(), cond.to_string());
         let names: HashMap<String, String> = names.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        let names = Some(names).filter(|n| !n.is_empty());
-        outcome(
-            "update",
-            self.run(async move {
-                c.update_item()
-                    .table_name(table)
-                    .set_key(Some(k))
-                    .update_expression(set)
-                    .condition_expression(cond)
-                    .set_expression_attribute_values(Some(vals))
-                    .set_expression_attribute_names(names)
-                    .send()
-                    .await
-            }),
-        )
+        let write = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .set_key(Some(key(pk, sk)))
+            .update_expression(set)
+            .condition_expression(cond)
+            .set_expression_attribute_values(Some(vals))
+            .set_expression_attribute_names(Some(names).filter(|n| !n.is_empty()));
+        self.patiently(|| outcome("update", self.run(write.clone().send())))
     }
 
     /// A conditional delete.
     fn delete_item(&self, pk: &str, sk: &str, cond: &str, vals: Item) -> Result<Outcome> {
-        let (c, table, k, cond) = (self.client.clone(), self.table.clone(), key(pk, sk), cond.to_string());
-        outcome(
-            "delete",
-            self.run(async move { c.delete_item().table_name(table).set_key(Some(k)).condition_expression(cond).set_expression_attribute_values(Some(vals)).send().await }),
-        )
+        let write = self.client.delete_item().table_name(&self.table).set_key(Some(key(pk, sk))).condition_expression(cond).set_expression_attribute_values(Some(vals));
+        self.patiently(|| outcome("delete", self.run(write.clone().send())))
     }
 
     /// Taking a lease: holder, incarnation and epoch, on the `rvn` that was read (or on there
@@ -465,7 +498,12 @@ impl DynamoDb {
     /// released it (gone, or silent for a lease length), and whether there was no record of it.
     fn acquire_one(&self, k: &str) -> Result<Option<(i64, bool, bool)>> {
         let inc = self.inc();
-        let cur = self.get("lease", k)?;
+        // (A sweep has read it already. All that is written is on the `rvn` that was read, however long ago.)
+        let swept = self.state.lock().page.remove(k);
+        let cur = match swept {
+            Some(l) => Some(l),
+            None => self.get("lease", k)?,
+        };
         // (rvn read, new epoch, a silent holder whose hb the takeover checks)
         let (rvn, epoch, silent, took) = match &cur {
             None => (None, 1, None, false),
@@ -477,8 +515,15 @@ impl DynamoDb {
                 }
                 let next = if ours { epoch } else { epoch + 1 };
                 let rvn = Some(get_s(l, "rvn"));
+                // A holder whose `hb` was watched for long enough: the takeover checks that it's still that one.
+                let silent = {
+                    let (st, now) = (self.state.lock(), clock::now());
+                    st.seen.get(&holder).filter(|s| s.inc == linc && s.since + self.me().timing.lease_ttl <= now).map(|s| s.hb.clone())
+                };
                 if free || ours {
                     (rvn, next, None, false)
+                } else if let Some(hb) = silent {
+                    (rvn, next, Some((holder, linc, hb)), true)
                 } else {
                     // Look at the holder's node item now (and remember what we saw).
                     let item = self.get("node", &holder)?;
@@ -526,8 +571,9 @@ impl DynamoDb {
                     .build()
                     .map_err(build_err)?;
                 let items = vec![TransactWriteItem::builder().update(node).build(), TransactWriteItem::builder().update(lease).build()];
-                let c = self.client.clone();
-                outcome("take over", self.run(async move { c.transact_write_items().set_transact_items(Some(items)).send().await }))
+                // (Two nodes that take leases of the same one meet in its item.)
+                let write = self.client.transact_write_items().set_transact_items(Some(items));
+                self.patiently(|| outcome("take over", self.run(write.clone().send())))
             }
         };
         let mut st = self.state.lock();
@@ -538,12 +584,35 @@ impl DynamoDb {
                 Ok(Some((epoch, took, cur.is_none())))
             }
             Ok(Outcome::Refused) => Ok(None),
+            Ok(Outcome::Busy) => {
+                st.scan_due = true;
+                Ok(None)
+            }
             Err(e) => {
                 // It may have been written: look again at the next renewal.
                 st.doubt.insert(k.to_string());
                 Err(e)
             }
         }
+    }
+
+    /// Another node took one of our leases: say that this one is there, before looking which are left. Once until the next
+    /// renewal that goes through, and within `lease_ttl` of the first try: then others may take what this node doesn't renew.
+    fn say_alive(&self, inc: &str) -> Result<()> {
+        let now = clock::now();
+        {
+            let mut st = self.state.lock();
+            let first = *st.alive_from.get_or_insert(now);
+            if st.said_alive || first + self.me().timing.lease_ttl <= now {
+                return Ok(());
+            }
+        }
+        // (An error leaves it open whether it was written: then it's tried again, as after a conflict.)
+        if self.update("node", self.id(), "SET hb = :hb", "inc = :inc", values(vec![(":hb", s(token())), (":inc", s(inc))]), &[])? == Outcome::Done {
+            self.state.lock().said_alive = true;
+            tracing::info!(node = %self.id(), "another node took a lease of this one: said that it's there");
+        }
+        Ok(())
     }
 
     /// Settle keys whose last write had an unknown outcome.
@@ -669,8 +738,10 @@ impl Backend for DynamoDb {
     fn set_draining(&self, draining: bool) -> Result<()> {
         // First, so a re-registration racing this write never brings back the old flag.
         self.draining.store(draining, std::sync::atomic::Ordering::SeqCst);
-        self.update("node", self.id(), "SET draining = :t", "inc = :inc", values(vec![(":t", AttributeValue::Bool(draining)), (":inc", s(self.inc()))]), &[])?;
-        Ok(())
+        match self.update("node", self.id(), "SET draining = :t", "inc = :inc", values(vec![(":t", AttributeValue::Bool(draining)), (":inc", s(self.inc()))]), &[])? {
+            Outcome::Busy => Err(busy()),
+            _ => Ok(()),
+        }
     }
 
     fn renew(&self) -> Result<Confirmed> {
@@ -686,11 +757,13 @@ impl Backend for DynamoDb {
             if wrote == Outcome::Done {
                 let mut st = self.state.lock();
                 st.confirmed = Some(basis);
+                (st.alive_from, st.said_alive) = (None, false);
                 let leases = st.mine.iter().map(|(k, e)| (k.clone(), *e)).collect();
-                return Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new() });
+                return Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new(), asked: 0 });
             }
             // Our node item changed under us: cleaned up, taken by another process, or another
             // node took one of our leases (gen).
+            self.say_alive(&inc)?;
             match self.get("node", self.id())? {
                 None => {
                     // Cleaned up while this node was silent for a long time: come back as a new
@@ -702,8 +775,9 @@ impl Backend for DynamoDb {
                         let mut st = self.state.lock();
                         (st.inc, st.generation, st.confirmed) = (new, 0, Some(basis));
                         st.mine.clear();
+                        (st.alive_from, st.said_alive) = (None, false);
                         tracing::warn!(node = %self.id(), "this node's record was cleaned up while it was silent; registered again");
-                        return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
+                        return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new(), asked: 0 });
                     }
                 }
                 Some(item) if get_s(&item, "inc") != inc => return Err(Error::Superseded),
@@ -735,10 +809,14 @@ impl Backend for DynamoDb {
         // A lease is only as good as the renewal it rides on: past that renewal's validity,
         // taking one would make it look held while this node can't act on it.
         let Some(basis) = self.state.lock().confirmed.filter(|b| *b + t.lease_ttl > now) else {
-            return Ok(Confirmed { leases: Vec::new(), basis: now.saturating_sub(t.lease_ttl), taken_over: 0, unheld: Vec::new() });
+            return Ok(Confirmed { leases: Vec::new(), basis: now.saturating_sub(t.lease_ttl), taken_over: 0, unheld: Vec::new(), asked: keys.len() });
         };
-        let (mut leases, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
+        let (mut leases, mut unheld, mut taken_over, mut asked) = (Vec::new(), Vec::new(), 0, 0);
         for k in keys {
+            if asked > 0 && clock::now() - now >= t.piece() {
+                break;
+            }
+            asked += 1;
             // On an error, what was won so far is adopted by the next renewal (it's in `mine`).
             if let Some((e, took, new)) = self.acquire_one(k)? {
                 taken_over += usize::from(took);
@@ -748,7 +826,7 @@ impl Backend for DynamoDb {
                 leases.push((k.clone(), e));
             }
         }
-        Ok(Confirmed { leases, basis, taken_over, unheld })
+        Ok(Confirmed { leases, basis, taken_over, unheld, asked })
     }
 
     fn release(&self, leases: &[(String, i64)]) -> Result<()> {
@@ -758,8 +836,8 @@ impl Backend for DynamoDb {
             let vals = values(vec![(":t", yes()), (":r", s(token())), (":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e))]);
             let r = self.update("lease", k, "SET #f = :t, rvn = :r", "holder = :h AND inc = :inc AND epoch = :e", vals, &[("#f", "free")]);
             let mut st = self.state.lock();
-            match r {
-                Ok(_) => {
+            match r.and_then(|o| if o == Outcome::Busy { Err(busy()) } else { Ok(()) }) {
+                Ok(()) => {
                     st.mine.remove(k);
                 }
                 Err(e) => {
@@ -779,8 +857,8 @@ impl Backend for DynamoDb {
         for (k, e) in leases {
             let r = self.delete_item("lease", k, "holder = :h AND inc = :inc AND epoch = :e", values(vec![(":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e))]));
             let mut st = self.state.lock();
-            match r {
-                Ok(_) => {
+            match r.and_then(|o| if o == Outcome::Busy { Err(busy()) } else { Ok(()) }) {
+                Ok(()) => {
                     st.mine.remove(k);
                 }
                 Err(e) => {
@@ -834,13 +912,15 @@ impl Backend for DynamoDb {
         let now = clock::now();
         let mut st = self.state.lock();
         let inc = st.inc.clone();
-        let keys: Vec<String> = r
+        let page: Vec<(String, Item)> = r
             .items
             .unwrap_or_default()
             .into_iter()
             .filter(|l| !self.is_mine(l, &inc) && (get_b(l, "free") || self.holder_gone(&st, &get_s(l, "holder"), &get_s(l, "inc"), now).is_some()))
-            .map(|l| get_s(&l, "sk"))
+            .map(|l| (get_s(&l, "sk"), l))
             .collect();
+        let keys: Vec<String> = page.iter().map(|p| p.0.clone()).collect();
+        st.page = page.into_iter().collect();
         st.found |= !keys.is_empty();
         st.cursor = r.last_evaluated_key;
         let more = st.cursor.is_some();

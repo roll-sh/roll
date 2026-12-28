@@ -155,7 +155,7 @@ impl Backend for Memory {
         let basis = clock::now();
         let mut tb = self.store.0.lock();
         if tb.nodes.get(&id).is_none_or(|n| n.incarnation != inc) {
-            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
+            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new(), asked: 0 });
         }
         let now = clock::now();
         let mut leases = Vec::new();
@@ -163,7 +163,7 @@ impl Backend for Memory {
             l.expires_at = now + t.lease_ttl;
             leases.push((k.clone(), l.epoch));
         }
-        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new() })
+        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new(), asked: 0 })
     }
 
     fn acquire(&self, keys: &[String]) -> Result<Confirmed> {
@@ -171,7 +171,7 @@ impl Backend for Memory {
         let basis = clock::now();
         let mut tb = self.store.0.lock();
         if tb.nodes.get(&id).is_none_or(|n| n.incarnation != inc) {
-            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
+            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new(), asked: keys.len() });
         }
         let now = clock::now();
         let (mut leases, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
@@ -195,7 +195,7 @@ impl Backend for Memory {
                 Some(_) => {}
             }
         }
-        Ok(Confirmed { leases, basis, taken_over, unheld })
+        Ok(Confirmed { leases, basis, taken_over, unheld, asked: keys.len() })
     }
 
     fn release(&self, leases: &[(String, i64)]) -> Result<()> {

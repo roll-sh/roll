@@ -8,6 +8,9 @@
 //!   endpoint (the gates start one), else the tests start `amazon/dynamodb-local` in Docker as
 //!   `roll-cloud-cluster-ddb` and remove it when the test binary exits. Without either, the
 //!   DynamoDB tests skip with a message (`ROLL_CLUSTER_DYNAMODB_REQUIRED=1` makes that a failure).
+//!   With `ROLL_CLUSTER_AWS_TABLE=<a prefix with "test" in it>` they run on AWS itself (region and sign-in from the
+//!   environment: `AWS_PROFILE`, `AWS_REGION`), each on a table of its own, which it makes under that prefix and deletes.
+//!   It never touches one that was there before. `cargo test -p roll-cluster dynamodb`, and `--test many who_ it_says`.
 
 #![allow(dead_code)]
 
@@ -29,7 +32,8 @@ pub enum Kind {
 enum Store {
     Memory(MemoryStore),
     Sql(Db, tempfile::TempDir),
-    Dynamo { endpoint: String, table: String },
+    /// `None`: AWS.
+    Dynamo { endpoint: Option<String>, table: String },
 }
 
 pub struct Env {
@@ -53,8 +57,13 @@ impl Env {
                 Store::Sql(db, dir)
             }
             Kind::DynamoDb => {
+                if let Ok(prefix) = std::env::var("ROLL_CLUSTER_AWS_TABLE") {
+                    assert!(prefix.contains("test"), "ROLL_CLUSTER_AWS_TABLE: a prefix with \"test\" in it, not {prefix:?}");
+                    // (Random: there is none of that name.)
+                    return Some(Env { kind, store: Store::Dynamo { endpoint: None, table: format!("{prefix}-{name}-{:016x}", random()) } });
+                }
                 let endpoint = dynamodb_endpoint()?;
-                Store::Dynamo { endpoint, table: format!("t-{name}-{:016x}", random()) }
+                Store::Dynamo { endpoint: Some(endpoint), table: format!("t-{name}-{:016x}", random()) }
             }
         };
         Some(Env { kind, store })
@@ -73,10 +82,24 @@ impl Env {
             }
             Store::Dynamo { endpoint, table } => {
                 let mut c = DynamoDbConfig::new(table.clone());
-                c.endpoint = Some(endpoint.clone());
+                c.endpoint = endpoint.clone();
                 c.create_table = true;
                 Box::new(DynamoDb::connect(c).unwrap())
             }
+        }
+    }
+
+    /// The same table, by another endpoint in front of it.
+    pub fn by(&self, endpoint: String) -> Env {
+        let Store::Dynamo { table, .. } = &self.store else { panic!("only DynamoDB has one") };
+        Env { kind: self.kind, store: Store::Dynamo { endpoint: Some(endpoint), table: table.clone() } }
+    }
+
+    /// The endpoint (AWS without one) and the table, on DynamoDB.
+    pub fn dynamodb(&self) -> Option<(Option<&str>, &str)> {
+        match &self.store {
+            Store::Dynamo { endpoint, table } => Some((endpoint.as_deref(), table)),
+            _ => None,
         }
     }
 
@@ -96,7 +119,9 @@ impl Env {
                     1
                 }
             }
-            Store::Dynamo { .. } => 2,
+            Store::Dynamo { endpoint: Some(_), .. } => 2,
+            // (Over a network.)
+            Store::Dynamo { endpoint: None, .. } => 3,
         }
     }
 
@@ -124,6 +149,29 @@ impl Env {
     pub fn join_with(&self, cfg: ClusterConfig) -> Arc<Cluster> {
         Cluster::join(self.backend(), cfg).unwrap()
     }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Store::Dynamo { endpoint: None, table } = &self.store {
+            let c = dynamodb_client(None);
+            if let Err(e) = c.1.block_on(c.0.delete_table().table_name(table).send()) {
+                eprintln!("the table {table} is still there: {e:?}");
+            }
+        }
+    }
+}
+
+/// A client as the backend makes one, for what a test does to the table itself.
+pub fn dynamodb_client(endpoint: Option<&str>) -> (aws_sdk_dynamodb::Client, tokio::runtime::Runtime) {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let mut c = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(e) = endpoint {
+        // (DynamoDB Local has a set of tables for each access key and region.)
+        let keys = aws_sdk_dynamodb::config::Credentials::new("local", "local", None, None, "test");
+        c = c.endpoint_url(e).credentials_provider(keys).region(aws_config::Region::new("us-east-1"));
+    }
+    (aws_sdk_dynamodb::Client::new(&rt.block_on(c.load())), rt)
 }
 
 /// The lease record of `key` as `node` reads it: `(holder, epoch)`.

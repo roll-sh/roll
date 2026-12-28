@@ -59,6 +59,13 @@ pub struct Timing {
     pub renew_every: Duration,
 }
 
+impl Timing {
+    /// How long a backend goes on with the keys of one [`Backend::acquire`]: renewals are due in between.
+    pub fn piece(&self) -> Duration {
+        self.renew_every / 8
+    }
+}
+
 /// A live member, as last seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -80,6 +87,8 @@ pub struct Confirmed {
     /// Those of `leases` that had no record when this answer took them ([`crate::Guard::unheld`]). None
     /// for a renewal: what was there before isn't known then.
     pub unheld: Vec<String>,
+    /// How many of the keys an acquisition got to, in their order: at least one, and no more after [`Timing::piece`].
+    pub asked: usize,
 }
 
 /// Who holds a key, for routing.
@@ -116,7 +125,8 @@ pub trait Backend: Send + Sync + 'static {
     /// caller adopts one whose acquisition answer was lost (or that it fenced while the backend
     /// was slow), and releases again one it meant to give up.
     fn renew(&self) -> Result<Confirmed>;
-    /// Take each key that's free (by the backend's rule) or already ours; the ones held now.
+    /// Take each key that's free (by the backend's rule) or already ours; the ones held now. It may stop before the last
+    /// ([`Confirmed::asked`]).
     fn acquire(&self, keys: &[String]) -> Result<Confirmed>;
     /// Make leases of ours free at once (same holder and epoch only), so another node may take
     /// them; nothing is deleted.

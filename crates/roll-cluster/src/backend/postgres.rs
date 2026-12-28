@@ -259,16 +259,20 @@ impl Backend for Postgres {
         let leases = self.write(Isolation::ReadCommitted, |c| {
             c.query(&self.sql.renew, params![Self::ms(me.timing.lease_ttl), self.id(), me.started_at], |r| Ok((r.get(0)?, r.get(1)?)))
         })?;
-        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new() })
+        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new(), asked: 0 })
     }
 
     fn acquire(&self, keys: &[String]) -> Result<Confirmed> {
         let me = self.me();
         let basis = clock::now();
         let ttl = Self::ms(me.timing.lease_ttl);
-        let (leases, unheld, taken_over) = self.write(Isolation::Serializable, |c| {
-            let (mut won, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
+        let (leases, unheld, taken_over, asked) = self.write(Isolation::Serializable, |c| {
+            let (mut won, mut unheld, mut taken_over, mut asked, began) = (Vec::new(), Vec::new(), 0, 0, clock::now());
             for k in keys {
+                if asked > 0 && clock::now() - began >= me.timing.piece() {
+                    break;
+                }
+                asked += 1;
                 // Who held it, and whether they released it (see `release`).
                 let prev = c.query_row("SELECT node_id, expires_at FROM code_leases WHERE key = ?1", [k.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).optional()?;
                 let e = c.query_row(&self.sql.acquire, params![k.as_str(), self.id(), ttl, me.started_at], |r| r.get::<_, i64>(0)).optional()?;
@@ -280,9 +284,9 @@ impl Backend for Postgres {
                     won.push((k.clone(), e));
                 }
             }
-            Ok((won, unheld, taken_over))
+            Ok((won, unheld, taken_over, asked))
         })?;
-        Ok(Confirmed { leases, basis, taken_over, unheld })
+        Ok(Confirmed { leases, basis, taken_over, unheld, asked })
     }
 
     fn release(&self, leases: &[(String, i64)]) -> Result<()> {
