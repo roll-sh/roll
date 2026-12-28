@@ -917,7 +917,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             }
             if to.unsigned { Value::UInt(c as u64) } else { Value::Int(c as i64) }
         }
-        Kind::Year | Kind::Bit if matches!(v, Value::Json(j) if to.kind == Kind::Bit || matches!(***j, Json::Array(_) | Json::Object(_))) => {
+        Kind::Year | Kind::Bit if matches!(v, Value::Json(_)) => {
             return store(&Value::Bytes(text_of(v, from, env)?), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env);
         }
         Kind::Year => {
@@ -937,7 +937,6 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
                 _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
-                Value::Json(_) => (json_integer(v, from, name, env)?, false),
                 _ if is_negative(v) => (-1, false),
                 _ => (rounded(v, from, env)?, false),
             };
@@ -1076,7 +1075,17 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 env.strict(1292, m)
             };
             if let (Value::Timestamp(x), Kind::Timestamp) = (v, to.kind) {
-                return Ok(Value::Timestamp(round_micros(*x, to.scale, env.mode.time_truncate_fractional)));
+                let x = round_micros(*x, to.scale, env.mode.time_truncate_fractional);
+                // (2038-01-19 03:14:07.999 rounds to a second past the end.)
+                if x >= (1i64 << 31) * MICROS {
+                    if strict {
+                        let rounded = timestamp_local(x, &env.zone).text(to.scale);
+                        return Err(Error::new(1292, format!("Incorrect datetime value: '{rounded}' {}", at(env))));
+                    }
+                    range(env)?;
+                    return Ok(Value::Timestamp(0));
+                }
+                return Ok(Value::Timestamp(x));
             }
             let read = read_datetime(v, from, env);
             if read.is_none() && matches!(v, Value::Json(_)) {
