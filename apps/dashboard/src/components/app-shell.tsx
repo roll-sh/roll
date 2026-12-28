@@ -23,6 +23,9 @@ import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
 import { PaletteHost } from "./palette";
 import { Sidebar } from "./workspace/sidebar";
+import { isSheet } from "@/lib/public-sheet";
+import { historyIndex, wasAt } from "@/lib/sheet-state";
+import "./sheet/sheet.css";
 
 /**
  * Every dashboard page's frame, Linear's inverted L on the agents surface's ladder
@@ -65,6 +68,15 @@ export function AppShell({
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
   const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   useEffect(() => rememberPlace(place), [place]);
+  // What a public page opened from here lies on (lib/public-sheet.ts). The title comes a moment after the page.
+  useEffect(() => {
+    // On the way out the address is already the sheet's, a moment before this page goes.
+    if (isSheet(place.split("?")[0])) return;
+    const keep = () => wasAt({ href: place, name: document.title.split(" · ")[0].replace(/^roll$/, "Home") || "Home", index: historyIndex() });
+    keep();
+    const t = setTimeout(keep, 300);
+    return () => clearTimeout(t);
+  }, [place]);
 
   useEffect(() => setDrawer(false), [pathname]);
   // The teammate panel docks beside the page (components/bots/teammate-host.tsx, at the document's
@@ -178,7 +190,7 @@ export function AppShell({
 }
 
 /** The sidebar on a phone, over the page: a modal dialog (focus in and kept there, Escape closes it). */
-function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+export function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
   const panel = useRef<HTMLElement>(null);
   useModal(panel, onClose);
   return (
