@@ -751,7 +751,7 @@ impl Session {
         }
     }
 
-    fn leaves_place(&mut self) {
+    pub(crate) fn leaves_place(&mut self) {
         if self.programs.nested.is_none() {
             self.killer.place().over();
         }
@@ -824,8 +824,13 @@ impl Session {
             if all > wanted {
                 break (most, all);
             }
-            if most <= wanted || looks == 10 {
-                return Err(crate::kept::no_memory(budget::Full::Database));
+            // (A session keeps some bytes, also when nobody else is there.)
+            let never = most.saturating_sub(place.has()) <= wanted;
+            if never || looks == 10 {
+                return Err(match never || others < LEAST {
+                    true => Error::new(1041, format!("Out of memory: the statement is too large for the {} MB that this database may have", most >> 20)),
+                    false => crate::kept::no_memory(budget::Full::Database),
+                });
             }
             looks += 1;
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
@@ -836,8 +841,10 @@ impl Session {
         // Nor then: whoever waits behind it keeps their text, and a session that is over some bytes. All there was a moment ago
         // may never be there again.
         let n = if n > wanted { n } else { wanted + ((all - wanted) / 2).min(LEAST) };
-        let until = tokio::time::Instant::now() + place.patience();
+        let began = std::time::Instant::now();
+        let until = tokio::time::Instant::now() + place.patience_left();
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
+        place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
     }

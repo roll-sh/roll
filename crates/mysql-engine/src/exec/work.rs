@@ -152,7 +152,7 @@ impl Budget {
                         Some((statements, turns)) => {
                             let (mut waits, mut alone) = (turns.stuck.nobody(), false);
                             let got = || place.grow(hold, now - has, all).is_ok() || {
-                                alone = !waits.may(place, now - has, hold.left(), statements);
+                                alone = !waits.may(place, now - has, hold, statements);
                                 alone
                             };
                             turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, got)? && !alone
