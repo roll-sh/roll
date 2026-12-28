@@ -42568,6 +42568,11 @@ Golden a365_reduced_joins.
 - **The part of an OR that restricts one relation** (extract_restriction_or_clauses, `Search::or_restrictions`) goes to its scan with what a sub-select in place of its name computes, not its column (cand/a365-65): that was past the scan's own ("column out of range"), or another one where the scan gives more, its ctid.
 Goldens a365_reduced_joins, a365_or_computed.
 
+## What a MERGE reads of its source (agent 365, cand/a365-72, 2026-12-28)
+
+- A source column nothing reads isn't computed (`child_needs`), but all were for a target that is partitioned, has children or is under row-level security: `MERGE INTO d USING (SELECT k, 6 / v AS w ..)` failed with the error of `w`, which 18.6 never computes. What a member's actions read of the source is what the parent's read; the checks and the routing read the target's row. A source planned apart still has its whole row carried (the section below), and one tested by WHEN NOT MATCHED BY SOURCE is read whole.
+Golden a365_merge_unread.
+
 ## What a write is joined with, and which columns of it are computed (agent 365, cand/a365-59, 2026-12-28)
 
 - **A FROM subquery planned apart gives its whole row** to an UPDATE, DELETE or MERGE, and to a level that locks rows (ROW_MARK_COPY, `Planner::copy_marked`): every column of it is computed, and can fail. The planner made those nothing reads NULL, as for a plain SELECT. The same for one in an IN or EXISTS that becomes a join, below a sub-select that is pulled up (`rowmarks::MARKED_LEVEL`: it is planned before the statement takes it in), and in a level whose LockRows is there already.
