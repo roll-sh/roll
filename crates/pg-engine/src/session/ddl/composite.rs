@@ -277,6 +277,8 @@ impl Ddl<'_, '_> {
                 // ATTypedTableRecursion: each is locked, then the commands are prepared for it as it is then
                 // (ATSimplePermissions: whoever owns it by now).
                 let t = self.lock_and_reread(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+                self.not_in_use(t.oid, "ALTER TABLE", &t.name)?;
+                self.inheritors_not_in_use(t.oid, "ALTER TABLE")?;
                 let mut nt = self.mine(&t)?;
                 self.typed_cascade = true;
                 let r = (|| -> Result<()> {

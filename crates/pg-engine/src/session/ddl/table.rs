@@ -9489,6 +9489,49 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// `not_in_use` of all under table `oid`, which a command goes on to. A check of a row there that waits for COMMIT has the
+    /// row as it was: a rewrite would lose it.
+    pub(super) fn inheritors_not_in_use(&self, oid: u32, stmt: &str) -> Result<()> {
+        for o in self.cat.inheritors(oid).into_iter().skip(1) {
+            if let Some(x) = self.cat.table(o) {
+                self.not_in_use(o, stmt, &x.name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether command `c` goes on to change what is under `t` (ATPrepCmd's or ATExecCmd's recursion with CheckTableNotInUse): not if
+    /// it has nothing to do there, nor if it fails before, nor for what 18.6 doesn't ask about (triggers, ALTER and VALIDATE
+    /// CONSTRAINT, a unique or an exclusion constraint).
+    fn changes_inheritors(&self, t: &Table, c: &pb::AlterTableCmd) -> bool {
+        use pb::{AlterTableType as A, ConstrType as K};
+        let column = |name: &str| t.column_index(name);
+        let nullable = |name: &str| column(name).is_some_and(|i| !t.columns[i].not_null);
+        match A::try_from(c.subtype).unwrap_or(A::Undefined) {
+            A::AtAddColumn
+            | A::AtColumnDefault
+            | A::AtSetExpression
+            | A::AtDropExpression
+            | A::AtSetStatistics
+            | A::AtSetStorage
+            | A::AtAlterColumnType
+            | A::AtDropConstraint => true,
+            A::AtDropColumn => column(&c.name).is_some_and(|i| !self.partkey_uses(t, i)),
+            A::AtSetNotNull => nullable(&c.name),
+            A::AtDropNotNull => column(&c.name).is_some_and(|i| t.columns[i].not_null && !t.pkey.as_ref().is_some_and(|k| k.contains(&i))),
+            A::AtAddConstraint => match c.def.as_deref().and_then(inner) {
+                Some(NodeEnum::Constraint(k)) => match K::try_from(k.contype).unwrap_or(K::Undefined) {
+                    K::ConstrUnique | K::ConstrExclusion => false,
+                    // (Its columns are made NOT NULL.)
+                    K::ConstrPrimary => names(&k.keys).iter().any(|n| nullable(n)),
+                    _ => !k.is_no_inherit,
+                },
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+
     /// The relation locks an ALTER TABLE takes (for pg_locks): the table at the strongest
     /// level its subcommands need, and what they open besides.
     fn note_alter_locks(&mut self, t: &Table, cmds: &[pb::Node], recurse: bool) -> Result<()> {
@@ -9555,6 +9598,9 @@ impl Ddl<'_, '_> {
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
                 // (CheckAlterTableIsSafe of each.)
+                if self.changes_inheritors(t, c) {
+                    self.inheritors_not_in_use(t.oid, "ALTER TABLE")?;
+                }
                 let mine = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
                 let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
                 if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
@@ -9638,6 +9684,8 @@ impl Ddl<'_, '_> {
                     for o in others.into_iter().filter(|o| *o != t.oid) {
                         self.note_lock(o, lockmode::ACCESS_EXCLUSIVE)?;
                         self.lock_inheritors(o, lockmode::ACCESS_EXCLUSIVE)?;
+                        // (dropconstraint_internal, of the partitions whose copies of the key go with it.)
+                        self.inheritors_not_in_use(o, "ALTER TABLE")?;
                     }
                 }
                 A::AtValidateConstraint => {
