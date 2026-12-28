@@ -454,13 +454,14 @@ fn a_wait_in_a_closing_database_is_shown() {
     pg_engine::engine::hold_for_test(Some("closing template1"));
     std::thread::scope(|s| {
         s.spawn(|| {
-            while pg_engine::engine::held_for_test() == 0 && e.open_databases() > 1 {
+            // (A hold is one for the process: another test's engine may be the one held, closing its own template1.)
+            while e.open_databases() > 1 {
                 e.close_idle(Duration::ZERO);
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
         let end = std::time::Instant::now() + Duration::from_secs(20);
-        while pg_engine::engine::held_for_test() == 0 && std::time::Instant::now() < end {
+        while (pg_engine::engine::held_for_test() == 0 || e.open_databases() > 1) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(e.open_databases(), 1, "template1 is closing");
