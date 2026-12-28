@@ -46,7 +46,7 @@ mod mergeappend;
 pub use mergeappend::{PartOrder, count_members, partition_order, plan_ordered_append};
 mod rowmarks;
 pub use rowmarks::{Copies, KeptCopies, level_scans, locks_rows, pinned, pulled_up, with_rows};
-pub(crate) use rowmarks::{OWN_LOCK, PUSHED_LEVEL};
+pub(crate) use rowmarks::{MARKED_LEVEL, OWN_LOCK, PUSHED_LEVEL};
 pub(crate) mod sublinkcopy;
 pub(crate) use sublinkcopy::make_copy as make_subquery_copy;
 mod syscat;
@@ -2229,6 +2229,8 @@ struct Planner<'c, 'a> {
     /// The range table indexes of the level's sources of no table's rows with a whole-row
     /// mark (ROW_MARK_COPY, `rowmarks::copied`): their whole row's width is in the paths'.
     copy_marks: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// The level being looked at has row marks: a UNION ALL among its relations has one, its whole row (`whole_union`).
+    level_marked: std::cell::Cell<bool>,
     /// The level's UPDATE / DELETE target, a postgres_fdw table its wrapper may join
     /// remotely with the statement's other foreign relations (`postgres_fdw::direct::join_target`):
     /// its scan returning the row's key goes into foreign joins, the key as `rN.ctid`.
@@ -2318,6 +2320,7 @@ impl<'c, 'a> Planner<'c, 'a> {
             whole_rows: Default::default(),
             ref_marks: Default::default(),
             copy_marks: Default::default(),
+            level_marked: Default::default(),
             fdw_dml_target: Default::default(),
             fdw_wholerow_target: Default::default(),
             fdw_dml_level: Default::default(),
@@ -5681,8 +5684,12 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
             for x in n.iter_mut().skip(m.target).take(ncols + 1 + sys) {
                 *x = true;
             }
-            if let Some(x) = m.source_flag.and_then(|f| n.get_mut(f)) {
-                *x = true;
+            // (WHEN NOT MATCHED BY SOURCE tests the source's whole row, transform_MERGE_to_join.)
+            if let Some(f) = m.source_flag {
+                n.iter_mut().take(m.target).for_each(|x| *x = true);
+                if let Some(x) = n.get_mut(f) {
+                    *x = true;
+                }
             }
             for a in &m.actions {
                 if let Some(c) = &a.cond {
@@ -5893,6 +5900,13 @@ impl Planner<'_, '_> {
     }
 
     fn walk_node(&self, p: &mut Plan, needed: &[bool], lim: Option<(f64, f64)>) {
+        let all: Vec<bool>;
+        let needed = if self.copy_marked(p) || self.whole_union(p) {
+            all = vec![true; crate::sql::binder::plan_width(p)];
+            &all
+        } else {
+            needed
+        };
         // (A filter's cost is for the join right under it only.)
         if !matches!(p, Plan::Join { .. }) {
             self.post_cost.set(0.0);
@@ -6231,12 +6245,14 @@ impl Planner<'_, '_> {
         // A FROM subquery planned apart: its own query level, planned for the columns read
         // of it (remove_unused_subquery_outputs) and the LIMIT above it, if nothing else
         // is (set_subquery_pathlist's tuple_fraction).
+        let taken = self.level_marked.get() && rowmarks::taken_in(p);
         if let Plan::Barrier { input, secure: false, .. } = p {
             let dirs = self.group_dirs.take();
             self.group_sort_lim.take();
             // (A lock of this level's went into it only if it has one: none goes into an IN's sub-select.)
             let own = OWN_LOCK.get() && rowmarks::locks_rows(input);
             let _own = crate::scoped::set(&OWN_LOCK, own, "rowmarks::OWN_LOCK");
+            let _marked = crate::scoped::set(&MARKED_LEVEL, taken, "rowmarks::MARKED_LEVEL");
             let removed = plan_level_ordered(self.ctx, take(input), needed, lim, dirs);
             self.removed.set(self.removed.get() + removed);
             return;
@@ -6318,6 +6334,7 @@ impl Planner<'_, '_> {
             }
             // (A query level of its own: its joins its topmost scan/join relation.)
             Plan::Barrier { input, .. } => {
+                let _marked = FlagScope::set(&self.level_marked, rowmarks::level_marked(input, false));
                 let nested = self.join_nested.replace(false);
                 let _f = crate::scoped::set(&FINAL_FRACTION, None, "paths::FINAL_FRACTION");
                 visit(input, lim_in);
@@ -8256,6 +8273,7 @@ fn plan_level_ordered(
     sublinkcopy::copy_into_merge(plan);
     p.ref_marks.replace(rowmarks::referenced(plan));
     p.copy_marks.replace(rowmarks::copied(plan));
+    p.level_marked.set(rowmarks::level_marked(plan, true));
     if matches!(plan, Plan::Update(_) | Plan::Delete(_)) {
         let cat = ctx.catalog();
         p.fdw_dml_target.set(crate::ext::postgres_fdw::direct::join_target(&cat, plan));

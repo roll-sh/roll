@@ -42566,6 +42566,16 @@ Golden a365_reduced_joins.
 - **The part of an OR that restricts one relation** (extract_restriction_or_clauses, `Search::or_restrictions`) goes to its scan with what a sub-select in place of its name computes, not its column (cand/a365-65): that was past the scan's own ("column out of range"), or another one where the scan gives more, its ctid.
 Goldens a365_reduced_joins, a365_or_computed.
 
+## What a write is joined with, and which columns of it are computed (agent 365, cand/a365-59, 2026-12-28)
+
+- **A FROM subquery planned apart gives its whole row** to an UPDATE, DELETE or MERGE, and to a level that locks rows (ROW_MARK_COPY, `Planner::copy_marked`): every column of it is computed, and can fail. The planner made those nothing reads NULL, as for a plain SELECT. The same for one in an IN or EXISTS that becomes a join, below a sub-select that is pulled up (`rowmarks::MARKED_LEVEL`: it is planned before the statement takes it in), and in a level whose LockRows is there already.
+- **What is pulled up isn't marked**: a column of it nothing reads isn't computed. An UPDATE's or DELETE's source was never looked at for that (`drop_unused_outputs`), so `DELETE FROM d USING (SELECT k, 1/(v-v) w FROM a) x WHERE x.k = d.k` failed.
+- WHEN NOT MATCHED BY SOURCE reads the source's whole row (transform_MERGE_to_join).
+- A left join to a marked relation isn't removed (`Planner::row_marked`).
+- **A pulled-up UNION ALL has one mark, its whole row** (`Planner::whole_union`): the columns of its arms are all computed too. The level's rows are locked above a join with one (`rowmarks::key` goes through it, and past a UNION, INTERSECT or EXCEPT): each row of the locked table that was read was locked, joined or not. An IN over one keeps a level of its own here, with the marks of the statement around (`rowmarks::taken_in`).
+- Open: EXPLAIN VERBOSE shows the arms' ctids, or nothing, for that whole row (`ROW(..)` in each arm), and its width isn't in the estimates.
+Goldens a365_marked_sources, a365_marked_unions.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

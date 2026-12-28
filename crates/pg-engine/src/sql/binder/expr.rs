@@ -5359,8 +5359,16 @@ impl Binder<'_, '_> {
         let rt_lo = self.fresh_id();
         // (A view's row lock isn't its sub-links': markQueryForLocking goes into FROM only.)
         let lock = std::mem::take(&mut self.view_lock);
+        // (Only a condition by itself is taken in by the statement.)
+        let taken = self.row_marks && root;
+        let exists = (taken && kind == T::ExistsSublink).then(|| self.levels.len() + 1);
+        let saved_marks = (
+            std::mem::replace(&mut self.row_marks, taken && matches!(kind, T::ExistsSublink | T::AnySublink)),
+            std::mem::replace(&mut self.marked_exists, exists),
+        );
         let r = self.bind_subquery(s.subselect.as_deref().unwrap());
         self.view_lock = lock;
+        (self.row_marks, self.marked_exists) = saved_marks;
         let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat, kind == T::ExistsSublink);
         let written = self.last_written;
         self.level().sublinks.push(rt_up);
@@ -5371,6 +5379,8 @@ impl Binder<'_, '_> {
         let (plan, unplanned) = if deferred {
             let unplanned = plan.clone();
             let mut p = Arc::unwrap_or_clone(plan);
+            let marked = taken && written.any(s.subselect.as_deref(), volatile_list(&p)) == Joined::Merged;
+            let _marked = crate::scoped::set(&crate::sql::paths::MARKED_LEVEL, marked, "rowmarks::MARKED_LEVEL");
             let _pushed = crate::scoped::set(&crate::sql::paths::PUSHED_LEVEL, false, "rowmarks::PUSHED_LEVEL");
             let _own = crate::scoped::set(&crate::sql::paths::OWN_LOCK, false, "rowmarks::OWN_LOCK");
             self.planned_in_analysis += 1;
@@ -5404,8 +5414,7 @@ impl Binder<'_, '_> {
             _ if !root => Joined::No,
             T::ExistsSublink => written.exists(s.subselect.as_deref()),
             T::AnySublink => {
-                let volatile = matches!(&**unplanned.as_ref().unwrap_or(&plan), Plan::Project { exprs, .. } if exprs.iter().any(crate::sql::paths::expr_volatile_deep));
-                written.any(s.subselect.as_deref(), volatile)
+                written.any(s.subselect.as_deref(), volatile_list(unplanned.as_ref().unwrap_or(&plan)))
             }
             _ => Joined::No,
         };
@@ -9732,6 +9741,11 @@ impl Binder<'_, '_> {
         }
         Ok(sub)
     }
+}
+
+/// Whether a call in the select list of sub-select `p`, as bound, is volatile.
+fn volatile_list(p: &Plan) -> bool {
+    matches!(p, Plan::Project { exprs, .. } if exprs.iter().any(crate::sql::paths::expr_volatile_deep))
 }
 
 /// A SQL function's body run for one value (`Project [result] <- Limit 1 <- Project [e]

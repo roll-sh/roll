@@ -378,7 +378,10 @@ impl Cx<'_, '_> {
 /// HAVING, grouping sets (`GROUP BY ()` is one), OFFSET or row locks. (What only its plan
 /// tells, aggregates, windows and set-returning calls, `exists_simplified` asks.)
 pub(crate) fn exists_query(n: Option<&pb::Node>) -> bool {
-    let Some(NodeEnum::SelectStmt(q)) = n.and_then(inner) else { return false };
+    matches!(n.and_then(inner), Some(NodeEnum::SelectStmt(q)) if exists_select(q))
+}
+
+pub(crate) fn exists_select(q: &pb::SelectStmt) -> bool {
     matches!(pb::SetOperation::try_from(q.op), Ok(pb::SetOperation::SetopNone | pb::SetOperation::Undefined))
         && q.having_clause.is_none()
         && q.limit_offset.is_none()

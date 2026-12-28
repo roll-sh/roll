@@ -1,0 +1,350 @@
+> CREATE SCHEMA a365_ms
+-- CREATE SCHEMA
+
+> SET search_path = a365_ms
+-- SET
+
+> CREATE TABLE a AS SELECT g k, g%5 v FROM generate_series(1,20) g
+-- SELECT 20
+
+> CREATE TABLE d AS SELECT g k, g%3 v FROM generate_series(3,15) g
+-- SELECT 13
+
+> CREATE TABLE p(k int PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> INSERT INTO p SELECT g, g FROM generate_series(1,20) g
+-- INSERT 0 20
+
+> ANALYZE a, d, p
+-- ANALYZE
+
+> CREATE VIEW vd AS SELECT * FROM d WHERE k > 3
+-- CREATE VIEW
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> UPDATE d SET v=0 FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> MERGE INTO d USING (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x ON x.k=d.k WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> DELETE FROM vd USING (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=vd.k
+ERROR 22012: division by zero
+
+> DELETE FROM d USING (SELECT k, sum(1/(v-v)) AS v FROM a GROUP BY k) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> WITH x AS (SELECT k, 1/(v-v) w FROM a OFFSET 0) DELETE FROM d USING x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> DELETE FROM d USING a LEFT JOIN (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x ON x.k=a.k WHERE a.k=d.k
+ERROR 22012: division by zero
+
+> DELETE FROM d WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x)
+ERROR 22012: division by zero
+
+> DELETE FROM d WHERE EXISTS (SELECT FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k)
+ERROR 22012: division by zero
+
+> DELETE FROM d WHERE NOT EXISTS (SELECT FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k)
+ERROR 22012: division by zero
+
+> DELETE FROM d USING (SELECT z.k FROM (SELECT y.k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) y) z JOIN a ON a.k=z.k) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> DELETE FROM d WHERE k IN (SELECT k FROM a WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x))
+ERROR 22012: division by zero
+
+> WITH x AS (SELECT k, sum(1/(v-v)) OVER (ORDER BY k) AS w FROM a) DELETE FROM d USING x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> WITH x AS (SELECT q.k FROM (SELECT k, 1/(v-v) AS w FROM a OFFSET 0) q) DELETE FROM d USING x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> WITH x AS (SELECT q.k FROM (SELECT k, 1/(v-v) AS w FROM a OFFSET 0) q) SELECT d.k FROM d, x WHERE x.k=d.k FOR UPDATE OF d
+ERROR 22012: division by zero
+
+> CREATE VIEW vw AS SELECT k, sum(1/(v-v)) OVER (ORDER BY k) AS w FROM a
+-- CREATE VIEW
+
+> DELETE FROM d USING vw WHERE vw.k=d.k
+ERROR 22012: division by zero
+
+> DELETE FROM d WHERE k IN (SELECT k FROM vw)
+ERROR 22012: division by zero
+
+> BEGIN
+-- BEGIN
+
+> WITH x AS MATERIALIZED (SELECT q.k FROM (SELECT k, 1/(v-v) AS w FROM a OFFSET 0) q) DELETE FROM d USING x WHERE x.k=d.k
+-- DELETE 13
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM d, vw WHERE vw.k=d.k
+count:int8
+13
+-- SELECT 1
+
+> CREATE FUNCTION zv(b int) RETURNS TABLE(k int, w int) LANGUAGE sql VOLATILE AS $$ SELECT g, 6 / (g - b) FROM generate_series(1, 5) g $$
+-- CREATE FUNCTION
+
+> DELETE FROM d USING zv(2) x WHERE x.k=d.k
+ERROR 22012: division by zero
+CONTEXT: SQL function "zv" statement 1
+
+> UPDATE d SET v=1 FROM zv(2) x, a WHERE x.k=d.k AND a.k=x.k
+ERROR 22012: division by zero
+CONTEXT: SQL function "zv" statement 1
+
+> DELETE FROM d USING a LEFT JOIN zv(2) x ON x.k=a.k WHERE a.k=d.k
+ERROR 22012: division by zero
+CONTEXT: SQL function "zv" statement 1
+
+> MERGE INTO d USING zv(2) x ON x.k=d.k WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+CONTEXT: SQL function "zv" statement 1
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) AS v FROM a FOR SHARE) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> DELETE FROM d USING (SELECT q.k FROM (SELECT k, 1/(v-v) AS v FROM d FOR UPDATE) q JOIN a ON a.k=q.k) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM d USING (SELECT k, v AS w FROM a FOR SHARE) x WHERE x.k=d.k
+QUERY PLAN:text
+Delete on a365_ms.d
+  ->  Hash Join
+        Output: d.ctid, x.*
+        Hash Cond: (x.k = d.k)
+        ->  Subquery Scan on x
+              Output: x.*, x.k
+              ->  LockRows
+                    Output: a.k, a.v, a.ctid
+                    ->  Seq Scan on a365_ms.a
+                          Output: a.k, a.v, a.ctid
+        ->  Hash
+              Output: d.ctid, d.k
+              ->  Seq Scan on a365_ms.d
+                    Output: d.ctid, d.k
+-- EXPLAIN
+
+> SELECT d.k FROM d, (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k FOR UPDATE OF d
+ERROR 22012: division by zero
+
+> SELECT d.k FROM d WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x) FOR UPDATE
+ERROR 22012: division by zero
+
+> SELECT d.k FROM d WHERE EXISTS (SELECT FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k) FOR UPDATE
+ERROR 22012: division by zero
+
+> SELECT q.k FROM (SELECT d.k FROM d, (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k FOR UPDATE OF d) q
+ERROR 22012: division by zero
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x) OR k=99
+-- DELETE 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE k NOT IN (SELECT k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x)
+-- DELETE 8
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE k = (SELECT min(x.k) FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x)
+-- DELETE 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x LIMIT 7)
+-- DELETE 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE EXISTS (SELECT FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k HAVING count(*) > 0)
+-- DELETE 5
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING (SELECT count(*) c FROM (SELECT y.k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) y) z) x WHERE x.c=d.k
+-- DELETE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE d SET v=(SELECT max(x.k) FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x) WHERE k=3
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO d(k) SELECT x.k FROM (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x
+-- INSERT 0 7
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM d, (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k
+count:int8
+5
+-- SELECT 1
+
+> CREATE FUNCTION zs(b int) RETURNS SETOF int LANGUAGE sql STABLE AS $$ SELECT 6 / (g - b) FROM generate_series(1, 4) g $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) w FROM a) x WHERE x.k=d.k
+-- DELETE 13
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE d SET v=1 FROM (SELECT k, 1/(v-v) w FROM a WHERE k<9) x JOIN a ON a.k=x.k WHERE x.k=d.k
+-- UPDATE 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) w FROM a) x WHERE x.k=d.k AND d.k<5 RETURNING d.k
+k:int4
+3
+4
+-- DELETE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, 1/(v-v) w FROM a) x ON x.k=d.k WHEN MATCHED THEN DELETE
+-- MERGE 13
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE d SET v=1 FROM zs(2)
+-- UPDATE 13
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING zs(2) z WHERE d.k=3
+-- DELETE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) w FROM a) x WHERE x.k=d.k AND x.w>0
+ERROR 22012: division by zero
+
+> UPDATE d SET v=x.w FROM (SELECT k, 1/(v-v) w FROM a) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> MERGE INTO d USING zs(2) z ON d.k=3 WHEN NOT MATCHED BY SOURCE THEN DELETE
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) DELETE FROM d USING a LEFT JOIN p ON p.k=a.k WHERE a.k=d.k
+QUERY PLAN:text
+Delete on d
+  ->  Hash Left Join
+        Hash Cond: (a.k = p.k)
+        ->  Hash Join
+              Hash Cond: (a.k = d.k)
+              ->  Seq Scan on a
+              ->  Hash
+                    ->  Seq Scan on d
+        ->  Hash
+              ->  Seq Scan on p
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d.v FROM d LEFT JOIN p ON p.k=d.k
+QUERY PLAN:text
+Seq Scan on d
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM d WHERE k IN (SELECT a.k FROM a LEFT JOIN p ON p.k=a.k LIMIT 9)
+QUERY PLAN:text
+Delete on d
+  ->  Hash Semi Join
+        Hash Cond: (d.k = "ANY_subquery".k)
+        ->  Seq Scan on d
+        ->  Hash
+              ->  Subquery Scan on "ANY_subquery"
+                    ->  Limit
+                          ->  Seq Scan on a
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM d USING (SELECT k, 1/(v-v) AS v FROM a WHERE k<8 ORDER BY k LIMIT 50) x WHERE x.k=d.k
+QUERY PLAN:text
+Delete on d
+  ->  Hash Join
+        Hash Cond: (d.k = x.k)
+        ->  Seq Scan on d
+        ->  Hash
+              ->  Subquery Scan on x
+                    ->  Limit
+                          ->  Sort
+                                Sort Key: a.k
+                                ->  Seq Scan on a
+                                      Filter: (k < 8)
+-- EXPLAIN
+
+> SELECT count(*), sum(v) FROM d
+count:int8 | sum:int8
+13 | 12
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_ms CASCADE
+-- DROP SCHEMA
+

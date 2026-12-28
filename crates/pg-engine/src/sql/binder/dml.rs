@@ -948,7 +948,10 @@ impl Binder<'_, '_> {
             r
         };
         let r = match with {
-            Some(w) => self.with_ctes(w, body),
+            Some(w) => {
+                self.marked_with = true;
+                self.with_ctes(w, body)
+            }
             None => body(self),
         };
         (self.written_through, self.target_noted) = (through, noted);
@@ -3154,7 +3157,10 @@ impl Binder<'_, '_> {
             self.count_cte_refs(pg_query::NodeEnum::MergeStmt(Box::new(s.clone())));
         }
         match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_merge_body(s))),
+            Some(w) => {
+                self.marked_with = true;
+                self.with_ctes(w, |b| b.for_own_target(|b| b.bind_merge_body(s)))
+            }
             None => self.for_own_target(|b| b.bind_merge_body(s)),
         }
     }
@@ -3233,7 +3239,9 @@ impl Binder<'_, '_> {
             None => table_rel(t, alias, None),
         };
         let saved_unreachable = std::mem::replace(&mut self.unreachable, vec![target_rel]);
+        let marks = std::mem::replace(&mut self.row_marks, true);
         let source = self.bind_from_item(s.source_relation.as_deref().unwrap(), None);
+        self.row_marks = marks;
         self.unreachable = saved_unreachable;
         let (sp, sscope, _) = source?;
         if self.names_open() && sscope.rels.iter().any(|r| !r.anonymous && r.alias == alias) {
@@ -3844,13 +3852,16 @@ impl Binder<'_, '_> {
         let inh = self.dml_inh;
         let saved = std::mem::take(&mut self.level().scope);
         let r = (|| -> Result<(Plan, Vec<OutCol>)> {
-            let (source, recheck) = self.dml_source(
+            let marks = std::mem::replace(&mut self.row_marks, true);
+            let source = self.dml_source(
                 &t,
                 &alias,
                 &s.from_clause,
                 s.where_clause.as_deref(),
                 view.as_ref(),
-            )?;
+            );
+            self.row_marks = marks;
+            let (source, recheck) = source?;
             let sets = self.bind_set_list(&s.target_list, &t, view.as_ref(), 0)?;
             let set_cols: Vec<usize> = sets.iter().map(|s| s.0).collect();
             match &view {
@@ -3993,13 +4004,16 @@ impl Binder<'_, '_> {
         let inh = self.dml_inh;
         let saved = std::mem::take(&mut self.level().scope);
         let r = (|| -> Result<(Plan, Vec<OutCol>)> {
-            let (source, recheck) = self.dml_source(
+            let marks = std::mem::replace(&mut self.row_marks, true);
+            let source = self.dml_source(
                 &t,
                 &alias,
                 &s.using_clause,
                 s.where_clause.as_deref(),
                 view.as_ref(),
-            )?;
+            );
+            self.row_marks = marks;
+            let (source, recheck) = source?;
             let width = super::optimize::width(&source);
             let (returning, cols, old_new) =
                 self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()))?;

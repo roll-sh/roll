@@ -270,6 +270,13 @@ impl Planner<'_, '_> {
     /// One pass: inner joins first, so an outer join over them sees what is left. Whether
     /// a join went.
     fn remove_joins(&self, p: &mut Plan, needed: &[bool]) -> bool {
+        let all: Vec<bool>;
+        let needed = if self.copy_marked(p) {
+            all = vec![true; plan_width(p)];
+            &all
+        } else {
+            needed
+        };
         let changed = std::cell::Cell::new(false);
         let needs = child_needs(p, needed);
         let mut needs = needs.into_iter();
@@ -362,6 +369,9 @@ impl Planner<'_, '_> {
             .enumerate()
             .any(|(i, &x)| x && inner_cols.contains(&i))
         {
+            return None;
+        }
+        if self.row_marked(inner) {
             return None;
         }
         if crate::sql::explain::plan_volatile(inner) {

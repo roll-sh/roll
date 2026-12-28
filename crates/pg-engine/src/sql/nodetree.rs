@@ -1371,6 +1371,7 @@ impl Tree<'_, '_, '_> {
                     deferred: None,
                     inline: None,
                     inline_level: None,
+                    sorted: None,
                     values: false,
                 });
                 self.q().ctes.push(Cte {
@@ -1415,6 +1416,7 @@ impl Tree<'_, '_, '_> {
                 deferred: None,
                 inline: None,
                 inline_level: None,
+                sorted: None,
                 values: false,
             });
             self.q().ctes.push(Cte {
