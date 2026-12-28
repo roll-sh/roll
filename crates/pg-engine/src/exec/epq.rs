@@ -202,15 +202,15 @@ pub fn holds(q: &Expr, now: &Row, ctx: &ExecCtx) -> Result<bool> {
     }
 }
 
-/// The EXISTS conditions of an EXISTS's own WHERE that are about the row outside it alone: pull_up_sublinks_qual_recurse joins them to that
-/// row beside it, so they have found rows of their own (`exists_join`). As conditions over that row. Not a NOT EXISTS among them,
-/// which finds none, nor those of an IN, whose sub-select is a query of its own.
+/// The EXISTS, IN and = ANY conditions of an EXISTS's own WHERE that are about the row outside it alone: pull_up_sublinks_qual_recurse
+/// joins them to that row beside it, so they have found rows of their own (`exists_join`). As conditions over that row. Not a NOT EXISTS
+/// or NOT IN among them, which finds none, nor those in an IN's WHERE, whose sub-select is a query of its own.
 fn beside(s: &Subquery) -> Vec<Expr> {
     fn own(p: &Plan, out: &mut Vec<Expr>) {
         let mut take = |e: &Expr| {
             let mut parts = Vec::new();
             crate::sql::binder::optimize::conjuncts(e.clone(), &mut parts);
-            out.extend(parts.into_iter().filter(|q| q.columns().is_empty() && matches!(q, Expr::Subquery(i) if i.kind == SubqueryKind::Exists)));
+            out.extend(parts.into_iter().filter(|q| q.columns().is_empty() && matches!(q, Expr::Subquery(i) if matches!(i.kind, SubqueryKind::Exists | SubqueryKind::Any))));
         };
         match p {
             Plan::Filter { input, pred } => {
@@ -223,6 +223,9 @@ fn beside(s: &Subquery) -> Vec<Expr> {
                 own(left, out);
                 own(right, out);
             }
+            // (Another sub-select of the WHERE made a join, or an outer join's: what the WHERE has went below it on the left. Its ON is its
+            // own.)
+            Plan::Join { kind: crate::sql::plan::JoinKind::Semi | crate::sql::plan::JoinKind::Anti | crate::sql::plan::JoinKind::Left, left, .. } => own(left, out),
             Plan::Project { input, .. } | Plan::Distinct { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => own(input, out),
             _ => {}
         }
@@ -235,7 +238,7 @@ fn beside(s: &Subquery) -> Vec<Expr> {
     let lifted = |q: Expr| {
         let Expr::Subquery(mut i) = q else { return None };
         let mut ok = true;
-        for p in &mut i.params {
+        for p in i.params.iter_mut().chain(&mut i.left) {
             let e = std::mem::replace(p, Expr::null(crate::types::DataType::Unknown));
             *p = e
                 .transform(&mut |x| {

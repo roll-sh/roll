@@ -3312,3 +3312,38 @@ s1: BEGIN
 s1: UPDATE t SET note = 'else' WHERE id = 2
 s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM g JOIN g h ON h.id = g.id WHERE g.id = t.id AND EXISTS (SELECT 1 FROM f WHERE f.n = t.k)) RETURNING id, k
 s1: COMMIT
+== UPDATE, the same beside an EXISTS about the table there
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: UPDATE t SET note = 'now' WHERE EXISTS (SELECT 1 FROM g WHERE g.id = t.id AND EXISTS (SELECT 1 FROM f WHERE f.n = t.k) AND EXISTS (SELECT 1 FROM g h WHERE h.id = g.id)) RETURNING id, k
+s1: COMMIT
+== UPDATE, the same beside a NOT EXISTS about it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: UPDATE t SET note = 'now' WHERE EXISTS (SELECT 1 FROM g WHERE g.id = t.id AND NOT EXISTS (SELECT 1 FROM f h WHERE h.n = g.id + 90) AND EXISTS (SELECT 1 FROM f WHERE f.n = t.k)) RETURNING id, k
+s1: COMMIT
+== UPDATE, the same with a LEFT JOIN there
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: UPDATE t SET note = 'now' WHERE EXISTS (SELECT 1 FROM g LEFT JOIN f h ON h.n = g.id WHERE g.id = t.id AND EXISTS (SELECT 1 FROM f WHERE f.n = t.k)) RETURNING id, k
+s1: COMMIT
+== DELETE, an IN in an EXISTS about the row alone
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM g WHERE g.id = t.id AND t.k IN (SELECT f.n FROM f)) RETURNING id, k
+s1: COMMIT
+== UPDATE, an = ANY in an EXISTS about the row alone
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); INSERT INTO t VALUES (1,1,10,'was'),(2,2,20,'was'),(3,3,30,'was')
+s0: CREATE TABLE f(n int); INSERT INTO f VALUES (1),(2); CREATE TABLE g(id int); INSERT INTO g VALUES (1),(2),(3)
+s1: BEGIN
+s1: UPDATE t SET k = 1 WHERE id = 2
+s2: UPDATE t SET note = 'now' WHERE EXISTS (SELECT 1 FROM g WHERE g.id = t.id AND t.k = ANY (SELECT f.n FROM f)) RETURNING id, k
+s1: COMMIT
