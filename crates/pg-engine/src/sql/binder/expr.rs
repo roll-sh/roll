@@ -3310,7 +3310,7 @@ impl Binder<'_, '_> {
     fn record_compare_def(&self, def: Arc<FuncDef>, args: &[Expr]) -> Arc<FuncDef> {
         if def.coll.is_some()
             || !matches!(
-                def.name,
+                func::opfuncs::operator(def.name),
                 "=" | "<>" | "<" | "<=" | ">" | ">=" | "btrecordcmp" | "btarraycmp" | "enum_cmp" | "enum_larger"
                     | "enum_smaller" | "array_larger" | "array_smaller" | "record_larger" | "record_smaller" | "width_bucket"
                     | "hash_record" | "hash_record_extended" | "hash_range" | "hash_range_extended" | "hash_multirange" | "hash_multirange_extended"
@@ -11379,7 +11379,7 @@ fn window_sigs() -> &'static func::Registry {
 /// alone or in arrays (`k < ANY(array)` has the element's operator over both).
 fn orders_citext(def: &func::FuncDef, args: &[Expr]) -> bool {
     matches!(
-        def.name,
+        func::opfuncs::operator(def.name),
         "<" | "<=" | ">" | ">=" | "citext_lt" | "citext_le" | "citext_gt" | "citext_ge" | "citext_cmp" | "citext_larger" | "citext_smaller" | "btarraycmp" | "array_larger" | "array_smaller"
     ) && args.iter().all(|a| crate::types::collation::citext(&a.ty()))
 }
@@ -11396,17 +11396,12 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
-    let arrays = args.len() == 2 && args.iter().all(|a| matches!(a.ty(), DataType::Array(_)));
-    Some(match func::opfuncs::operator(def.name) {
-        "=" if arrays => indeterminate::<8>,
-        "<>" if arrays => indeterminate::<9>,
-        "&&" if arrays => indeterminate::<10>,
-        "@>" if arrays => indeterminate::<11>,
-        "<@" if arrays => indeterminate::<12>,
-        "<" if arrays => indeterminate::<13>,
-        "<=" if arrays => indeterminate::<14>,
-        ">" if arrays => indeterminate::<15>,
-        ">=" if arrays => indeterminate::<16>,
+    let name = func::opfuncs::operator(def.name);
+    if name == "string_to_array" || def.args.iter().any(|t| matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray | DataType::Array(_))) {
+        return OVER_ARRAYS.iter().position(|f| f.0 == name || f.1 == name).map(|i| UNCOLLATED[i]);
+    }
+    Some(match name {
+        "hashtext" | "hashtextextended" | "hashbpchar" | "hashbpcharextended" => indeterminate::<7>,
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
         | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller"
         | "bttextcmp" | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
@@ -11422,19 +11417,19 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     })
 }
 
-/// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`, `<`, `<=`, `>`, `>=`) says of two arrays before it
-/// compares two elements, as array_eq, array_contain_compare and array_cmp do; None: it comes to that.
-fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array::ArrayValue) -> Option<bool> {
+/// What array operator `op` says of two arrays before it compares two elements, as array_eq, array_contain_compare and array_cmp
+/// do; None: it comes to that.
+fn undecided(op: &str, a: &crate::types::array::ArrayValue, b: &crate::types::array::ArrayValue) -> Option<bool> {
     let some = |x: &crate::types::array::ArrayValue| x.items.iter().any(|v| !v.is_null());
     let inside = |x: &crate::types::array::ArrayValue, of: &crate::types::array::ArrayValue| match x.items.first() {
         None => Some(true),
         Some(v) => (v.is_null() || !some(of)).then_some(false),
     };
-    match k {
-        10 => (!some(a) || !some(b)).then_some(false),
-        11 => inside(b, a),
-        12 => inside(a, b),
-        13.. => {
+    match op {
+        "&&" => (!some(a) || !some(b)).then_some(false),
+        "@>" => inside(b, a),
+        "<@" => inside(a, b),
+        "<" | "<=" | ">" | ">=" => {
             use std::cmp::Ordering as O;
             let first = a.items.iter().zip(&b.items).find(|(x, y)| !(x.is_null() && y.is_null()));
             let o = match first {
@@ -11447,10 +11442,10 @@ fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array
                     shape(a).cmp(&shape(b))
                 }
             };
-            Some(match k {
-                13 => o.is_lt(),
-                14 => o.is_le(),
-                15 => o.is_gt(),
+            Some(match op {
+                "<" => o.is_lt(),
+                "<=" => o.is_le(),
+                ">" => o.is_gt(),
                 _ => o.is_ge(),
             })
         }
@@ -11462,22 +11457,15 @@ fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array
                     Some((x, y)) => (x.is_null() || y.is_null()).then_some(false),
                 },
             };
-            equal.map(|e| e == (k == 8))
+            equal.map(|e| e == (op == "="))
         }
     }
 }
 
 /// A call whose inputs derive no collation, where it needs one.
-fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> {
-    // (Arrays: their elements are compared, which arrays of another shape or without any never come to.)
-    if K >= 8
-        && let [Value::Array(a), Value::Array(b)] = args
-        && let Some(r) = undecided(K, a, b)
-    {
-        return Ok(Value::Bool(r));
-    }
+fn indeterminate<const K: u8>(_: &[Value], _: &func::FnCtx) -> Result<Value> {
     let what = match K {
-        0 | 8.. => "string comparison",
+        0 => "string comparison",
         1 => "upper() function",
         2 => "lower() function",
         3 => "initcap() function",
@@ -11491,6 +11479,86 @@ fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> 
         format!("could not determine which collation to use for {what}"),
     )
     .hint("Use the COLLATE clause to set the collation explicitly."))
+}
+
+/// What compares or hashes the strings of an array: the function, and its operator.
+const OVER_ARRAYS: [(&str, &str); 21] = [
+    ("array_eq", "="),
+    ("array_ne", "<>"),
+    ("array_lt", "<"),
+    ("array_le", "<="),
+    ("array_gt", ">"),
+    ("array_ge", ">="),
+    ("arraycontains", "@>"),
+    ("arraycontained", "<@"),
+    ("arrayoverlap", "&&"),
+    ("btarraycmp", ""),
+    ("array_larger", ""),
+    ("array_smaller", ""),
+    ("width_bucket", ""),
+    ("array_sort", ""),
+    ("array_position", ""),
+    ("array_positions", ""),
+    ("array_remove", ""),
+    ("array_replace", ""),
+    ("hash_array", ""),
+    ("hash_array_extended", ""),
+    ("string_to_array", ""),
+];
+
+/// `uncollated` of each.
+const UNCOLLATED: [func::FnImpl; OVER_ARRAYS.len()] = [
+    uncollated::<0>,
+    uncollated::<1>,
+    uncollated::<2>,
+    uncollated::<3>,
+    uncollated::<4>,
+    uncollated::<5>,
+    uncollated::<6>,
+    uncollated::<7>,
+    uncollated::<8>,
+    uncollated::<9>,
+    uncollated::<10>,
+    uncollated::<11>,
+    uncollated::<12>,
+    uncollated::<13>,
+    uncollated::<14>,
+    uncollated::<15>,
+    uncollated::<16>,
+    uncollated::<17>,
+    uncollated::<18>,
+    uncollated::<19>,
+    uncollated::<20>,
+];
+
+/// `OVER_ARRAYS[F]` where its inputs derive no collation: it fails at the first two strings it compares, so not where
+/// there are none.
+fn uncollated<const F: usize>(a: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let (name, op) = OVER_ARRAYS[F];
+    if let [Value::Array(x), Value::Array(y)] = a
+        && !op.is_empty()
+    {
+        return undecided(op, x, y).map_or_else(|| indeterminate::<0>(a, c), |r| Ok(Value::Bool(r)));
+    }
+    let some = |v: &Value| match v {
+        Value::Array(x) => x.items.iter().any(|v| !v.is_null()),
+        Value::Text(s) if name == "string_to_array" => !s.is_empty(),
+        v => !v.is_null(),
+    };
+    let compares = a.iter().take(2).all(some)
+        && match (name, a) {
+            ("btarraycmp" | "array_larger" | "array_smaller", [Value::Array(x), Value::Array(y)]) => undecided("<", x, y).is_none(),
+            ("array_sort", [Value::Array(x), ..]) => x.dims.first().is_some_and(|d| d.0 > 1),
+            _ => true,
+        };
+    match (compares, name) {
+        (true, "hash_array" | "hash_array_extended") => indeterminate::<7>(a, c),
+        (true, _) => indeterminate::<0>(a, c),
+        _ => match func::registry().funcs.get(name).and_then(|f| f.iter().find(|f| f.args.len() == a.len())) {
+            Some(f) => (f.imp)(a, c),
+            None => Err(crate::error::internal(name)),
+        },
+    }
 }
 
 /// `eq` (an `=` over JOIN USING's columns, bound before their scopes are visible) as it
@@ -11610,7 +11678,7 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
 
 /// Whether a comparison is one that fails for want of a collation, comparing or hashing (`sublink_comparisons`).
 pub(crate) fn no_collation(def: &func::FuncDef) -> bool {
-    [indeterminate::<0> as func::FnImpl, indeterminate::<7>, indeterminate::<8>].iter().any(|f| std::ptr::fn_addr_eq(def.imp, *f))
+    [indeterminate::<0> as func::FnImpl, indeterminate::<7>, uncollated::<0>].iter().any(|f| std::ptr::fn_addr_eq(def.imp, *f))
 }
 
 /// Whether a sort key's comparison is one that fails for want of a collation.

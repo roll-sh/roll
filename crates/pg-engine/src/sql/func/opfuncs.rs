@@ -484,10 +484,26 @@ const OVERLOADS: &[(&str, &str, &str, &str)] = &[
     ("notlike", "!~~", "text", "text"),
 ];
 
+/// The comparisons of arrays and composites, which `Registry::assign_pg_oids` gives their functions' names.
+const COMPARISONS: &[(&str, &str)] = &[
+    ("array_eq", "="),
+    ("array_ne", "<>"),
+    ("array_lt", "<"),
+    ("array_le", "<="),
+    ("array_gt", ">"),
+    ("array_ge", ">="),
+    ("record_eq", "="),
+    ("record_ne", "<>"),
+    ("record_lt", "<"),
+    ("record_le", "<="),
+    ("record_gt", ">"),
+    ("record_ge", ">="),
+];
+
 /// The operator function `name` implements (`text_lt`: `<`), or `name`.
 pub fn operator(name: &'static str) -> &'static str {
     static OF: std::sync::OnceLock<std::collections::HashMap<&str, &str>> = std::sync::OnceLock::new();
-    OF.get_or_init(|| OP_FUNCS.iter().chain(OVERLOADS).map(|f| (f.0, f.1)).collect()).get(name).copied().unwrap_or(name)
+    OF.get_or_init(|| OP_FUNCS.iter().chain(OVERLOADS).map(|f| (f.0, f.1)).chain(COMPARISONS.iter().copied()).collect()).get(name).copied().unwrap_or(name)
 }
 
 pub fn register(r: &mut Registry) {
