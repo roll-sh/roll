@@ -1,0 +1,15 @@
+-- an expression of a sub-select below an outer join is computed at its table's scan: what it reads the scan has to give, by an index too (it was NULL, silently)
+create table cu(id int, a int, b int, c int) partition by range(id); create table cu1 partition of cu for values from (0) to (50); create table cu2 partition of cu for values from (50) to (200); insert into cu select g, g, g, 100 + g from generate_series(1, 150) g; create index on cu(id, a, b);
+create table cv(id int, b int, c int); insert into cv select id, b, c from cu; create index on cv(id, b); create table cw() inherits (cv); insert into cw select id + 200, b, c from cu; create index on cw(id, b); create table co(b int, c int); insert into co select g, 0 from generate_series(1, 150) g; vacuum analyze cu, cv, cw, co;
+set enable_seqscan = off; set enable_sort = off; set enable_hashjoin = off; set max_parallel_workers_per_gather = 0;
+select sum(y) from co r1 left join (select r3.b as id, coalesce(r3.c, 5) y from cu r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.b = r4.id;
+select sum(y) from co r1 left join (select r3.b as id, case when r3.c > 0 then 1 else 2 end y from cu r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.b = r4.id;
+select sum(y), sum(z) from co r1 left join (select s.id, y, coalesce(y, 1) z from (select r3.b as id, coalesce(r3.c, 5) y from cu r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) s left join co r6 on r6.b = s.id) r4 on r1.b = r4.id;
+select sum(y) from co r1 left join (select r3.b as id, coalesce(r3.c, 5) y from cv r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.b = r4.id;
+select sum(y) from co r1 left join (select r3.b as id, coalesce(r3.c, 5) y from (select id, b, c from cv union all select id, b, c from cu) r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.b = r4.id;
+select r1.b, y from co r1 full join (select r3.b as id, r3.id as i, coalesce(r3.c, 5) y from cu r3) r4 on r1.b = r4.i order by i, 1 limit 3;
+select i, y from (select r3.id as i, coalesce(r3.c, 5) y from cu r3) r4 left join co r1 on r1.b = r4.i order by i desc limit 3;
+set enable_mergejoin = off; select sum(y) from co r1 left join (select r3.b as id, coalesce(r3.c, 5) y from cu r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.b = r4.id; reset enable_mergejoin;
+set enable_nestloop = off; select sum(y) from co r1 left join (select r3.b as id, coalesce(r3.c, 5) y from cu r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.b = r4.id; reset enable_nestloop;
+set enable_partitionwise_join = on; select sum(y) from cu r1 left join (select r3.id, coalesce(r3.c, 5) y from cu r3 where exists (select 1 from co r5 where r5.b = r3.id and r5.c <> r3.id)) r4 on r1.id = r4.id; select sum(y) from cu r1 left join (select r3.id, coalesce(r3.c, 5) y from cu r3) r4 on r1.id = r4.id;
+reset all; drop table cu, cv, cw, co;
