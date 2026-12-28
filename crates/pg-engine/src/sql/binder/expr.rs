@@ -10337,6 +10337,10 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
         "&&" if arrays => indeterminate::<10>,
         "@>" if arrays => indeterminate::<11>,
         "<@" if arrays => indeterminate::<12>,
+        "<" if arrays => indeterminate::<13>,
+        "<=" if arrays => indeterminate::<14>,
+        ">" if arrays => indeterminate::<15>,
+        ">=" if arrays => indeterminate::<16>,
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
         | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bttextcmp"
         | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
@@ -10352,8 +10356,8 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     })
 }
 
-/// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`) says of two arrays before it compares two
-/// elements, as array_eq and array_contain_compare do; None: it comes to that.
+/// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`, `<`, `<=`, `>`, `>=`) says of two arrays before it
+/// compares two elements, as array_eq, array_contain_compare and array_cmp do; None: it comes to that.
 fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array::ArrayValue) -> Option<bool> {
     let some = |x: &crate::types::array::ArrayValue| x.items.iter().any(|v| !v.is_null());
     let inside = |x: &crate::types::array::ArrayValue, of: &crate::types::array::ArrayValue| match x.items.first() {
@@ -10364,6 +10368,26 @@ fn undecided(k: u8, a: &crate::types::array::ArrayValue, b: &crate::types::array
         10 => (!some(a) || !some(b)).then_some(false),
         11 => inside(b, a),
         12 => inside(a, b),
+        13.. => {
+            use std::cmp::Ordering as O;
+            let first = a.items.iter().zip(&b.items).find(|(x, y)| !(x.is_null() && y.is_null()));
+            let o = match first {
+                Some((x, y)) if x.is_null() || y.is_null() => if x.is_null() { O::Greater } else { O::Less },
+                Some(_) => return None,
+                None => {
+                    let shape = |v: &crate::types::array::ArrayValue| {
+                        (v.items.len(), v.dims.len(), v.dims.iter().map(|d| d.0).collect::<Vec<_>>(), v.dims.iter().map(|d| d.1).collect::<Vec<_>>())
+                    };
+                    shape(a).cmp(&shape(b))
+                }
+            };
+            Some(match k {
+                13 => o.is_lt(),
+                14 => o.is_le(),
+                15 => o.is_gt(),
+                _ => o.is_ge(),
+            })
+        }
         _ => {
             let equal = match a.dims == b.dims {
                 false => Some(false),
