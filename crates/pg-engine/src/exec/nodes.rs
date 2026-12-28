@@ -904,6 +904,9 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             }
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
             let mut presorted = super::pghash::presorted_keys(plan, ctx).min(keys.len());
+            if presorted > 0 && !same_orders(input, &keys[..presorted], ctx) {
+                presorted = 0;
+            }
             let sorted = presorted > 0 && comes_sorted(input, ctx);
             let node = open_need(input, need.clone(), ctx)?;
             // (As `sorted_for`: all of it sorted, not each run of what isn't in runs.)
@@ -1082,10 +1085,10 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let lkeys = lk.iter().zip(&keys).map(|(e, k)| SortKey { expr: e.clone(), ..k.clone() }).collect();
                     // (An order only the planner's word gives isn't counted on: `sorted_for`,
                     // `merge_passed`, `in_merge_order`.)
-                    if comes_sorted(left, ctx) {
+                    if comes_sorted(left, ctx) && keys_by_value(left, lk, ctx) == lk.len() {
                         super::widths::expect(left, "a merge join's outer side", lkeys, &lnorm, ctx);
                     }
-                    if comes_sorted(right, ctx) {
+                    if comes_sorted(right, ctx) && keys_by_value(right, rk, ctx) == rk.len() {
                         super::widths::expect(right, "a merge join's inner side", keys, &rnorm, ctx);
                     }
                 }
@@ -1109,6 +1112,9 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     need,
                 );
                 join.filter_key = Arc::as_ptr(plan) as usize;
+                if meta.method == Some(crate::sql::plan::JoinMethod::Merge) {
+                    join.outer_by_value = keys_by_value(left, lk, ctx);
+                }
                 Box::new(join)
             } else if *kind == JoinKind::Full
                 && params.iter().all(|e| e.columns().is_empty())
@@ -9596,6 +9602,9 @@ struct HashJoinNode {
     merge: bool,
     /// A merge join's key directions (`JoinMeta::merge_dirs`).
     merge_dirs: Vec<(bool, bool)>,
+    /// A merge join: how many of its keys, from the first, its outer rows come by the values of (`keys_by_value`), the order it
+    /// compares by. (A key in an ICU collation's order isn't one, nor is one after it.)
+    outer_by_value: usize,
     /// A merge right / full join's rows.
     merged: std::vec::IntoIter<Row>,
     /// A merge join's first outer row, read before the inner side runs.
@@ -9845,11 +9854,119 @@ fn comes_sorted(p: &Plan, ctx: &ExecCtx) -> bool {
 /// says they come so: a grouping, a set operation or a window below may run another way than it
 /// was planned. (The rows of a merge join come in its outer side's order, which the nodes above
 /// count on.)
-fn sorted_for(node: BoxNode, plan: &Arc<Plan>, keys: Vec<SortKey>, ctx: &ExecCtx) -> BoxNode {
+fn sorted_for(node: BoxNode, plan: &Arc<Plan>, mut keys: Vec<SortKey>, ctx: &ExecCtx) -> BoxNode {
     if comes_sorted(plan, ctx) || comes_by(&node, &keys, ctx) {
         return node;
     }
+    // (In the order the nodes above take them to be in: the column's collation's, its enum's.)
+    for k in keys.iter_mut().filter(|k| k.using.is_none()) {
+        k.using = column_order(plan, &k.expr, ctx).flatten().and_then(|c| lt_by(&k.expr.ty(), c));
+    }
     sort_presorted_node(node, &keys, crate::sql::paths::analyzejoins::col_types(plan), None, 0, None)
+}
+
+/// How many of `keys`, a merge join's, from the first, `p`'s rows come sorted by the values of: the order the join compares by. A
+/// key of an index or a Sort in another order, a made operator class's, a collation's that doesn't sort by bytes, an enum's, isn't
+/// one; nor is one whose order isn't known. (The column's own order counts as well: a Sort by value may be left out over rows that
+/// come in that, `sort_elided`.)
+fn keys_by_value(p: &Plan, keys: &[Expr], ctx: &ExecCtx) -> usize {
+    let sorted = comes_sorted(p, ctx);
+    let by_value = |k: &&Expr| {
+        matches!(column_order(p, k, ctx), Some(None)) && (!sorted || ordered_by_value(p, k, ctx) == Some(true))
+    };
+    keys.iter().take_while(by_value).count()
+}
+
+/// Whether what `p` says of its order agrees with `keys`, which it is taken to come sorted by: each by the values, or neither. The
+/// Sort a merge join has its outer side in is by the values, an ORDER BY above the join by the column's collation or enum.
+fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
+    keys.iter().all(|k| ordered_by_value(p, &k.expr, ctx).is_none_or(|v| v == key_by_value(k)))
+}
+
+/// Whether a Sort by `k` compares the values as they are.
+fn key_by_value(k: &SortKey) -> bool {
+    k.using.as_ref().is_none_or(|u| u.coll.as_ref().is_some_and(|c| c.bytewise()))
+}
+
+/// Of a Sort or an index scan that gives `p` its order: whether `e` is a key of it that goes by the values. None: not a key of it, or
+/// none is found.
+fn ordered_by_value(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<bool> {
+    let e = e.uncollated();
+    match p {
+        Plan::Sort { keys, .. } => match keys.iter().find(|k| k.expr.uncollated().same_as(e)) {
+            Some(k) => Some(key_by_value(k)),
+            // (By another member of its class: certain only where all of the Sort is by the values.)
+            None => keys.iter().all(key_by_value).then_some(true),
+        },
+        Plan::Scan(s) => {
+            let (Expr::Col(c, _), (ix, b)) = (e, s.index.as_ref()?) else { return None };
+            let i = ix.columns.iter().position(|k| matches!(k.key, crate::catalog::IndexKey::Column(at) if at == *c))?;
+            // (`order`: by a made operator class, all of the index's keys in it.)
+            Some(b.order.get(i).is_none_or(|k| k.using.is_none()) && b.coll(i).is_none_or(|k| k.trims_only()))
+        }
+        Plan::Project { input, exprs } => match e {
+            Expr::Col(c, _) => ordered_by_value(input, exprs.get(*c)?, ctx),
+            _ => None,
+        },
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => ordered_by_value(input, e, ctx),
+        Plan::Join { left, hash, nleft, .. } => {
+            if e.columns().iter().all(|c| c < nleft) {
+                return ordered_by_value(left, e, ctx);
+            }
+            // (A column of the inner side comes in the order of the outer's that it equals.)
+            let (l, r) = hash.as_ref()?;
+            let i = r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?;
+            ordered_by_value(left, &l[i], ctx)
+        }
+        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| ordered_by_value(p.plan(), e, ctx)),
+        // (A system table's columns: a name, an oid, a number.)
+        Plan::SysScan { .. } => Some(true),
+        _ => None,
+    }
+}
+
+/// The order of `plan`'s column `e` as its type and collation sort it. Some(None): by value; None: not known.
+fn column_order(plan: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<Option<Arc<crate::types::collation::Collation>>> {
+    fn collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
+        match p {
+            Plan::Scan(s) => s.table.columns.get(c).map(|x| x.collation.clone().unwrap_or_else(|| x.ty.default_collation().unwrap_or("default").into())),
+            Plan::Project { input, exprs } => match exprs.get(c)? {
+                Expr::Col(j, _) => collation(input, *j, ctx),
+                _ => None,
+            },
+            Plan::Sort { input, .. }
+            | Plan::Filter { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::Barrier { input, .. }
+            | Plan::Context { input, .. } => collation(input, c, ctx),
+            Plan::Agg { input, groups, .. } => match groups.get(c)? {
+                Expr::Col(j, _) => collation(input, *j, ctx),
+                _ => None,
+            },
+            Plan::Join { left, right, nleft, .. } => match c.checked_sub(*nleft) {
+                None => collation(left, c, ctx),
+                Some(c) => collation(right, c, ctx),
+            },
+            Plan::SetOp { left, right, .. } => collation(left, c, ctx).filter(|l| collation(right, c, ctx).as_ref() == Some(l)),
+            Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| collation(p.plan(), c, ctx)),
+            Plan::SysScan { .. } => Some("C".into()),
+            _ => None,
+        }
+    }
+    let Expr::Col(c, ty) = e else { return None };
+    let cat = ctx.catalog();
+    match ty.collatable() {
+        true => collation(plan, *c, ctx).map(|n| super::agg::string_order(&cat, Some(&n), ty)),
+        false => Some(crate::types::collation::for_type(&cat, ty)),
+    }
+}
+
+/// `<` over values of type `ty` in the order `by`.
+fn lt_by(ty: &crate::types::DataType, by: Arc<crate::types::collation::Collation>) -> Option<Arc<crate::sql::func::FuncDef>> {
+    let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+    Some(Arc::new(crate::sql::func::FuncDef { coll: Some(by), ..(*lt).clone() }))
 }
 
 /// Whether `node` itself says its rows come by `keys`, each a column.
@@ -9969,6 +10086,7 @@ impl HashJoinNode {
             nbuckets: meta.hash_buckets,
             merge: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
             merge_dirs: meta.merge_dirs.clone(),
+            outer_by_value: 0,
             merged: Vec::new().into_iter(),
             first: None,
             kbuf: Vec::new(),
@@ -10138,11 +10256,18 @@ impl HashJoinNode {
     /// (The outer side is sorted either way, `sorted_for`; an inner side whose order is only the
     /// planner's word is asked for its greatest key, not its last. The same under EXPLAIN
     /// ANALYZE, whose statement may write what it reads.)
+    /// (By the leading keys the outer rows come by the values of. In another order, an ICU collation's, an enum's, what is past the
+    /// inner side's last key by value may be followed by what isn't.)
     fn merge_passed(&mut self, k: &[Value], ctx: &ExecCtx) -> Result<bool> {
+        let by_value = self.outer_by_value;
+        if by_value == 0 {
+            return Ok(false);
+        }
         if self.merge_end.is_none() {
-            let keys = self.merge_keys();
+            let mut keys = self.merge_keys();
+            keys.truncate(by_value);
             let t = self.table.as_ref().unwrap();
-            let sorted = comes_sorted(&self.right_plan, ctx);
+            let sorted = comes_sorted(&self.right_plan, ctx) && keys_by_value(&self.right_plan, &self.rkeys, ctx) >= by_value;
             let mut last: Option<Vec<Value>> = None;
             for j in (0..t.rows.len()).rev() {
                 let ik = normed(eval_all(&self.rkeys, &t.inner(j).to_row(), ctx)?, &self.rnorm);
