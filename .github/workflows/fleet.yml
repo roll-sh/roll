@@ -26,6 +26,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Swap
+        run: scripts/ci-swap.sh
+      # The images deploy/cloud/Dockerfile builds from, as it names them.
+      - name: Pull the base images
+        run: |
+          mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
+          scripts/ci-pull.sh "${images[@]}"
       - run: scripts/test-fleet.sh
         env:
           ROLL_E2E_WORK: ${{ runner.temp }}/fleet
