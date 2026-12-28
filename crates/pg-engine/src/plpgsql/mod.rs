@@ -464,8 +464,8 @@ fn resolve_spec(
 ) -> Result<(DataType, Option<u32>)> {
     // A table's (or system catalog's) name and columns: (name, type, domain).
     type Cols = Vec<(String, DataType, Option<u32>)>;
-    let table = |name: &str| -> Result<(String, Cols)> {
-        let parts: Vec<String> = name
+    let parts = |name: &str| -> Vec<String> {
+        name
             .split('.')
             .map(|p| {
                 if p.starts_with('"') {
@@ -474,7 +474,10 @@ fn resolve_spec(
                     p.to_lowercase()
                 }
             })
-            .collect();
+            .collect()
+    };
+    let table = |name: &str| -> Result<(String, Cols)> {
+        let parts = parts(name);
         let (schema, rel) = if parts.len() > 1 {
             (Some(parts[0].as_str()), parts[1].as_str())
         } else {
@@ -505,7 +508,20 @@ fn resolve_spec(
         TypeSpec::ArrayOf(inner) => {
             resolve_spec(cat, path, inner).map(|(t, _)| (DataType::array_of(t), None))
         }
-        TypeSpec::RowType(name) => table(name).map(|(_, cols)| (row(cols), None)),
+        // (The relation's own row type.)
+        TypeSpec::RowType(name) => {
+            let parts = parts(name);
+            let (schema, rel) = if parts.len() > 1 { (Some(parts[0].as_str()), parts[1].as_str()) } else { (None, parts[0].as_str()) };
+            let oid = match cat.find(schema, rel, path)? {
+                Some(Relation::Table(t)) => Some(t.oid),
+                Some(Relation::View(v)) => Some(v.oid),
+                _ => None,
+            };
+            match oid.and_then(|oid| cat.row_type_of(oid)) {
+                Some(ty) => Ok((ty, None)),
+                None => table(name).map(|(_, cols)| (row(cols), None)),
+            }
+        }
         TypeSpec::TypeOf(parts) => {
             if parts.len() >= 2 {
                 let (rel, col) = (parts[..parts.len() - 1].join("."), &parts[parts.len() - 1]);
@@ -1943,13 +1959,20 @@ fn run_trigger(
     it.fn_oid = f.oid;
     it.read_only = f.volatility != 'v';
     it.labels.push((f.name.clone(), 0, 0));
-    // (The table's own row type, as Postgres gives NEW and OLD, when its columns are the
-    // row's.)
+    // NEW and OLD are of the table's own row type, which has no column that was dropped: a stored row
+    // has a place for it, which goes here and comes back when the trigger has returned.
+    let live: Vec<usize> = t.table.live_columns().map(|(i, _)| i).collect();
     let row_ty = match ctx.catalog().row_type_of(t.table.oid) {
-        Some(DataType::Row(r)) if r.fields.len() == t.table.columns.len() => DataType::Row(r),
+        Some(DataType::Row(r)) if r.fields.len() == live.len() => DataType::Row(r),
         _ => table_row_type(t.table),
     };
-    let rec = |r: Option<Row>| r.map(|r| Value::Record(Arc::new(r))).unwrap_or(Value::Null);
+    let width = t.table.columns.len();
+    let stored = if live.len() < width { t.new.clone().or_else(|| t.old.clone()) } else { None };
+    let rec = |r: Option<Row>| match r {
+        Some(r) if live.len() < width => Value::Record(Arc::new(live.iter().map(|&i| r.get(i).cloned().unwrap_or(Value::Null)).collect())),
+        Some(r) => Value::Record(Arc::new(r)),
+        None => Value::Null,
+    };
     // NEW / OLD always have the table's row type; the one that doesn't apply is NULL.
     it.push_var("new", row_ty.clone(), rec(t.new));
     it.push_var("old", row_ty, rec(t.old));
@@ -1985,7 +2008,7 @@ fn run_trigger(
     match it.ret_val.take() {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Record(r)) => {
-            let n = t.table.columns.len();
+            let n = live.len();
             if r.len() != n {
                 return Err(Error::new(
                     code::DATATYPE_MISMATCH,
@@ -1996,7 +2019,15 @@ fn run_trigger(
                     r.len()
                 )));
             }
-            Ok(Some(r.to_vec()))
+            if n == width {
+                return Ok(Some(r.to_vec()));
+            }
+            let mut row = stored.unwrap_or_else(|| vec![Value::Null; width]);
+            row.resize(width, Value::Null);
+            for (&i, v) in live.iter().zip(r.iter()) {
+                row[i] = v.clone();
+            }
+            Ok(Some(row))
         }
         Some(_) => Err(Error::new(
             code::DATATYPE_MISMATCH,
@@ -2049,9 +2080,8 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
 
 pub fn table_row_type(t: &Table) -> DataType {
     DataType::row(
-        t.columns
-            .iter()
-            .map(|c| (c.name.clone(), c.ty.clone()))
+        t.live_columns()
+            .map(|(_, c)| (c.name.clone(), c.ty.clone()))
             .collect(),
     )
 }

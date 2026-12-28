@@ -50519,3 +50519,8 @@ remove was the next one's: `SELECT * FROM secret` read the rows of an ended sess
 Tests: tests/temp_objects.rs (a374's five and two more), `session::temp::tests`, `a_sessions_end_is_not_stopped_while_it_waits` and `commit_and_prepare_beside_temporary_tables` (tests/ddl_merge.rs).
 Open, older: DROP EXTENSION .. CASCADE (any DROP that reaches it) beside the removal of a function or a type that is its member is 40001 "concurrent schema change", 18.6 waits for the object's lock (AcquireDeletionLock of each object found; ours locks relations only).
 Nothing is lost, and the removal at a session's end tries again. DISCARD in a function is 0A000.
+
+### Triggers on a table that lost a column (agent 374, cand/a374-7t, 2026-12-28)
+
+`table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored the values after the lost column one place off. That was so before the conversion through text for some ways through a variable, and with it for more of them, which had raised 42846 or 42804.
+Rows stored that way stay as they are: for a release note. Golden `plpgsql_lost_column`.
