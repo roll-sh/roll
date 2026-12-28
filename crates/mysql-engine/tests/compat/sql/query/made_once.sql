@@ -53,3 +53,9 @@ PREPARE s FROM 'SELECT id FROM t WHERE (@c := @c + 1) BETWEEN ? AND ? ORDER BY i
 SET @c = 0, @x = 1, @y = 100;
 EXECUTE s USING @x, @y;
 SELECT @c;
+SELECT id, (n, s) IN ((10, 'a'), (20, NULL), ('20', 'B')) AS f, (n, s) NOT IN ((10, 'a'), (20, 'x')) AS g, (d, 1) IN (('2020-1-1', 1), (20200102, 1), (NULL, 1)) AS h FROM t ORDER BY id;
+SELECT id FROM t WHERE (id, n) IN ((1, 10), (2, 20), (4, 21)) ORDER BY id;
+SELECT id, (1, 2) IN (((id, 2) IN ((1, 2), (3, 2)), 2), (3, id)) AS f FROM t ORDER BY id;
+PREPARE s FROM 'SELECT id, (n, ?) IN ((10, 1), (?, 2), (20, ?)) AS f, (?, id) IN ((10, 1), (n, 2)) AS g FROM t ORDER BY id';
+SET @x = 1, @y = '20', @z = 1.0, @w = 20;
+EXECUTE s USING @x, @y, @z, @w;

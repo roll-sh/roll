@@ -223,7 +223,8 @@ impl Session {
         let returns = c.returns.as_ref().map(|t| typed(t, "")).transpose()?;
         self.keep_env(env);
         self.warn_of_old(&steps, &body, c.body.span.start);
-        if kind == Kind::Function && mysql_types::func::exists(&n.name) {
+        // (Many of the grammar's words can be a function's name, and then not be called by the name alone.)
+        if kind == Kind::Function && (mysql_types::func::exists(&n.name) || mysql_parser::is_keyword(&n.name)) {
             self.remark(1585, format!("This function '{}' has the same name as a native function", n.name));
         }
         let made = self.made(c.definer.as_ref(), collation)?;
