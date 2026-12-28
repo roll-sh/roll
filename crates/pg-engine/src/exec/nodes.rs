@@ -598,13 +598,13 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
                     let planned = match custom {
-                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds),
+                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds.as_deref()),
                         None => Ok(None),
                     };
                     let failed = |e| Ok(Box::new(FailedNode(e)) as Box<dyn Node>);
                     let (plan, own) = match planned {
                         Ok(Some((plan, own))) => (plan, Some(Arc::new(own))),
-                        Ok(None) => match crate::sql::binder::planning_error(input, folds.as_deref().map_or(&[], Vec::as_slice), ctx) {
+                        Ok(None) => match folds.as_ref().map_or_else(|| crate::sql::binder::planning_error(input, &[], ctx), |f| f.of_generic(input, ctx)) {
                             Some(e) => return failed(e),
                             None => (input.clone(), perms.clone()),
                         },
