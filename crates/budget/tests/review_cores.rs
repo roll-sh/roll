@@ -571,3 +571,94 @@ async fn a_statement_beside_long_pieces_by_places() {
         println!("{places} places: {:.3} of one, fair is {:.3}", one.load(SeqCst) as f64 / began.elapsed().as_millis() as f64, (places as f64 / 7.0).min(1.0));
     }
 }
+
+/// Holds a place for `piece` again and again, with a pause after each. (It sleeps.) What it had, and the longest that it waited.
+fn holds(cores: &Arc<Cores>, who: &Who, piece: u64, pause: u64, over: &Arc<AtomicBool>) -> Arc<[AtomicUsize; 2]> {
+    let (runs, over, told) = (cores.runs(who), over.clone(), Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]));
+    let mine = told.clone();
+    tokio::spawn(async move {
+        while !over.load(SeqCst) {
+            let asked = Instant::now();
+            let mut asks = std::pin::pin!(runs.beside());
+            // (A wait counts before it's over: it may never be.)
+            let place = loop {
+                let place = tokio::time::timeout(Duration::from_millis(20), &mut asks).await;
+                mine[1].fetch_max(asked.elapsed().as_millis() as usize, SeqCst);
+                if let Ok(place) = place {
+                    break place;
+                }
+            };
+            let since = Instant::now();
+            tokio::time::sleep(Duration::from_millis(piece)).await;
+            drop(place);
+            mine[0].fetch_add(since.elapsed().as_millis() as usize, SeqCst);
+            if pause > 0 {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+        }
+    });
+    told
+}
+
+/// Two places. One customer has a full plan and one or two connections in slices of 5 ms (with two, one always waits); twelve others have small plans and long pieces, on two
+/// connections each. A quarter's plan is a quarter's time: the one has as much as the plans say, whatever theirs count for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn a_full_plan_beside_small_ones() {
+    let mut all = tokio::task::JoinSet::new();
+    for (connections, percent) in [(1, 100), (1, 50), (1, 25), (2, 25)] {
+        for piece in [20, 60, 150, 300, 1000] {
+            all.spawn(async move {
+                let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+                let small: Vec<_> = (0..24).map(|n| holds(&cores, &Who::new(&format!("o{}", n % 12), "d").with_percent(percent), piece, 0, &over)).collect();
+                let one: Vec<_> = (0..connections).map(|_| holds(&cores, &Who::new("one", "d"), 5, 0, &over)).collect();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                let sum = |all: &[Arc<[AtomicUsize; 2]>]| all.iter().map(|h| h[0].load(SeqCst)).sum::<usize>() as f64;
+                let (was, others, began) = (sum(&one), sum(&small), Instant::now());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let ms = began.elapsed().as_millis() as f64;
+                let had = ((sum(&one) - was) / ms, (sum(&small) - others) / ms / 12.0);
+                over.store(true, SeqCst);
+                let fair = 2.0 / (1.0 + 12.0 * f64::from(percent) / 100.0);
+                (connections, percent, piece, had.0, had.1, fair)
+            });
+        }
+    }
+    let mut all = all.join_all().await;
+    all.sort_by_key(|a| (a.0, 100 - a.1, a.2));
+    for (connections, percent, piece, one, other, fair) in all {
+        println!("PLANS {connections} connections beside {percent:3} %, pieces of {piece:4} ms: the full plan has {one:.2} places, each other {other:.3}; fair is {fair:.2}: {:.2} of it", one / fair);
+    }
+}
+
+/// Two places, and a busy customer with small pieces. Six others ask for little, but always again; then each begins something with eight
+/// connections. Whether somebody makes long pieces besides, on purpose, for that: the longest that the busy one's commands wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn long_pieces_on_purpose_and_then_many_at_once() {
+    let mut all = tokio::task::JoinSet::new();
+    for (on_purpose, begin) in [(0, 1), (0, 6), (150, 1), (150, 6), (400, 6)] {
+      all.spawn(async move {
+        let (cores, before, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let busy: Vec<_> = (0..3).map(|_| holds(&cores, &Who::new("busy", "d"), 5, 0, &over)).collect();
+        for n in 0..6 {
+            holds(&cores, &Who::new(&format!("s{n}"), "d"), 2, 30, &before);
+        }
+        if on_purpose > 0 {
+            holds(&cores, &Who::new("s0", "d"), on_purpose, 40, &before);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let was = busy.iter().map(|b| b[1].swap(0, SeqCst)).max().unwrap();
+        before.store(true, SeqCst);
+        for n in 0..8 * begin {
+            holds(&cores, &Who::new(&format!("s{}", n % begin), "d"), 5, 0, &over);
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        over.store(true, SeqCst);
+        format!("BURST pieces of {on_purpose:3} ms on purpose: the busy one waited {was} ms at most before, {} ms after {begin} began at once", busy.iter().map(|b| b[1].load(SeqCst)).max().unwrap())
+      });
+    }
+    let mut all = all.join_all().await;
+    all.sort();
+    all.iter().for_each(|a| println!("{a}"));
+}
