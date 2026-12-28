@@ -138,6 +138,8 @@ struct Did {
     drops: u32,
     large: u32,
     outages: u32,
+    suspended: u32,
+    gave_up: u32,
 }
 
 struct World {
@@ -388,6 +390,32 @@ impl World {
         self.collect().await;
     }
 
+    /// The owner's machine is suspended for days while it stores what it has, and goes on before anybody else wants the
+    /// database.
+    async fn suspended(&mut self) {
+        if self.db.begin(TxOptions::default()).is_err() {
+            self.take(self.at, None).await;
+        }
+        self.write().await;
+        let bucket = self.all[self.at].bucket.clone();
+        bucket.hold(Some("manifest.json"));
+        let flush = tokio::spawn({
+            let db = self.db.clone();
+            async move { db.flush().await }
+        });
+        sleep(MS * 100).await;
+        for _ in 0..3 {
+            AHEAD.fetch_add(DAY.as_millis() as i64 + 60_000, SeqCst);
+            self.collect().await;
+        }
+        bucket.hold(None);
+        let r = flush.await.unwrap();
+        tell!("suspended at n{}: {r:?}", self.at);
+        self.did.suspended += 1;
+        self.did.gave_up += u32::from(self.db.begin(TxOptions::default()).is_err());
+        self.take(self.at, None).await;
+    }
+
     async fn step(&mut self, all: bool) {
         if self.db.begin(TxOptions::default()).is_err() {
             self.did.gone += 1;
@@ -448,6 +476,9 @@ async fn run(seed: u64, steps: usize) -> Did {
         w.step(true).await;
     }
     *w.bucket.faults.lock() = Faults { clock: Some(now), ..Default::default() };
+    for _ in 0..2 {
+        w.suspended().await;
+    }
     for _ in 0..3 {
         AHEAD.fetch_add(DAY.as_millis() as i64 + 60_000, SeqCst);
         w.collect().await;
