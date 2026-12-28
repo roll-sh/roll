@@ -25,7 +25,7 @@
 //! Row locks aren't seen here. If who has the memory waits for a row that somebody in the middle has locked, only the time ends
 //! that, and whoever wants such a row waits so much longer.
 
-use crate::{Hold, Stays};
+use crate::{Hold, InUse, Stays};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
@@ -79,7 +79,7 @@ pub struct Refused {
     /// What there would be for it if all of its database's statements were gone.
     pub all: usize,
     /// What is kept to spare and in use now: it comes back later.
-    pub in_use: usize,
+    pub in_use: InUse,
 }
 
 impl Line {
@@ -105,10 +105,10 @@ impl Line {
             (l.middle.iter().filter(|m| m.waits).map(|m| m.has).sum::<usize>(), l.queue.iter().map(|q| q.text).sum::<usize>())
         };
         let but_an_eighth = |n: usize| n - n / 8;
-        let could = but_an_eighth(r.all.min(room.could_have(statements.saturating_sub(r.text + middle + texts))).saturating_sub(r.in_use));
+        let could = but_an_eighth(r.all.saturating_sub(r.in_use.database).min(room.could_have(statements.saturating_sub(r.text + middle + texts), r.in_use)));
         // Less wouldn't do, probably: rather wait until others are gone than get stuck in the middle with it. (Those who wait
         // already keep their texts.)
-        let could = if could / 2 >= r.wanted { could } else { but_an_eighth(r.all.saturating_sub(r.in_use + texts)) };
+        let could = if could / 2 >= r.wanted { could } else { but_an_eighth(r.all.saturating_sub(r.in_use.database + texts)) };
         let most = could.min(room.of_database().0 / 4 * 3);
         let n = if r.again { most } else { r.wanted.saturating_mul(2).max(LEAST).min(most) };
         if n > r.wanted {
@@ -149,13 +149,13 @@ impl InMiddle<'_> {
         // (The budget is asked without the lock: whoever keeps what can go is asked for it in turn.)
         // (What of the spare is in use may be by those who wait, and stays as long as they do. It is little, but what one lacks is
         // seldom much more than there is.)
-        let fits = |goes: usize, lacks: usize| room.could_have(goes).saturating_sub(in_use) >= lacks;
+        let fits = |goes: usize, lacks: usize| room.could_have(goes, in_use) >= lacks;
         let helped = fits(statements.saturating_sub(wait + has), lacks);
         // (Nobody has to go for one who has room enough already, and will see it.)
         if !helped && !on_their_way && others.iter().any(|(has, lacks)| !fits(0, *lacks) && fits(statements.saturating_sub(*has), *lacks)) {
             return false;
         }
-        if !self.stays.get_or_insert_with(|| room.stays()).may(has, lacks, in_use) {
+        if !self.stays.get_or_insert_with(|| room.stays()).may(has, lacks, in_use.database) {
             return false;
         }
         let mut l = self.line.0.lock();
@@ -238,13 +238,14 @@ pub struct InQueue<'a> {
 impl InQueue<'_> {
     /// Whether it is to go: it is the last, and only the texts of those who wait here are in the way of the first.
     pub fn goes(&self, room: &Hold, statements: usize, now: Instant) -> bool {
+        let in_use = room.spare_in_use().database;
         let mut l = self.line.0.lock();
         if l.queue.len() < 2 || l.queue.last().is_none_or(|q| q.number != self.number) {
             return false;
         }
         let (most, held) = room.of_database();
-        // What there is for statements: the rest is sessions' and transactions'.
-        let all = most.saturating_sub(held.saturating_sub(statements));
+        // What there is for statements: the rest is sessions' and transactions', or definitions in use.
+        let all = most.saturating_sub(held.saturating_sub(statements) + in_use);
         let (first, texts) = (&l.queue[0], l.queue.iter().map(|q| q.text).sum::<usize>());
         if all.saturating_sub(texts) >= first.asks || all.saturating_sub(first.text) < first.asks {
             l.still = None;
@@ -365,9 +366,9 @@ mod tests {
     }
 
     /// All that is kept to spare, and in use.
-    struct InUse;
+    struct Using;
 
-    impl crate::Spares for InUse {
+    impl crate::Spares for Using {
         fn give_up(&self, _: usize) -> usize {
             0
         }
@@ -380,7 +381,7 @@ mod tests {
     #[test]
     fn what_both_are_using_comes_back_for_neither() {
         let (node, line) = (node(), Line::default());
-        let (used, mut has) = (Arc::new(InUse), node.nothing(&Who::new("a", "a")));
+        let (used, mut has) = (Arc::new(Using), node.nothing(&Who::new("a", "a")));
         let keeper: Arc<dyn crate::Spares> = used;
         has.keeps_spares(Arc::downgrade(&keeper));
         has.grow(200).unwrap();
@@ -395,7 +396,7 @@ mod tests {
     #[test]
     fn nobody_goes_for_one_whom_that_doesnt_help() {
         let (node, line) = (node(), Line::default());
-        let (used, mut has, mut others) = (Arc::new(InUse), node.nothing(&Who::new("a", "a")), node.nothing(&Who::new("b", "b")));
+        let (used, mut has, mut others) = (Arc::new(Using), node.nothing(&Who::new("a", "a")), node.nothing(&Who::new("b", "b")));
         let keeper: Arc<dyn crate::Spares> = used;
         has.keeps_spares(Arc::downgrade(&keeper));
         has.grow(2).unwrap();
@@ -409,16 +410,32 @@ mod tests {
         }
     }
 
+    /// 400 of the node are open to who holds much; two with 50 each, and another database has 150 and uses 100 of what it keeps to
+    /// spare: 50 are free, and with one of the two gone the other has enough.
+    #[test]
+    fn what_another_database_is_using_is_no_room() {
+        let (node, line) = (node(), Line::default());
+        let (has, mut others) = (node.take(&Who::new("a", "a"), 100).unwrap(), node.take(&Who::new("b", "b"), 150).unwrap());
+        let keeper: Arc<dyn crate::Spares> = Arc::new(Using);
+        others.keeps_spares(Arc::downgrade(&keeper));
+        let mut spare = node.nothing(&Who::new("b", "b")).spare();
+        spare.grow(100).unwrap();
+        let (mut a, mut b) = (line.middle(), line.middle());
+        assert!(a.may(50, 100, &has, 100), "the other one doesn't wait yet");
+        assert!(!b.may(50, 180, &has, 100));
+        others.shrink_to(0);
+    }
+
     #[test]
     fn nobody_asks_for_more_than_there_could_be() {
         let (all, line) = (Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: 96 << 20 }), Line::default());
         const MB: usize = 1 << 20;
         let (room, mut others) = (all.nothing(&Who::new("a", "a")), all.nothing(&Who::new("b", "b")));
-        let asks = |wanted, again, in_use| line.asks(Refused { wanted: wanted * MB, text: 0, again, all: 96 * MB, in_use }, &room, 0) / MB;
+        let asks = |wanted, again, in_use| line.asks(Refused { wanted: wanted * MB, text: 0, again, all: 96 * MB, in_use: InUse { node: in_use, owner: in_use, database: in_use } }, &room, 0) / MB;
         assert_eq!([asks(0, false, 0), asks(5, false, 0), asks(50, false, 0), asks(5, true, 0), asks(80, true, 0)], [2, 10, 72, 72, 82]);
         assert_eq!(asks(5, true, 40 * MB), 49);
         // Sessions keep 36 of the 96: neither all of the rest, nor less than it was refused.
-        let beside_sessions = |wanted| line.asks(Refused { wanted: wanted * MB, text: 0, again: true, all: 60 * MB, in_use: 0 }, &room, 0) / MB;
+        let beside_sessions = |wanted| line.asks(Refused { wanted: wanted * MB, text: 0, again: true, all: 60 * MB, in_use: InUse::default() }, &room, 0) / MB;
         assert_eq!([beside_sessions(20), beside_sessions(40), beside_sessions(55)], [52, 52, 57]);
         // 256 of the node are open to who holds much, and others have 203.
         others.must_grow(203 * MB);

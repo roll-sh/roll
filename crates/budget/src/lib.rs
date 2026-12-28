@@ -102,6 +102,8 @@ struct Held {
     keepers: Vec<(Arc<str>, Weak<dyn Spares>)>,
     /// When it was last asked for for those who wait.
     looked: Option<Instant>,
+    /// How much of all that is kept to spare was in use, and when that was asked.
+    used: Option<(Instant, usize)>,
     /// In the order they came.
     waiting: VecDeque<Waiting>,
 }
@@ -123,6 +125,14 @@ struct Waiting {
     to: oneshot::Sender<Hold>,
     /// A statement's place: behind those of its database who are [`Stays`].
     place: bool,
+}
+
+/// What is kept to spare and in use, so that it can't go now: of the node's, of the owner's and of the database's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InUse {
+    pub node: usize,
+    pub owner: usize,
+    pub database: usize,
 }
 
 /// A bound was reached.
@@ -592,7 +602,8 @@ impl Stays {
             h.goes_on(&self.who, has);
         }
         let (owner, database) = h.stay.of(&self.who);
-        // (After a change of owner not all that is the database's is this owner's.)
+        // (After a change of owner not all that is the database's is this owner's. What is in use isn't counted against the
+        // database itself: others may be using it, who will be gone.)
         let others = (h.stay.node - database + in_use, owner.saturating_sub(database) + in_use, 0);
         let may = has.checked_add(lacks).is_some_and(|n| self.budget.within(others, &self.who, n).is_ok());
         if may {
@@ -678,13 +689,15 @@ impl Hold {
         self.budget.room(&self.who, n).is_some()
     }
 
-    /// How much more this one's database could have now if `goes` of what it holds went back, and all that is kept to spare.
-    pub fn could_have(&self, goes: usize) -> usize {
+    /// How much more this one's database could have now if `goes` of what it holds went back, and all that is kept to spare but
+    /// what is `in_use`.
+    pub fn could_have(&self, goes: usize, in_use: InUse) -> usize {
         let b = &self.budget;
         let (its, owners) = b.bounds(&self.who);
         let h = b.held.lock();
         let (owner, database) = h.without_spare(&self.who);
-        let [node, owner, database] = [h.all.node - h.spare.node, owner, database].map(|held| held.saturating_sub(goes));
+        let held = [h.all.node - h.spare.node + in_use.node, owner + in_use.owner, database + in_use.database];
+        let [node, owner, database] = held.map(|held| held.saturating_sub(goes));
         // Who holds little then may fill more of the node.
         let node = [b.small, b.small.saturating_mul(16), usize::MAX].map(|holds| b.part(holds).saturating_sub(node).min(holds.saturating_sub(owner)));
         node.into_iter().max().unwrap_or(0).min(owners.saturating_sub(owner)).min(its.saturating_sub(database))
@@ -707,14 +720,30 @@ impl Hold {
         self.budget.left(&self.who)
     }
 
-    /// What their database keeps to spare and is using now, so that it can't go. (It asks who keeps it.)
-    pub fn spare_in_use(&self) -> usize {
-        let (spare, keepers) = {
+    /// What is kept to spare and in use now. (It asks who keeps it; all of the node no more often than [`Budget::look`] does.)
+    pub fn spare_in_use(&self) -> InUse {
+        let now = Instant::now();
+        let (all, (owner, database), known, keepers) = {
             let h = self.budget.held.lock();
-            let of = h.keepers.iter().filter(|k| k.0 == self.who.database);
-            (h.spare.of(&self.who).1, of.filter_map(|k| k.1.upgrade()).collect::<Vec<_>>())
+            let known = h.used.filter(|used| now < used.0 + LOOK).map(|used| used.1);
+            let of_owner = h.spared.get(&self.who.owner);
+            let of = h.keepers.iter().filter_map(|(database, spares)| {
+                let (own, theirs) = (*database == self.who.database, of_owner.and_then(|o| o.get(database)).copied().unwrap_or(0));
+                (known.is_none() || own || theirs > 0).then(|| Some((own, theirs, spares.upgrade()?)))?
+            });
+            (h.spare.node, h.spare.of(&self.who), known, of.collect::<Vec<_>>())
         };
-        spare.saturating_sub(keepers.iter().map(|k| k.idle()).sum())
+        let idle: Vec<(bool, usize, usize)> = keepers.iter().map(|(own, theirs, spares)| (*own, *theirs, spares.idle())).collect();
+        let node = known.unwrap_or_else(|| {
+            let used = all.saturating_sub(idle.iter().map(|k| k.2).sum());
+            self.budget.held.lock().used = Some((now, used));
+            used
+        });
+        InUse {
+            node,
+            owner: owner.saturating_sub(idle.iter().map(|k| k.2.min(k.1)).sum()),
+            database: database.saturating_sub(idle.iter().filter(|k| k.0).map(|k| k.2).sum()),
+        }
     }
 
     /// The most that this one's database may hold in all, and what it holds now that can't go.
@@ -906,9 +935,9 @@ mod tests {
         assert!(hold.fits(16) && !hold.fits(36));
         assert_eq!(first.has(), [4, 5, 6]);
         // Nor when what could go is in use.
-        assert_eq!(hold.spare_in_use(), 0);
+        assert_eq!(hold.spare_in_use().database, 0);
         first.0.lock().iter_mut().take(2).for_each(|i| i.1 = true);
-        assert_eq!(hold.spare_in_use(), 20);
+        assert_eq!(hold.spare_in_use().database, 20);
         assert!(!hold.fits(16) && hold.grow(16) == Err(Full::Database));
         assert_eq!(first.has(), [4, 5, 6]);
         first.0.lock().iter_mut().for_each(|i| i.1 = false);
@@ -1113,7 +1142,7 @@ mod tests {
                 let (mut of_others, mut mine) = (all.nothing(&Who::new("others", "others")), all.nothing(&Who::new("a", "a")));
                 of_others.must_grow(others);
                 mine.must_grow(own);
-                let could = mine.could_have(goes);
+                let could = mine.could_have(goes, InUse::default());
                 mine.shrink_to(own - goes);
                 assert!(could == 0 || mine.fits(could), "{others} {own} {goes}: {could}");
                 assert!(!mine.fits(could + 1), "{others} {own} {goes}: {could}");
