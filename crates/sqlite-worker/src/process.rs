@@ -424,11 +424,13 @@ impl Worker {
             return Some(0);
         }
         if w.clock.is_none() {
+            // (The nursery says which process it is only after it's there: a worker can be quicker. What it did until then is counted
+            // the next time.)
+            let Some(pid) = self.nursery.hear().of.get(&self.id).copied() else { return Some(0) };
             let start = control::start(&self.orders);
             if start.is_none() && !answered {
                 return Some(0);
             }
-            let pid = self.nursery.hear().of.get(&self.id).copied()?;
             w.clock = Some((pid, start.unwrap_or(0)));
         }
         let (pid, mut before) = w.clock?;
