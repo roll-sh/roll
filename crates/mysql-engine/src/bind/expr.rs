@@ -131,10 +131,10 @@ impl Binder<'_> {
             },
             A::Quantified { op, all, left, query } => {
                 let op = comparison(*op).ok_or_else(|| Error::unsupported("this operator before ANY or ALL"))?;
-                self.quantified(op, *all, left, query)?
+                self.quantified(op, *all, left, query, false)?
             }
             A::InQuery { expr, query, not } => {
-                let found = self.quantified(Compare::Eq, false, expr, query)?;
+                let found = self.quantified(Compare::Eq, false, expr, query, *not)?;
                 negate(found, *not)
             }
             A::IsNull { expr, not } => {
@@ -185,8 +185,8 @@ impl Binder<'_> {
                             said => said?,
                         }
                     }
-                    // (With a text among them they are numbers.)
-                    if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) {
+                    // (With a text among them they are numbers; and with a value that is sent, whatever it is.)
+                    if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) && !list.iter().any(|e| matches!(e.kind, A::Param(_))) {
                         self.numbers_fit((expr, &a), &list.iter().zip(&bound).collect::<Vec<_>>())?;
                     }
                     self.types.in_list(a, bound)?
@@ -641,6 +641,14 @@ impl Binder<'_> {
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
         }
+        // (Nor is a text that is computed.)
+        let written = |e: &ast::Expr| matches!(itself(e).kind, ast::ExprKind::Literal(_) | ast::ExprKind::Param(_));
+        if !written(a.0) {
+            self.types.variable(a.1, b.1);
+        }
+        if !written(b.0) {
+            self.types.variable(b.1, a.1);
+        }
         let sent = |e: &ast::Expr| at == Beside::One && matches!(e.kind, ast::ExprKind::Param(_));
         self.types.as_counted(a.1, b.1, sent(a.0));
         self.types.as_counted(b.1, a.1, sent(b.0));
@@ -659,7 +667,10 @@ impl Binder<'_> {
         Ok(())
     }
 
-    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query) -> Bound<Expr> {
+    /// `not`: of `NOT IN`. What a strict change makes of a text there that is no number, beside a column of numbers: MySQL
+    /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
+    /// index, and always for `NOT IN`.
+    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool) -> Bound<Expr> {
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
@@ -687,7 +698,15 @@ impl Binder<'_> {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
         let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
-        Ok(self.types.quantified(op, all, left, &right, query)?)
+        let words = match &right[..] {
+            [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match self.block().subqueries[query].query.indexed {
+                _ if not => plan::Words::Never,
+                true => plan::Words::Found,
+                false => plan::Words::Compared,
+            },
+            _ => plan::Words::Compared,
+        };
+        Ok(self.types.quantified(op, all, left, &right, query, words)?)
     }
 
     /// Bind a query inside this block's expression: its place, and what it answers.
@@ -714,6 +733,12 @@ impl Binder<'_> {
         let args = self.arguments(&builtin, written, wanted);
         self.settings.only_full_group_by = strict;
         let mut args = args?;
+        // Its two are compared, and refused as they would be beside each other.
+        if let ("nullif", [a, b], [x, y]) = (&builtin[..], written, &args[..]) {
+            self.literals((a, &mut x.clone()), (b, &mut y.clone()), Beside::One)?;
+            self.numbers_fit((a, x), &[(b, y)])?;
+            self.numbers_fit((b, y), &[(a, x)])?;
+        }
         if any {
             args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
         }

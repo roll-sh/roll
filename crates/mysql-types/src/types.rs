@@ -49,6 +49,19 @@ pub struct Wire {
     pub decimals: u8,
 }
 
+/// Which texts are a number without a word, though they aren't one from beginning to end. MySQL's answer hangs on how the
+/// column is stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Loose {
+    /// Of a short column, and of most that is computed.
+    #[default]
+    No,
+    /// Of a VARCHAR of more than 255 bytes: one that doesn't even begin with a number is 0.
+    Words,
+    /// Of a TEXT or a BLOB, and what COALESCE chose.
+    All,
+}
+
 /// What a value is. A [`crate::Value`] means nothing without it: an ENUM's value is its number, a
 /// string's bytes are in its collation's character set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +83,8 @@ pub struct Type {
     pub literal_bits: bool,
     /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
     pub dated: bool,
+    /// What a text of it may be where a DOUBLE is wanted, without a warning or the end of a strict change.
+    pub loose: Loose,
 }
 
 impl Type {
@@ -95,7 +110,7 @@ impl Type {
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
         // A YEAR column is filled up to four digits; one that was computed isn't.
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false }
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false, loose: Loose::No }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {
@@ -164,6 +179,16 @@ impl Type {
 
     pub fn is_numeric(&self) -> bool {
         self.is_integer() || self.is_real() || self.kind == Kind::Decimal
+    }
+
+    /// The type as that of a table's column.
+    pub fn of_column(self) -> Type {
+        let loose = match self.kind {
+            Kind::VarChar if self.length.saturating_mul(self.charset().max_len()) > 255 => Loose::Words,
+            Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => Loose::All,
+            _ => Loose::No,
+        };
+        Type { loose, ..self }
     }
 
     /// Of a value that was chosen or computed: the year 0 is `0`, and `0000` only as a column has it.

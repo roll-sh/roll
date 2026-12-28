@@ -4,7 +4,7 @@ use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
-use crate::plan::{By, Compare, Expr, ExprKind, Function, StoredCall, Subquery, Takes};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, StoredCall, Subquery, Takes, Words};
 use crate::userlocks::LockCall;
 use mysql_types::func::Volatility;
 use mysql_types::{Env, Error, Row, Type, Value, cast, value};
@@ -383,7 +383,7 @@ impl Scope<'_> {
             }
             ExprKind::Exists(n) => truth(Some(!self.answer(*n, 1)?.is_empty())),
             // `a IN (query)`, where equal values have equal keys.
-            ExprKind::Quantified { op: Compare::Eq, all: false, left, query } if left.len() == 1 && hashes(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
+            ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } if left.len() == 1 && hashes(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
                 let (a, by) = &left[0];
                 let v = self.eval(a, row)?;
                 let answers = self.answers;
@@ -398,7 +398,26 @@ impl Scope<'_> {
                 key_part(&v, &a.ty, by, self.env, &mut key)?;
                 truth(if set.keys.contains(&key) { Some(true) } else if set.null { None } else { Some(false) })
             }
-            ExprKind::Quantified { op, all, left, query } => {
+            // Of a text beside numbers the same, but one that is no number is an error: where only the rows of its key are
+            // compared with it, if there is one.
+            ExprKind::Quantified { op: Compare::Eq, all: false, left, query, words } if left.len() == 1 && super::is_text_in_numbers(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
+                let (a, by) = &left[0];
+                let v = self.eval(a, row)?;
+                let answers = self.answers;
+                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(vec![(*query, Want::Set(by.clone()))])) };
+                if set.keys.is_empty() && !set.null {
+                    return Ok(truth(Some(false)));
+                }
+                let Value::Bytes(text) = &v else { return Ok(Value::Null) };
+                let mut key = Vec::new();
+                key_part(&Value::Real(mysql_types::cast::parse_real(text).0), &Type::double(), by, self.env, &mut key)?;
+                let found = set.keys.contains(&key);
+                if !self.env.writing || !self.env.mode.strict || *words == Words::Compared || found && *words == Words::Found {
+                    mysql_types::cast::to_f64(&v, &a.ty, self.env)?;
+                }
+                truth(if found { Some(true) } else if set.null { None } else { Some(false) })
+            }
+            ExprKind::Quantified { op, all, left, query, .. } => {
                 let mut l = Vec::with_capacity(left.len());
                 for (a, by) in left {
                     l.push((self.eval(a, row)?, by));

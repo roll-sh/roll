@@ -1,0 +1,264 @@
+>>> 6fb61aff s1 CREATE TABLE w (id INT PRIMARY KEY, z INT DEFAULT 0, s VARCHAR(63), l VARCHAR(64), v VARCHAR(255), a
+  ok 0
+>>> 24b4b0e1 s1 CREATE TABLE p (id INT PRIMARY KEY, h INT)
+  ok 0
+>>> 92f3e4c1 s1 INSERT INTO p VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 313e9110 s1 DELETE FROM w
+  ok 0
+>>> 69a9a127 s1 INSERT INTO w VALUES (1, 0, 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 68a4a06a s1 UPDATE w SET z = z + 1 WHERE s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 617180cb s1 UPDATE w SET z = z + 1 WHERE l = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 957e0999 s1 UPDATE w SET z = z + 1 WHERE v = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7152bee4 s1 UPDATE w SET z = z + 1 WHERE a = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 2ae18d35 s1 UPDATE w SET z = z + 1 WHERE b = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7095545a s1 UPDATE w SET z = z + 1 WHERE c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 464f1647 s1 UPDATE w SET z = z + 1 WHERE x = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b6c71023 s1 UPDATE w SET z = z + 1 WHERE t = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7682162e s1 UPDATE w SET z = z + 1 WHERE g = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 132dc181 s1 UPDATE w SET z = z + 1 WHERE n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ae8fc610 s1 UPDATE w SET z = z + 1 WHERE m = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 77073986 s1 UPDATE w SET z = z + 1 WHERE o = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0eb43254 s1 SELECT id, z FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# z long(11) charset 63 from test.w
+  = id | z
+  1 | 0
+  2 | 8
+  rows 2
+>>> 323e92a3 s1 DELETE FROM w
+  ok 2
+>>> 403e2b57 s1 INSERT INTO w VALUES (1, 0, '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x'),
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 69a4a1fd s1 UPDATE w SET z = z + 1 WHERE s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 60717f38 s1 UPDATE w SET z = z + 1 WHERE l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 947e0806 s1 UPDATE w SET z = z + 1 WHERE v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 7252c077 s1 UPDATE w SET z = z + 1 WHERE a = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 29e18ba2 s1 UPDATE w SET z = z + 1 WHERE b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 719555ed s1 UPDATE w SET z = z + 1 WHERE c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 454f14b4 s1 UPDATE w SET z = z + 1 WHERE x = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b5c70e90 s1 UPDATE w SET z = z + 1 WHERE t = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 778217c1 s1 UPDATE w SET z = z + 1 WHERE g = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 122dbfee s1 UPDATE w SET z = z + 1 WHERE n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> af8fc7a3 s1 UPDATE w SET z = z + 1 WHERE m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 78073b19 s1 UPDATE w SET z = z + 1 WHERE o = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 0fb433e7 s1 SELECT id, z FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# z long(11) charset 63 from test.w
+  = id | z
+  1 | 4
+  2 | 4
+  rows 2
+>>> 333e9436 s1 DELETE FROM w
+  ok 2
+>>> 5a01026f s1 INSERT INTO w VALUES (1, 0, '', '', '', '', '', '', '', '', '', '', '', ''), (2, 0, '2', '2', '2', '
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 66a49d44 s1 UPDATE w SET z = z + 1 WHERE s = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 637183f1 s1 UPDATE w SET z = z + 1 WHERE l = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 937e0673 s1 UPDATE w SET z = z + 1 WHERE v = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7352c20a s1 UPDATE w SET z = z + 1 WHERE a = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 28e18a0f s1 UPDATE w SET z = z + 1 WHERE b = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6e955134 s1 UPDATE w SET z = z + 1 WHERE c = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 484f196d s1 UPDATE w SET z = z + 1 WHERE x = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b8c71349 s1 UPDATE w SET z = z + 1 WHERE t = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 74821308 s1 UPDATE w SET z = z + 1 WHERE g = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 112dbe5b s1 UPDATE w SET z = z + 1 WHERE n = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b08fc936 s1 UPDATE w SET z = z + 1 WHERE m = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 75073660 s1 UPDATE w SET z = z + 1 WHERE o = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 10b4357a s1 SELECT id, z FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# z long(11) charset 63 from test.w
+  = id | z
+  1 | 0
+  2 | 12
+  rows 2
+>>> 343e95c9 s1 DELETE FROM w
+  ok 2
+>>> ec0ed407 s1 INSERT INTO w VALUES (1, 0, ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 2 ', ' 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 67a49ed7 s1 UPDATE w SET z = z + 1 WHERE s = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 6271825e s1 UPDATE w SET z = z + 1 WHERE l = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 927e04e0 s1 UPDATE w SET z = z + 1 WHERE v = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7452c39d s1 UPDATE w SET z = z + 1 WHERE a = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 27e1887c s1 UPDATE w SET z = z + 1 WHERE b = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 6f9552c7 s1 UPDATE w SET z = z + 1 WHERE c = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 474f17da s1 UPDATE w SET z = z + 1 WHERE x = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b7c711b6 s1 UPDATE w SET z = z + 1 WHERE t = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7582149b s1 UPDATE w SET z = z + 1 WHERE g = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 102dbcc8 s1 UPDATE w SET z = z + 1 WHERE n = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b18fcac9 s1 UPDATE w SET z = z + 1 WHERE m = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 760737f3 s1 UPDATE w SET z = z + 1 WHERE o = 2
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 11b4370d s1 SELECT id, z FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# z long(11) charset 63 from test.w
+  = id | z
+  1 | 12
+  2 | 12
+  rows 2
+>>> 612d70c6 s1 UPDATE w SET s = 'blue', l = 'blue', v = 'blue', a = 'blue', b = 'blue', c = 'blue', x = 'blue', t =
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 59df61ac s1 UPDATE w SET z = z + 1 WHERE s < 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> c58357e4 s1 UPDATE w SET z = z + 1 WHERE s IN (2, 3)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> d65b856b s1 UPDATE w SET z = z + 1 WHERE s BETWEEN 1 AND 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 3df6f3ff s1 UPDATE w SET z = z + 1 WHERE s + 0 = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> bbafbc89 s1 UPDATE w SET z = z + 1 WHERE s = id
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 4d78af23 s1 UPDATE w SET z = z + 1 WHERE s
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> a8998f6f s1 UPDATE w SET z = z + 1 WHERE ABS(s) = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 05b265dc s1 UPDATE w SET z = z + 1 WHERE IF(s, 1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 8b43e7fb s1 UPDATE w SET z = z + 1 WHERE CONCAT(s, 1) = 21
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue1'
+>>> e385164b s1 UPDATE w SET z = z + 1 WHERE TRIM(s) = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> b18ca462 s1 UPDATE w SET z = z + 1 WHERE CAST(s AS SIGNED) = 2
+  error 1292 22007 Truncated incorrect INTEGER value: 'blue'
+>>> 40830237 s1 UPDATE w SET z = z + 1 WHERE COALESCE(s, 1) = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d12abb30 s1 DELETE FROM w WHERE s = 7
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ba17c44e s1 UPDATE w SET z = s + 1 WHERE id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 787f617d s1 INSERT INTO p SELECT id + 10, 1 FROM w WHERE s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> d6e1d60b s1 UPDATE w SET z = z + 1 WHERE v < 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> def70b67 s1 UPDATE w SET z = z + 1 WHERE v IN (2, 3)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 05c06e70 s1 UPDATE w SET z = z + 1 WHERE v BETWEEN 1 AND 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0f219088 s1 UPDATE w SET z = z + 1 WHERE v + 0 = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 40c49d5c s1 UPDATE w SET z = z + 1 WHERE v = id
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> aa2c31e4 s1 UPDATE w SET z = z + 1 WHERE v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 40e9df66 s1 UPDATE w SET z = z + 1 WHERE ABS(v) = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7e3d8899 s1 UPDATE w SET z = z + 1 WHERE IF(v, 1, 0)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cac4fabe s1 UPDATE w SET z = z + 1 WHERE CONCAT(v, 1) = 21
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue1'
+>>> 3dee640a s1 UPDATE w SET z = z + 1 WHERE TRIM(v) = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> deb82d57 s1 UPDATE w SET z = z + 1 WHERE CAST(v AS SIGNED) = 2
+  error 1292 22007 Truncated incorrect INTEGER value: 'blue'
+>>> e3ff16ac s1 UPDATE w SET z = z + 1 WHERE COALESCE(v, 1) = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c6337bf7 s1 DELETE FROM w WHERE v = 7
+  ok 0
+>>> 387f810f s1 UPDATE w SET z = v + 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ed755d16 s1 INSERT INTO p SELECT id + 10, 1 FROM w WHERE v = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2816e681 s1 UPDATE w SET z = z + 1 WHERE t < 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 42592431 s1 UPDATE w SET z = z + 1 WHERE t IN (2, 3)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 12efa8ea s1 UPDATE w SET z = z + 1 WHERE t BETWEEN 1 AND 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1bf30a7e s1 UPDATE w SET z = z + 1 WHERE t + 0 = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 69b22646 s1 UPDATE w SET z = z + 1 WHERE t = id
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0898c9da s1 UPDATE w SET z = z + 1 WHERE t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 19d92a74 s1 UPDATE w SET z = z + 1 WHERE ABS(t) = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9f47d3f3 s1 UPDATE w SET z = z + 1 WHERE IF(t, 1, 0)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7e2adbb4 s1 UPDATE w SET z = z + 1 WHERE CONCAT(t, 1) = 21
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue1'
+>>> ceae94c8 s1 UPDATE w SET z = z + 1 WHERE TRIM(t) = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> a7aaf925 s1 UPDATE w SET z = z + 1 WHERE CAST(t AS SIGNED) = 2
+  error 1292 22007 Truncated incorrect INTEGER value: 'blue'
+>>> a51085e6 s1 UPDATE w SET z = z + 1 WHERE COALESCE(t, 1) = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> da58656d s1 DELETE FROM w WHERE t = 7
+  ok 0
+>>> e0ced4fd s1 UPDATE w SET z = t + 1 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 46c8e0a0 s1 INSERT INTO p SELECT id + 10, 1 FROM w WHERE t = 2
+  error 1062 23000 Duplicate entry '12' for key 'p.PRIMARY'
+>>> 0ab42c08 s1 SELECT id, z FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# z long(11) charset 63 from test.w
+  = id | z
+  1 | 1
+  2 | 29
+  rows 2
+>>> c86a0c41 s1 SELECT id FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+  = id
+  1
+  2
+  12
+  rows 3
+>>> a3bb7ca2 s1 SELECT id, s = 2, v = 2, t = 2 FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# s = 2 longlong(1) charset 63 binary
+# v = 2 longlong(1) charset 63 binary
+# t = 2 longlong(1) charset 63 binary
+  = id | s = 2 | v = 2 | t = 2
+  1 | 0 | 0 | 0
+  2 | 1 | 1 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'blue'
+>>> 38aa727c s1 DROP TABLE w, p
+  ok 0

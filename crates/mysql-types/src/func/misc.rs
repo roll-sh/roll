@@ -111,6 +111,9 @@ fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
 fn first_of(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
+    if c.ty.is_string() {
+        c.ty.loose = crate::types::Loose::All;
+    }
     c.nullable = c.args.iter().all(|a| a.nullable);
     Ok(())
 }
@@ -179,31 +182,61 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
+    // (A date's text: as a number it is that of its digits.)
+    let any = |of: fn(&Type) -> bool| (0..c.args.len()).any(|i| of(c.arg(i)));
+    c.ty.dated = c.ty.is_string() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));
     c.nullable = c.args.iter().any(|a| a.nullable);
     c.data = Some(Arc::new(Comparator::same(&c.ty)));
     Ok(())
 }
 
 fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
+    if !c.ty.is_temporal() && (0..a.len()).any(|i| c.arg(i).has_date()) {
+        return extreme_date(c, a, env, want);
+    }
     let by = c.data::<Comparator>().expect("extreme binds it");
-    let day = |i: usize| c.arg(i).kind == Kind::Date;
-    let dates = !c.ty.is_temporal() && (0..a.len()).any(day);
-    let (mut best, mut at) = (give(c, a, 0, env)?, 0);
+    let mut best = give(c, a, 0, env)?;
     for i in 1..a.len() {
         let v = give(c, a, i, env)?;
-        let order = if dates && (day(i) || day(at)) {
-            // What is no date comes before every date.
-            let text = c.ty.clone();
-            let mut date = |v: &Value| cast::to_datetime(v, &text, env).map(Option::unwrap_or_default);
-            Some(date(&v)?.cmp(&date(&best)?))
-        } else {
-            by.compare(&v, &best, env)?
-        };
-        if order == Some(want) {
-            (best, at) = (v, i);
+        if by.compare(&v, &best, env)? == Some(want) {
+            best = v;
         }
     }
     Ok(best)
+}
+
+/// Dates among numbers and texts: all of them are compared as dates, and a date is shown as one, whatever it was written as.
+/// What is none comes before all that are, but for a text that doesn't even begin with a number or says a day that isn't there:
+/// that isn't looked at. A change ends with either.
+fn extreme_date(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
+    use crate::temporal::DateTime;
+    let times = (0..a.len()).map(|i| c.arg(i)).filter(|t| matches!(t.kind, Kind::DateTime | Kind::Timestamp)).map(|t| t.scale).max();
+    let mut best: Option<(DateTime, usize, bool)> = None;
+    for (i, v) in a.iter().enumerate() {
+        let before = env.warnings.count;
+        // (A time is no date here, though it is one of today elsewhere.)
+        let date = if c.arg(i).kind == Kind::Time { None } else { cast::to_datetime(v, c.arg(i), env)? };
+        if !c.arg(i).is_temporal() && env.writing && env.mode.strict && (env.warnings.count > before || date.is_none_or(|d| d.is_zero())) {
+            let text = String::from_utf8_lossy(&cast::to_text(v, c.arg(i), env)).into_owned();
+            return Err(Error::new(1292, format!("Incorrect {} value: '{text}'", if times.is_some() { "datetime" } else { "date" })));
+        }
+        let text = cast::to_text(v, c.arg(i), env);
+        if date.is_none() && (text.len() >= 8 && c.arg(i).is_string() || !text.is_empty() && !text[0].is_ascii_digit()) {
+            continue;
+        }
+        let d = date.unwrap_or(DateTime::ZERO);
+        // (Two that are none are compared as texts.)
+        let order = |b: DateTime, at: usize, is_date: bool| if is_date || date.is_some() { d.cmp(&b) } else { text.cmp(&cast::to_text(&a[at], c.arg(at), env)) };
+        if best.is_none_or(|(b, at, is_date)| order(b, at, is_date) == want) {
+            best = Some((d, i, date.is_some()));
+        }
+    }
+    let Some((date, at, is_date)) = best else { return Ok(Value::Null) };
+    if !is_date {
+        return give(c, a, at, env);
+    }
+    let ty = times.map_or(Type::new(Kind::Date), |scale| Type::temporal(Kind::DateTime, scale));
+    cast::convert_lossy(&Value::DateTime(date), &ty, c.ty.collation, env).map(Value::Bytes)
 }
 
 fn interval(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {

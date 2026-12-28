@@ -314,7 +314,7 @@ impl StoredType {
             collation: Collation::by_id(self.collation).ok_or_else(|| unknown("a collation"))?,
             members: (!self.members.is_empty()).then(|| self.members.iter().map(|m| Arc::from(&m[..])).collect()),
             ..Type::new(kind)
-        })
+        }.of_column())
     }
 }
 
