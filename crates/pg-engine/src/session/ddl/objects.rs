@@ -13,7 +13,7 @@ use crate::catalog::{
 use crate::error::{Error, Result, code};
 use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::{self, const_str, def_arg_int, def_arg_str, inner, names, with_pos};
-use crate::sql::binder::{Clause, check_unique_names, resolve_type_name};
+use crate::sql::binder::{Clause, KeyCollation, check_unique_names, resolve_type_name};
 use crate::sql::plan::OutCol;
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
@@ -823,8 +823,8 @@ impl Ddl<'_, '_> {
                     if mentions_system_column(x, t) {
                         return Err(system_column_index());
                     }
-                    let (bx, none) = b.bind_key(&ta, x, Clause::IndexExpr)?;
-                    no_collation = none;
+                    let (bx, derived) = b.bind_key(&ta, x, Clause::IndexExpr)?;
+                    no_collation = derived == KeyCollation::Conflict;
                     if bx.columns().into_iter().any(virtual_col) {
                         return Err(virtual_err(false));
                     }

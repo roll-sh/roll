@@ -141,6 +141,17 @@ impl Binder<'_, '_> {
         self.with_mode(mode, |b| b.bind_at(place, &node)).0
     }
 
+    /// The collation the stored key expression `d` of `t` derives, not one written for the key itself.
+    pub(crate) fn def_key_collation(&mut self, t: &Arc<Table>, d: &Def) -> Result<super::KeyCollation> {
+        let (node, mode) = d.look_expr()?.apart();
+        let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
+        let bound = self.with_mode(mode, |b| {
+            b.own_columns(t, &mut rel)?;
+            b.bind_key_over(rel, &node, Clause::IndexExpr)
+        });
+        bound.0.map(|k| k.1)
+    }
+
     /// `bind_def_at` of a generated column of `t` for a statement that only goes by it: None when it can't be bound, which
     /// is an error of the statements that compute it. But never for a fault of this build's: the value would be wrong in silence.
     pub(crate) fn bind_generated_of(&mut self, t: &Arc<Table>, c: &crate::catalog::Column, d: &Def) -> Result<Option<Expr>> {
