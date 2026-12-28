@@ -5,7 +5,6 @@ use crate::{Caller, Config, Refused};
 use sqlite_worker::{Answer, Bounds, Budget, Conn, Counts, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, row_size};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::Instant;
 
 /// Why a request of a stream failed, for its client.
@@ -64,8 +63,6 @@ pub struct Stream {
     /// How much the answers of the request being served may still take, and until when it may run.
     room: usize,
     until: Instant,
-    /// How much later that may still become, for what the database stood still while others had their turn.
-    later: Duration,
     pub last_used: Instant,
     memory: Arc<Budget>,
     /// Its place among the streams of its database.
@@ -75,7 +72,7 @@ pub struct Stream {
 impl Stream {
     pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
         let now = Instant::now();
-        Stream { caller, stored: Stored::default(), conn: None, counts: Counts::default(), told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, later: Duration::ZERO, last_used: now, memory, _place: place }
+        Stream { caller, stored: Stored::default(), conn: None, counts: Counts::default(), told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
     }
 
     /// The same, for a client whose last one, which left nothing else behind, had come to these counts.
@@ -92,7 +89,7 @@ impl Stream {
 
     /// The same for one that goes on with what an earlier one began: a cursor.
     pub fn go_on(&mut self, room: usize, cfg: &Config) {
-        (self.until, self.later) = (Instant::now() + cfg.request_time, cfg.request_time);
+        self.until = Instant::now() + cfg.request_time;
         self.restore(room);
     }
 
@@ -201,16 +198,16 @@ impl Stream {
     /// A connection to run something on now, and the bounds of that.
     async fn ready(&mut self, cfg: &Config) -> Result<(&mut Conn, Bounds), Failure> {
         let now = Instant::now();
-        let mut until = self.until.min(now + cfg.statement_time);
+        let mut last = self.until;
         if let Some(since) = self.writing {
             // (Also within one request: others wait for the lock.)
             if now >= since + cfg.writer_time {
                 self.expire();
             }
-            until = until.min(since + cfg.writer_time);
+            last = last.min(since + cfg.writer_time);
         }
-        // (The write lock's time is others': it doesn't become longer.)
-        let later = self.writing.map_or(self.later, |since| self.later.min((since + cfg.writer_time).saturating_duration_since(until)));
+        // (What it stands still for others' turns isn't its own time, but it is the request's, and the write lock's.)
+        let until = last.min(now + cfg.statement_time);
         if let Some(why) = &self.dead {
             return Err(why.clone());
         }
@@ -235,7 +232,7 @@ impl Stream {
         // (What it runs may take the write lock at once.)
         self.last_used = now;
         let conn = self.conn.as_mut().expect("just set");
-        conn.may_wait(later);
+        conn.may_wait(last - until);
         Ok((conn, bounds))
     }
 
@@ -247,9 +244,6 @@ impl Stream {
             self.conn = None;
             self.dead = Some(closed());
         }
-        // (What it stood still for others' turns isn't the request's.)
-        let waited = self.conn.as_mut().map_or(Duration::ZERO, Conn::waited);
-        (self.until, self.later) = (self.until + waited, self.later.saturating_sub(waited));
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
         self.writing = if writing { self.writing.or(Some(self.last_used)) } else { None };
         self.last_used = Instant::now();

@@ -302,8 +302,12 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   in storage is deleted a day later. A statement can keep it for 60 s instead of 30. A transaction that only reads could always
   keep it for as long as its client went on asking.
   - **Standing still is no work and takes nothing off a statement's time**, which ends later by that, but never later than
-    after its time twice. The same goes for all statements of a request together, 30 s or 120 s. It does count for the write lock's 30 s
-    and for the 5 s that a write waits for it: others wait for those.
+    after its time twice. The same goes for the 30 s that the statements of one `/query` have together. It does count for the 120 s of a
+    request, for the write lock's 30 s and for the 5 s that a write waits for it.
+  - **Nobody stays stopped.** If whatever looks after a worker ends in rolld, the worker goes on; if rolld ends, it ends too, killed or
+    not. One that stands still can be asked for its clock and be ended.
+  - **roll itself waits for none.** Commits, closing, restoring, branching and handing over need nothing from a worker. Its client's answer
+    does, and the check of an imported file: they are the owner's work, in turn as any other.
   - roll mysql isn't in it yet. Its statements are to take their places from the same count, so that an owner has one share
     of a node, not one in each product.
 - **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.

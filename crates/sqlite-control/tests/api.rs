@@ -647,6 +647,41 @@ async fn a_days_use_is_on_the_bill_of_who_paid_then() {
     assert_eq!(c.catalog.sql().query_row("SELECT COUNT(*) FROM usage_days WHERE id = ?1", [&ids[0]], |r| r.get::<_, i64>(0)).unwrap(), days, "a day of sleep has a row");
 }
 
+/// What roll does with a database by itself needs nothing of its worker: it doesn't wait for a turn, however many others have theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_a_restore_and_a_close_wait_for_nobodys_turn() {
+    let shared = common::Shared::new("sqlite_turns");
+    let n = shared.node_of("test", sqlite_control::engine::IDLE, sqlite_worker::Config { cores: sqlite_worker::Cores::new(1), ..sqlite_worker::Config::new(sqlite_worker::Program::test()) }).await;
+    // (Each is another's.)
+    n.sqlite.control.paid_by(Box::new(|id| Ok(Some(tenant_control::Payer { account: id.into(), percent: 100 }))));
+    let mut ids = vec![];
+    for name in ["mine", "one", "two", "three", "four", "five"] {
+        ids.push(n.ok("POST", "/v1/sqlite/databases", json!({ "name": name })).await["id"].as_str().unwrap().to_string());
+    }
+    let mine = format!("/v1/sqlite/databases/{}", ids[0]);
+    n.ok("POST", &format!("{mine}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+    let before = common::now_ms();
+    let endless = json!({ "sql": "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s" });
+    let paths: Vec<_> = ids.iter().map(|id| format!("/v1/sqlite/databases/{id}/query")).collect();
+    let work = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let timed = async |what: &str, method: &str, path: String, body: Value| {
+            let began = std::time::Instant::now();
+            n.ok(method, &path, body).await;
+            println!("{what} beside five others at work: {:?}", began.elapsed());
+            assert!(began.elapsed() < std::time::Duration::from_secs(2), "{what}: {:?}", began.elapsed());
+        };
+        timed("a branch", "POST", format!("{mine}/branches"), json!({ "name": "branch" })).await;
+        timed("a restore", "POST", format!("{mine}/restore"), json!({ "at_ms": before })).await;
+        timed("a delete", "DELETE", mine.clone(), Value::Null).await;
+    };
+    tokio::select! {
+        () = work => {}
+        _ = futures::future::join_all(paths[1..].iter().map(|p| n.call("POST", p, endless.clone()))) => panic!("they work for 30 s"),
+        _ = async { loop { n.call("POST", &paths[0], endless.clone()).await; tokio::time::sleep(std::time::Duration::from_millis(10)).await; } } => {}
+    }
+}
+
 /// A small database that is written over and over stores much more than its data. Its history gets shorter for that, which its
 /// page can say, and nothing is refused; once there is room, it goes back as far as was asked for again.
 #[tokio::test(flavor = "multi_thread")]

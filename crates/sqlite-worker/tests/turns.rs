@@ -110,6 +110,78 @@ async fn a_short_statement_waits_for_a_turn_and_not_for_the_long_ones() {
     assert!(took[50] < Duration::from_millis(100) && took[99] < Duration::from_secs(1));
 }
 
+/// The workers' processes: they are children of this test's child, or were.
+fn workers() -> Vec<(u32, char)> {
+    let stat = |pid: u32| {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut f = s.rsplit(')').next()?.split_whitespace();
+        Some((f.next()?.chars().next()?, f.next()?.parse::<u32>().ok()?))
+    };
+    let me = std::process::id();
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+    all.filter_map(|pid| stat(pid).filter(|(_, parent)| stat(*parent).is_some_and(|(_, p)| p == me)).map(|(state, _)| (pid, state))).collect()
+}
+
+async fn until(what: &str, is: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is() {
+        assert!(began.elapsed() < Duration::from_secs(2), "not {what}: {:?}", workers());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A worker stands still while it has nothing to do. Whatever happens then, it goes on or it ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_stays_stopped() {
+    let _turn = TURN.lock().await;
+    let pool = pool(1);
+    let still = || matches!(workers()[..], [(_, 'T' | 't')]);
+    let (db, worked) = open(&pool, "a", "a").await;
+
+    // A statement goes on at once, as on any other worker, and so does the next writer when a transaction was dropped meanwhile.
+    run(&db, "CREATE TABLE t(a)", 30_000).await.unwrap();
+    until("standing still", still).await;
+    let mut left = db.connect().await.unwrap();
+    left.execute(Statement::new("BEGIN IMMEDIATE", vec![]), BOUNDS).await.unwrap();
+    until("standing still", still).await;
+    drop(left);
+    let began = Instant::now();
+    run(&db, "INSERT INTO t VALUES (1)", 30_000).await.unwrap();
+    println!("a write after a transaction that was dropped: {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+
+    // Whatever looks after it ends in rolld: here, its whole runtime.
+    let theirs = db.clone();
+    let runtime = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        theirs.close();
+        runtime
+    })
+    .join()
+    .unwrap();
+    until("ended", || workers().is_empty()).await;
+    let (db, _) = open(&pool, "a", "b").await;
+    let theirs = db.clone();
+    runtime.spawn(async move { run(&theirs, "SELECT 1", 30_000).await.map(|_| ()) }).await.unwrap().unwrap();
+    until("standing still", still).await;
+    runtime.shutdown_background();
+    until("going on", || workers().iter().all(|(_, s)| !matches!(s, 'T' | 't'))).await;
+    // (The first may get the connection that went with that runtime.)
+    if run(&db, "SELECT 1", 30_000).await.is_err() {
+        run(&db, "SELECT 1", 30_000).await.unwrap();
+    }
+    until("standing still", still).await;
+
+    // rolld ends, however: its nursery hears that, and ends (as if it were killed itself).
+    let parent = std::fs::read_to_string(format!("/proc/{}/stat", workers()[0].0)).unwrap();
+    let nursery: i32 = parent.rsplit(')').next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let worker = workers()[0].0;
+    // (This test's own child, which nobody has reaped.)
+    unsafe { libc::kill(nursery, libc::SIGKILL) };
+    until("ended", || std::fs::read_to_string(format!("/proc/{worker}/stat")).map_or(true, |s| s.contains(") Z "))).await;
+    drop(worked);
+}
+
 /// What a statement waits for its turn is no work, and isn't taken off its time either. It ends when that is over all the same, and
 /// so does one whose client or whose database is gone while it stands still.
 #[tokio::test(flavor = "multi_thread")]
@@ -247,7 +319,7 @@ async fn what_an_owner_has_alone() {
 
     let sorts = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000000) SELECT i FROM s ORDER BY random() LIMIT 1 OFFSET 999999";
     for (kind, sql) in [("count", SOME), ("sort", sorts)] {
-        for others in [0, 1, 3] {
+        for others in [0, 1, 3, 8] {
             let (go, mut long) = (Arc::new(AtomicBool::new(true)), vec![]);
             let (a, _) = open(&pool, "own", "own").await;
             run(&a, "SELECT 1", 30_000).await.unwrap();

@@ -212,8 +212,23 @@ impl Drop for Places {
     }
 }
 
+/// Somebody looks after a worker for as long as there is this. However that ends (rolld fails there, or its runtime goes), the worker
+/// doesn't stay as it is: it goes on, and its next statement has somebody look after it again, unless nobody can.
+struct LookedAfter(Weak<Worker>, bool);
+
+impl Drop for LookedAfter {
+    fn drop(&mut self) {
+        if let Some(w) = self.0.upgrade() {
+            let mut s = w.at_work.lock();
+            (s.looked_after, s.rests, s.exact) = (!self.1, None, false);
+            w.stand(false);
+        }
+    }
+}
+
 /// Look after a worker's turns for as long as it lives.
 async fn turns(worker: Weak<Worker>, awaken: Arc<Notify>, seats: Arc<Seats>, payer: Payer) {
+    let mut looked_after = LookedAfter(worker.clone(), true);
     let mut places: Option<Places> = None;
     let (mut before, mut began) = (0, Instant::now());
     let (mut who, mut asked, mut exact) = (payer(), began, false);
@@ -233,7 +248,10 @@ async fn turns(worker: Weak<Worker>, awaken: Arc<Notify>, seats: Arc<Seats>, pay
         }
         let Some(w) = worker.upgrade().filter(|w| !w.dead()) else { return };
         // (Without a clock nobody can say who works: then there are no turns, and it's looked after by nobody from now on.)
-        let Some(new) = w.look() else { return };
+        let Some(new) = w.look() else {
+            looked_after.1 = false;
+            return;
+        };
         w.tell(new);
         let (now, had, stood) = (Instant::now(), w.had(), w.stood());
         let (statements, over) = {
