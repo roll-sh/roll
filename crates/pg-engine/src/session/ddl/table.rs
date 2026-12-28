@@ -614,6 +614,9 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
+                if self.ctx.sess.others_temp(&self.cat, parent.schema) {
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot create as partition of temporary relation of another session"));
+                }
                 self.require_owner(parent.owner, "table", &parent.name)?;
                 self.not_in_use(parent.oid, "CREATE TABLE .. PARTITION OF", &parent.name)?;
                 // (Its rows' partition constraint changes with every new partition.)
@@ -3124,7 +3127,9 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
-        let refused = if t.temporary {
+        let refused = if t.temporary && parent.temporary && self.ctx.sess.others_temp(&self.cat, parent.schema) {
+            Some("constraints on temporary tables must involve temporary tables of this session")
+        } else if t.temporary {
             (!parent.temporary).then_some("constraints on temporary tables may reference only temporary tables")
         } else if t.unlogged {
             parent.temporary.then_some("constraints on unlogged tables may reference only permanent or unlogged tables")
@@ -5685,6 +5690,7 @@ impl Ddl<'_, '_> {
                 format!("\"{}\" is not a foreign table", rv.relname),
             ));
         }
+        self.not_others(t.schema, "alter")?;
         self.not_in_use(t.oid, "ALTER TABLE", &t.name)?;
         self.note_alter_locks(&t, &s.cmds, rv.inh)?;
         // The table as others left it once its locks are held (`lock_and_reread`).
@@ -8873,6 +8879,7 @@ impl Ddl<'_, '_> {
                 return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
                     .hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
             }
+            self.not_others(t.schema, "truncate")?;
             // Without ONLY, the inheritance children too.
             let all = if rv.inh {
                 self.lock_inheritors(t.oid, lockmode::ACCESS_EXCLUSIVE)?;
@@ -9491,6 +9498,14 @@ pub(super) fn alter_cmd_lock(cmd: &pb::AlterTableCmd) -> i32 {
 }
 
 impl Ddl<'_, '_> {
+    /// Schema `schema` isn't another session's for temporary objects, whose tables nobody else may `act` on.
+    pub(super) fn not_others(&self, schema: u32, act: &str) -> Result<()> {
+        if self.ctx.sess.others_temp(&self.cat, schema) {
+            return Err(crate::sql::binder::perms::others_temporary(act));
+        }
+        Ok(())
+    }
+
     /// CheckTableNotInUse: not while this session's queries use the table, nor with
     /// trigger events on it still pending (deferred).
     pub(super) fn not_in_use(&self, oid: u32, stmt: &str, name: &str) -> Result<()> {
@@ -10510,6 +10525,7 @@ impl Ddl<'_, '_> {
                 let Some(t) = self.cat.index_table(ix.table) else {
                     return Ok("REINDEX".into());
                 };
+                self.not_others(t.schema, "reindex")?;
                 // (index_concurrently_create_copy: no exclusion constraints.)
                 if concurrently
                     && !t.temporary
@@ -10622,6 +10638,7 @@ impl Ddl<'_, '_> {
                         }
                     }
                 };
+                self.not_others(t.schema, "reindex")?;
                 self.require_rel_priv(t.oid, crate::catalog::acl::MAINTAIN, false)?;
                 if t.partkey.is_some() && !concurrently {
                     super::prevent_in_block("REINDEX TABLE").map_err(|e| {

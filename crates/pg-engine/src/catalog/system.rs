@@ -5935,7 +5935,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             let rowid_seqs: std::collections::HashSet<u32> =
                 cat.tables.values().filter_map(|t| t.rowid_seq).collect();
             for s in cat.sequences.values() {
-                if rowid_seqs.contains(&s.oid) {
+                // (NOT pg_is_other_temp_schema(N.oid).)
+                if rowid_seqs.contains(&s.oid) || ctx.sess.others_temp(cat, s.schema) {
                     continue;
                 }
                 let (last, called, _) = ctx.txn.borrow().seq_state(s)?;
