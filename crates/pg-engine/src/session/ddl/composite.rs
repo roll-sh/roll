@@ -336,6 +336,7 @@ impl Ddl<'_, '_> {
         if !adding {
             self.build_retyped()?;
         }
+        self.recheck_keys()?;
         self.save()?;
         Ok("ALTER TYPE".into())
     }
