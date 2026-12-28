@@ -826,7 +826,7 @@ async fn streams_open_only_to_the_pool_from_machines_on_it() {
     // An open naming a port, or another target, isn't an open.
     for bad in [&br#"{"target":"pool","port":22}"#[..], br#"{"target":"tcp","host":"10.0.0.1","port":22}"#] {
         let why = stranger.refused(3, bad).await;
-        assert!(why.contains("only the org's pool and the owner's gateway"), "{why}");
+        assert!(why.contains("target isn't one this side knows"), "{why}");
     }
     assert!(!host.sent(|c| matches!(c, Command::PoolClient { .. })), "nobody was given a key");
 }
