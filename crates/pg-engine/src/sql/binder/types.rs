@@ -340,6 +340,14 @@ pub fn type_from_names(
         {
             (b, true)
         }
+        Some(b)
+            if matches!(
+                cat.lookup(schema, b, search_path),
+                Ok(Some(crate::catalog::Relation::Table(_) | crate::catalog::Relation::View(_)))
+            ) =>
+        {
+            (b, true)
+        }
         _ => (name, false),
     };
     if let Some(oid) = cat.type_by_name(schema_oid, base_name, search_path) {
@@ -364,7 +372,7 @@ pub fn type_from_names(
     }
     // Composite types of tables (`CREATE TABLE t ...; SELECT row(...)::t`).
     if let Ok(Some(r @ (crate::catalog::Relation::Table(_) | crate::catalog::Relation::View(_)))) =
-        cat.lookup(schema, name, search_path)
+        cat.lookup(schema, base_name, search_path)
         && let Some(t) = cat.row_type_of(r.oid())
     {
         return Ok((if array { DataType::array_of(t) } else { t }, None));

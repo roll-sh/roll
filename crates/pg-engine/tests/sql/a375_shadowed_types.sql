@@ -1,0 +1,82 @@
+-- The type a name means is the first in the search path: a table's or view's row type, or a built-in type, too. It was
+-- passed over for a type further on, which DROP TYPE dropped, with the columns that used it.
+create schema a375sh_app;
+create schema a375sh;
+create type a375sh.status as enum ('open', 'done');
+create domain a375sh.amount as int check (value > 0);
+create type a375sh.int4 as enum ('mine');
+create type a375sh.pg_class as enum ('mine');
+create table a375sh.orders (id int, st a375sh.status, am a375sh.amount, i a375sh.int4, c a375sh.pg_class);
+insert into a375sh.orders values (1, 'open', 5, 'mine', 'mine');
+create table a375sh_app.status (z int);
+create view a375sh_app.amount as select 1 as z;
+set search_path = a375sh_app, a375sh;
+drop type status cascade;
+drop type if exists status cascade;
+drop type status[] cascade;
+drop type _status cascade;
+drop domain amount cascade;
+drop domain if exists amount cascade;
+drop type amount cascade;
+drop type "int4" cascade;
+drop type if exists pg_class cascade;
+create table made (c status, a _status, v amount, i "int4", d a375sh.status);
+create function takes(status) returns int language sql as 'select 1';
+select attname, atttypid::regtype from pg_attribute where attrelid = 'made'::regclass and attnum > 0 order by attnum;
+select proargtypes[0]::regtype from pg_proc where proname = 'takes';
+select 'status'::regtype, '_status'::regtype, 'amount'::regtype, to_regtype('int4');
+select row(3)::status, array[row(4)]::_status;
+select * from a375sh.orders;
+-- A composite type's attributes: it is found by its relation, so a sequence hides it too.
+create type a375sh.pair as (a int, b text);
+create table a375sh.pairs (p a375sh.pair);
+insert into a375sh.pairs values (row(1, 'kept'));
+create sequence a375sh_app.pair;
+alter type pair drop attribute b;
+alter type pair add attribute c int;
+alter type pair alter attribute a type text;
+drop sequence a375sh_app.pair;
+create table a375sh_app.pair (b int);
+alter type pair drop attribute b cascade;
+drop type pair cascade;
+select * from a375sh.pairs;
+-- An array type hides a type of its name as well.
+create type a375sh_app.tag as enum ('t');
+create type a375sh._tag as enum ('u');
+create table a375sh.tags (t a375sh._tag);
+drop type _tag cascade;
+create table tagged (t _tag);
+select atttypid::regtype from pg_attribute where attrelid = 'tagged'::regclass and attname = 't';
+create table a375sh_app.box2 (z int);
+create type a375sh._box2 as enum ('v');
+create table a375sh.boxes (b a375sh._box2);
+drop type _box2 cascade;
+-- One whose name was taken has another; its first name is free again.
+create type a375sh_app._lamp as enum ('w');
+create type a375sh_app.lamp as enum ('x');
+drop type a375sh_app._lamp;
+create type a375sh._lamp as enum ('y');
+create table lit (l _lamp);
+select atttypid::regtype from pg_attribute where attrelid = 'lit'::regclass and attname = 'l';
+drop type _lamp cascade;
+-- Temporary ones come first of all.
+create temp table level (q text);
+create type a375sh.level as enum ('low');
+create table a375sh.logs (l a375sh.level);
+drop type level cascade;
+create temp table uses (l level);
+select attrelid::regclass, atttypid::regtype = 'a375sh.level'::regtype as theirs from pg_attribute where attname = 'l' and attrelid in ('uses'::regclass, 'a375sh.logs'::regclass) order by 2;
+-- What isn't a type doesn't hide one, nor a schema later in the path.
+create sequence a375sh_app.colour;
+create type a375sh.colour as enum ('red');
+create table paint (c colour);
+drop type colour cascade;
+set search_path = a375sh, a375sh_app;
+select 'open'::status;
+drop table a375sh_app.paint, made;
+drop function takes;
+drop type status cascade;
+select * from a375sh.orders;
+drop table uses, level;
+set client_min_messages = warning;
+drop schema a375sh_app, a375sh cascade;
