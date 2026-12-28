@@ -266,3 +266,25 @@ async fn v5_planning_high_views() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     other.await.unwrap();
 }
+
+/// A SELECT that turns out to be one group, because a query inside it asks for an aggregate of its rows, is remembered by
+/// where it stands. A view's query stands in a text of its own: one at the same place must stay what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_a_view_at_the_same_place_is_no_group() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 10), (2, 20), (3, 30); CREATE VIEW v AS SELECT 1 AS a FROM t LIMIT 100; CREATE VIEW w AS SELECT id AS a FROM t UNION ALL SELECT 5 FROM t; CREATE VIEW d AS SELECT DISTINCT n AS a FROM t").await;
+    let mut wrong = Vec::new();
+    for mode in ["DEFAULT", "''"] {
+        all(&mut c, &format!("SET sql_mode = {mode}")).await;
+        for (from, sum) in [("v", 3), ("w", 21), ("d", 60)] {
+            // The view's text is longer than it was written: the statement goes through every length it may have.
+            for pad in 0..260 {
+                let q = format!("SELECT (SELECT SUM({from}.a)) AS s{} FROM {from}", "x".repeat(pad % 60) + &" ".repeat(pad - pad % 60));
+                let said = c.run(&q).await;
+                if said != sum.to_string() { wrong.push(format!("{mode}, {from}, {} long: {said:?}, not {sum}", q.len())); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
