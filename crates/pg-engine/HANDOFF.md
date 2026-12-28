@@ -50786,3 +50786,12 @@ had asked about (`catch_up`, indexes on columns only: no function runs for a clo
 
 **A unique index let duplicates in**: `CREATE UNIQUE INDEX ON t ((k::d))`, `d` declared with a nondeterministic collation, was keyed under the default one; the planner didn't use such an index. A
 coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key. Open: pg_index.indcollation and pg_attribute show the default collation for every key that is an expression (`lower(z)` too). An index on a cast to a domain without constraints orders rows but isn't used for `=`: the query's cast has become the bare column. A partition key that is an expression (`(z || '')`, `(k::d)`) still compares under the default collation: `A` isn't placed where `a` is (no query was found to lose rows by it); it needs a derived collation stored in `PartKeyCol`, as tables that exist must keep their rows' places.
+
+**A unique index let duplicates in**: `CREATE UNIQUE INDEX ON t ((k::d))`, `d` declared with a nondeterministic collation, was keyed under the default one, as was a partition key; the planner didn't use such an index. A
+coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key. Open: pg_index.indcollation and pg_attribute show the default collation for every key that is an expression (`lower(z)` too).
+coercion carries its domain's collation now (`DomainCoerce::coll`), and `result_collation` reads it: the binder asked the catalog, which `result_collation` doesn't have. Format 6 builds such indexes again. Golden a371_domain_key.
+
+### Small forms beside 18.6 (a371-61)
+
+- `ROWS FROM (f(), ..)` and `WITH ORDINALITY` over a `RETURNS void LANGUAGE sql` function were refused by the check of its last statement; a void function in FROM that isn't SQL gives an empty value, not NULL (`void_rows`, `start_srf`).
+- A window's PARTITION BY and ORDER BY keys without one collation raise 42P21, as GROUP BY's do. `DISTINCT ON (max(n) OVER ())` matches an ORDER BY written alike (window calls are bound apart, as sub-selects are). Golden a371_small_forms.

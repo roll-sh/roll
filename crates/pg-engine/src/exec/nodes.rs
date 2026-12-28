@@ -4289,6 +4289,8 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
             let v = (call.func.imp)(&args, &fc)?;
             let row = match (&v, call.ncols) {
                 (Value::Record(fields), n) if n > 1 => fields.as_ref().clone(),
+                // (A void result is a non-null empty value: `eval` too.)
+                (Value::Null, _) if call.ty == crate::types::DataType::Void => vec![Value::Text(Arc::from(""))],
                 _ => vec![v],
             };
             Ok(Box::new(std::iter::once(Ok(row))))
