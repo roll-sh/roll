@@ -161,10 +161,16 @@ pub fn frames(mut raw: Bytes, first: Lsn, last: Lsn) -> anyhow::Result<Vec<Frame
 }
 
 pub fn pack(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut z = zstd::stream::Encoder::new(Vec::new(), 1)?;
+    // (A large one that doesn't get smaller would grow into twice its size.)
+    let room = if raw.len() < CHUNK { 0 } else { raw.len() + raw.len() / 1000 + 100 };
+    let mut z = zstd::stream::Encoder::new(Vec::with_capacity(room), 1)?;
     z.include_checksum(true)?;
     std::io::Write::write_all(&mut z, raw)?;
-    Ok(z.finish()?)
+    let mut packed = z.finish()?;
+    if room > 0 {
+        packed.shrink_to_fit();
+    }
+    Ok(packed)
 }
 
 /// At most `limit` bytes: what is stored doesn't size an allocation.
@@ -183,20 +189,25 @@ pub fn unpack_json<T: for<'a> Deserialize<'a>>(packed: &[u8]) -> anyhow::Result<
     Ok(serde_json::from_slice(&unpack(packed, MAX_JSON)?)?)
 }
 
-fn assemble(header: &Header, chunks: &[Vec<u8>]) -> anyhow::Result<Bytes> {
+fn assemble(header: &Header, mut chunks: Vec<Vec<u8>>) -> anyhow::Result<Bytes> {
     let header = pack_json(header)?;
-    let mut out = Vec::with_capacity(8 + header.len() + chunks.iter().map(Vec::len).sum::<usize>());
+    let mut out = Vec::with_capacity(8 + header.len());
     out.put_slice(MAGIC);
     out.put_u32(header.len() as u32);
     out.put_slice(&header);
-    for c in chunks {
-        out.put_slice(c);
+    if chunks.len() == 1 && let Some(mut one) = chunks.pop() {
+        // It may be a very large frame: it stays where it is.
+        one.reserve_exact(out.len());
+        one.splice(0..0, out);
+        return Ok(one.into());
     }
+    out.reserve_exact(chunks.iter().map(Vec::len).sum());
+    chunks.iter().for_each(|c| out.put_slice(c));
     Ok(out.into())
 }
 
 pub fn encode_fence(fences: Vec<Fence>) -> anyhow::Result<Bytes> {
-    assemble(&Header { fences, ..Default::default() }, &[])
+    assemble(&Header { fences, ..Default::default() }, Vec::new())
 }
 
 /// A segment, and its entries with offsets into it.
@@ -204,30 +215,34 @@ pub fn encode(batches: &[Batch], notes: &[Note]) -> anyhow::Result<(Bytes, Vec<E
     let (mut chunks, mut entries): (Vec<Vec<u8>>, Vec<Entry>) = (Vec::new(), Vec::new());
     let (mut offset, mut open) = (0u64, Vec::new());
     let mut of_open = 0;
-    let mut finish = |open: &mut Vec<u8>, entries: &mut [Entry]| -> anyhow::Result<()> {
+    let mut finish = |open: &[u8], entries: &mut [Entry]| -> anyhow::Result<()> {
         let packed = pack(open)?;
         for e in entries {
             (e.at.offset, e.at.packed, e.at.raw) = (offset, packed.len() as u64, open.len() as u64);
         }
         offset += packed.len() as u64;
         chunks.push(packed);
-        open.clear();
         Ok(())
     };
     for b in batches {
         let at = Span { offset: 0, packed: 0, raw: 0, start: open.len() as u64, len: b.raw.len() as u64 };
-        open.extend_from_slice(&b.raw);
         entries.push(Entry { tenant: b.id.to_string(), epoch: b.epoch, first: b.first, last: b.last, ms: b.ms, at });
-        if open.len() >= CHUNK {
-            finish(&mut open, &mut entries[of_open..])?;
+        // One that is a chunk by itself isn't copied.
+        let alone = open.is_empty() && b.raw.len() >= CHUNK;
+        if !alone {
+            open.extend_from_slice(&b.raw);
+        }
+        if alone || open.len() >= CHUNK {
+            finish(if alone { &b.raw } else { &open }, &mut entries[of_open..])?;
+            open.clear();
             of_open = entries.len();
         }
     }
     if of_open < entries.len() {
-        finish(&mut open, &mut entries[of_open..])?;
+        finish(&open, &mut entries[of_open..])?;
     }
     let mut header = Header { entries, fences: Vec::new(), notes: notes.to_vec() };
-    let data = assemble(&header, &chunks)?;
+    let data = assemble(&header, chunks)?;
     let body = data.len() as u64 - offset;
     for e in &mut header.entries {
         e.at.offset += body;
