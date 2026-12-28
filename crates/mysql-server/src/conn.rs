@@ -192,7 +192,8 @@ impl<E: Engine> Node<E> {
                     return Box::pin(conn.over(next)).await;
                 }
                 conn.entry.handle.idle(Some(conn.used));
-                let (came, since) = waited(conn.idle()).await;
+                let mut since = None;
+                let came = conn.idle(&mut since).await;
                 conn.entry.handle.idle(None);
                 next = match came {
                     Next::Go => {
@@ -358,7 +359,8 @@ impl<E: Engine> Conn<E> {
     }
 
     /// Wait for the next command; the session goes to sleep if it takes long.
-    async fn idle(&mut self) -> Next {
+    /// `since`: when it began to wait, if it did.
+    async fn idle(&mut self, since: &mut Option<std::time::Instant>) -> Next {
         let (now, wait) = (Instant::now(), self.settings.wait_timeout);
         let (until, awake_until) = (now + wait, now + wait.min(self.node.cfg.max_wait));
         let input = self.wire.input.get_mut();
@@ -378,7 +380,7 @@ impl<E: Engine> Conn<E> {
             tokio::select! {
                 biased;
                 _ = killed => return Next::Close(None),
-                r = self.wire.input.get_mut().more(false) => return self.arrived(r),
+                r = waited(now.into_std(), since, self.wire.input.get_mut().more(false)) => return self.arrived(r),
                 // While a transaction is open, it says when that may last no longer.
                 _ = close.cancelled() => return Next::Close(None),
                 _ = tokio::time::sleep_until(awake_until) => return self.inactive(),
@@ -401,7 +403,7 @@ impl<E: Engine> Conn<E> {
         let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
         tokio::select! {
             biased;
-            r = self.wire.input.get_mut().more(true) => self.arrived(r),
+            r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => self.arrived(r),
             _ = close.cancelled() => Next::Close(None),
             _ = tokio::time::sleep_until(until) => self.inactive(),
             _ = stopping.cancelled() => {
@@ -571,13 +573,15 @@ impl<E: Engine> Conn<E> {
         let r = match Command::decode(&payload, self.capabilities) {
             Ok(command) => {
                 asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
-                // These wait for a place on their own: who waits with a statement still listens.
-                let has_gate = matches!(command, Command::Query(_) | Command::Execute { .. } | Command::Prepare(_));
-                let runs = (!has_gate).then(|| self.runs());
-                let answer = std::pin::pin!(self.answer(command, &payload));
-                match runs {
-                    Some(runs) => Gate::new(&runs, answer).await,
-                    None => answer.await,
+                // The first three wait for a place on their own: who waits with a statement still listens. And who says goodbye
+                // holds locks that others may wait for.
+                let has_gate = matches!(command, Command::Query(_) | Command::Execute { .. } | Command::Prepare(_) | Command::Quit);
+                // (Not one future for both: it is large, and what is pinned is moved first.)
+                if has_gate {
+                    self.answer(command, &payload).await
+                } else {
+                    let runs = self.runs();
+                    Gate::new(&runs, std::pin::pin!(self.answer(command, &payload))).await
                 }
             }
             Err(_) => Err(Error::Malformed.into()),
