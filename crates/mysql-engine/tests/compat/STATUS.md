@@ -15,7 +15,7 @@ In capitals: rows that are wrong.
 | 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 11 | 28 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
-| 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
+| 5 | 9 | 14 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
 | 4 | 13 | 39 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
@@ -36,11 +36,11 @@ In capitals: rows that are wrong.
 | 2 | 4 | 5 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 3 | 5 | column definitions: extra binary, extra multiple_key, extra part_key | apps/hibernate: `select c1_0.name,count(o1_0.id),sum(o1_0.total) from customers c1_0 left join orders o1_0 on c1_0.id=o1_0.cust` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
+| 2 | 3 | 4 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/hibernate: `select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_0.id rows ` |
 | 2 | 3 | 4 | column definitions: extra binary, length of var_string, no no_default_value, … | apps/hibernate: `select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made,c1_0.name` |
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
 | 2 | 2 | 21 | column definitions: extra auto_increment, extra part_key, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 4 | column definitions: charset, extra binary, extra no_default_value, … | apps/hibernate: `SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(D` |
-| 2 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/hibernate: `select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_0.id rows ` |
 | 2 | 2 | 2 | answer: ORDER OF ROWS | apps/hibernate: `SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD` |
 | 1 | 13 | 51 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 8 | 13 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
@@ -96,16 +96,15 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 3 | 18 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 4 | 19 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 3 | 17 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 3 | 7 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 3 | 6 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 3 | 6 | column definitions: extra binary, extra part_key, extra pri_key | query/enum_in_expressions: `SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id` |
 | 0 | 3 | 3 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
 | 0 | 2 | 20 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
-| 0 | 2 | 15 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 2 | 10 | 1292 22007 Incorrect datetime value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> v` |
 | 0 | 2 | 8 | 1292 22007 Incorrect date value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> y` |
-| 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
@@ -132,11 +131,12 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | column definitions: charset, length of var_string | session/client_collations: `SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION('a'), COLLATION(CONCAT(1, 'a'))` |
 | 0 | 1 | 2 | column definitions: extra part_key, extra pri_key, type longlong is long | session/prepared_forms: `SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id` |
 | 0 | 1 | 2 | column definitions: no binary, table | query/rollup: `SELECT y, SUM(n) FROM s GROUP BY y WITH ROLLUP` |
+| 0 | 1 | 2 | no error where MySQL has 1032 | types/json_array_index: `INSERT INTO u VALUES (8, '[1,8]') ON DUPLICATE KEY UPDATE id = id + 100` |
 | 0 | 1 | 2 | no error where MySQL has 1210 | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
 | 0 | 1 | 1 | 1099 HY000 Table '…' was locked with a READ lock and can'… | session/locked_programs: `INSERT INTO t VALUES (2)` |
-| 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CAST-ing data to array of values' | types/json: `CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))` |
+| 0 | 1 | 1 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_STORAGE_SIZE()' | types/json: `SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'PS_CURRENT_THREAD_ID()' | session/processes: `SELECT PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()), PS_THREAD_ID(0)` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'an enabled event: this database sleeps while nobody uses it, and nothing would wake it for the event'…' | ddl/programs: `CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM l` |
@@ -189,7 +189,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5945 of 6168 answers right (311 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 6034 of 6255 answers right (315 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -197,7 +197,7 @@ What applications meet first comes first (`before_on.txt`).
 
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
-| 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
+| 3 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
 | 1 | 23 | a hexadecimal or bit literal beside a whole-number column (id = 0x32) is read as its text: wrong rows, also in UPDATE and DELETE | types/hex_beside |
 
 ### What the applications' wrong answers are
@@ -409,7 +409,8 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/dates | 114 | 114 | 0 |
 | types/functions | 19 | 22 | 3 |
 | types/hex_beside | 22 | 23 | 0 |
-| types/json | 21 | 29 | 13 |
+| types/json | 26 | 29 | 13 |
+| types/json_array_index | 84 | 87 | 4 |
 | types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
 | types/strict | 47 | 49 | 0 |
