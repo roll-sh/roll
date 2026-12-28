@@ -60,8 +60,6 @@ pub struct Engine {
     pub(crate) turns: Arc<crate::exec::turns::Turns>,
     /// What its statements hold of the memory.
     pub(crate) held: crate::exec::place::All,
-    /// And of that, who waits for more without giving back what they have.
-    pub(crate) stuck: crate::exec::place::Stuck,
     pub(crate) status: Status,
 }
 
@@ -107,7 +105,6 @@ impl Engine {
             room: options.room,
             turns: Arc::default(),
             held: Default::default(),
-            stuck: Default::default(),
             status: Status::default(),
         }))
     }

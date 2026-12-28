@@ -340,6 +340,11 @@ impl Hold {
         n > self.budget.small && self.budget.held.lock().waiting.iter().any(|w| !w.to.is_closed() && (w.who.database == self.who.database || w.who.owner == self.who.owner))
     }
 
+    /// [`Budget::left`] of whose this is.
+    pub fn left(&self) -> usize {
+        self.budget.left(&self.who)
+    }
+
     /// The most that this one's database may hold in all, and what it holds now.
     pub fn of_database(&self) -> (usize, usize) {
         let (database, owner) = self.budget.bounds(&self.who);
