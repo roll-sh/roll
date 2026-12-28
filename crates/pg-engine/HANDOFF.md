@@ -50435,6 +50435,16 @@ its length statistics are made without one, as for a type that has none. Golden 
 send timeout (`SEND_LOOK`, 100 ms, set once), after which a send looks whether its session was terminated, and goes on waiting if not. As in 18.6 (ProcessClientWriteInterrupt) a cancel or a statement_timeout doesn't end the wait, and after a send was given up nothing more goes out, the FATAL neither: the client has
 part of a message. Test: `a_client_that_does_not_read_holds_its_session_until_a_termination` (tests/backend_lifecycle.rs).
 
+**lock_timeout and transaction_timeout set inside a statement count at once** (agent 375, cand/a375-13, 2026-12-28). A transaction copied both, and deadlock_timeout, when a statement started: a DO block's or function's `SET LOCAL lock_timeout`,
+`set_config` and a function's `SET lock_timeout` clause were for the next statement, so a migration written that way waited for its locks without a limit, and one that lifted the limit for a step still ran into it. The session's settings and its open
+transaction now share one `txn::limits::Limits`, which every assignment writes (`Settings::assigned`: SET, RESET, a SET clause, what a savepoint, an exception block or a function's end puts back, a reload), and each wait reads. A copy of the settings has
+its own, a procedure's next transaction gets a new one once the settings of the old are undone, a prepared transaction has none. statement_timeout stays the one there
+was when the statement started, as in 18.6.
+transaction_timeout's clock starts at BEGIN (it started at the first statement that read or locked something: `Session::ensure_txn`) and is then assign_transaction_timeout's: a SET starts it unless it runs, whatever length it was started with (raising or lowering it in a transaction changes nothing), 0 stops it, what a savepoint puts back does neither, and an error
+the session reports stops it for the rest of the transaction (PostgresMain's disable_all_timeouts), so a failed block isn't ended by it. A transaction of the server's own that wants other limits gets its own `Limits`; don't write the session's.
+Tests: `changed_limit_cases` and the fourth deadlock in tests/wire_waits.rs, recorded from 18.6.
+Open, older: `UPDATE pg_settings SET setting = ..` is 42501; 18.6's rule makes it a set_config.
+
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
 CASCADE. A table that is a member has no row type listed beside it here, so letting only its type go says "is not a member"; 18.6 does it.

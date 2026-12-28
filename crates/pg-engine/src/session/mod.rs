@@ -517,9 +517,8 @@ pub struct Session {
     /// The server's loop clears `cancel` when it waits for the client (else a transaction's
     /// start does: an embedded caller's cancel ends with the statement it meant).
     pub reads_clear_cancel: bool,
-    /// The running statement's waits are armed (`exec::arm_statement_waits`): its
-    /// statement_timeout runs from when it started, across everything it does. Each
-    /// statement of a query string and each extended-protocol message starts it afresh.
+    /// The running statement's timeout is armed (`exec::arm_statement_timeout`): it runs from when
+    /// it started, across everything it does. Each statement of a query string and each extended-protocol message starts it afresh.
     waits_armed: bool,
     /// Its notification listener (`listener`).
     listener: std::cell::OnceCell<crate::notify::ListenerHandle>,
@@ -841,18 +840,7 @@ impl Session {
             );
             (after(v), e.fatal())
         });
-        // (transaction_timeout SET in the block and not yet armed by a statement runs from
-        // now.)
-        let tt = st.hot().transaction_timeout;
-        let txn = self.txn.as_ref().and_then(|t| {
-            let mut t = t.borrow_mut();
-            if tt <= 0 {
-                t.txn_deadline = None;
-            } else if t.txn_deadline.is_none() {
-                t.txn_deadline = Some(after(tt));
-            }
-            t.txn_deadline
-        });
+        let txn = st.limits().deadline();
         match (idle, txn) {
             (Some((i, e)), Some(d)) if i <= d => Some((i, e)),
             (_, Some(d)) => Some((d, crate::txn::locks::transaction_timeout())),
@@ -1034,16 +1022,9 @@ impl Session {
         txn.backend_proc = Some(self.state.proc.clone());
         self.state.proc.set_owner(txn.id);
         self.state.temp_used.set(false);
-        let lt = self.state.settings.borrow().lock_timeout();
-        if lt > 0 {
-            txn.lock_timeout = Some(std::time::Duration::from_millis(lt as u64));
-        }
-        // StartTransaction: transaction_timeout runs from here.
-        let tt = self.state.settings.borrow().hot().transaction_timeout;
-        if tt > 0 {
-            txn.txn_deadline =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(tt as u64));
-        }
+        // (A block's run since its BEGIN, before anything needed its transaction.)
+        let block = self.status != TxnStatus::Idle;
+        txn.limits = if block { self.state.settings.borrow().limits() } else { self.state.settings.borrow_mut().start_limits() };
         txn_settings(&self.state, iso, ro);
         if self.status == TxnStatus::Idle {
             default_deferrable(&self.state);
@@ -1296,6 +1277,7 @@ impl Session {
             // now, not at the ROLLBACK (their ParameterStatus goes with the error).
             if self.status == TxnStatus::InBlock {
                 self.state.settings.borrow_mut().abort_level();
+                self.state.settings.borrow().limits().stop();
                 self.top_aborted = !self.txn.as_ref().is_some_and(|t| t.borrow().in_savepoint());
             }
             let first = self.status == TxnStatus::InBlock;
@@ -1382,6 +1364,7 @@ impl Session {
         self.implicit = false;
         self.txn_time = Self::now();
         self.txn_opts = Some(opts);
+        self.state.settings.borrow_mut().start_limits();
         self.chain_base = None;
         self.status = TxnStatus::InBlock;
     }
@@ -1413,7 +1396,7 @@ impl Session {
                 t.deferrable = self.state.settings.borrow().bool("transaction_deferrable");
             }
             if !std::mem::replace(&mut self.waits_armed, true) {
-                crate::exec::arm_statement_waits(&mut t, &self.state.settings.borrow());
+                crate::exec::arm_statement_timeout(&mut t, &self.state.settings.borrow());
             }
             t.begin_statement(!self.state.no_snapshot.get())?;
             if let Some(s) = &self.utility_snapshot {
@@ -4071,6 +4054,7 @@ impl Session {
                     set_deferrable(&self.state, &t.options);
                     self.txn_time = self.txn_start_time();
                     self.txn_opts = Some((iso, ro));
+                    self.state.settings.borrow_mut().start_limits();
                 }
                 self.chain_base = None;
                 self.status = TxnStatus::InBlock;
@@ -4231,6 +4215,7 @@ impl Session {
         self.finish_txn(commit && !failed)?;
         self.status = TxnStatus::InBlock;
         self.txn_opts = opts;
+        self.state.settings.borrow_mut().start_limits();
         match deferrable {
             Some(d) => {
                 let mut st = self.state.settings.borrow_mut();
@@ -4520,7 +4505,7 @@ impl Session {
                 // The owner is locked until the database is there (shdepLockAndCheckObject).
                 let mut txn = self.state.db.begin(Isolation::ReadCommitted, false, self.cancel.clone());
                 txn.lock_peer = Some(self.state.lock_owner);
-                txn.lock_timeout = Some(self.state.settings.borrow().lock_timeout()).filter(|t| *t > 0).map(|t| std::time::Duration::from_millis(t as u64));
+                txn.limits = self.state.settings.borrow_mut().start_limits();
                 if let Some(oid) = Some(owner_oid).filter(|o| *o >= crate::catalog::FIRST_USER_OID) {
                     let key = crate::txn::locks::object_key(0, crate::session::ddl::ROLE_CLASS, oid, 0);
                     cluster.lock_shared(&mut txn, &key, crate::txn::locks::LockMode::AccessShare)?;
@@ -4826,16 +4811,9 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         next.vxid = ctx.sess.proc.begin();
         next.backend_proc = Some(ctx.sess.proc.clone());
         ctx.sess.proc.set_owner(next.id);
-        next.lock_timeout = t.lock_timeout;
         // (statement_timeout is the statement's, across its transactions: a CONCURRENTLY
-        // command's waits in its later ones time out as 18.6's do. transaction_timeout runs
-        // from each StartTransaction.)
+        // command's waits in its later ones time out as 18.6's do.)
         next.deadline = t.deadline;
-        next.deadlock_timeout = t.deadlock_timeout;
-        let tt = ctx.sess.settings.borrow().hot().transaction_timeout;
-        if tt > 0 {
-            next.txn_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(tt as u64));
-        }
         next.seq_last = t.seq_last.clone();
         next
     };
@@ -4857,6 +4835,8 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         .settings
         .borrow_mut()
         .end_transaction(commit && r.is_ok());
+    // (Only now: until its end, what the old transaction sets is for its own waits.)
+    ctx.txn.borrow_mut().limits = ctx.sess.settings.borrow_mut().start_limits();
     crate::exec::pgstat::clear_snapshot(ctx.sess);
     txn_settings(ctx.sess, iso, ro);
     // Cursors end with the transaction, except holdable ones and those a loop is reading.
