@@ -811,7 +811,6 @@ impl Typing<'_> {
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         let c = self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
         let several = list.len() > 1;
-        let mut last: Option<By> = None;
         let list: Vec<_> = list.into_iter().map(|b| {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
@@ -823,10 +822,6 @@ impl Typing<'_> {
             if several && a.ty.kind == Kind::Time && b.ty.is_string() && !matches!(b.kind, ExprKind::Const(_)) {
                 by.0.by = As::Time;
             }
-            if let Some(last) = &last {
-                by.0.share(&last.0);
-            }
-            last = Some(by.clone());
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
