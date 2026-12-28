@@ -476,8 +476,9 @@ async fn a_new_beginning_cant_be_brought_about() {
         println!("pieces of {piece} ms, a pause of {pause} ms: who pauses has {:.2} places, the small commands {small:.2}", of(had.load(SeqCst)));
         all.push(small);
     }
-    // (While the other pauses they alone have the places, and with the cap's first rule they had 0.45 to 0.5 beside pieces of 300 ms.)
-    assert!(all[1] > 0.28 && all[3] > 0.25, "{all:?}");
+    // (While the other pauses they alone have the places. Beside pieces of 300 ms they had 0.12 to 0.18 when a new beginning could be
+    // brought about, and 0.24 to 0.96 since, on several machines.)
+    assert!(all[1] > 0.2 && all[3] > 0.2, "{all:?}");
 }
 
 /// Two places, six customers who always wait with pieces of 20 ms, and one with pieces of 100 ms on so many connections. One that asks
