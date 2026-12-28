@@ -10,7 +10,7 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 35 | 193 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 36 | 229 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 13 | 42 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
@@ -97,14 +97,14 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
-| 0 | 15 | 250 | answer: affected rows, id or info | query/day_of_a_query: `UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE id = 1)` |
+| 0 | 16 | 269 | answer: affected rows, id or info | query/day_of_a_query: `UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE id = 1)` |
 | 0 | 13 | 229 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 12 | 127 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 11 | 185 | answer: no warning 1292 | query/day_of_a_query: `SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id` |
 | 0 | 8 | 116 | 1292 22007 Incorrect date value: '…' | query/day_of_a_query: `UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.y)` |
 | 0 | 8 | 44 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
 | 0 | 5 | 53 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
-| 0 | 4 | 25 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
+| 0 | 5 | 26 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
 | 0 | 3 | 60 | 1292 22007 Truncated incorrect DOUBLE value: '' | session/changes_refused: `UPDATE t SET k=k WHERE y BETWEEN 90 AND ''` |
 | 0 | 3 | 26 | answer: extra warning 1292 | query/orphans_loose: `DELETE FROM sessions WHERE user_ref NOT IN (SELECT id FROM users)` |
@@ -113,6 +113,7 @@ In capitals: rows that are wrong.
 | 0 | 3 | 14 | 1292 22007 Incorrect time value: '…' | types/numbers_beside_dates: `UPDATE a JOIN k o ON a.i = o.h SET a.z = a.z` |
 | 0 | 3 | 10 | 1292 22007 Truncated incorrect time value: '…' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
 | 0 | 3 | 9 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 3 | 7 | 1292 22007 Truncated incorrect INTEGER value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN z AND 'x'` |
 | 0 | 3 | 6 | column definitions: extra binary, extra part_key, extra pri_key | query/enum_in_expressions: `SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id` |
 | 0 | 2 | 17 | 1292 22007 Truncated incorrect datetime value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL` |
 | 0 | 2 | 8 | answer: no warning 1585 | ddl/routines: `SELECT abs(-5), test.abs(-5)` |
@@ -121,7 +122,6 @@ In capitals: rows that are wrong.
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 5 | 1292 22007 Incorrect time value: ' ' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9` |
 | 0 | 2 | 5 | column definitions: extra binary, type longlong is long | query/made_once: `SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m ORDER BY m` |
-| 0 | 2 | 4 | 1292 22007 Truncated incorrect INTEGER value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN z AND 'x'` |
 | 0 | 2 | 3 | 1292 22007 Incorrect date value: '' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE d BETWEEN 5 AND ''` |
 | 0 | 2 | 3 | 1292 22007 Truncated incorrect DECIMAL value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = CONCAT('x')` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
@@ -229,7 +229,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 17535 of 20024 answers right (1170 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 18698 of 21245 answers right (1171 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -320,11 +320,19 @@ Known, and left as they are (whoever finds them again needn't report them):
     '2024-01-01' + INTERVAL x DAY are 1292 here and done there. (Of a VARCHAR both refuse it.) Nothing is changed.
   - d BETWEEN '2024-02-30' AND '2024-02-29 12:00' of a DATE, both sent: with an index on d nothing there, and what is up to the end without
     one. Here always that. (query/date_ranges_sent)
-  - The digits of a DECIMAL in a text column: of an aggregate by itself (AVG(n) has nine there, MIN(COALESCE(n, 0)) 0 and not 0.00), of a user
-    variable, of INSERT ... SELECT DISTINCT, of a choice between constants alone (GREATEST(1.5, 2) is 2 there), of a quotient that comes out of
-    a derived table or a UNION, and of a FLOAT (0.1 is 0.10000000149011612 there).
+  - GREATEST and LEAST of two DECIMALs that are equal but for their digits (0.00 and 0.000000): which of the two is stored in a text column.
+  - The digits of a DECIMAL in a text column: a 0 that was calculated is a bare 0 there, and has those of its kind here where it comes from
+    an aggregate, a derived table or a SELECT DISTINCT (MIN(COALESCE(n, 0)) too). Of a user variable: as a query shows it, here. Of a
+    derived table with a LIMIT and of a UNION: as they show it, on both, but for a sent value's 30 zeros here. Of a FLOAT: 0.1 here, and
+    0.10000000149011612 there. It is always the same number.
+  - AVG(i / 3) with a GROUP BY, into a DOUBLE: 1.3333 there and 1.33333333 here. Without a GROUP BY both have the longer one.
   - IF(id = 1, ?, n) and CASE of a DECIMAL and a sent text that is no number, in a query: the text there, 0 here.
-  - The year 0 of CAST(? AS YEAR) in a query: 0 there, 0000 here.
+  - The year 0 of CAST(? AS YEAR) in a query: 0 there, 0000 here. CAST('1e2' AS YEAR) of a sent text: 2001 there, NULL here.
+  - What is chosen with a sent value (COALESCE(n, ?)) is said to be NOT NULL here, in a query's columns and in a new table's; with an unsigned
+    column and a whole number it is a BIGINT UNSIGNED here, and a DECIMAL(20,0) there. The values are the same.
+  - How wide a chosen or calculated DOUBLE or DECIMAL is said to be, by one: a sign more there. And the flag `binary` of a UNION's columns.
+  - No note 1265 where a quotient loses digits in a DECIMAL column of INSERT ... SELECT.
+  - A DOUBLE of 1e20 into a VARCHAR(4): 1e20 there, 1406 here.
   - 1e-400 into a DECIMAL: 1366 there (1292 of a CAST), 0 here.
   - A number with a word after a blank ('5 x'), or a blank alone, in a VARCHAR(60) or VARBINARY(60) beside a number, in a change: done there,
     1292 here.
@@ -485,7 +493,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/collations | 37 | 38 | 1 |
 | types/compare | 20 | 25 | 3 |
 | types/dates | 114 | 114 | 0 |
-| types/digits_into_texts | 2463 | 2499 | 146 |
+| types/digits_into_texts | 2467 | 2499 | 146 |
 | types/functions | 19 | 22 | 3 |
 | types/greatest_of_dates | 9 | 16 | 0 |
 | types/hex_beside | 22 | 23 | 0 |
@@ -496,6 +504,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/null_beside_unfit | 41 | 55 | 0 |
 | types/numbers_beside_dates | 137 | 151 | 0 |
 | types/numbers_into_tables | 777 | 857 | 154 |
+| types/quotients_into_columns | 1159 | 1221 | 1 |
 | types/refused_changes | 29 | 68 | 0 |
 | types/sent_and_stored | 79 | 97 | 3 |
 | types/sent_bounds | 759 | 998 | 0 |

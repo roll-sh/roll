@@ -124,12 +124,11 @@ impl Binder<'_> {
                         name: n.name.name.clone(),
                     }));
                 }
-                let texts = columns.iter().map(|c| Ok(table.columns[*c].ty.to_type()?.is_string())).collect::<Result<Vec<_>, Error>>()?;
-                if self.has_params && matches!(q.body, ast::QueryBody::Select(_)) {
-                    self.into_texts = texts.clone();
-                }
+                // Into whatever column a number goes, it goes as it was calculated, not rounded to what the query would show: a quotient has
+                // more digits than that.
+                self.kept_items = if matches!(q.body, ast::QueryBody::Select(_)) { columns.len() } else { 0 };
                 let q = self.query(&q);
-                self.into_texts.clear();
+                self.kept_items = 0;
                 let mut q = q?;
                 if q.counts.is_some() {
                     return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());
@@ -137,15 +136,7 @@ impl Binder<'_> {
                 if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }
-                if let Some(list) = q.listed_mut() {
-                    let its: Vec<Option<Type>> = list.iter_mut().zip(&texts).map(|(e, text)| {
-                        if *text {
-                            typing::with_its_digits(e);
-                        }
-                        text.then(|| e.ty.clone())
-                    }).collect();
-                    q.columns.iter_mut().zip(its).for_each(|(c, ty)| if let Some(ty) = ty.filter(|t| t.kind == mysql_types::Kind::Decimal) { c.ty = ty });
-                }
+                q.goes_into_columns(columns.len());
                 Some(q)
             }
             ast::InsertSource::Values(_) | ast::InsertSource::Listed { .. } => None,
@@ -165,8 +156,9 @@ impl Binder<'_> {
                 ast::InsertSource::Query(_) => Source::Query(query.take().unwrap()),
                 ast::InsertSource::Values(rows) => {
                     let mut out = Vec::with_capacity(rows.len());
-                    // What a parameter is by its column; most statements have none.
-                    let types: Vec<Type> = if self.has_params { columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()? } else { vec![] };
+                    // What a parameter is by its column, and the digits of a number that is calculated; most statements have neither.
+                    let calculates = rows.iter().flatten().any(|e| !matches!(e.kind, ast::ExprKind::Literal(_) | ast::ExprKind::Default(_)));
+                    let types: Vec<Type> = if self.has_params || calculates { columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()? } else { vec![] };
                     for (n, row) in rows.iter().enumerate() {
                         // `VALUES ()` is a row of defaults.
                         if row.len() != columns.len() && !(row.is_empty() && i.columns.as_ref().is_none_or(Vec::is_empty)) {
