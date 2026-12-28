@@ -38,6 +38,20 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     (node, cluster)
 }
 
+/// Which of two nodes has a database, the first or not, once it's where it stays: a node that has just joined takes its
+/// share of them. (Both know of both: until then the first believes that all of them belong with it.)
+async fn first_has(id: &str, a: &Cluster, b: &Cluster) -> bool {
+    let key = format!("mysql:db:{id}");
+    let home = |c: &Cluster| c.owns(&key) && c.preferred(&key).is_some_and(|n| n.id == c.node_id());
+    let settled = async {
+        while a.nodes().len() < 2 || b.nodes().len() < 2 || !home(a) && !home(b) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), settled).await.expect("some node has it");
+    home(a)
+}
+
 async fn count(c: &mut Conn) -> i64 {
     c.query_first("SELECT COUNT(*) FROM t").await.unwrap().unwrap()
 }
@@ -264,15 +278,7 @@ async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_r
         let (b, cb) = join(&shared, &store, "node-b").await;
         let (id, url) = a.create("d").await;
         a.connect(&url).await.unwrap().query_drop("SELECT 1 FROM DUAL WHERE 2 = 2").await.unwrap();
-        // Where it stays: a node that has just joined takes its share of the databases.
-        let home = |c: &Cluster| c.owns(&format!("mysql:db:{id}")) && c.preferred(&format!("mysql:db:{id}")).is_some_and(|n| n.id == c.node_id());
-        let settled = async {
-            while !home(&ca) && !home(&cb) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(20), settled).await.expect("some node has it");
-        let (owner, cluster) = if home(&ca) { (&a, &ca) } else { (&b, &cb) };
+        let (owner, cluster) = if first_has(&id, &ca, &cb).await { (&a, &ca) } else { (&b, &cb) };
         let mut held = a.connect(&url).await.unwrap();
         held.query_drop("BEGIN").await.unwrap();
         held.query_drop("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
@@ -339,14 +345,7 @@ async fn a_statement_ends_with_its_client_wherever_that_came_in() {
     for sql in ["CREATE TABLE t (id INT PRIMARY KEY, v BIGINT)", "INSERT INTO t VALUES (1, 0), (2, 0)", "CREATE TABLE s (n INT PRIMARY KEY)", &format!("INSERT INTO s VALUES {}", numbers.join(", "))] {
         c.query_drop(sql).await.unwrap();
     }
-    let home = |c: &Cluster| c.owns(&format!("mysql:db:{id}")) && c.preferred(&format!("mysql:db:{id}")).is_some_and(|n| n.id == c.node_id());
-    let settled = async {
-        while !home(&ca) && !home(&cb) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), settled).await.expect("some node has it");
-    let (owner, other) = if home(&ca) { (&a, &b) } else { (&b, &a) };
+    let (owner, other) = if first_has(&id, &ca, &cb).await { (&a, &b) } else { (&b, &a) };
     let (mut looks, mut locks) = (owner.connect(&url).await.unwrap(), owner.connect(&url).await.unwrap());
     let joins = "SELECT COUNT(*) FROM s a JOIN s b JOIN s c JOIN s d WHERE a.n + b.n + c.n + d.n = -1".to_string();
     let calls = format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM s", "QUOTE(".repeat(20), ")".repeat(20));
