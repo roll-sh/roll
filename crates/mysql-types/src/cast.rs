@@ -896,7 +896,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     }
                 }
                 Value::Real(r) => r.round_ties_even() as i128,
-                Value::Json(_) => json_number(v, from, "INTEGER", name, env)?.round().clamp(-1e30, 1e30) as i128,
+                Value::Json(_) => json_integer(v, from, name, env)?,
                 Value::Decimal(d) => whole(d),
                 _ => to_i128(v, from, env)?,
             };
@@ -907,7 +907,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             }
             if to.unsigned { Value::UInt(c as u64) } else { Value::Int(c as i64) }
         }
-        Kind::Year | Kind::Bit if matches!(v, Value::Json(_)) => {
+        Kind::Bit if matches!(v, Value::Json(_)) => {
             return store(&Value::Bytes(text_of(v, from, env)?), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env);
         }
         Kind::Year => {
@@ -927,6 +927,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
                 _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
+                Value::Json(_) => (json_integer(v, from, name, env)?, false),
                 _ if is_negative(v) => (-1, false),
                 _ => (rounded(v, from, env)?, false),
             };
@@ -1269,6 +1270,28 @@ fn whole(d: &Decimal) -> i128 {
 
 fn round_micros(x: i64, fsp: u8, truncate: bool) -> i64 {
     Time(x).round(fsp, truncate).0
+}
+
+/// What a column of whole numbers takes of a document: a double rounded to the even one, a text only if it is a whole number.
+fn json_integer(v: &Value, from: &Type, name: &str, env: &mut Env) -> Result<i128> {
+    let Value::Json(j) = v else { return to_i128(v, from, env) };
+    Ok(match &***j {
+        Json::Decimal(d) => whole(d),
+        Json::Double(r) => {
+            if !(i64::MIN as f64..=u64::MAX as f64).contains(r) {
+                env.strict(3155, format!("Out of range JSON value for CAST to INTEGER from column {name} at row {}", env.row))?;
+            }
+            r.round_ties_even() as i128
+        }
+        Json::String(s) => {
+            let (n, all) = parse_int(s.as_bytes());
+            if !all {
+                env.strict(3156, format!("Invalid JSON value for CAST to INTEGER from column {name} at row {}", env.row))?;
+            }
+            n
+        }
+        _ => json_number(v, from, "INTEGER", name, env)? as i128,
+    })
 }
 
 fn json_number(v: &Value, from: &Type, what: &str, name: &str, env: &mut Env) -> Result<f64> {
