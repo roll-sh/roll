@@ -41,8 +41,8 @@ export function useRepoActions(repo: string, wanted: boolean) {
 }
 
 /** Whether there's something to show: jobs to move, or jobs that are here. Not where GitHub's own machines are free, or roll has none. */
-export function offersMove(s: RepoActions | null | undefined): s is RepoActions {
-  return !!s && (s.moves.length > 0 || s.here > 0) && s.needs !== "machines" && s.needs !== "github" && s.needs !== "public" && s.needs !== "organisation";
+export function offersMove(s: RepoActions): boolean {
+  return (s.moves.length > 0 || s.here > 0) && s.needs !== "machines" && s.needs !== "github" && s.needs !== "public" && s.needs !== "organisation";
 }
 
 export function MoveActions({ repo, state, onChange }: { repo: string; state: RepoActions; onChange: (s: RepoActions) => void }) {

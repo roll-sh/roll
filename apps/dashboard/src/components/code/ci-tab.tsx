@@ -186,7 +186,7 @@ function NoRuns({ repo, hasChecks }: { repo: string; hasChecks: boolean }) {
         <Connecting shape="lines" rows={4} label="Reading how this repository is tested…" />
       </div>
     );
-  if (offersMove(actions))
+  if (actions && offersMove(actions))
     return (
       <div className="space-y-8 px-3 py-6">
         <MoveActions repo={repo} state={actions} onChange={setActions} />

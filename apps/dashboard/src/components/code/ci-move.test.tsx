@@ -26,7 +26,7 @@ const state = (more: Partial<RepoActions> = {}): RepoActions => ({
 
 function Page() {
   const [s, setS] = useRepoActions("acme/web", true);
-  return offersMove(s) ? <MoveActions repo="acme/web" state={s} onChange={setS} /> : <p>nothing to move</p>;
+  return s && offersMove(s) ? <MoveActions repo="acme/web" state={s} onChange={setS} /> : <p>nothing to move</p>;
 }
 
 beforeEach(() => resetApi());
