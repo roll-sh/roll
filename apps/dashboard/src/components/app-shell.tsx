@@ -23,23 +23,23 @@ import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
 import { PaletteHost } from "./palette";
 import { Sidebar } from "./workspace/sidebar";
+import { isSheet } from "@/lib/public-sheet";
+import { historyIndex, wasAt } from "@/lib/sheet-state";
+import "./sheet/sheet.css";
 
 /**
  * Every dashboard page's frame, Linear's inverted L on the agents surface's ladder
  * (docs/code/agents-design.md): the sidebar (projects, the month's spend) flush on the base, the
  * page an inset panel with its top bar (the crumb, the page's buttons, the agents, sign-in), and
- * the ⌘K "Ask roll" palette (palette.tsx). `bleed` gives the page the whole panel under the top bar (the
- * project canvas) instead of the centred column; `wide` gives the column the room a page of
- * side-by-side panels needs (Home); `full` gives it the panel's whole width, gutters kept
- * (repositories: file lists, READMEs and diffs read better with the room).
+ * the ⌘K "Ask roll" palette (palette.tsx). A page has the panel's whole width between its gutters:
+ * the frame never centres or caps it. A form or a text to read sets its own width inside. `bleed`
+ * drops the gutters and the page's scroll too (the project canvas).
  */
 export function AppShell({
   crumb,
   actions,
   bleed = false,
   ownHeader = false,
-  wide = false,
-  full = false,
   crumbOnPhone = false,
   flush = false,
   sidebar = <Sidebar />,
@@ -50,8 +50,6 @@ export function AppShell({
   bleed?: boolean;
   /** The page supplies its own toolbar. Keep the shell menu on phones. */
   ownHeader?: boolean;
-  wide?: boolean;
-  full?: boolean;
   /** On a phone the crumb, not the logo: for a page with no title of its own (a project's canvas). */
   crumbOnPhone?: boolean;
   /** The page brings its own column, gutters and `<main>` (a repository's pages in a project). */
@@ -70,8 +68,15 @@ export function AppShell({
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
   const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   useEffect(() => rememberPlace(place), [place]);
-  // The page's column: its top bar and its content share it.
-  const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
+  // What a public page opened from here lies on (lib/public-sheet.ts). The title comes a moment after the page.
+  useEffect(() => {
+    // On the way out the address is already the sheet's, a moment before this page goes.
+    if (isSheet(place.split("?")[0])) return;
+    const keep = () => wasAt({ href: place, name: document.title.split(" · ")[0].replace(/^roll$/, "Home") || "Home", index: historyIndex() });
+    keep();
+    const t = setTimeout(keep, 300);
+    return () => clearTimeout(t);
+  }, [place]);
 
   useEffect(() => setDrawer(false), [pathname]);
   // The teammate panel docks beside the page (components/bots/teammate-host.tsx, at the document's
@@ -119,10 +124,9 @@ export function AppShell({
             <AgentsControl pill={false} />
             {!ownHeader && (
               <header data-titlebar className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl print:hidden">
-                {/* The bar's contents sit on the page's own column (the same width and gutters as
-                    `main` below), so the crumb starts where the content starts and the buttons end
-                    where it ends; a page that bleeds has the whole bar. */}
-                <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
+                {/* The same gutters as `main` below, so the crumb starts where the content starts
+                    and the buttons end where it ends. */}
+                <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : "md:px-6"}`}>
                   {menu}
                   <span className={crumbOnPhone ? "md:hidden max-sm:hidden" : "md:hidden"}>
                     <MarkLogo size={15} />
@@ -155,7 +159,7 @@ export function AppShell({
                 </ShellMenu.Provider>
               </div>
             ) : (
-              <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 print:pb-0 ${column}`}>
+              <main id="main" tabIndex={-1} className="w-full flex-1 px-4 py-6 outline-none md:px-6 print:pb-0">
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             )}
@@ -186,7 +190,7 @@ export function AppShell({
 }
 
 /** The sidebar on a phone, over the page: a modal dialog (focus in and kept there, Escape closes it). */
-function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+export function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactNode }) {
   const panel = useRef<HTMLElement>(null);
   useModal(panel, onClose);
   return (

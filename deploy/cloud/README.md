@@ -779,7 +779,9 @@ stack update's change reaches the nodes even if a deploy got in its way.
   scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`). Scale-in
   waits 10 minutes.
 - Instances follow the nodes: the ECS capacity provider adds and removes them. Keep
-  `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary.
+  `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary. An
+  update after which no node fits today's instances (a larger `NodeMemory`) needs `2 × MaxNodes`: empty
+  ones go only once no node waits for an instance.
 - Every instance is on-demand by default: `OnDemandInstances` (3, one per zone) and
   `OnDemandAbovePercent` (100) for deploy spares, the canary and scale-out. Spot can run out in a
   zone: on the first deploy it left one zone empty and a deploy's spare unlaunchable. Lower
@@ -794,8 +796,10 @@ stack update's change reaches the nodes even if a deploy got in its way.
 
   ```sh
   aws autoscaling start-instance-refresh --region us-east-1 --auto-scaling-group-name <group> \
-    --preferences '{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200}'
+    --preferences '{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200, "ScaleInProtectedInstances": "Refresh"}'
   ```
+
+  ECS protects every instance that has a node, and without the last preference the refresh waits an hour for that to end, and fails.
 
 ## Alarms
 

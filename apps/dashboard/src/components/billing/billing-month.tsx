@@ -1,17 +1,17 @@
 import { Moon } from "lucide-react";
 import { useState } from "react";
-import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type Statement } from "@/lib/billing-api";
-import { isInternal, monthName, monthView, nanos, productLabel, ratio, spendBy, usdOf, type MonthView } from "@/lib/billing-view";
+import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type StatementLine } from "@/lib/billing-api";
+import { isInternal, monthName, monthView, nameOf, nanos, ratio, usdOf, type MonthView } from "@/lib/billing-view";
 import { useAction } from "../use-action";
 import { btn, ErrorNote, input, primary } from "../ui";
 
-/** A card on the billing page: flat, a hairline, a title row. */
+/** A part of the billing page: its name, something beside it, and what it holds straight on the page. */
 export function Card({ id, title, aside, children, className = "" }: { id?: string; title: string; aside?: React.ReactNode; children: React.ReactNode; className?: string }) {
   return (
-    <section id={id} className={`scroll-mt-20 min-w-0 rounded-xl border border-line bg-panel ${className}`}>
-      <div className="flex min-h-11 items-center justify-between gap-3 px-4 pt-3 pb-1">
-        <h2 className="text-[13px] font-semibold tracking-[-0.015em]">{title}</h2>
-        {aside && <div className="text-[12.5px] text-subtle">{aside}</div>}
+    <section id={id} className={`scroll-mt-20 min-w-0 ${className}`}>
+      <div className="mb-2 flex min-h-8 items-center justify-between gap-4">
+        <h2 className="text-[15px] font-[555] tracking-[-0.025em]">{title}</h2>
+        {aside && <div className="text-[12.5px] text-muted">{aside}</div>}
       </div>
       {children}
     </section>
@@ -31,15 +31,15 @@ export function ThisMonth({ summary, now }: { summary: BillingSummary; now: numb
   if (isInternal(summary)) return <InternalMonth summary={summary} v={v} />;
   return (
     <Card id="month" title={monthName(summary.period)} aside={`${Math.round(v.through * 100)}% through · ends ${dayOf(v.ends)}`}>
-      <div className="px-4 pb-4">
+      <div>
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-          <span className="font-mono text-[28px] leading-9 font-semibold tracking-[-0.05em] tabular-nums">{formatUsd(summary.usage_usd)}</span>
-          <span className="text-[12.5px] text-muted">
-            used of <span className="font-mono text-fg">{formatUsd(summary.included_usd)}</span> included
+          <span className="text-[34px] leading-10 font-[560] tracking-[-0.045em] tabular-nums">{formatUsd(summary.usage_usd)}</span>
+          <span className="text-[13.5px] text-muted">
+            used of <span className="text-fg tabular-nums">{formatUsd(summary.included_usd)}</span> included
           </span>
         </div>
         <UsageMeter v={v} capped={summary.capped} />
-        <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+        <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
           <Figure label="Left of included" value={formatUsd(usdOf(v.left))} />
           <Figure label="Overage so far" value={formatUsd(summary.overage_usd)} hint={free ? "Free has none" : v.cap == null ? "No cap" : `cap ${formatUsd(usdOf(v.cap))}`} />
           <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint={v.held ? (v.cap === 0n ? "where it stops" : "held at the cap") : v.projectedOverage > 0n ? `${formatUsd(usdOf(v.projectedOverage))} past included` : "within included"} />
@@ -58,12 +58,12 @@ export function ThisMonth({ summary, now }: { summary: BillingSummary; now: numb
 function InternalMonth({ summary, v }: { summary: BillingSummary; v: MonthView }) {
   return (
     <Card id="month" title={monthName(summary.period)} aside={`${Math.round(v.through * 100)}% through · ends ${dayOf(v.ends)}`}>
-      <div className="px-4 pb-4">
+      <div>
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-          <span className="font-mono text-[28px] leading-9 font-semibold tracking-[-0.05em] tabular-nums">{formatUsd(summary.usage_usd)}</span>
-          <span className="text-[12.5px] text-muted">used at list price, none of it charged</span>
+          <span className="text-[34px] leading-10 font-[560] tracking-[-0.045em] tabular-nums">{formatUsd(summary.usage_usd)}</span>
+          <span className="text-[13.5px] text-muted">used at list price, none of it charged</span>
         </div>
-        <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+        <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
           <Figure label="Due" value={formatUsd("0")} hint="never charged" />
           <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint="at list price" />
         </dl>
@@ -76,7 +76,7 @@ function Figure({ label, value, hint }: { label: string; value: string; hint?: s
   return (
     <div className="min-w-0">
       <dt className="text-[12.5px] text-subtle">{label}</dt>
-      <dd className="mt-0.5 truncate font-mono text-[14px] font-medium tracking-[-0.02em] tabular-nums">{value}</dd>
+      <dd className="mt-0.5 truncate text-[15px] font-medium tracking-[-0.02em] tabular-nums">{value}</dd>
       {hint && <dd className="truncate text-[12px] text-subtle">{hint}</dd>}
     </div>
   );
@@ -119,72 +119,22 @@ export function UsageMeter({ v, capped }: { v: Pick<MonthView, "usage" | "includ
   );
 }
 
-/** Where this month's money went: by product, then each resource (machines first). */
-export function SpendBreakdown({ statement, names }: { statement: Statement | null; names: Map<string, string> }) {
-  if (!statement) return null;
-  const { products, resources } = spendBy(statement.lines);
-  const top = products[0]?.amount ?? 0n;
-  return (
-    <Card title="Spend" aside={statement.lines.length ? `${resources.length} ${resources.length === 1 ? "resource" : "resources"}` : undefined}>
-      {statement.lines.length === 0 ? (
-        <p className="px-4 pb-4 text-[12.5px] text-subtle">Nothing used yet this month. A machine costs nothing while it sleeps.</p>
-      ) : (
-        <>
-          <ul className="space-y-2 px-4 pb-3">
-            {products.map((p) => (
-              <li key={p.key} className="flex items-center gap-3 text-[12.5px]">
-                <span className="w-24 shrink-0 truncate text-muted">{productLabel(p.product)}</span>
-                <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-fg/[0.06]">
-                  <i className="block h-full min-w-[3px] rounded-full bg-fg/60" style={{ width: `${ratio(p.amount, top) * 100}%` }} />
-                </span>
-                <span className="w-20 text-right font-mono text-[12px] tabular-nums">{formatUsd(usdOf(p.amount))}</span>
-              </li>
-            ))}
-          </ul>
-          <table className="w-full border-t border-line text-[12.5px]">
-            <thead className="sr-only">
-              <tr>
-                <th>Resource</th>
-                <th>What</th>
-                <th>Amount</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {resources.map((r) => (
-                <tr key={r.key}>
-                  <td className="py-2 pl-4 align-top">
-                    <Resource id={r.resource} name={r.resource ? names.get(r.resource) : undefined} />
-                    <span className="block text-[12px] text-subtle">{productLabel(r.product)}</span>
-                    {/* A phone has no room for the What column: what it was goes under it. */}
-                    <span className="block text-[12px] text-muted sm:hidden">{r.description}</span>
-                  </td>
-                  <td className="py-2 pr-3 align-top text-muted max-sm:hidden">{r.description}</td>
-                  <td className="py-2 pr-4 text-right align-top font-mono text-[12px] tabular-nums">{formatUsd(usdOf(r.amount))}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-    </Card>
-  );
-}
-
-/** What happens at the cap, in plain words: the same sentence wherever the cap shows. */
-/** A line's resource: its name, with its id under it, or the id alone when it has no name. */
-export function Resource({ id, name }: { id: string | null; name: string | undefined }) {
-  if (!name) return <span className="block font-mono text-[12px]">{id}</span>;
+/** A line's resource in a statement: its name, or its id where only that is known. A machine has both: it's what the invoice is checked by. */
+export function Resource({ line, names }: { line: StatementLine; names: Map<string, string> }) {
+  const name = nameOf(line, names);
+  if (!name) return <span className="block font-mono text-[12px]">{line.resource}</span>;
   return (
     <>
       <span className="block text-[13px] font-medium">{name}</span>
-      <span className="block font-mono text-[12px] text-subtle">{id}</span>
+      {line.product === "machines" && <span className="block font-mono text-[12px] text-subtle">{line.resource}</span>}
     </>
   );
 }
 
+/** What happens at the cap, in plain words: the same sentence wherever the cap shows. */
 export function CapWords() {
   return (
-    <p className="flex gap-2 text-[12px] leading-relaxed text-muted">
+    <p className="flex gap-2 text-[12.5px] leading-relaxed text-muted">
       <Moon className="mt-0.5 size-3.5 shrink-0 text-subtle" strokeWidth={1.5} />
       <span>
         At the cap, machines go to sleep and nothing new starts. Nothing is deleted: raise the cap, or wait for the month to turn, and they can wake again.
@@ -212,13 +162,13 @@ export function SpendCap({ owner, summary, manages, onChanged }: { owner: Billin
   const current = free ? "None" : summary.cap_usd == null ? "No cap" : formatUsd(summary.cap_usd);
   return (
     <Card id="cap" title="Spend cap" aside={!free && summary.cap_usd != null ? (summary.cap_default ? "plan default" : "set by you") : undefined}>
-      <div className="space-y-3 px-4 pb-4">
+      <div className="space-y-3">
         <div className="flex items-baseline gap-2">
-          <span className="font-mono text-[20px] font-semibold tracking-[-0.04em] tabular-nums">{current}</span>
+          <span className="text-[20px] font-[560] tracking-[-0.035em] tabular-nums">{current}</span>
           {!free && summary.cap_usd != null && <span className="text-[12px] text-muted">past the included {formatUsd(summary.included_usd)}</span>}
         </div>
         {free ? (
-          <p className="text-[12px] leading-relaxed text-muted">Free stops at its included usage, so there&apos;s no cap to set. A paid plan lets usage go past it at list price, up to a cap you choose.</p>
+          <p className="text-[12.5px] leading-relaxed text-muted">Free stops at its included usage, so there&apos;s no cap to set. A paid plan lets usage go past it at list price, up to a cap you choose.</p>
         ) : (
           <CapWords />
         )}

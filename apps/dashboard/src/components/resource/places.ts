@@ -1,5 +1,6 @@
 import type { Can, CardKind, Place } from "./page";
 import { places as bucket } from "./bucket/places";
+import { places as ci } from "./ci/places";
 import { places as mcp_upstream } from "./mcp_upstream/places";
 import { places as nosql } from "./nosql/places";
 import { places as postgres } from "./postgres/places";
@@ -15,7 +16,7 @@ import { places as tasks } from "./tasks/places";
 
 /** Settings are as wide in every kind. */
 const settings = { column: 984 };
-const kinds: Partial<Record<CardKind, readonly Place[]>> = { bucket, mcp_upstream, mysql: serverless, nosql, postgres, queue, redis, repo, search, secrets, service, sqlite: serverless, stream, tasks };
+const kinds: Partial<Record<CardKind, readonly Place[]>> = { bucket, ci, mcp_upstream, mysql: serverless, nosql, postgres, queue, redis, repo, search, secrets, service, sqlite: serverless, stream, tasks };
 /** The places of every kind that has a page, for ⌘K to find without opening one. */
 const all = Object.fromEntries(Object.entries(kinds).map(([kind, places]) => [kind, places.map((p) => (p.id === "settings" ? { ...settings, ...p } : p))])) as typeof kinds;
 /** With `can`, the ones this person may open. */

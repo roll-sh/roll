@@ -1,0 +1,723 @@
+>>> 0bda3ac2 s1 CREATE DATABASE stored_dates
+  ok 1
+>>> c5c59ce4 s1 USE stored_dates
+  ok 0
+>>> af09ac2a s1 SELECT DATE_ADD('9999-12-31', INTERVAL 1 DAY)
+# DATE_ADD('9999-12-31', INTERVAL 1 DAY) string(116,31) charset 255
+  = DATE_ADD('9999-12-31', INTERVAL 1 DAY)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> d0bfa34f s1 CREATE TABLE c0 (id INT PRIMARY KEY, v DATE)
+  ok 0
+>>> 1266ef5e s1 INSERT INTO c0 VALUES (1, DATE_ADD('9999-12-31', INTERVAL 1 DAY))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 18b2d8a1 s1 CREATE TABLE c1 (id INT PRIMARY KEY, v DATETIME)
+  ok 0
+>>> 11e9eb64 s1 INSERT INTO c1 VALUES (2, DATE_ADD('9999-12-31', INTERVAL 1 DAY))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> f759a50b s1 CREATE TABLE c2 (id INT PRIMARY KEY, v VARCHAR(40))
+  ok 0
+>>> 1860b932 s1 INSERT INTO c2 VALUES (3, DATE_ADD('9999-12-31', INTERVAL 1 DAY))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> acb537d1 s1 SELECT DATE('9999-12-31') + INTERVAL 1 DAY
+# DATE('9999-12-31') + INTERVAL 1 DAY date(10) charset 63 binary
+  = DATE('9999-12-31') + INTERVAL 1 DAY
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> 457890ce s1 INSERT INTO c0 VALUES (4, DATE('9999-12-31') + INTERVAL 1 DAY)
+  error 1441 22008 Datetime function: datetime field overflow
+>>> c38b7cbe s1 INSERT INTO c1 VALUES (5, DATE('9999-12-31') + INTERVAL 1 DAY)
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 1f9fc2d2 s1 INSERT INTO c2 VALUES (6, DATE('9999-12-31') + INTERVAL 1 DAY)
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 6aa46cad s1 SELECT '9999-12-31 23:59:59' + INTERVAL 1 SECOND
+# '9999-12-31 23:59:59' + INTERVAL 1 SECOND string(116,31) charset 255
+  = '9999-12-31 23:59:59' + INTERVAL 1 SECOND
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> afba99d3 s1 INSERT INTO c0 VALUES (7, '9999-12-31 23:59:59' + INTERVAL 1 SECOND)
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 0a56c8ed s1 INSERT INTO c1 VALUES (8, '9999-12-31 23:59:59' + INTERVAL 1 SECOND)
+  error 1441 22008 Datetime function: datetime field overflow
+>>> fc70a783 s1 INSERT INTO c2 VALUES (9, '9999-12-31 23:59:59' + INTERVAL 1 SECOND)
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 24385312 s1 SELECT DATE_ADD('9999-12-31', INTERVAL 1 MONTH)
+# DATE_ADD('9999-12-31', INTERVAL 1 MONTH) string(116,31) charset 255
+  = DATE_ADD('9999-12-31', INTERVAL 1 MONTH)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> a2f13ad0 s1 INSERT INTO c0 VALUES (10, DATE_ADD('9999-12-31', INTERVAL 1 MONTH))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 1888bbb6 s1 INSERT INTO c1 VALUES (11, DATE_ADD('9999-12-31', INTERVAL 1 MONTH))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> cdf5ed0c s1 INSERT INTO c2 VALUES (12, DATE_ADD('9999-12-31', INTERVAL 1 MONTH))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> f0b57e59 s1 SELECT DATE_ADD('2024-01-01', INTERVAL 8000 YEAR)
+# DATE_ADD('2024-01-01', INTERVAL 8000 YEAR) string(116,31) charset 255
+  = DATE_ADD('2024-01-01', INTERVAL 8000 YEAR)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> 25d56642 s1 INSERT INTO c0 VALUES (13, DATE_ADD('2024-01-01', INTERVAL 8000 YEAR))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> d8ed50c2 s1 INSERT INTO c1 VALUES (14, DATE_ADD('2024-01-01', INTERVAL 8000 YEAR))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 4dab9aca s1 INSERT INTO c2 VALUES (15, DATE_ADD('2024-01-01', INTERVAL 8000 YEAR))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 088d68d8 s1 SELECT ADDDATE('9999-12-31', 1)
+# ADDDATE('9999-12-31', 1) string(116,31) charset 255
+  = ADDDATE('9999-12-31', 1)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> 557313bc s1 INSERT INTO c0 VALUES (16, ADDDATE('9999-12-31', 1))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 291be2ae s1 INSERT INTO c1 VALUES (17, ADDDATE('9999-12-31', 1))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> a136ec4c s1 INSERT INTO c2 VALUES (18, ADDDATE('9999-12-31', 1))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 5ff971fa s1 SELECT SUBDATE('0001-01-01', 400)
+# SUBDATE('0001-01-01', 400) string(116,31) charset 255
+  = SUBDATE('0001-01-01', 400)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> 2a51fbdd s1 INSERT INTO c0 VALUES (19, SUBDATE('0001-01-01', 400))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> a6aeae92 s1 INSERT INTO c1 VALUES (20, SUBDATE('0001-01-01', 400))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> a0580752 s1 INSERT INTO c2 VALUES (21, SUBDATE('0001-01-01', 400))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 44da5c46 s1 SELECT TIMESTAMPADD(DAY, 1, '9999-12-31')
+# TIMESTAMPADD(DAY, 1, '9999-12-31') string(116,31) charset 255
+  = TIMESTAMPADD(DAY, 1, '9999-12-31')
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> c9cd8bb7 s1 INSERT INTO c0 VALUES (22, TIMESTAMPADD(DAY, 1, '9999-12-31'))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 30c699d1 s1 INSERT INTO c1 VALUES (23, TIMESTAMPADD(DAY, 1, '9999-12-31'))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> f7a40e4b s1 INSERT INTO c2 VALUES (24, TIMESTAMPADD(DAY, 1, '9999-12-31'))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> ec3654ca s1 SELECT TIMESTAMPADD(YEAR, 9000, '2024-01-01')
+# TIMESTAMPADD(YEAR, 9000, '2024-01-01') string(116,31) charset 255
+  = TIMESTAMPADD(YEAR, 9000, '2024-01-01')
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> 48ddfcf4 s1 INSERT INTO c0 VALUES (25, TIMESTAMPADD(YEAR, 9000, '2024-01-01'))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> c3d86b14 s1 INSERT INTO c1 VALUES (26, TIMESTAMPADD(YEAR, 9000, '2024-01-01'))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 06ea6454 s1 INSERT INTO c2 VALUES (27, TIMESTAMPADD(YEAR, 9000, '2024-01-01'))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 655de4ad s1 SELECT FROM_DAYS(3652424)
+# FROM_DAYS(3652424) date(10) charset 63 not_null binary
+  = FROM_DAYS(3652424)
+  9999-12-31
+  rows 1
+>>> df4eca10 s1 INSERT INTO c0 VALUES (28, FROM_DAYS(3652424))
+  ok 1
+>>> bb23cff6 s1 INSERT INTO c1 VALUES (29, FROM_DAYS(3652424))
+  ok 1
+>>> 70a959d5 s1 INSERT INTO c2 VALUES (30, FROM_DAYS(3652424))
+  ok 1
+>>> bfd49238 s1 SELECT FROM_DAYS(3652425)
+# FROM_DAYS(3652425) date(10) charset 63 not_null binary
+  = FROM_DAYS(3652425)
+  \N
+  rows 1
+  warning 1441 Datetime function: from_days field overflow
+>>> e00bfbe5 s1 INSERT INTO c0 VALUES (31, FROM_DAYS(3652425))
+  error 1441 22008 Datetime function: from_days field overflow
+>>> 4f577665 s1 INSERT INTO c1 VALUES (32, FROM_DAYS(3652425))
+  error 1441 22008 Datetime function: from_days field overflow
+>>> b34794f9 s1 INSERT INTO c2 VALUES (33, FROM_DAYS(3652425))
+  error 1441 22008 Datetime function: from_days field overflow
+>>> 7842bcc4 s1 SELECT FROM_DAYS(1e10)
+# FROM_DAYS(1e10) date(10) charset 63 not_null binary
+  = FROM_DAYS(1e10)
+  0000-00-00
+  rows 1
+>>> d8887d12 s1 INSERT INTO c0 VALUES (34, FROM_DAYS(1e10))
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'v' at row 1
+>>> 57655088 s1 INSERT INTO c1 VALUES (35, FROM_DAYS(1e10))
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'v' at row 1
+>>> 4669a3be s1 INSERT INTO c2 VALUES (36, FROM_DAYS(1e10))
+  ok 1
+>>> be2d64f5 s1 SELECT FROM_DAYS(365)
+# FROM_DAYS(365) date(10) charset 63 not_null binary
+  = FROM_DAYS(365)
+  0000-00-00
+  rows 1
+>>> e81fd8ac s1 INSERT INTO c0 VALUES (37, FROM_DAYS(365))
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'v' at row 1
+>>> ec4de2f8 s1 INSERT INTO c1 VALUES (38, FROM_DAYS(365))
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'v' at row 1
+>>> 966124fc s1 INSERT INTO c2 VALUES (39, FROM_DAYS(365))
+  ok 1
+>>> 2d820ce2 s1 SELECT MAKEDATE(9999, 366)
+# MAKEDATE(9999, 366) date(10) charset 63 binary
+  = MAKEDATE(9999, 366)
+  \N
+  rows 1
+>>> 17602013 s1 INSERT INTO c0 VALUES (40, MAKEDATE(9999, 366))
+  ok 1
+>>> 1ff40fb9 s1 INSERT INTO c1 VALUES (41, MAKEDATE(9999, 366))
+  ok 1
+>>> 85f207e3 s1 INSERT INTO c2 VALUES (42, MAKEDATE(9999, 366))
+  ok 1
+>>> c393ec59 s1 SELECT MAKEDATE(9999, 365)
+# MAKEDATE(9999, 365) date(10) charset 63 binary
+  = MAKEDATE(9999, 365)
+  9999-12-31
+  rows 1
+>>> 5216d803 s1 INSERT INTO c0 VALUES (43, MAKEDATE(9999, 365))
+  ok 1
+>>> e8290d6b s1 INSERT INTO c1 VALUES (44, MAKEDATE(9999, 365))
+  ok 1
+>>> ca7e14bf s1 INSERT INTO c2 VALUES (45, MAKEDATE(9999, 365))
+  ok 1
+>>> 7b14e841 s1 SELECT MAKEDATE(2024, 0)
+# MAKEDATE(2024, 0) date(10) charset 63 binary
+  = MAKEDATE(2024, 0)
+  \N
+  rows 1
+>>> 3dda1c38 s1 INSERT INTO c0 VALUES (46, MAKEDATE(2024, 0))
+  ok 1
+>>> 9a8f0e26 s1 INSERT INTO c1 VALUES (47, MAKEDATE(2024, 0))
+  ok 1
+>>> caf4d07c s1 INSERT INTO c2 VALUES (48, MAKEDATE(2024, 0))
+  ok 1
+>>> 5e0e4963 s1 SELECT MAKEDATE(10000, 1)
+# MAKEDATE(10000, 1) date(10) charset 63 binary
+  = MAKEDATE(10000, 1)
+  \N
+  rows 1
+>>> 7f7940d5 s1 INSERT INTO c0 VALUES (49, MAKEDATE(10000, 1))
+  ok 1
+>>> a6e25f80 s1 INSERT INTO c1 VALUES (50, MAKEDATE(10000, 1))
+  ok 1
+>>> 46ea2b50 s1 INSERT INTO c2 VALUES (51, MAKEDATE(10000, 1))
+  ok 1
+>>> 99ce5570 s1 SELECT LAST_DAY('9999-12-01')
+# LAST_DAY('9999-12-01') date(10) charset 63 binary
+  = LAST_DAY('9999-12-01')
+  9999-12-31
+  rows 1
+>>> 43e52e38 s1 INSERT INTO c0 VALUES (52, LAST_DAY('9999-12-01'))
+  ok 1
+>>> 2ff489e6 s1 INSERT INTO c1 VALUES (53, LAST_DAY('9999-12-01'))
+  ok 1
+>>> de8bf570 s1 INSERT INTO c2 VALUES (54, LAST_DAY('9999-12-01'))
+  ok 1
+>>> 6d1d64bd s1 SELECT LAST_DAY('2024-13-01')
+# LAST_DAY('2024-13-01') date(10) charset 63 binary
+  = LAST_DAY('2024-13-01')
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-01'
+>>> 5e7b8768 s1 INSERT INTO c0 VALUES (55, LAST_DAY('2024-13-01'))
+  error 1292 22007 Incorrect datetime value: '2024-13-01'
+>>> 71742adc s1 INSERT INTO c1 VALUES (56, LAST_DAY('2024-13-01'))
+  error 1292 22007 Incorrect datetime value: '2024-13-01'
+>>> c9e5374c s1 INSERT INTO c2 VALUES (57, LAST_DAY('2024-13-01'))
+  error 1292 22007 Incorrect datetime value: '2024-13-01'
+>>> ec227e70 s1 SELECT FROM_UNIXTIME(32536771199)
+# FROM_UNIXTIME(32536771199) datetime(19) charset 63 binary
+  = FROM_UNIXTIME(32536771199)
+  3001-01-18 23:59:59
+  rows 1
+>>> 86001a96 s1 INSERT INTO c0 VALUES (58, FROM_UNIXTIME(32536771199))
+  ok 1
+  note 1292 Incorrect date value: '3001-01-18 23:59:59' for column 'v' at row 1
+>>> ddb5ac08 s1 INSERT INTO c1 VALUES (59, FROM_UNIXTIME(32536771199))
+  ok 1
+>>> 61db80e9 s1 INSERT INTO c2 VALUES (60, FROM_UNIXTIME(32536771199))
+  ok 1
+>>> 53610d81 s1 SELECT FROM_UNIXTIME(32536771200)
+# FROM_UNIXTIME(32536771200) datetime(19) charset 63 binary
+  = FROM_UNIXTIME(32536771200)
+  \N
+  rows 1
+>>> 04c1cca9 s1 INSERT INTO c0 VALUES (61, FROM_UNIXTIME(32536771200))
+  ok 1
+>>> 16884789 s1 INSERT INTO c1 VALUES (62, FROM_UNIXTIME(32536771200))
+  ok 1
+>>> 81e34421 s1 INSERT INTO c2 VALUES (63, FROM_UNIXTIME(32536771200))
+  ok 1
+>>> 2e0c54b7 s1 SELECT FROM_UNIXTIME(-1)
+# FROM_UNIXTIME(-1) datetime(19) charset 63 binary
+  = FROM_UNIXTIME(-1)
+  \N
+  rows 1
+>>> 2a46b97e s1 INSERT INTO c0 VALUES (64, FROM_UNIXTIME(-1))
+  ok 1
+>>> 3f733d20 s1 INSERT INTO c1 VALUES (65, FROM_UNIXTIME(-1))
+  ok 1
+>>> 31063236 s1 INSERT INTO c2 VALUES (66, FROM_UNIXTIME(-1))
+  ok 1
+>>> f27c0b0a s1 SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH)
+# DATE_ADD('2024-01-31', INTERVAL 1 MONTH) string(116,31) charset 255
+  = DATE_ADD('2024-01-31', INTERVAL 1 MONTH)
+  2024-02-29
+  rows 1
+>>> 11ab542e s1 INSERT INTO c0 VALUES (67, DATE_ADD('2024-01-31', INTERVAL 1 MONTH))
+  ok 1
+>>> 123a14b2 s1 INSERT INTO c1 VALUES (68, DATE_ADD('2024-01-31', INTERVAL 1 MONTH))
+  ok 1
+>>> e97ef4ea s1 INSERT INTO c2 VALUES (69, DATE_ADD('2024-01-31', INTERVAL 1 MONTH))
+  ok 1
+>>> aa400f77 s1 SELECT DATE_ADD('2024-01-01', INTERVAL 1e10 DAY)
+# DATE_ADD('2024-01-01', INTERVAL 1e10 DAY) string(116,31) charset 255
+  = DATE_ADD('2024-01-01', INTERVAL 1e10 DAY)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> c3ee63d7 s1 INSERT INTO c0 VALUES (70, DATE_ADD('2024-01-01', INTERVAL 1e10 DAY))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 1c887361 s1 INSERT INTO c1 VALUES (71, DATE_ADD('2024-01-01', INTERVAL 1e10 DAY))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 008aca4b s1 INSERT INTO c2 VALUES (72, DATE_ADD('2024-01-01', INTERVAL 1e10 DAY))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> d873afe2 s1 SELECT TIMESTAMP('9999-12-31', '24:00:00')
+# TIMESTAMP('9999-12-31', '24:00:00') datetime(19) charset 63 binary
+  = TIMESTAMP('9999-12-31', '24:00:00')
+  \N
+  rows 1
+  warning 1441 Datetime function: add_time field overflow
+>>> 4ca5fdd1 s1 INSERT INTO c0 VALUES (73, TIMESTAMP('9999-12-31', '24:00:00'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> c84cd72d s1 INSERT INTO c1 VALUES (74, TIMESTAMP('9999-12-31', '24:00:00'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> 240065f9 s1 INSERT INTO c2 VALUES (75, TIMESTAMP('9999-12-31', '24:00:00'))
+  error 1441 22008 Datetime function: add_time field overflow
+>>> 45859442 s1 SELECT CAST('9999-12-31 23:59:59.9' AS DATETIME)
+# CAST('9999-12-31 23:59:59.9' AS DATETIME) datetime(19) charset 63 binary
+  = CAST('9999-12-31 23:59:59.9' AS DATETIME)
+  \N
+  rows 1
+  warning 1441 Datetime function: datetime field overflow
+>>> 5f970b5a s1 INSERT INTO c0 VALUES (76, CAST('9999-12-31 23:59:59.9' AS DATETIME))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 39e0dfd0 s1 INSERT INTO c1 VALUES (77, CAST('9999-12-31 23:59:59.9' AS DATETIME))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> b2fa572a s1 INSERT INTO c2 VALUES (78, CAST('9999-12-31 23:59:59.9' AS DATETIME))
+  error 1441 22008 Datetime function: datetime field overflow
+>>> fbe7e759 s1 SELECT CAST('10000-01-01' AS DATE)
+# CAST('10000-01-01' AS DATE) date(10) charset 63 binary
+  = CAST('10000-01-01' AS DATE)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '10000-01-01'
+>>> 5225e472 s1 INSERT INTO c0 VALUES (79, CAST('10000-01-01' AS DATE))
+  error 1292 22007 Incorrect datetime value: '10000-01-01'
+>>> 1106506f s1 INSERT INTO c1 VALUES (80, CAST('10000-01-01' AS DATE))
+  error 1292 22007 Incorrect datetime value: '10000-01-01'
+>>> a55ee7f3 s1 INSERT INTO c2 VALUES (81, CAST('10000-01-01' AS DATE))
+  error 1292 22007 Incorrect datetime value: '10000-01-01'
+>>> 1a13659f s1 SELECT STR_TO_DATE('2024-02-03', '%Y-%m-%d')
+# STR_TO_DATE('2024-02-03', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-02-03', '%Y-%m-%d')
+  2024-02-03
+  rows 1
+>>> ef74ec0a s1 INSERT INTO c0 VALUES (82, STR_TO_DATE('2024-02-03', '%Y-%m-%d'))
+  ok 1
+>>> 508f7e30 s1 INSERT INTO c1 VALUES (83, STR_TO_DATE('2024-02-03', '%Y-%m-%d'))
+  ok 1
+>>> 1f8783ce s1 INSERT INTO c2 VALUES (84, STR_TO_DATE('2024-02-03', '%Y-%m-%d'))
+  ok 1
+>>> 1927ce2b s1 SELECT STR_TO_DATE('2024-02-03 10:11:12', '%Y-%m-%d')
+# STR_TO_DATE('2024-02-03 10:11:12', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-02-03 10:11:12', '%Y-%m-%d')
+  2024-02-03
+  rows 1
+  warning 1292 Truncated incorrect date value: '2024-02-03 10:11:12'
+>>> 6eadc649 s1 INSERT INTO c0 VALUES (85, STR_TO_DATE('2024-02-03 10:11:12', '%Y-%m-%d'))
+  error 1292 22007 Truncated incorrect date value: '2024-02-03 10:11:12'
+>>> 908b2155 s1 INSERT INTO c1 VALUES (86, STR_TO_DATE('2024-02-03 10:11:12', '%Y-%m-%d'))
+  error 1292 22007 Truncated incorrect date value: '2024-02-03 10:11:12'
+>>> 87f1ca11 s1 INSERT INTO c2 VALUES (87, STR_TO_DATE('2024-02-03 10:11:12', '%Y-%m-%d'))
+  error 1292 22007 Truncated incorrect date value: '2024-02-03 10:11:12'
+>>> adcc920b s1 SELECT STR_TO_DATE('2024-02-03abc', '%Y-%m-%d')
+# STR_TO_DATE('2024-02-03abc', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-02-03abc', '%Y-%m-%d')
+  2024-02-03
+  rows 1
+  warning 1292 Truncated incorrect date value: '2024-02-03abc'
+>>> 494f4f14 s1 INSERT INTO c0 VALUES (88, STR_TO_DATE('2024-02-03abc', '%Y-%m-%d'))
+  error 1292 22007 Truncated incorrect date value: '2024-02-03abc'
+>>> 1bcbf48a s1 INSERT INTO c1 VALUES (89, STR_TO_DATE('2024-02-03abc', '%Y-%m-%d'))
+  error 1292 22007 Truncated incorrect date value: '2024-02-03abc'
+>>> 87c0b61d s1 INSERT INTO c2 VALUES (90, STR_TO_DATE('2024-02-03abc', '%Y-%m-%d'))
+  error 1292 22007 Truncated incorrect date value: '2024-02-03abc'
+>>> 4ee1552b s1 SELECT STR_TO_DATE('2024-02-03 ', '%Y-%m-%d')
+# STR_TO_DATE('2024-02-03 ', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-02-03 ', '%Y-%m-%d')
+  2024-02-03
+  rows 1
+>>> 7a0412e2 s1 INSERT INTO c0 VALUES (91, STR_TO_DATE('2024-02-03 ', '%Y-%m-%d'))
+  ok 1
+>>> 6ee92efe s1 INSERT INTO c1 VALUES (92, STR_TO_DATE('2024-02-03 ', '%Y-%m-%d'))
+  ok 1
+>>> 96be5486 s1 INSERT INTO c2 VALUES (93, STR_TO_DATE('2024-02-03 ', '%Y-%m-%d'))
+  ok 1
+>>> a7068e68 s1 SELECT STR_TO_DATE('2024-02-03', '%Y-%m-%d %H')
+# STR_TO_DATE('2024-02-03', '%Y-%m-%d %H') datetime(19) charset 63 binary
+  = STR_TO_DATE('2024-02-03', '%Y-%m-%d %H')
+  2024-02-03 00:00:00
+  rows 1
+>>> c41f7ede s1 INSERT INTO c0 VALUES (94, STR_TO_DATE('2024-02-03', '%Y-%m-%d %H'))
+  ok 1
+>>> 6adabae8 s1 INSERT INTO c1 VALUES (95, STR_TO_DATE('2024-02-03', '%Y-%m-%d %H'))
+  ok 1
+>>> 138f23d2 s1 INSERT INTO c2 VALUES (96, STR_TO_DATE('2024-02-03', '%Y-%m-%d %H'))
+  ok 1
+>>> 4c8bb265 s1 SELECT STR_TO_DATE('2024-02-30', '%Y-%m-%d')
+# STR_TO_DATE('2024-02-30', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-02-30', '%Y-%m-%d')
+  \N
+  rows 1
+  warning 1411 Incorrect datetime value: '2024-02-30' for function str_to_date
+>>> 9a292d06 s1 INSERT INTO c0 VALUES (97, STR_TO_DATE('2024-02-30', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-02-30' for function str_to_date
+>>> afc57bae s1 INSERT INTO c1 VALUES (98, STR_TO_DATE('2024-02-30', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-02-30' for function str_to_date
+>>> b9934856 s1 INSERT INTO c2 VALUES (99, STR_TO_DATE('2024-02-30', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-02-30' for function str_to_date
+>>> 4685a88f s1 SELECT STR_TO_DATE('2024-13-01', '%Y-%m-%d')
+# STR_TO_DATE('2024-13-01', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-13-01', '%Y-%m-%d')
+  \N
+  rows 1
+  warning 1411 Incorrect datetime value: '2024-13-01' for function str_to_date
+>>> da4364f7 s1 INSERT INTO c0 VALUES (100, STR_TO_DATE('2024-13-01', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-13-01' for function str_to_date
+>>> b442e0af s1 INSERT INTO c1 VALUES (101, STR_TO_DATE('2024-13-01', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-13-01' for function str_to_date
+>>> 607c6983 s1 INSERT INTO c2 VALUES (102, STR_TO_DATE('2024-13-01', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-13-01' for function str_to_date
+>>> 769e801d s1 SELECT STR_TO_DATE('abc', '%Y')
+# STR_TO_DATE('abc', '%Y') date(10) charset 63 binary
+  = STR_TO_DATE('abc', '%Y')
+  \N
+  rows 1
+  warning 1411 Incorrect datetime value: 'abc' for function str_to_date
+>>> 064cc960 s1 INSERT INTO c0 VALUES (103, STR_TO_DATE('abc', '%Y'))
+  error 1411 HY000 Incorrect datetime value: 'abc' for function str_to_date
+>>> d2d81ad2 s1 INSERT INTO c1 VALUES (104, STR_TO_DATE('abc', '%Y'))
+  error 1411 HY000 Incorrect datetime value: 'abc' for function str_to_date
+>>> 652bb2b8 s1 INSERT INTO c2 VALUES (105, STR_TO_DATE('abc', '%Y'))
+  error 1411 HY000 Incorrect datetime value: 'abc' for function str_to_date
+>>> f1ab00b0 s1 SELECT STR_TO_DATE('10:11:12x', '%H:%i:%s')
+# STR_TO_DATE('10:11:12x', '%H:%i:%s') time(10) charset 63 binary
+  = STR_TO_DATE('10:11:12x', '%H:%i:%s')
+  10:11:12
+  rows 1
+  warning 1292 Truncated incorrect time value: '10:11:12x'
+>>> 88869d3e s1 INSERT INTO c0 VALUES (106, STR_TO_DATE('10:11:12x', '%H:%i:%s'))
+  error 1292 22007 Truncated incorrect time value: '10:11:12x'
+>>> 0b2f0296 s1 INSERT INTO c1 VALUES (107, STR_TO_DATE('10:11:12x', '%H:%i:%s'))
+  error 1292 22007 Truncated incorrect time value: '10:11:12x'
+>>> 323e0f2e s1 INSERT INTO c2 VALUES (108, STR_TO_DATE('10:11:12x', '%H:%i:%s'))
+  error 1292 22007 Truncated incorrect time value: '10:11:12x'
+>>> a8a6ef34 s1 SELECT STR_TO_DATE('2024-02-03 10:11:12.5x', '%Y-%m-%d %H:%i:%s.%f')
+# STR_TO_DATE('2024-02-03 10:11:12.5x', '%Y-%m-%d %H:%i:%s.%f') datetime(26,6) charset 63 binary
+  = STR_TO_DATE('2024-02-03 10:11:12.5x', '%Y-%m-%d %H:%i:%s.%f')
+  2024-02-03 10:11:12.500000
+  rows 1
+  warning 1292 Truncated incorrect datetime value: '2024-02-03 10:11:12.5x'
+>>> afe18eb9 s1 INSERT INTO c0 VALUES (109, STR_TO_DATE('2024-02-03 10:11:12.5x', '%Y-%m-%d %H:%i:%s.%f'))
+  error 1292 22007 Truncated incorrect datetime value: '2024-02-03 10:11:12.5x'
+>>> 1dd308f0 s1 INSERT INTO c1 VALUES (110, STR_TO_DATE('2024-02-03 10:11:12.5x', '%Y-%m-%d %H:%i:%s.%f'))
+  error 1292 22007 Truncated incorrect datetime value: '2024-02-03 10:11:12.5x'
+>>> 5a559a52 s1 INSERT INTO c2 VALUES (111, STR_TO_DATE('2024-02-03 10:11:12.5x', '%Y-%m-%d %H:%i:%s.%f'))
+  error 1292 22007 Truncated incorrect datetime value: '2024-02-03 10:11:12.5x'
+>>> 1f328600 s1 SELECT STR_TO_DATE('2024-00-00', '%Y-%m-%d')
+# STR_TO_DATE('2024-00-00', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('2024-00-00', '%Y-%m-%d')
+  \N
+  rows 1
+  warning 1411 Incorrect datetime value: '2024-00-00' for function str_to_date
+>>> 07d5a781 s1 INSERT INTO c0 VALUES (112, STR_TO_DATE('2024-00-00', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-00-00' for function str_to_date
+>>> 3fbb8d45 s1 INSERT INTO c1 VALUES (113, STR_TO_DATE('2024-00-00', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-00-00' for function str_to_date
+>>> 498fa635 s1 INSERT INTO c2 VALUES (114, STR_TO_DATE('2024-00-00', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '2024-00-00' for function str_to_date
+>>> 170c982e s1 SELECT STR_TO_DATE('', '%Y-%m-%d')
+# STR_TO_DATE('', '%Y-%m-%d') date(10) charset 63 binary
+  = STR_TO_DATE('', '%Y-%m-%d')
+  \N
+  rows 1
+  warning 1411 Incorrect datetime value: '' for function str_to_date
+>>> a6447106 s1 INSERT INTO c0 VALUES (115, STR_TO_DATE('', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '' for function str_to_date
+>>> cb0d2c04 s1 INSERT INTO c1 VALUES (116, STR_TO_DATE('', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '' for function str_to_date
+>>> 12553646 s1 INSERT INTO c2 VALUES (117, STR_TO_DATE('', '%Y-%m-%d'))
+  error 1411 HY000 Incorrect datetime value: '' for function str_to_date
+>>> ebbe2a9b s1 CREATE TABLE x (id INT PRIMARY KEY, d DATE, t VARCHAR(40), n INT)
+  ok 0
+>>> 2fc1c039 s1 INSERT INTO x VALUES (1, '9999-12-31', '2024-02-03 10:11', 3652425), (2, '2024-12-31', '2024-02-03',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cf46ebb8 s1 SELECT id, d + INTERVAL 1 DAY FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.x
+# d + INTERVAL 1 DAY date(10) charset 63 binary
+  = id | d + INTERVAL 1 DAY
+  1 | \N
+  2 | 2025-01-01
+  rows 2
+  warning 1441 Datetime function: datetime field overflow
+>>> 35fea604 s1 INSERT INTO c1 SELECT 118, d + INTERVAL 1 DAY FROM x WHERE id = 1
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 7bc91b16 s1 INSERT INTO c1 SELECT 119, d + INTERVAL 1 DAY FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fe057c50 s1 SELECT id, ADDDATE(d, 1) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.x
+# ADDDATE(d, 1) date(10) charset 63 binary
+  = id | ADDDATE(d, 1)
+  1 | \N
+  2 | 2025-01-01
+  rows 2
+  warning 1441 Datetime function: datetime field overflow
+>>> f917bef1 s1 INSERT INTO c1 SELECT 120, ADDDATE(d, 1) FROM x WHERE id = 1
+  error 1441 22008 Datetime function: datetime field overflow
+>>> f9868859 s1 INSERT INTO c1 SELECT 121, ADDDATE(d, 1) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1268c98d s1 SELECT id, STR_TO_DATE(t, '%Y-%m-%d') FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.x
+# STR_TO_DATE(t, '%Y-%m-%d') date(10) charset 63 binary
+  = id | STR_TO_DATE(t, '%Y-%m-%d')
+  1 | 2024-02-03
+  2 | 2024-02-03
+  rows 2
+  warning 1292 Truncated incorrect date value: '2024-02-03 10:11'
+>>> f5f493e6 s1 INSERT INTO c1 SELECT 122, STR_TO_DATE(t, '%Y-%m-%d') FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect date value: '2024-02-03 10:11'
+>>> 6d11a220 s1 INSERT INTO c1 SELECT 123, STR_TO_DATE(t, '%Y-%m-%d') FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 51d14af8 s1 SELECT id, FROM_DAYS(n) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.x
+# FROM_DAYS(n) date(10) charset 63 binary
+  = id | FROM_DAYS(n)
+  1 | \N
+  2 | 2023-04-25
+  rows 2
+  warning 1441 Datetime function: from_days field overflow
+>>> 18f9e48b s1 INSERT INTO c1 SELECT 124, FROM_DAYS(n) FROM x WHERE id = 1
+  error 1441 22008 Datetime function: from_days field overflow
+>>> 1f5423c9 s1 INSERT INTO c1 SELECT 125, FROM_DAYS(n) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c6b928f2 s1 SELECT id, TIMESTAMPADD(MONTH, 1, d) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.x
+# TIMESTAMPADD(MONTH, 1, d) date(10) charset 63 binary
+  = id | TIMESTAMPADD(MONTH, 1, d)
+  1 | \N
+  2 | 2025-01-31
+  rows 2
+  warning 1441 Datetime function: datetime field overflow
+>>> 702152a1 s1 INSERT INTO c1 SELECT 126, TIMESTAMPADD(MONTH, 1, d) FROM x WHERE id = 1
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 4f99db19 s1 INSERT INTO c1 SELECT 127, TIMESTAMPADD(MONTH, 1, d) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 09702830 s1 SET time_zone = '+00:00'
+  ok 0
+>>> 16e0382f s1 CREATE TABLE e (id INT PRIMARY KEY, m TIMESTAMP(3) NULL)
+  ok 0
+>>> 252b5296 s1 INSERT INTO e VALUES (1, '2038-01-19 03:14:07.999'), (2, '2038-01-19 03:14:07.499')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 23726727 s1 CREATE TABLE c3 (id INT PRIMARY KEY, v TIMESTAMP NULL)
+  ok 0
+>>> 3eff3178 s1 INSERT INTO c3 SELECT 128, m FROM e WHERE id = 1
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:08' for column 'v' at row 1
+>>> 58ef2034 s1 INSERT INTO c3 SELECT 129, m FROM e WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3e107392 s1 CREATE TABLE c4 (id INT PRIMARY KEY, v TIMESTAMP(1) NULL)
+  ok 0
+>>> 8679b942 s1 INSERT INTO c4 SELECT 130, m FROM e WHERE id = 1
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:08.0' for column 'v' at row 1
+>>> b2c34582 s1 INSERT INTO c4 SELECT 131, m FROM e WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 796a83cb s1 CREATE TABLE c5 (id INT PRIMARY KEY, v TIMESTAMP(3) NULL)
+  ok 0
+>>> fba41483 s1 INSERT INTO c5 SELECT 132, m FROM e WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1d174343 s1 INSERT INTO c5 SELECT 133, m FROM e WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 24117f29 s1 INSERT INTO c1 SELECT 134, m FROM e WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 482160fd s1 INSERT INTO c1 SELECT 135, m FROM e WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4e5d7488 s1 CREATE TABLE c6 (id INT PRIMARY KEY, v BIGINT)
+  ok 0
+>>> 847d0656 s1 INSERT INTO c6 SELECT 136, m FROM e WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2ec26cf6 s1 INSERT INTO c6 SELECT 137, m FROM e WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7eb166e0 s1 CREATE TABLE z (id INT PRIMARY KEY, d DATE, t DATETIME, n INT)
+  ok 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> a7049948 s1 INSERT INTO z VALUES (1, '0000-00-00', '0000-00-00', 1), (2, '2024-00-10', '2024-01-00', 1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 60fcbb9a s1 INSERT INTO c0 SELECT 138, d FROM z WHERE id = 1
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'v' at row 1
+>>> a334ec20 s1 INSERT INTO c1 SELECT 139, d FROM z WHERE id = 1
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'v' at row 1
+>>> 2cdb518d s1 INSERT INTO c2 SELECT 140, d FROM z WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 58430e86 s1 INSERT INTO c0 SELECT 141, t FROM z WHERE id = 1
+  error 1292 22007 Incorrect date value: '0000-00-00 00:00:00' for column 'v' at row 1
+>>> 34c2f7ce s1 INSERT INTO c1 SELECT 142, t FROM z WHERE id = 1
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 'v' at row 1
+>>> c7d86272 s1 INSERT INTO c2 SELECT 143, t FROM z WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b328b3ae s1 INSERT INTO c0 SELECT 144, d FROM z WHERE id = 2
+  error 1292 22007 Incorrect date value: '2024-00-10' for column 'v' at row 1
+>>> 1e3b92d4 s1 INSERT INTO c1 SELECT 145, d FROM z WHERE id = 2
+  error 1292 22007 Incorrect datetime value: '2024-00-10' for column 'v' at row 1
+>>> 0084fc12 s1 INSERT INTO c2 SELECT 146, d FROM z WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3a335f15 s1 INSERT INTO c0 SELECT 147, t FROM z WHERE id = 2
+  error 1292 22007 Incorrect date value: '2024-01-00 00:00:00' for column 'v' at row 1
+>>> fbda1979 s1 INSERT INTO c1 SELECT 148, t FROM z WHERE id = 2
+  error 1292 22007 Incorrect datetime value: '2024-01-00 00:00:00' for column 'v' at row 1
+>>> 3f3ccfcd s1 INSERT INTO c2 SELECT 149, t FROM z WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1d63bd40 s1 UPDATE z SET n = 2 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b21bbc54 s1 UPDATE z SET d = d WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c9049480 s1 UPDATE z SET t = t, n = 3 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 65933c64 s1 UPDATE z SET d = t WHERE id = 1
+  error 1292 22007 Incorrect date value: '0000-00-00 00:00:00' for column 'd' at row 1
+>>> ecc2e224 s1 UPDATE z SET t = d WHERE id = 1
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 't' at row 1
+>>> 225934f5 s1 UPDATE z SET d = DATE(t) WHERE id = 1
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 663eb57e s1 SELECT * FROM z ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.z
+# d date(10) charset 63 binary from stored_dates.z
+# t datetime(19) charset 63 binary from stored_dates.z
+# n long(11) charset 63 from stored_dates.z
+  = id | d | t | n
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 3
+  2 | 2024-00-10 | 2024-01-00 00:00:00 | 1
+  rows 2
+>>> 6fdc6255 s1 UPDATE x SET d = d + INTERVAL 1 DAY
+  error 1441 22008 Datetime function: datetime field overflow
+>>> e43aa902 s1 UPDATE x SET n = 1 WHERE d + INTERVAL 1 DAY IS NULL
+  error 1441 22008 Datetime function: datetime field overflow
+>>> 63e835fe s1 DELETE FROM x WHERE STR_TO_DATE(t, '%Y-%m-%d') = '2024-02-03'
+  error 1292 22007 Truncated incorrect date value: '2024-02-03 10:11'
+>>> 0826cb7c s1 SELECT * FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.x
+# d date(10) charset 63 binary from stored_dates.x
+# t var_string(160) charset 255 from stored_dates.x
+# n long(11) charset 63 from stored_dates.x
+  = id | d | t | n
+  1 | 9999-12-31 | 2024-02-03 10:11 | 3652425
+  2 | 2024-12-31 | 2024-02-03 | 739000
+  rows 2
+>>> 9fd264cf s1 SELECT * FROM c0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c0
+# v date(10) charset 63 binary from stored_dates.c0
+  = id | v
+  28 | 9999-12-31
+  40 | \N
+  43 | 9999-12-31
+  46 | \N
+  49 | \N
+  52 | 9999-12-31
+  58 | 3001-01-18
+  61 | \N
+  64 | \N
+  67 | 2024-02-29
+  82 | 2024-02-03
+  91 | 2024-02-03
+  94 | 2024-02-03
+  rows 13
+>>> 5412fe6c s1 SELECT * FROM c1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c1
+# v datetime(19) charset 63 binary from stored_dates.c1
+  = id | v
+  29 | 9999-12-31 00:00:00
+  41 | \N
+  44 | 9999-12-31 00:00:00
+  47 | \N
+  50 | \N
+  53 | 9999-12-31 00:00:00
+  59 | 3001-01-18 23:59:59
+  62 | \N
+  65 | \N
+  68 | 2024-02-29 00:00:00
+  83 | 2024-02-03 00:00:00
+  92 | 2024-02-03 00:00:00
+  95 | 2024-02-03 00:00:00
+  119 | 2025-01-01 00:00:00
+  121 | 2025-01-01 00:00:00
+  123 | 2024-02-03 00:00:00
+  125 | 2023-04-25 00:00:00
+  127 | 2025-01-31 00:00:00
+  134 | 2038-01-19 03:14:08
+  135 | 2038-01-19 03:14:07
+  rows 20
+>>> b1b1eab1 s1 SELECT * FROM c2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c2
+# v var_string(160) charset 255 from stored_dates.c2
+  = id | v
+  30 | 9999-12-31
+  36 | 0000-00-00
+  39 | 0000-00-00
+  42 | \N
+  45 | 9999-12-31
+  48 | \N
+  51 | \N
+  54 | 9999-12-31
+  60 | 3001-01-18 23:59:59
+  63 | \N
+  66 | \N
+  69 | 2024-02-29
+  84 | 2024-02-03
+  93 | 2024-02-03
+  96 | 2024-02-03 00:00:00
+  140 | 0000-00-00
+  143 | 0000-00-00 00:00:00
+  146 | 2024-00-10
+  149 | 2024-01-00 00:00:00
+  rows 19
+>>> 342b5aee s1 SELECT * FROM c3 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c3
+# v timestamp(19) charset 63 binary from stored_dates.c3
+  = id | v
+  129 | 2038-01-19 03:14:07
+  rows 1
+>>> 9833eb43 s1 SELECT * FROM c4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c4
+# v timestamp(21,1) charset 63 binary from stored_dates.c4
+  = id | v
+  131 | 2038-01-19 03:14:07.5
+  rows 1
+>>> 79bdf1b0 s1 SELECT * FROM c5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c5
+# v timestamp(23,3) charset 63 binary from stored_dates.c5
+  = id | v
+  132 | 2038-01-19 03:14:07.999
+  133 | 2038-01-19 03:14:07.499
+  rows 2
+>>> 4806bec5 s1 SELECT * FROM c6 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_dates.c6
+# v longlong(20) charset 63 from stored_dates.c6
+  = id | v
+  136 | 20380119031408
+  137 | 20380119031407
+  rows 2

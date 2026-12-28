@@ -345,3 +345,45 @@
   rows 2
 >>> 43fb10cc s1 DROP TABLE k
   ok 0
+>>> 87f75c4d s1 CREATE TABLE k (id INT PRIMARY KEY, i INT, g INT)
+  ok 0
+>>> c752bfb1 s1 INSERT INTO k VALUES (1, 1, 1), (2, 7, 1), (3, 2, 1), (4, 6, 2)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 99caf2cf s1 SELECT g, SUM(1 / 3), MAX(1 / 3) * 3, AVG(1 / 3) FROM k GROUP BY g ORDER BY g
+# g long(11) charset 63 num from test.k
+# SUM(1 / 3) newdecimal(29,4) charset 63
+# MAX(1 / 3) * 3 newdecimal(8,4) charset 63 binary
+# AVG(1 / 3) newdecimal(11,8) charset 63 binary
+  = g | SUM(1 / 3) | MAX(1 / 3) * 3 | AVG(1 / 3)
+  1 | 0.9999 | 0.9999 | 0.33330000
+  2 | 0.3333 | 0.9999 | 0.33330000
+  rows 2
+>>> 6d734597 s1 SELECT g, SUM(x), MAX(x) * 3 FROM (SELECT g, 1 / 3 x FROM k) s GROUP BY g ORDER BY g
+# g long(11) charset 63 num
+# SUM(x) newdecimal(29,4) charset 63
+# MAX(x) * 3 newdecimal(8,4) charset 63 binary
+  = g | SUM(x) | MAX(x) * 3
+  1 | 0.9999 | 0.9999
+  2 | 0.3333 | 0.9999
+  rows 2
+>>> bb95bbcc s1 SELECT id, SUM(1 / 3) OVER (ORDER BY id), LAG(1 / 3) OVER (ORDER BY id) * 3 FROM k ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.k
+# SUM(1 / 3) OVER (ORDER BY id) newdecimal(29,4) charset 63
+# LAG(1 / 3) OVER (ORDER BY id) * 3 newdecimal(8,4) charset 63
+  = id | SUM(1 / 3) OVER (ORDER BY id) | LAG(1 / 3) OVER (ORDER BY id) * 3
+  1 | 0.3333 | \N
+  2 | 0.6667 | 0.9999
+  3 | 1.0000 | 0.9999
+  4 | 1.3333 | 0.9999
+  rows 4
+>>> d11cc502 s1 SELECT id, SUM(1 / 3 + 0 * id) OVER (ORDER BY id) FROM k ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.k
+# SUM(1 / 3 + 0 * id) OVER (ORDER BY id) newdecimal(40,4) charset 63
+  = id | SUM(1 / 3 + 0 * id) OVER (ORDER BY id)
+  1 | 0.3333
+  2 | 0.6666
+  3 | 0.9999
+  4 | 1.3332
+  rows 4
+>>> 44fb125f s1 DROP TABLE k
+  ok 0

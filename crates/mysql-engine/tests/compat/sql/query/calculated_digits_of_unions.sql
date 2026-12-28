@@ -73,3 +73,11 @@ SELECT AVG(i) FROM k UNION ALL SELECT 'z';
 SELECT i * 0.10 FROM k UNION ALL SELECT 'z';
 SELECT i / 3 FROM k WHERE id = 1 UNION ALL SELECT CAST('2024-01-01' AS DATE);
 DROP TABLE k;
+-- And of constants, in groups and in windows.
+CREATE TABLE k (id INT PRIMARY KEY, i INT, g INT);
+INSERT INTO k VALUES (1, 1, 1), (2, 7, 1), (3, 2, 1), (4, 6, 2);
+SELECT g, SUM(1 / 3), MAX(1 / 3) * 3, AVG(1 / 3) FROM k GROUP BY g ORDER BY g;
+SELECT g, SUM(x), MAX(x) * 3 FROM (SELECT g, 1 / 3 x FROM k) s GROUP BY g ORDER BY g;
+SELECT id, SUM(1 / 3) OVER (ORDER BY id), LAG(1 / 3) OVER (ORDER BY id) * 3 FROM k ORDER BY id;
+SELECT id, SUM(1 / 3 + 0 * id) OVER (ORDER BY id) FROM k ORDER BY id;
+DROP TABLE k;

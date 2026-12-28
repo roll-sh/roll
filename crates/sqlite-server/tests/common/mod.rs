@@ -33,6 +33,8 @@ pub struct One {
     open: Arc<tokio::sync::Mutex<Option<Arc<Db>>>>,
     pub read: Arc<AtomicU64>,
     pub written: Arc<AtomicU64>,
+    /// Working time, in microseconds.
+    pub worked: Arc<AtomicU64>,
     /// The number of the lease that this node has.
     pub lease: std::sync::atomic::AtomicI64,
 }
@@ -58,10 +60,11 @@ impl Database for One {
         if let Some(db) = &*open {
             return Ok(db.awake()?);
         }
-        let (read, written) = (self.read.clone(), self.written.clone());
+        let (read, written, worked) = (self.read.clone(), self.written.clone(), self.worked.clone());
         let meter = move |u: sqlite_worker::Used| {
             read.fetch_add(u.rows_read, Relaxed);
             written.fetch_add(u.rows_written, Relaxed);
+            worked.fetch_add(u.work_us, Relaxed);
         };
         let db = Db::open_of(&self.pool, Who::new(self.id, self.id), self.store.clone(), meter)?;
         *open = Some(db.clone());
@@ -105,7 +108,7 @@ pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) 
     let bucket = storage::new_bucket(Duration::from_millis(3));
     let store = storage::node(&bucket).await;
     let (first, second) = (storage::create(&store, "sqlite/a").await, storage::create(&store, "sqlite/b").await);
-    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: Arc::default(), written: Arc::default(), lease: 1.into() });
+    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: Arc::default(), written: Arc::default(), worked: Arc::default(), lease: 1.into() });
     let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default(), intake: Default::default(), server: Default::default() });
     let mut cfg = Config::default();
     change(&mut cfg);

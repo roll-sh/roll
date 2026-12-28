@@ -146,29 +146,6 @@ export function Segmented<T extends string | number>({
   );
 }
 
-/** `<input type="datetime-local">` value for Unix seconds, in local time. */
-export function toLocalInput(ts: number) {
-  const d = new Date(ts * 1000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-export function fromLocalInput(v: string) {
-  const t = new Date(v).getTime();
-  return Number.isFinite(t) ? Math.floor(t / 1000) : null;
-}
-
-export function formatTime(ts: number) {
-  return new Date(ts * 1000).toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-}
-
 export function now() {
   return Math.floor(Date.now() / 1000);
 }

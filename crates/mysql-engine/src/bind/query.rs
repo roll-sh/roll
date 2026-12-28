@@ -428,11 +428,14 @@ impl Binder<'_> {
 
         // Rows are sorted for these, not put into a table of the groups.
         let sorts = |a: &plan::Aggregate| a.distinct || a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::GroupConcat | Kinds::JsonArray | Kinds::JsonObject));
-        let shown = !keys.is_empty() && !s.rollup && !s.options.big_result && !aggregates.iter().any(sorts) && !digits::in_order(&from, &keys);
+        let shown = !keys.is_empty() && !s.rollup && !s.options.big_result && !aggregates.iter().any(sorts) && !digits::in_order(&from, &keys)
+            && (aggregates.iter().any(|a| a.func.is_some()) || !digits::never_twice(&from, &keys, None));
         if shown {
-            digits::of_groups(&mut exprs, &mut having, keys.len());
+            digits::of_groups(&mut exprs, &mut having, keys.len(), &aggregates);
         }
-        let differ = !s.rollup && digits::never_twice(&from, &exprs[..width], groups.then_some(keys.len()));
+        // (MySQL looks for a key in the table that is named, and not in one behind a view or a derived table.)
+        let named = groups || from.items.len() == 1 && b.tables.iter().all(|t| t.merged.is_none());
+        let differ = !s.rollup && named && digits::never_twice(&from, &exprs[..width], groups.then_some(keys.len()));
         // An index can give the order when every key is a column as it is stored.
         if !groups && !s.options.distinct && windows.is_empty() {
             from.order = by.iter().map(|o| match (&o.expr.kind, o.desc) {

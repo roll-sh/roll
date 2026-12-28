@@ -15,6 +15,7 @@ import type { Upstream } from "./mcp-gateway-api";
 import { standingOf, upstreamsApi } from "./mcp-upstreams";
 import type { ProjectUsage, Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
+import { CI_RAN, ciView, type CiRan } from "./ci-ran";
 import type { Repo } from "./code-api";
 import { codeShell } from "./code-shell";
 import { hostLabel, hostName } from "./hosts";
@@ -70,6 +71,8 @@ export interface ResourceView {
   live?: { at: number; revision?: string };
   /** An app: the repository of roll's it's built from, by its full name. */
   builds?: string;
+  /** A repository of roll's that's GitHub's: what it's called there. */
+  github?: string;
   /** An app: what it's linked to, as `kind:ref`. */
   uses?: string[];
   /** A serverless database: when it was last used (unix ms), null for never. */
@@ -110,6 +113,7 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   repo: "Repository",
   service: "Service",
   mcp_upstream: "MCP server",
+  ci: "CI",
 };
 
 /** The product whose routes a kind's resources are: `mcp` (the MCP gateway) is on wherever roll's access is. */
@@ -127,6 +131,7 @@ export const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
   repo: "code",
   service: "apps",
   mcp_upstream: "mcp",
+  ci: "code",
 };
 
 const key = (kind: ResourceKind, ref: string) => `${kind}:${ref}`;
@@ -159,8 +164,7 @@ function pg(p: PgProject): ResourceView {
     holds: { branches: branches.map((b) => ({ name: b.name, from: b.parent_id ? Math.max(0, branches.findIndex((o) => o.id === b.parent_id)) : null })) },
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
-    // The page opens the project in its address, as roll MCP's links do.
-    href: `/dashboard/databases?project=${encodeURIComponent(p.id)}`,
+    href: openHref(`postgres:${p.id}`),
     facts: [
       ["region", p.region],
       ["compute", ep ? `${ep.min_cu} – ${ep.max_cu} CU` : "—"],
@@ -340,6 +344,7 @@ export function repo(r: Repo): ResourceView {
     ],
     connect: r.clone_url,
     copy: `git clone ${r.clone_url}`,
+    ...(r.github && { github: `${r.github.owner}/${r.github.repo}` }),
     href: `/${r.full_name}`,
     facts: [
       ["default branch", r.default_branch],
@@ -497,6 +502,8 @@ export function missing(p: { kind: ResourceKind; ref: string; home?: PlacedResou
       facts: [],
     };
   }
+  // Its card only says which repository's: whether one of its jobs ever ran is on it.
+  if (p.kind === "ci") return ciView(p.ref);
   const over = p.kind !== "repo" && (admin || p.home === "here");
   return {
     kind: p.kind,
@@ -556,6 +563,8 @@ function readList(k: ResourceKind): Promise<ResourceView[]> {
       return codeShell.repos().then((l) => l.map(repo));
     case "service":
       return servicesApi.services().then((l) => l.map(service));
+    case "ci":
+      return callQuiet<CiRan>(CI_RAN).then((c) => c.repos.map((r) => ciView(r.repo, r)));
     case "mcp_upstream":
       // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
       return upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream));
@@ -610,9 +619,9 @@ const kindsOff = () =>
 export async function loadInventory(tell?: (soFar: () => Inventory) => void): Promise<Inventory> {
   const off = new Set(await kindsOff());
   const on = (k: ResourceKind) => !off.has(k);
-  // An MCP server is registered with its own form (the Add list's, for a project's admins), never
-  // staged on a canvas: it counts as a kind only where a project has one.
-  const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
+  // An MCP server is registered with its own form (the Add list's, for a project's admins), and CI is set
+  // up in its own popup: neither is staged on a canvas, so each counts as a kind only where a project has one.
+  const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream" && k !== "ci"));
   const refused = new Set<ResourceKind>();
   const unread = new Set<ResourceKind>();
   // A product answers a signed-in person who isn't an admin 403 (`operator_only`; roll apps, the
@@ -676,6 +685,8 @@ export function copiesOf(views: ResourceView[], previews: { id: string; resource
 export function resourcesByProduct(inv: Inventory): Record<string, { id: string; name: string }[]> {
   const out: Record<string, { id: string; name: string }[]> = {};
   for (const v of inv.views.values()) {
+    // Named as on GitHub, which is no name of roll's.
+    if (v.kind === "ci") continue;
     const product = KIND_PRODUCT[v.kind];
     (out[product] ??= []).push({ id: v.ref, name: v.name });
   }
@@ -700,11 +711,12 @@ export const KIND_BLURB: Record<ResourceKind, string> = {
   repo: "From GitHub, or new on roll",
   service: "Your code, on a URL",
   mcp_upstream: "An MCP server roll fronts",
+  ci: "Your GitHub Actions on roll's machines",
 };
 
 /** What a new resource of `kind` would be called in `project` (unique among `taken`). */
 export function suggestName(kind: ResourceKind, project: string, taken: Set<string>) {
-  const base = `${project}-${{ postgres: "db", redis: "cache", sqlite: "sqlite", mysql: "mysql", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web", mcp_upstream: "mcp" }[kind]}`;
+  const base = `${project}-${{ postgres: "db", redis: "cache", sqlite: "sqlite", mysql: "mysql", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web", mcp_upstream: "mcp", ci: "ci" }[kind]}`;
   return taken.has(base) ? nextName(base, taken) : base;
 }
 /** The next one like it that's free: `shop-cache-3` after `shop-cache-2`. */
@@ -755,7 +767,7 @@ export const projectMonth = (spent: number, m: Month) => (m.elapsed ? (spent / m
 export const monthEnds = (spent: number, m: Month, said?: number | null) => (said !== undefined ? said : m.elapsed > 1 ? projectMonth(spent, m) : null);
 
 /** Whether a kind has a bill of its own (the rest are counted in what they use). */
-export const metered = (kind: ResourceKind) => kind !== "queue" && kind !== "tasks" && kind !== "repo" && kind !== "mcp_upstream";
+export const metered = (kind: ResourceKind) => kind !== "queue" && kind !== "tasks" && kind !== "repo" && kind !== "mcp_upstream" && kind !== "ci";
 
 /**
  * The kinds whose month is asked for one by one (`spentThisMonth`): all of them on a server without the one answer (`days`),
@@ -824,6 +836,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, 
     case "tasks":
     case "repo":
     case "mcp_upstream":
+    case "ci":
       return { usd: 0 };
     case "service":
       if (project) return { usd: (await usageOfProject(project)).rows.filter((r) => r.service === ref).reduce((sum, r) => sum + r.usd, 0) };

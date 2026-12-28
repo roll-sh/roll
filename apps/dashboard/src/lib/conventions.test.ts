@@ -245,6 +245,9 @@ const NOT_IN_PALETTE: Record<string, string> = {
   "/dashboard/previews/note": "a note's popup, opened from a preview",
   "/dashboard/previews/visit": "a team member's visit to a preview, opened from its link",
   "/dashboard/streams": "a stream's old address, which only leads on",
+  "/dashboard/databases": "a Postgres database's old address, which only leads on",
+  "/dashboard/sqlite": "where roll's mails lead, which only leads on",
+  "/dashboard/mysql": "where roll's mails lead, which only leads on",
   "/dashboard/search": "a list's old address, which only leads on",
   "/dashboard/nosql": "a list's old address, which only leads on",
   "/dashboard/redis": "a list's old address, which only leads on",
@@ -382,6 +385,8 @@ const ENTRY_ALLOWED = new Set([
   // Skeletons small enough to show before the page's chunk.
   "@/components/repo/table-skeleton",
   "@/components/repo/public-header",
+  // Whose frame a public page has: loads the signed-in one, holds nothing of it.
+  "@/components/sheet/frame",
   "@roll/brand",
 ]);
 const OUTSIDE_COMPONENT = new Set(["loader", "beforeLoad", "head", "pendingComponent", "validateSearch", "context", "loaderDeps"]);
