@@ -54,9 +54,8 @@ impl Work {
         Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::of_node() }))
     }
 
-    /// The most a statement gets.
-    pub fn statement_most(&self) -> usize {
-        self.options.statement_most
+    pub fn options(&self) -> &WorkOptions {
+        &self.options
     }
 
     /// The node's, of long calls.

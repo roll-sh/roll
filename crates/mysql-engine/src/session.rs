@@ -263,6 +263,7 @@ impl Session {
                 self.warnings = self.fresh_warnings();
                 self.note(e)
             })?;
+            let _planned = self.grown.planned(tree.plan());
             let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
@@ -431,6 +432,7 @@ impl Session {
         let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
+        let _planned = self.grown.planned(tree.plan());
         let mut converted = Kept::of(&self.engine, &self.killer);
         let mut params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         if by != "EXECUTE" {

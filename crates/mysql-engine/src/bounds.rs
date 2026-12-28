@@ -9,6 +9,7 @@
 //! Few of these functions can return an error. One that is to end is left by unwinding, to [`bounded`] and no further.
 
 use crate::bind::Grown;
+use crate::exec::work::WorkOptions;
 use mysql_types::{Error, Result, Work};
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -17,6 +18,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 const EVERY: u32 = 64;
 /// What is there more than was counted, before it's counted too.
 const STEP: usize = 256 << 10;
+/// As much of constants isn't counted here: the longest value there can be, `max_allowed_packet`.
+const A_VALUE: usize = 64 << 20;
 
 thread_local! {
     /// The innermost that is at work on this thread.
@@ -29,7 +32,9 @@ struct Bounds<'a> {
     counted: usize,
     /// (It is this thread's: so is the whole of it.)
     measure: thread_heap::Measure,
-    most: usize,
+    options: &'a WorkOptions,
+    /// Bytes of constants that were computed.
+    constants: Cell<usize>,
     work: RefCell<Work>,
     left: Cell<u32>,
 }
@@ -37,10 +42,12 @@ struct Bounds<'a> {
 /// What it is left with.
 struct Ended(Error);
 
-/// Runs `f`, and ends it with 1041 when it holds more than `most` bytes or than its database has room for, with 3024 when
-/// the statement's time is over and with 1317 when it is killed. What `f` made and still holds is counted in `grown`.
-pub fn bounded<T>(grown: &Grown, work: &Work, most: usize, f: impl FnOnce() -> T) -> Result<T> {
-    let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), most, work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
+/// Runs `f`, and ends it with 1041 when it holds more than a statement may or than its database has room for, with 3024
+/// when the statement's time is over, and with 1317 when it is killed. What
+/// `f` made and still holds is counted in `grown`, less what is counted for it anyway: a plan of the usual size with the
+/// text it is made of, and a long constant where it is used.
+pub fn bounded<T>(grown: &Grown, work: &Work, options: &WorkOptions, f: impl FnOnce() -> T) -> Result<T> {
+    let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), options, constants: Cell::new(0), work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
     struct Around(*const Bounds<'static>);
     impl Drop for Around {
         fn drop(&mut self) {
@@ -82,6 +89,16 @@ pub fn long_step() {
     }
 }
 
+/// A constant of so many bytes was computed. A row or a variable that it is for counts it, and it's there only once.
+pub fn constant(bytes: usize) {
+    let b = AT_WORK.get();
+    if bytes > 0 && !b.is_null() {
+        // SAFETY: as above.
+        let constants = unsafe { &(*b).constants };
+        constants.set(constants.get().saturating_add(bytes));
+    }
+}
+
 impl Bounds<'_> {
     #[inline]
     fn step(&self) {
@@ -109,12 +126,14 @@ impl Bounds<'_> {
             work.ask()?;
         }
         let holds = self.measure.held();
-        if holds > self.most {
-            return Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", self.most >> 20)));
+        let most = self.options.statement_most;
+        if holds > most {
+            return Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", most >> 20)));
         }
+        let more = holds.saturating_sub(self.grown.is_planned() + self.constants.get().min(A_VALUE));
         // Some of it was counted where it was made: a view's columns.
         let counted = self.grown.bytes().saturating_sub(self.counted);
-        if holds > counted + STEP { self.grown.add(holds - counted) } else { Ok(()) }
+        if more > counted + STEP { self.grown.add(more - counted) } else { Ok(()) }
     }
 }
 

@@ -183,11 +183,16 @@ impl Typing<'_> {
             let mut env = self.env.clone();
             env.warnings.clear();
             match bound.eval(&values, &mut env) {
-                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength }),
+                Ok(v) if env.warnings.count == 0 => {
+                    crate::bounds::constant(v.heap_size());
+                    return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
+                }
                 Err(e) if e.is_interrupt() => return Err(e),
                 _ => {}
             }
         }
+        // (Two that were collected have room for four, and a long sum is made of such pairs.)
+        args.shrink_to_fit();
         Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
     }
 
@@ -543,9 +548,10 @@ impl Typing<'_> {
             pairs.iter_mut().for_each(|(a, b)| self.years(a, b));
         }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
-        let pairs = pairs.into_iter()
+        let mut pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        pairs.shrink_to_fit();
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
@@ -589,7 +595,7 @@ impl Typing<'_> {
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
-        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+        Ok(truth(ExprKind::In(Box::new(a), Arc::new(list), values), nullable))
     }
 
     /// The constants of a long list, when they are all compared alike.
