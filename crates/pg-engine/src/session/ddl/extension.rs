@@ -649,7 +649,8 @@ impl Ddl<'_, '_> {
         const TAG: &str = "ALTER EXTENSION";
         let name = s.object.as_deref().and_then(crate::sql::binder::ast::sval).unwrap_or_default().to_string();
         let ext = self.extension_oid(&name).ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")))?;
-        let to = self.schema_named(&s.newschema)?;
+        // (pg_temp may be made for it, and is refused below.)
+        let to = if s.newschema == "pg_temp" { self.schema_to_create_in(&s.newschema)? } else { self.schema_named(&s.newschema)? };
         let may = self.require_owner(self.extension_owner(ext), "extension", &name)?;
         self.require_schema_create(to)?;
         let info = self.cat.extension_info.get(&ext).cloned().unwrap_or_default();
@@ -677,6 +678,7 @@ impl Ddl<'_, '_> {
                 .detail(format!("Extension \"{other_name}\" requests no relocation of extension \"{name}\".")));
             }
         }
+        self.check_set_namespace(from, to)?;
         for member in info.members {
             let Some((schema, stmt)) = self.member_move(member, &s.newschema)? else { continue };
             if schema != from {
