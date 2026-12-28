@@ -57,11 +57,12 @@ const HALF: Duration = Duration::from_millis(200);
 const HEAVY: f32 = 72_000.0;
 /// Who had nobody beside them for so long, in milliseconds, is alone.
 const ALONE: u32 = 10_000;
-/// Who asks again may be owed as much as so many of the longest pieces that anybody had lately. (They may have waited for some of
-/// those. More has saved up: they asked for less than they could have had, and would keep the others waiting for all of it at once.)
-const OWED: f32 = 3.0;
-/// The longest is taken for no less than this, in microseconds, and is halved after so long.
-const PIECE: (f32, Duration) = (7_000.0, Duration::from_secs(1));
+/// Who asks again may be owed as much as so many of the longest pieces that somebody waited for lately. (More isn't what they were kept
+/// from. They asked for less than they could have had, and would keep the others waiting for all of it at once.)
+const OWED: f64 = 3.0;
+/// What counts as the longest piece at least, and at most: nobody makes that long for the others. In microseconds, as it counts for the
+/// plan. It is halved each second.
+const PIECE: (f64, f64) = (7_000.0, 150_000.0);
 /// Who neither computed nor waited for so long since they were let in has rested. And when nobody waited for so long, all begin anew.
 const REST: Duration = Duration::from_millis(50);
 /// Less than this is nothing.
@@ -192,22 +193,15 @@ impl Lately {
     }
 
     fn get(&self, now: Instant) -> f32 {
-        self.halved(HALF, now)
-    }
-
-    fn halved(&self, half: Duration, now: Instant) -> f32 {
         let was = self.0.load(Relaxed);
         let (had, at) = (f32::from_bits(was as u32), (was >> 32) as u32);
         // (Wraps after 49 days: what was then is long gone, and is halved to nothing.)
         let since = Self::since(now, at);
-        if since == 0 || had == 0.0 { had } else { had * (-(since as f32) / half.as_millis() as f32).exp2() }
+        if since == 0 || had == 0.0 { had } else { had * (-(since as f32) / HALF.as_millis() as f32).exp2() }
     }
 
     fn add(&self, more: Duration, now: Instant) {
-        self.set(self.get(now) + more.as_secs_f32() * 1e6, now);
-    }
-
-    fn set(&self, had: f32, now: Instant) {
+        let had = self.get(now) + more.as_secs_f32() * 1e6;
         self.0.store(u64::from(Self::ms(now)) << 32 | u64::from(had.to_bits()), Relaxed);
     }
 }
@@ -218,8 +212,6 @@ pub struct Cores {
     /// Who asked for something last (their name as a number), and when that was last somebody else than before.
     last: AtomicUsize,
     changed: AtomicU32,
-    /// The longest that anybody had at once lately, as it counts for their plan.
-    longest: Lately,
     places: usize,
 }
 
@@ -234,6 +226,7 @@ impl std::fmt::Debug for Cores {
 struct Place {
     /// When the runtime had its turn before that.
     turn: Instant,
+    since: Instant,
     /// Since when what is done with it isn't in what its owner had. `None`: that is told by itself.
     counted: Option<Instant>,
 }
@@ -243,6 +236,10 @@ struct State {
     /// it has its turn now aren't here. Whenever one is, there are at least as many of those as wait.
     free: Vec<(Instant, Instant)>,
     waiting: usize,
+    /// If anybody waits: since when somebody does without a break.
+    wanted: Instant,
+    /// The longest that one of them waited for a place which somebody else had, and when that was ([`PIECE`]).
+    longest: (f64, Instant),
     owners: HashMap<Arc<str>, Owner>,
     /// Those of them who wait: they are few, and who is connected may be many.
     asking: HashSet<Arc<str>>,
@@ -290,7 +287,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), longest: Lately::default(), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -342,8 +339,7 @@ impl Cores {
         if state.waiting == 0 && now.saturating_duration_since(state.calm) > REST {
             state.era += 1;
         }
-        let (last, era) = (state.last, state.era);
-        let owed = f64::from(OWED * self.longest.halved(PIECE.1, now).max(PIECE.0));
+        let (last, era, owed) = (state.last, state.era, OWED * state.longest(now).clamp(PIECE.0, PIECE.1));
         let owner = state.owners.get_mut(&who.owner).expect("it is there as long as its runs are");
         if owner.asking.is_empty() {
             owner.line.asks(owner.percent, last, owed, era, now);
@@ -359,7 +355,7 @@ impl Cores {
             && now.saturating_duration_since(turn) < ROUND
         {
             state.goes(&who.owner, &who.database, now);
-            return Ok(Place { turn, counted: Some(now) });
+            return Ok(Place { turn, since: now, counted: Some(now) });
         }
         state.short |= state.held >= self.places;
         let ask = Arc::new(Ask(Mutex::new(Asked::Waits(waker()))));
@@ -367,6 +363,9 @@ impl Cores {
         owner.databases.get_mut(&who.database).expect("as before").waiting.push_back(ask.clone());
         owner.asking.insert(who.database.clone());
         state.asking.insert(who.owner.clone());
+        if state.waiting == 0 {
+            state.wanted = now;
+        }
         state.waiting += 1;
         if let Some(turn) = place {
             self.next(state, turn, now);
@@ -378,6 +377,7 @@ impl Cores {
     fn leave(self: &Arc<Self>, who: &Who, place: Place, now: Instant) {
         let mut state = self.state.lock();
         state.counted(who, place.counted, None);
+        state.waited_for(who, place.since, now);
         state.held -= 1;
         self.next(state, place.turn, now);
     }
@@ -514,6 +514,22 @@ impl State {
         }
     }
 
+    fn longest(&self, now: Instant) -> f64 {
+        self.longest.0 * (-now.saturating_duration_since(self.longest.1).as_secs_f64()).exp2()
+    }
+
+    /// `who` had a place since then. (What counts isn't how much was done with it, and only from when somebody waited.)
+    fn waited_for(&mut self, who: &Who, since: Instant, now: Instant) {
+        if self.waiting == 0 {
+            return;
+        }
+        let percent = self.owners.get(&who.owner).map_or(100, |o| o.percent.max(1));
+        let piece = now.saturating_duration_since(since.max(self.wanted)).as_secs_f64() * 1e8 / f64::from(percent);
+        if piece > PIECE.0 && piece > self.longest(now) {
+            self.longest = (piece, now);
+        }
+    }
+
     /// This one is let in. Where it stands, and its database.
     fn goes(&mut self, owner: &str, database: &str, now: Instant) -> Option<(f64, f64)> {
         self.held += 1;
@@ -533,7 +549,7 @@ impl State {
         }
         self.one_less(&name, &database, now);
         // (Who goes takes its place in the queue along, under the same lock: this one is there.)
-        if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, counted: Some(now) })) {
+        if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, since: now, counted: Some(now) })) {
             waker.wake();
         }
     }
@@ -685,10 +701,6 @@ impl Runs {
 
     fn add(&self, worked: Duration, at: Instant) {
         self.had.iter().for_each(|h| h.add(worked, at));
-        let piece = worked.as_secs_f32() * 1e8 / f32::from(self.who.percent.max(1));
-        if piece > PIECE.0 && piece > self.cores.longest.halved(PIECE.1, at) {
-            self.cores.longest.set(piece, at);
-        }
     }
 
     /// Its owner and its database had so much more, somewhere this doesn't see (another process, say). It takes no place.
