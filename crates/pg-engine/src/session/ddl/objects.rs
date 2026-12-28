@@ -3442,6 +3442,21 @@ impl Ddl<'_, '_> {
             })
     }
 
+    /// The type a command on types names: any there is, a shell, a built-in, a row or an array type too. (`type_oid` alone
+    /// takes `t[]` for `t`: DROP TYPE t[] dropped t.)
+    pub(super) fn type_named(&self, tn: &pb::TypeName) -> Result<u32> {
+        match self.type_oid(&tn.names) {
+            Ok(o) if tn.array_bounds.is_empty() => Ok(o),
+            Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e),
+            _ => match self.type_name_oid(tn) {
+                // (0: a shell type has no array type.)
+                Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e.without_position()),
+                Err(_) | Ok(0) => Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn)))),
+                Ok(o) => Ok(o),
+            },
+        }
+    }
+
     // ── FUNCTIONS ──
 
     /// `t.c%TYPE` in a function signature is resolved now, with a notice saying so.
@@ -5822,6 +5837,18 @@ impl Ddl<'_, '_> {
         }
         // Objects initdb made are pinned (DROP_RESTRICT on them fails before anything else).
         for r in &roots {
+            if r.0 == crate::catalog::depend::TYPE && r.1 < crate::catalog::FIRST_USER_OID {
+                // (From FirstUnpinnedObjectId on they aren't pinned: the system views' row types. They go only with the view.)
+                let text = self.type_text(r.1);
+                let owner = (r.1 >= 12000 && !self.cat.domains.contains_key(&r.1))
+                    .then(|| text.strip_suffix("[]").map_or_else(|| format!("view {text}"), |t| format!("type {t}")));
+                let why = owner.as_ref().map_or("it is required by the database system".into(), |o| format!("{o} requires it"));
+                let e = Error::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop type {text} because {why}"));
+                return Err(match owner {
+                    Some(o) => e.hint(format!("You can drop {o} instead.")),
+                    None => e,
+                });
+            }
             if r.1 < crate::catalog::FIRST_USER_OID
                 && matches!(
                     r.0,
@@ -6845,9 +6872,8 @@ impl Ddl<'_, '_> {
         tn: &pb::TypeName,
         missing_ok: bool,
     ) -> Result<Option<(u32, Checked)>> {
-        let parts = names(&tn.names);
-        let tname = parts.join(".");
-        let oid = match self.type_oid(&tn.names) {
+        let tname = shown_type(tn);
+        let oid = match self.type_named(tn) {
             Ok(o) => o,
             Err(e) if missing_ok && e.code != code::INSUFFICIENT_PRIVILEGE => {
                 self.notice(format!("type \"{tname}\" does not exist, skipping"));
@@ -6862,29 +6888,14 @@ impl Ddl<'_, '_> {
                 format!("\"{tname}\" is not a domain"),
             ));
         }
-        if let Some(r) = self.cat.ranges.values().find(|r| r.multi_oid == oid) {
-            return Err(Error::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!(
-                    "cannot drop type {tname} because type {} requires it",
-                    r.name
-                ),
-            )
-            .hint(format!("You can drop type {} instead.", r.name)));
-        }
-        let range = self.cat.ranges.get(&oid).cloned();
-        let owner = self
-            .cat
-            .obj_owner(crate::catalog::acl::ObjKind::Type, oid, self.db_owner())
-            .unwrap_or(0);
-        let schema = (self.cat.enums.get(&oid).map(|e| e.schema))
-            .or_else(|| self.cat.composites.get(&oid).map(|c| c.schema))
-            .or_else(|| self.cat.domains.get(&oid).map(|d| d.schema))
-            .or_else(|| range.as_ref().map(|r| r.schema))
-            .or_else(|| self.cat.base_types.get(&oid).map(|d| d.ty.schema))
-            .unwrap_or(0);
-        Ok(Some((oid, self.require_owner_or_schema(owner, schema, "type", &self.type_text(oid))?)))
+        // (What goes only with another type or its relation, an array, multirange or row type, `drop_objects` refuses.)
+        Ok(Some((oid, self.require_type_owner_or_schema(oid)?)))
     }
+}
+
+/// A type's name as messages show it (TypeNameToString).
+fn shown_type(tn: &pb::TypeName) -> String {
+    names(&tn.names).join(".") + if tn.array_bounds.is_empty() { "" } else { "[]" }
 }
 
 /// View options (WITH (...) / ALTER VIEW SET / RESET) merged into `old`, as `name=value`.
