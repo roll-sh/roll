@@ -479,3 +479,61 @@ fn a_wait_in_a_closing_database_is_shown() {
     drop((a, b, sees));
     e.shutdown();
 }
+
+/// While a command waits for the lock of `s1.t`, its caller loses USAGE on s1: the command goes on with the `t` that the rest of
+/// the search_path has, or with none; and with `s1.t` where it gets USAGE while waiting for `s2.t`. (DROP TABLE dropped the one in
+/// the schema that was closed.)
+#[test]
+fn a_command_that_waited_looks_its_name_up_as_its_rights_are_then() {
+    const COMMANDS: [&str; 9] = [
+        "DROP TABLE t",
+        "DROP TABLE IF EXISTS t",
+        "DROP VIEW v",
+        "ALTER TABLE IF EXISTS t ADD COLUMN z d",
+        "CREATE INDEX ON t (a)",
+        "TRUNCATE t",
+        "GRANT SELECT ON t TO PUBLIC",
+        "CREATE VIEW s3.nv AS SELECT * FROM t",
+        "SELECT a FROM t",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let (admin, user) = (Client::new(&e, 1, "postgres"), Client::new(&e, 2, "postgres"));
+    admin.q("CREATE ROLE w");
+    // What each schema has, and which one the new view reads.
+    let state = "SELECT n.nspname || '.' || c.relname || ' ' || c.relnatts || coalesce(c.relacl::text, '') || coalesce(pg_relation_size(c.oid), 0) FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace \
+                 WHERE nspname IN ('s1', 's2') ORDER BY 1; SELECT DISTINCT 'reads ' || refobjid::regclass FROM pg_depend WHERE classid = 'pg_rewrite'::regclass AND refobjid::regclass::text LIKE 's_.t'";
+    let of = |s: &str, schema: &str| s.split(", ").filter(|l| l.contains(schema)).map(str::to_string).collect::<Vec<_>>();
+    for (lose, both) in [(true, true), (true, false), (false, true)] {
+        for command in COMMANDS {
+            admin.q("DROP SCHEMA IF EXISTS s1, s2, s3 CASCADE");
+            admin.q("CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE SCHEMA s3; GRANT USAGE, CREATE ON SCHEMA s2, s3 TO w; GRANT CREATE ON SCHEMA s1 TO w");
+            admin.q("CREATE TABLE s1.t AS SELECT 1 a; CREATE VIEW s1.v AS SELECT 1 x; CREATE DOMAIN s1.d AS int; ALTER TABLE s1.t OWNER TO w; ALTER VIEW s1.v OWNER TO w");
+            if both {
+                admin.q("CREATE TABLE s2.t AS SELECT 2 a; CREATE VIEW s2.v AS SELECT 2 x; CREATE DOMAIN s2.d AS int; ALTER TABLE s2.t OWNER TO w; ALTER VIEW s2.v OWNER TO w");
+            }
+            if lose {
+                admin.q("GRANT USAGE ON SCHEMA s1 TO w");
+            }
+            user.q("SET ROLE w; SET search_path = s1, s2");
+            let before = admin.q(state);
+            admin.q(if lose {
+                "BEGIN; LOCK TABLE s1.t, s1.v; REVOKE USAGE ON SCHEMA s1 FROM w"
+            } else {
+                "BEGIN; LOCK TABLE s2.t, s2.v; GRANT USAGE ON SCHEMA s1 TO w"
+            });
+            user.send(command);
+            user.waits(command);
+            admin.q("COMMIT");
+            let (got, after) = (user.get(), admin.q(state));
+            let what = format!("{command}, s1 {}, {got}: {before} => {after}", if lose { "closed" } else { "opened" });
+            let (used, other) = if lose { ("s2.", "s1.") } else { ("s1.", "s2.") };
+            assert_eq!(of(&before, other), of(&after, other), "{what}");
+            match both {
+                true if command.starts_with("SELECT") => assert_eq!(got, used[1..2], "{what}"),
+                true => assert_ne!(of(&before, used), of(&after, used), "{what}"),
+                false => assert_eq!(got, if command.contains("IF EXISTS") { "" } else { "42P01" }, "{what}"),
+            }
+        }
+    }
+}

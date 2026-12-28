@@ -1732,9 +1732,20 @@ impl<'a> ExecCtx<'a> {
     /// A child context (as `child`) resolving names (regclass input, …) through `cat`: the
     /// catalog as a DDL statement has changed it so far.
     pub fn child_over(&self, cat: Arc<Catalog>) -> ExecCtx<'_> {
+        self.child_over_by(cat, self.search_path.clone())
+    }
+
+    /// `child_over`, names looked up through `path`.
+    pub fn child_over_by(&self, cat: Arc<Catalog>, path: crate::catalog::names::SearchPath) -> ExecCtx<'_> {
         let mut c = self.child(self.params);
-        c.fmt.names = Some(Arc::new(CatalogNames::over(cat, self.search_path.clone())));
+        c.fmt.names = Some(Arc::new(CatalogNames::over(cat, path.clone())));
+        c.search_path = path;
         c
+    }
+
+    /// The statement's path, for a command that waits for locks.
+    pub(crate) fn live_path(&self) -> crate::catalog::names::LivePath {
+        crate::catalog::names::LivePath::new(&self.search_path, self.sess.shared_search_path(), &self.catalog())
     }
 
     /// This context, reading dates, times and intervals under the settings of `f`.

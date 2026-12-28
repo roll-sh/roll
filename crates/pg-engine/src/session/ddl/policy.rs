@@ -247,6 +247,7 @@ impl Ddl<'_, '_> {
                     format!("\"{}\" is not a table", rv.relname),
                 ));
             }
+            None if missing_ok && self.skip_missing_relation(rel) => return Ok(None),
             None => {
                 return Err(crate::catalog::no_such_relation(
                     Self::rv_schema(&rv),

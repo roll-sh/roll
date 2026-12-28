@@ -960,6 +960,8 @@ pub struct Binder<'b, 'a> {
     /// Binding a definition the engine stored (`as_bound`): PostgreSQL reads its parse tree, which names
     /// objects by oid.
     bound_before: bool,
+    /// The path names are looked up through where it isn't the statement's: a command's, after a wait for a lock.
+    pub path: Option<crate::catalog::names::SearchPath>,
     /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
     pub creating: bool,
     bound_names: std::cell::OnceCell<Box<BoundNames>>,
@@ -1376,6 +1378,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cat,
             ctx,
             bound_before: false,
+            path: None,
             creating: false,
             bound_names: std::cell::OnceCell::new(),
             params,
@@ -1994,7 +1997,7 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// The path names in what is being bound are looked up through.
     pub(crate) fn names_path(&self) -> &crate::catalog::names::SearchPath {
-        if self.bound_before { &self.bound_names().path } else { &self.ctx.search_path }
+        if self.bound_before { &self.bound_names().path } else { self.path.as_ref().unwrap_or(&self.ctx.search_path) }
     }
 
     /// The path a relation is looked up through.
@@ -2013,7 +2016,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             if let Some(n) = fmt.names.as_ref().and_then(|n| n.as_bound()) {
                 fmt.names = Some(n);
             }
-            Box::new(BoundNames { path: self.ctx.search_path.as_bound(), fmt })
+            Box::new(BoundNames { path: self.path.as_ref().unwrap_or(&self.ctx.search_path).as_bound(), fmt })
         })
     }
 
@@ -3623,14 +3626,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// The declared collation of column `attnum` of table (or system catalog) `table`,
     /// when not its type's.
     pub(crate) fn declared_collation(&self, table: u32, attnum: i16) -> Option<String> {
-        let n = usize::try_from(attnum).ok()?.checked_sub(1)?;
-        match self.cat.tables.get(&table) {
-            Some(t) => t.columns.get(n)?.collation.clone(),
-            None if table < crate::catalog::FIRST_USER_OID => {
-                crate::catalog::system::sys_column_collation(table, n + 1).map(str::to_string)
-            }
-            None => None,
-        }
+        declared_collation(&self.cat, table, attnum)
     }
 
     /// The collation a query's output column derives from its target `e` (None: not
@@ -4484,6 +4480,16 @@ pub enum Coll {
     Conflict(String, String),
     /// From a COLLATE clause (and where it is).
     Explicit(String, i32),
+}
+
+/// `Binder::declared_collation` in `cat`.
+pub(crate) fn declared_collation(cat: &crate::catalog::Catalog, table: u32, attnum: i16) -> Option<String> {
+    let n = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    match cat.tables.get(&table) {
+        Some(t) => t.columns.get(n)?.collation.clone(),
+        None if table < crate::catalog::FIRST_USER_OID => crate::catalog::system::sys_column_collation(table, n + 1).map(str::to_string),
+        None => None,
+    }
 }
 
 /// The collation the expression of an index's or a partition's key derives (`Binder::bind_key`).
