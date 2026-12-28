@@ -363,7 +363,7 @@ impl Session {
         let place = self.killer.place();
         let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
         let room = room.hold();
-        place.keeps_no_more();
+
         waits.was_refused(room.fits(lacks));
         loop {
             if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, room.left(), &self.engine.held) {
