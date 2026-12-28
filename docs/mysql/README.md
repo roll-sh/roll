@@ -436,6 +436,11 @@ counts for both, down to 32 MB, which any database has.
     a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
     trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
     to 40 s.
+  - **Who waits for the largest:** while a database's largest statements keep waiting in the middle without a pause, its
+    middle-sized ones (100 KB to 1 MB of text) can wait two to three seconds, and a few are refused. Measured beside four
+    connections that insert with a list of 20,000 numbers and a trigger of 80,000: half of the SELECTs with a list of 100 KB
+    took no longer than 94 ms, but one of a hundred 2.2 s, and of the INSERTs of 4,000 rows about 3 of 100 were refused. Its small
+    statements and other databases don't wait for that.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
