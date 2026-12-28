@@ -940,9 +940,9 @@ static TOOLS: &[Tool] = &[
         "workspace",
         "PUT",
         "/v1/workspace/projects/{id}/resources/{kind}/{ref}",
-        &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream", "sqlite", "mysql"], "Resource kind"), req("ref", "The resource's id (owner/name for a repo)"), breq("x", Ty::Num, "Canvas x"), breq("y", Ty::Num, "Canvas y")],
+        &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream", "ci", "sqlite", "mysql"], "Resource kind"), req("ref", "The resource's id (owner/name for a repo)"), breq("x", Ty::Num, "Canvas x"), breq("y", Ty::Num, "Canvas y")],
     ),
-    t("workspace_remove_resource", "Remove a resource from a project", "Take a resource off a project's canvas (the resource itself stays).", "workspace", "DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream", "sqlite", "mysql"], "Resource kind"), req("ref", "The resource's id")]).undoable(),
+    t("workspace_remove_resource", "Remove a resource from a project", "Take a resource off a project's canvas (the resource itself stays).", "workspace", "DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream", "ci", "sqlite", "mysql"], "Resource kind"), req("ref", "The resource's id")]).undoable(),
     // Members (docs/members.md): accepting an invite is a person's own, so it's no tool.
     t("workspace_list_members", "List a project's members", "Who is in a workspace project: handle, role (viewer, developer, admin, owner), a developer's environments, who added them and when. Emails only for the project's admins.", "workspace", "GET", "/v1/workspace/projects/{id}/members", &[WS]),
     t(

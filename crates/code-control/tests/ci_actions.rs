@@ -338,6 +338,9 @@ async fn a_github_job_gets_a_machine_its_cache_and_a_bill() {
     w.github.lock().tell("roll-4", 1, json!([job("JobStarted", &runner, started, None)]));
     w.until("the job", || w.a.code.db.sql().query_row("SELECT scope FROM gh_runners WHERE state = 'busy'", (), |r| r.get::<_, Option<String>>(0)).ok().flatten().filter(|s| s.contains("refs/heads/fix") && s.contains("refs/heads/main"))).await;
     assert_eq!(w.size("roll-4").await["running"], 1);
+    let now = w.a.ok("GET", "/v1/code/ci/repos", None).await;
+    assert_eq!((&now["available"], &now["repos"][0]["repo"], &now["repos"][0]["owner"], &now["repos"][0]["running"]), (&json!(true), &json!("acme/app"), &json!("acme"), &json!(1)), "{now}");
+    assert_eq!(now["accounts"], json!([{ "account": "acme", "owner": "acme", "on": true }]), "{now}");
     let (s, v) = cache("http://10.0.0.2:8000").await;
     assert_eq!((s, &v["ok"]), (StatusCode::OK, &json!(true)), "{v}");
     assert!(v["signed_upload_url"].as_str().unwrap().starts_with("http://10.0.0.2:8000/"), "its bytes go through its own machine: {v}");
@@ -347,6 +350,9 @@ async fn a_github_job_gets_a_machine_its_cache_and_a_bill() {
     let (used, name): (i64, String) = w.a.code.db.sql().query_row("SELECT millicpu_ms, repo_name FROM ci_blocks", (), |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert!(used > 0 && used % 4_000 == 0 && used < 4_000 * 20_000, "{used}");
     assert_eq!(name, "acme/app");
+    let month = w.a.ok("GET", "/v1/code/ci/repos", None).await["repos"][0].clone();
+    assert_eq!((&month["running"], &month["price_nanos"]), (&json!(0), &json!(roll_billing::ci::price(used, 1))), "{month}");
+    assert_eq!(month["days"][0]["minutes"], month["minutes"], "one day so far: {month}");
     assert_eq!(cache("http://10.0.0.2:8000").await.0, StatusCode::UNAUTHORIZED, "its token went with it");
     assert_eq!(w.asks(&m, "done").await.0, StatusCode::UNAUTHORIZED);
 }
@@ -388,9 +394,9 @@ async fn on_full_servers_jobs_wait_for_a_machine_to_end() {
         assert!(Instant::now() < deadline, "nothing says they wait");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let registered = w.github.lock().runners.len();
+    w.until("a runner for each machine", || (w.github.lock().runners.len() == 2).then_some(())).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(w.github.lock().runners.len(), registered, "tries that come to nothing register nobody");
+    assert_eq!(w.github.lock().runners.len(), 2, "tries that come to nothing register nobody");
     let runner = w.runner(&two[0]).await;
     let now = chrono::Utc::now();
     w.github.lock().tell("roll", 4, json!([job("JobCompleted", &runner, now, Some(now))]));

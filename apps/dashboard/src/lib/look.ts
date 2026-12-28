@@ -11,6 +11,8 @@ export type Look = {
   many?: number;
   /** The place on its page that has them. */
   at?: { place: string; item?: string };
+  /** Somewhere else that has what to do next, as a pull request on GitHub. */
+  go?: { says: string; href: string };
   /** Why nobody can say whether something is wrong inside. Said when somebody points at it, so grey never has to speak for itself. */
   why?: string;
 };
@@ -19,7 +21,7 @@ export const UNCHECKED = "roll couldn't check it";
 
 const tones = { online: "good", idle: "quiet", starting: "busy", failed: "bad", missing: "bad", off: "quiet", closed: "quiet" } as const;
 /** Their product's list doesn't say whether something is wrong inside: until that's asked, one that's on isn't called fine. */
-const unsaid: ReadonlySet<string> = new Set(["queue", "stream", "sqlite", "mysql", "nosql", "repo", "tasks"]);
+const unsaid: ReadonlySet<string> = new Set(["queue", "stream", "sqlite", "mysql", "nosql", "repo", "tasks", "ci"]);
 
 export function toneOf(v: { kind: string } & Pick<ResourceView, "state" | "look" | "over">): Look["tone"] {
   if (v.look) return v.look.tone;

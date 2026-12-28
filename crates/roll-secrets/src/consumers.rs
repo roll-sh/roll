@@ -143,7 +143,7 @@ impl ResourceRef {
             Kind::Bucket => "storage",
             Kind::Stream => "streams",
             Kind::Queue => "queues",
-            Kind::Repo => "code",
+            Kind::Repo | Kind::Ci => "code",
             Kind::Service => "apps",
             Kind::McpUpstream => "mcp",
             k => k.as_str(),

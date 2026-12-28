@@ -75,7 +75,7 @@ The workflows stay as they are. Only the machine a job runs on changes.
 
 1. It works for repositories in a GitHub organization, not in a personal account. Run
    `roll ci actions <owner>`, where the owner is their name or their team's on roll. If it says no
-   organization is connected, they connect it at `https://roll.sh/dashboard/ci`,
+   organization is connected, they connect it at `https://roll.sh/dashboard?ci`,
    in their browser: GitHub asks them, not you. If roll answers that it isn't available, say so and
    leave their CI as it is.
 2. `roll ci actions <owner>/<repo>` lists the repository's jobs: which move, to what machine, and which

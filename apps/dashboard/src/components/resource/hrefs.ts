@@ -15,7 +15,7 @@ export function openHref(card: string, asked: Asked = {}) {
   const cut = card.indexOf(":");
   const [kind, ref] = [card.slice(0, cut), encodeURIComponent(card.slice(cut + 1))];
   // A repository's address reads as it does everywhere else.
-  return `/dashboard/open/${kind}/${kind === "repo" ? ref.replace("%2F", "/") : ref}${searchOf(asked)}`;
+  return `/dashboard/open/${kind}/${kind === "repo" || kind === "ci" ? ref.replace("%2F", "/") : ref}${searchOf(asked)}`;
 }
 /** A card's page on a project's canvas. Without a project it's wherever that card is. */
 export const cardHref = (project: string, card: string, asked: Asked = {}) => (project ? `/dashboard/projects/${encodeURIComponent(project)}${searchOf({ card, ...asked })}` : openHref(card, asked));

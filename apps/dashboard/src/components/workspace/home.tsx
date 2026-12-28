@@ -1,4 +1,5 @@
 import { Suspense, useEffect, useState } from "react";
+import { useLocation } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { type Attention, changePills, firstOf, headline, KIND_ORDER, nextSteps, urgentFirst } from "@/lib/home-overview";
@@ -40,6 +41,8 @@ const LoosePanel = onDemand(() => import("./home-panels").then((m) => m.LoosePan
 const MonthPanel = onDemand(() => import("./home-panels").then((m) => m.MonthPanel));
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
 const SecretsToFix = onDemand(() => import("./secrets-to-fix").then((m) => m.SecretsToFix));
+const HomeCi = onDemand(() => import("../ci/home-ci").then((m) => m.HomeCi));
+const HomeCiSetup = onDemand(() => import("../ci/home-ci-setup").then((m) => m.HomeCiSetup));
 const RecentlyDeleted = onDemand(() => import("./recently-deleted").then((m) => m.RecentlyDeleted));
 
 /** A request in one line. Its words come once something waits, not with every Home. */
@@ -149,6 +152,10 @@ export function Home() {
   const setUp = useSetUp(orgs.scope, done);
   // An empty project is where the next thing goes.
   const emptiest = theirs.find((p) => !p.resources.length) ?? theirs[0];
+  // `?ci` opens CI's setup. Kept after, so it closes as it opened.
+  const asksCi = useLocation({ select: (l) => "ci" in (l.search as object) });
+  const [setsCi, setSetsCi] = useState(false);
+  if (asksCi && !setsCi && owners.length) setSetsCi(true);
   const act = {
     project: { label: "New project", run: openNewProject },
     repo: emptiest ? { label: `Add it to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=${ws.kinds.has("service") ? "service" : "repo"}` } : { label: "New project", run: openNewProject },
@@ -218,6 +225,7 @@ export function Home() {
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:flex">
               {/* With the projects, which stand above it where there's one column. */}
               {known && <MonthPanel key={orgs.scope} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} again={money.again} expects={money.expects} asked={ws.days !== undefined} billing={billing} scope={orgs.scope} bills={billable(projects)} closed={ws.refused} />}
+              {known && owners.length > 0 && <HomeCi key={`ci ${orgs.scope}`} owners={owners} projects={projects} scope={orgs.scope} />}
               {ws.status !== "loading" && (
                 <Later key={`models ${orgs.scope}`} part={`${orgs.scope}/models`} title="Models" n={models && Math.min(models.length, MODELS)} row="h-[31px] pb-3">
                   <ModelsPanel models={models ?? []} />
@@ -230,6 +238,7 @@ export function Home() {
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
       <Suspense>{secrets.length > 0 && <SecretsToFix projects={secrets} to={putRight} />}</Suspense>
+      <Suspense>{setsCi && <HomeCiSetup owners={owners} />}</Suspense>
       <Suspense>
         <RecentlyDeleted scope={orgs.scope} />
       </Suspense>

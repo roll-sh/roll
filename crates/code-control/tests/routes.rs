@@ -405,6 +405,10 @@ async fn every_repo_route_follows_the_auth_matrix() {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/actions/repos", None, token).await, list, "{who}");
         assert_eq!(call(a, "POST", "/v1/code/owners/acme/ci/actions/repos/acme/app", None, token).await, one, "{who}");
     }
+    // What ran of every owner's the caller works in: its own list, never another's.
+    for (who, token, want) in [("owner", acme, OK), ("agent", agent, OK), ("another owner", other, OK), ("anonymous", None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "GET", "/v1/code/ci/repos", None, token).await, want, "{who}");
+    }
     // A CI runner's link and its jobs' calls take only a runner's token (a job's tree only its
     // attempt's grant): no caller's token opens them, the operator's included.
     for (who, token) in [("admin", Some(ADMIN)), ("owner", acme), ("agent", agent), ("anonymous", None), ("unknown runner", Some("rlci_0000"))] {
@@ -876,6 +880,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/owners/acme/ci/actions".into()),
         ("GET", "/v1/code/owners/acme/ci/actions/repos".into()),
         ("POST", "/v1/code/owners/acme/ci/actions/repos/acme/app".into()),
+        ("GET", "/v1/code/ci/repos".into()),
     ]);
     routes.extend(PROFILE_READS.map(|p| ("GET", p.to_string())));
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {

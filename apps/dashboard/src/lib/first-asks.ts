@@ -21,6 +21,7 @@ const first: Partial<Record<CardKind, (ref: string) => string[]>> = {
     const at = `/v1/storage/buckets/${enc(name)}`;
     return [at, `${at}/usage?days=30`, `${at}/spend`];
   },
+  ci: () => ["/v1/code/ci/repos"],
   mcp_upstream: () => ["/v1/mcp/upstreams"],
   mysql: serverless("mysql"),
   nosql: (id) => {

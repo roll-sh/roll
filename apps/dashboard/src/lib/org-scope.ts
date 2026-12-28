@@ -188,7 +188,7 @@ export function inContext(all: WorkspaceProject[], inventory: Map<string, Resour
   return {
     projects,
     inventory: new Map([...inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k)))),
-    loose: unplaced.filter((v) => !underPlaced(v) && !(v.kind === "repo" && built.has(v.ref))),
+    loose: unplaced.filter((v) => v.kind !== "ci" && !underPlaced(v) && !(v.kind === "repo" && built.has(v.ref))),
     /** How many resources are branches of a project's resource (counted in `inventory`, not listed). */
     branches: unplaced.filter(underPlaced).length,
     shows: (project: string) => scoped.has(project) || (personal && !known.has(project)),
