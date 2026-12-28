@@ -50746,3 +50746,9 @@ the scan asks every condition of the rows again.
 
 - A simple CASE compares under the collation its operand derives (`Binder::case_test_coll`; before, `CASE z WHEN 'A'` ignored a nondeterministic one), and that says nothing of the result's (`collation_node`). `width_bucket` over an array takes its
   input collation too. Golden a371_case_collation: every form of comparison over such a column. An index on such a CASE, made before, must be rebuilt.
+
+### Collations of aggregates, C functions, arrays and partition keys (a371-47 to -50)
+- A made aggregate's functions run under the collation the call's arguments derive (`user_agg`: its state and argument columns carry it), and so does an extension's C function called by its name (`native_call`). Goldens a371_aggregate_collation, tests/locale/a371_citext.
+- A folded `ARRAY[..]` keeps the collation its elements derive (`const_colls`); an array cast to names has name's C beside its own. Golden a371_name_arrays.
+- Two tables are joined partition by partition only when their keys' collations are the same (`same_colls`): the same bounds hold other rows under others. Golden a371_partitionwise_collation.
+- A void SQL function with a set-returning function in its select list, or with an empty body, runs by its call (`void_query`). Golden a371_void_select_list.
