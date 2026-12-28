@@ -73,7 +73,8 @@ impl Link {
 
     /// The other end has closed the connection, or its half: what whoever reads finds out at the end of what was sent.
     /// This is for a statement that computes, when nobody reads: it asks the kernel, and takes nothing. One that is
-    /// silent, or slow, or has sent more than was read hasn't closed. `false` if nothing is known.
+    /// silent, or slow, or has sent more than was read hasn't closed. Nor has it yet when it sent more than the sockets
+    /// take: its end waits behind that. (A reset doesn't.) `false` if nothing is known.
     pub fn has_closed(&self) -> bool {
         self.0.as_ref().is_some_and(|l| l.has_closed())
     }

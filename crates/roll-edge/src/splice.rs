@@ -139,7 +139,8 @@ fn watched(up: Upgraded) -> (Box<dyn Io>, Option<Under>) {
 /// A stream with bytes that were read from it already.
 struct Ahead<S> {
     first: Bytes,
-    /// Before `io`: it goes first.
+    /// Before `io`, and it has to stay there: fields go in their order, and nobody may be asking about a socket's number
+    /// when it closes.
     _open: Open,
     io: S,
 }

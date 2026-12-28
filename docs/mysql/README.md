@@ -79,8 +79,9 @@ What `mysql-control` decides:
   committed before stays. MySQL goes on computing for it, with its locks, until somebody uses KILL. Here the statement's own
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
-  next piece of work, within half a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer.
+  next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
+  taken for one that left; if it has sent more ahead than the sockets take, it isn't noticed either when it does leave, until
+  that is read, because its end waits behind it (a reset is noticed). One that closes only its sending half is: MySQL would still send it the answer.
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
   as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
