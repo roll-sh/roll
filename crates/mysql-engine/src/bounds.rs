@@ -13,6 +13,7 @@ use crate::exec::work::WorkOptions;
 use mysql_types::{Error, Result, Work};
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::time::{Duration, Instant};
 
 /// Of so many steps one asks. (Between two may be so many copies of a list of columns.)
 const EVERY: u32 = 64;
@@ -33,6 +34,9 @@ struct Bounds<'a> {
     /// (It is this thread's: so is the whole of it.)
     measure: thread_heap::Measure,
     options: &'a WorkOptions,
+    began: Instant,
+    /// How long others had the thread meanwhile.
+    waited: Cell<Duration>,
     /// Bytes of constants that were computed.
     constants: Cell<usize>,
     work: RefCell<Work>,
@@ -43,11 +47,11 @@ struct Bounds<'a> {
 struct Ended(Error);
 
 /// Runs `f`, and ends it with 1041 when it holds more than a statement may or than its database has room for, with 3024
-/// when the statement's time is over, and with 1317 when it is killed. What
+/// when the statement's time is over or it works at this for longer than any may, and with 1317 when it is killed. What
 /// `f` made and still holds is counted in `grown`, less what is counted for it anyway: a plan of the usual size with the
 /// text it is made of, and a long constant where it is used.
 pub fn bounded<T>(grown: &Grown, work: &Work, options: &WorkOptions, f: impl FnOnce() -> T) -> Result<T> {
-    let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), options, constants: Cell::new(0), work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
+    let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), options, began: Instant::now(), waited: Cell::default(), constants: Cell::new(0), work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
     struct Around(*const Bounds<'static>);
     impl Drop for Around {
         fn drop(&mut self) {
@@ -123,7 +127,13 @@ impl Bounds<'_> {
 
     fn look(&self) -> Result<()> {
         if let Ok(mut work) = self.work.try_borrow_mut() {
+            let asked = Instant::now();
             work.ask()?;
+            self.waited.set(self.waited.get() + asked.elapsed());
+        }
+        let most = self.options.binding;
+        if self.began.elapsed().saturating_sub(self.waited.get()) > most {
+            return Err(Error::new(3024, format!("Query execution was interrupted: a statement may be bound and planned for {} seconds", most.as_secs_f32())));
         }
         let holds = self.measure.held();
         let most = self.options.statement_most;

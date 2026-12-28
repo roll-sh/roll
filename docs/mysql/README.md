@@ -438,7 +438,8 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
 - Should another form of a text double all the same, it ends within its limits: whatever a statement builds while it is
   bound and planned is measured by the allocator (`thread-heap`) and counts against its memory (1041), and every step
-  into a tree asks for its time and for KILL (`bounds.rs`).
+  into a tree asks for its time and for KILL (`bounds.rs`). No statement works at that for more than five minutes, waits
+  not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
   `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
   thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
