@@ -8021,6 +8021,7 @@ impl Binder<'_, '_> {
             .map(|p| {
                 let e = self.bind_expr(p)?;
                 super::select::require_equality(&e.ty(), super::ast::location(p)).map_err(|x| self.type_error(x, &e))?;
+                self.check_key_collation(&e, p, &[])?;
                 Ok(e)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -8034,7 +8035,9 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::SortBy(sb)) = inner(o) else {
                 continue;
             };
-            let e = self.bind_expr(sb.node.as_deref().unwrap())?;
+            let n = sb.node.as_deref().unwrap();
+            let e = self.bind_expr(n)?;
+            self.check_key_collation(&e, n, &[])?;
             // (A key once: addTargetToSortList.)
             let key = self.sort_key_for(e, sb)?;
             if !order_by.iter().any(|k: &SortKey| k.expr.same_as(&key.expr)) {
