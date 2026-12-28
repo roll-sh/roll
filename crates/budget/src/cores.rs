@@ -60,8 +60,12 @@ const HALF: Duration = Duration::from_millis(200);
 const HEAVY: f32 = 72_000.0;
 /// Who had nobody beside them for so long, in milliseconds, is alone.
 const ALONE: u32 = 10_000;
-/// So much more than who was let in last, in microseconds, may somebody be owed who always asks.
-const OWED: f64 = 2_000_000.0;
+/// Who asks again may be owed as much as so many of the longest pieces that somebody waited for lately. (More isn't what they were kept
+/// from. They asked for less than they could have had, and would keep the others waiting for all of it at once.)
+const OWED: f64 = 3.0;
+/// What counts as the longest piece at least, and at most: nobody makes that long for the others. In microseconds, as it counts for the
+/// plan. It is halved each second.
+const PIECE: (f64, f64) = (7_000.0, 150_000.0);
 /// Who neither computed nor waited for so long since they were let in has rested. And when nobody waited for so long, all begin anew.
 const REST: Duration = Duration::from_millis(50);
 /// Less than this is nothing.
@@ -165,10 +169,10 @@ impl Line {
     }
 
     /// It asks, and doesn't wait yet.
-    fn asks(&mut self, percent: u8, last: f64, era: u64, now: Instant) {
+    fn asks(&mut self, percent: u8, last: f64, owed: f64, era: u64, now: Instant) {
         let at = self.stands(percent, last, era, now);
         let rested = self.let_in.is_none_or(|(then, had)| now.saturating_duration_since(then) > Duration::from_micros(self.seen.wrapping_sub(had)) + REST);
-        self.at = at.max(if rested { last } else { last - OWED } - self.with_open(0.0, percent, now));
+        self.at = at.max(if rested { last } else { last - owed } - self.with_open(0.0, percent, now));
     }
 
     /// It is let in. Where it stands.
@@ -230,6 +234,7 @@ impl std::fmt::Debug for Cores {
 struct Place {
     /// When the runtime had its turn before that.
     turn: Instant,
+    since: Instant,
     /// Since when what is done with it isn't in what its owner had. `None`: that is told by itself.
     counted: Option<Instant>,
 }
@@ -239,6 +244,10 @@ struct State {
     /// it has its turn now aren't here. Whenever one is, there are at least as many of those as wait.
     free: Vec<(Instant, Instant)>,
     waiting: usize,
+    /// If anybody waits: since when somebody does without a break.
+    wanted: Instant,
+    /// The longest that one of them waited for a place which somebody else had, and when that was ([`PIECE`]).
+    longest: (f64, Instant),
     owners: HashMap<Arc<str>, Owner>,
     /// Those of them who wait: they are few, and who is connected may be many.
     asking: HashSet<Arc<str>>,
@@ -286,7 +295,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -338,14 +347,14 @@ impl Cores {
         if state.waiting == 0 && now.saturating_duration_since(state.calm) > REST {
             state.era += 1;
         }
-        let (last, era) = (state.last, state.era);
+        let (last, era, owed) = (state.last, state.era, OWED * state.longest(now).clamp(PIECE.0, PIECE.1));
         let owner = state.owners.get_mut(&who.owner).expect("it is there as long as its runs are");
         if owner.asking.is_empty() {
-            owner.line.asks(owner.percent, last, era, now);
+            owner.line.asks(owner.percent, last, owed, era, now);
         }
         let database = owner.databases.get_mut(&who.database).expect("as its owner");
         if database.waiting.is_empty() {
-            database.line.asks(100, owner.last, era, now);
+            database.line.asks(100, owner.last, owed, era, now);
         }
         // (Whoever took nothing for a while has let the runtime do what it wanted.)
         let place = state.free.pop().map(|(turn, since)| if now.saturating_duration_since(since) > RESTED { now } else { rested.map_or(turn, |r| r.max(turn)) });
@@ -354,7 +363,7 @@ impl Cores {
             && now.saturating_duration_since(turn) < ROUND
         {
             state.goes(&who.owner, &who.database, now);
-            return Ok(Place { turn, counted: Some(now) });
+            return Ok(Place { turn, since: now, counted: Some(now) });
         }
         state.short |= state.held >= self.places;
         let ask = Arc::new(Ask(Mutex::new(Asked::Waits(waker()))));
@@ -362,6 +371,9 @@ impl Cores {
         owner.databases.get_mut(&who.database).expect("as before").waiting.push_back(ask.clone());
         owner.asking.insert(who.database.clone());
         state.asking.insert(who.owner.clone());
+        if state.waiting == 0 {
+            state.wanted = now;
+        }
         state.waiting += 1;
         if let Some(turn) = place {
             self.next(state, turn, now);
@@ -373,6 +385,7 @@ impl Cores {
     fn leave(self: &Arc<Self>, who: &Who, place: Place, now: Instant) {
         let mut state = self.state.lock();
         state.counted(who, place.counted, None);
+        state.waited_for(who, place.since, now);
         state.held -= 1;
         self.next(state, place.turn, now);
     }
@@ -509,6 +522,22 @@ impl State {
         }
     }
 
+    fn longest(&self, now: Instant) -> f64 {
+        self.longest.0 * (-now.saturating_duration_since(self.longest.1).as_secs_f64()).exp2()
+    }
+
+    /// `who` had a place since then. (What counts isn't how much was done with it, and only from when somebody waited.)
+    fn waited_for(&mut self, who: &Who, since: Instant, now: Instant) {
+        if self.waiting == 0 {
+            return;
+        }
+        let percent = self.owners.get(&who.owner).map_or(100, |o| o.percent.max(1));
+        let piece = now.saturating_duration_since(since.max(self.wanted)).as_secs_f64() * 1e8 / f64::from(percent);
+        if piece > PIECE.0 && piece > self.longest(now) {
+            self.longest = (piece, now);
+        }
+    }
+
     /// This one is let in. Where it stands, and its database.
     fn goes(&mut self, owner: &str, database: &str, now: Instant) -> Option<(f64, f64)> {
         self.held += 1;
@@ -528,7 +557,7 @@ impl State {
         }
         self.one_less(&name, &database, now);
         // (Who goes takes its place in the queue along, under the same lock: this one is there.)
-        if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, counted: Some(now) })) {
+        if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, since: now, counted: Some(now) })) {
             waker.wake();
         }
     }
@@ -1334,6 +1363,27 @@ mod tests {
         over.store(true, Relaxed);
         sort.await.unwrap();
         assert!(waited < 2000 * MS, "{waited:?}");
+    }
+
+    /// Who uses less than they could have, with short pauses, saves nothing up: when they begin something long, whoever is busy goes
+    /// on in turn with them. (Found by control and rv-worker.)
+    #[tokio::test]
+    async fn who_asks_for_little_saves_nothing_up() {
+        let (cores, over) = (Cores::new(1), Arc::new(AtomicBool::new(false)));
+        let busy = sleepers(&cores, "busy", 2, 5, &over);
+        let (runs, began) = (cores.runs(&who("saves", "d")), Instant::now());
+        while began.elapsed() < 6000 * MS {
+            let place = runs.beside().await;
+            tokio::time::sleep(5 * MS).await;
+            drop(place);
+            tokio::time::sleep(12 * MS).await;
+        }
+        busy[1].store(0, Relaxed);
+        sleepers(&cores, "saves", 2, 5, &over);
+        tokio::time::sleep(2500 * MS).await;
+        over.store(true, Relaxed);
+        let longest = busy[1].load(Relaxed);
+        assert!(longest < 300, "a command of 5 ms took {longest}");
     }
 
     /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.

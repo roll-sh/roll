@@ -647,6 +647,114 @@ async fn a_days_use_is_on_the_bill_of_who_paid_then() {
     assert_eq!(c.catalog.sql().query_row("SELECT COUNT(*) FROM usage_days WHERE id = ?1", [&ids[0]], |r| r.get::<_, i64>(0)).unwrap(), days, "a day of sleep has a row");
 }
 
+/// What roll does with a database by itself needs nothing of its worker: it doesn't wait for a turn, however many others have theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_a_restore_and_a_close_wait_for_nobodys_turn() {
+    let shared = common::Shared::new("sqlite_turns");
+    let n = shared.node_of("test", sqlite_control::engine::IDLE, sqlite_worker::Config { cores: sqlite_worker::Cores::new(1), ..sqlite_worker::Config::new(sqlite_worker::Program::test()) }).await;
+    // (Each is another's.)
+    n.sqlite.control.paid_by(Box::new(|id| Ok(Some(tenant_control::Payer { account: id.into(), percent: 100 }))));
+    let mut ids = vec![];
+    for name in ["mine", "one", "two", "three", "four", "five"] {
+        ids.push(n.ok("POST", "/v1/sqlite/databases", json!({ "name": name })).await["id"].as_str().unwrap().to_string());
+    }
+    let mine = format!("/v1/sqlite/databases/{}", ids[0]);
+    n.ok("POST", &format!("{mine}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+    let before = common::now_ms();
+    let endless = json!({ "sql": "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s" });
+    let paths: Vec<_> = ids.iter().map(|id| format!("/v1/sqlite/databases/{id}/query")).collect();
+    let work = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let timed = async |what: &str, method: &str, path: String, body: Value| {
+            let began = std::time::Instant::now();
+            n.ok(method, &path, body).await;
+            println!("{what} beside five others at work: {:?}", began.elapsed());
+            assert!(began.elapsed() < std::time::Duration::from_secs(2), "{what}: {:?}", began.elapsed());
+        };
+        timed("a branch", "POST", format!("{mine}/branches"), json!({ "name": "branch" })).await;
+        timed("a restore", "POST", format!("{mine}/restore"), json!({ "at_ms": before })).await;
+        timed("a delete", "DELETE", mine.clone(), Value::Null).await;
+    };
+    tokio::select! {
+        () = work => {}
+        _ = futures::future::join_all(paths[1..].iter().map(|p| n.call("POST", p, endless.clone()))) => panic!("they work for 30 s"),
+        _ = async { loop { n.call("POST", &paths[0], endless.clone()).await; tokio::time::sleep(std::time::Duration::from_millis(10)).await; } } => {}
+    }
+}
+
+/// Nobody waits for a place while having one that somebody else waits for: whatever eight databases of four owners do at once, all of it
+/// ends, with as few places as there can be, and every place is free afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_wants_a_place_at_once_ends() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::time::{Duration, Instant};
+    for places in [1, 2, 4] {
+        let cores = sqlite_worker::Cores::new(places);
+        let shared = common::Shared::new("sqlite_places");
+        let n = shared.node_of("test", sqlite_control::engine::IDLE, sqlite_worker::Config { cores: cores.clone(), ..sqlite_worker::Config::new(sqlite_worker::Program::test()) }).await;
+        // (Two each. What is made on the way is a fifth one's.)
+        let of: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>> = Default::default();
+        let owners = of.clone();
+        n.sqlite.control.paid_by(Box::new(move |id| {
+            let owner = owners.lock().unwrap().get(id).copied().unwrap_or(4);
+            Ok(Some(tenant_control::Payer { account: format!("usr_{owner}"), percent: 100 }))
+        }));
+        let mut ids = vec![];
+        for i in 0..8 {
+            let id = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await["id"].as_str().unwrap().to_string();
+            of.lock().unwrap().insert(id.clone(), i / 2);
+            n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (randomblob(200000))" }] })).await;
+            ids.push(id);
+        }
+        let began = Instant::now();
+        let one = async |i: usize, id: &str| {
+            let at = format!("/v1/sqlite/databases/{id}");
+            let query = async |body: Value| n.call("POST", &format!("{at}/query"), body).await;
+            let sort = json!({ "sql": "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 40000) SELECT count(*) FROM (SELECT i FROM s ORDER BY random() LIMIT 30000)" });
+            // More statements than places, and a transaction that writes between them.
+            let writes = json!({ "statements": [{ "sql": "INSERT INTO t SELECT randomblob(3000000)" }, { "sql": "DELETE FROM t WHERE length(a) > 1000000" }], "transaction": true });
+            let all = tokio::join!(query(sort.clone()), query(sort.clone()), query(sort.clone()), query(sort.clone()), query(sort.clone()), query(writes));
+            for (status, said) in [all.0, all.1, all.2, all.3, all.4, all.5] {
+                assert_eq!(status, StatusCode::OK, "{said}");
+            }
+            match i % 4 {
+                // A file goes out and into a new database, which is checked there.
+                0 => {
+                    let r = n.send(Request::get(format!("{at}/dump?format=sqlite")).body(Body::empty()).unwrap()).await;
+                    let file = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+                    let to = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "copy" })).await["id"].as_str().unwrap().to_string();
+                    let r = n.send(Request::post(format!("/v1/sqlite/databases/{to}/import")).header("content-type", "application/vnd.sqlite3").body(Body::from(file)).unwrap()).await;
+                    assert_eq!(r.status(), StatusCode::OK);
+                }
+                1 => _ = n.ok("POST", &format!("{at}/branches"), json!({ "name": "b" })).await,
+                // Under a statement of its own, as the next one.
+                2 => {
+                    let (_, closed) = tokio::join!(query(sort.clone()), async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        n.sqlite.engine.close(id).await
+                    });
+                    closed.unwrap();
+                }
+                _ => {
+                    let then = common::now_ms();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::join!(query(sort.clone()), async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        n.ok("POST", &format!("{at}/restore"), json!({ "at_ms": then })).await
+                    });
+                }
+            }
+        };
+        let all = futures::future::join_all(ids.iter().enumerate().map(|(i, id)| one(i, id)));
+        tokio::time::timeout(Duration::from_secs(60), all).await.unwrap_or_else(|_| panic!("{places} places: it stands still"));
+        println!("{places} places: all of it after {:?}", began.elapsed());
+        let runs = cores.runs(&sqlite_worker::Who::new("last", "last"));
+        let every = futures::future::join_all((0..places).map(|_| runs.beside()));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), every).await.expect("a place never came back").len(), places);
+    }
+}
+
 /// A small database that is written over and over stores much more than its data. Its history gets shorter for that, which its
 /// page can say, and nothing is refused; once there is room, it goes back as far as was asked for again.
 #[tokio::test(flavor = "multi_thread")]

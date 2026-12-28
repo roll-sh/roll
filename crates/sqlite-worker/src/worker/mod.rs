@@ -3,6 +3,7 @@
 mod confine;
 mod sql;
 mod sys;
+mod turns;
 mod vfs;
 
 use crate::Limits;
@@ -299,6 +300,7 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Ar
                     ToWorker::Describe { sql: text, fresh } => sql.describe(&text, fresh),
                     _ => break,
                 };
+                sql.connection().turn.leave();
                 (result, sql.state(), std::mem::take(&mut sql.connection().cost))
             }
         };

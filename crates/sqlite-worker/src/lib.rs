@@ -17,6 +17,8 @@ mod control;
 mod db;
 #[cfg(unix)]
 mod process;
+#[cfg(unix)]
+mod turns;
 mod wire;
 #[cfg(unix)]
 mod worker;
@@ -24,7 +26,7 @@ mod worker;
 /// Where the pages are.
 pub use sqlite_store as store;
 
-pub use budget::{Budget, Full, Hold, Share, Who};
+pub use budget::{Budget, Full, Hold, Share, Who, cores::Cores};
 pub use codes::{code_name, primary_code_name};
 #[cfg(unix)]
 pub use db::{Answer, Awake, Conn, Db, Error, Event, Rewrite, Told, Used};
