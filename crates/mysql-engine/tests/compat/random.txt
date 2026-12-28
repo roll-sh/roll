@@ -22,6 +22,11 @@ Known, and left as they are (whoever finds them again needn't report them):
     '2024-01-01' + INTERVAL x DAY are 1292 here and done there. (Of a VARCHAR both refuse it.) Nothing is changed.
   - d BETWEEN '2024-02-30' AND '2024-02-29 12:00' of a DATE, both sent: with an index on d nothing there, and what is up to the end without
     one. Here always that. (query/date_ranges_sent)
+  - The digits of a DECIMAL in a text column: of an aggregate by itself (AVG(n) has nine there, MIN(COALESCE(n, 0)) 0 and not 0.00), of a user
+    variable, of INSERT ... SELECT DISTINCT, of a choice between constants alone (GREATEST(1.5, 2) is 2 there), of a quotient that comes out of
+    a derived table or a UNION, and of a FLOAT (0.1 is 0.10000000149011612 there).
+  - IF(id = 1, ?, n) and CASE of a DECIMAL and a sent text that is no number, in a query: the text there, 0 here.
+  - The year 0 of CAST(? AS YEAR) in a query: 0 there, 0000 here.
   - 1e-400 into a DECIMAL: 1366 there (1292 of a CAST), 0 here.
   - A number with a word after a blank ('5 x'), or a blank alone, in a VARCHAR(60) or VARBINARY(60) beside a number, in a change: done there,
     1292 here.

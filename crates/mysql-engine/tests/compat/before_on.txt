@@ -2,4 +2,3 @@
 # `script, script | what`: STATUS.md counts what is still wrong in these scripts. An entry goes when it's right and
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
 types/json | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so
-types/sent_and_stored | COALESCE, IF, CASE or GREATEST of a DECIMAL and a text that is sent, stored in a text column: 1.000000000000000000000000000000 for 1.00; and CAST(? AS YEAR) of a text that is no year stores NULL where MySQL ends with 1292
