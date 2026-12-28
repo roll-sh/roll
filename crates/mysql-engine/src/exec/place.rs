@@ -75,7 +75,7 @@ impl Drop for Kept {
 /// Those who have to do something once more for it, as binding, do that one after the other: all at once each would get a
 /// part, and none enough.
 #[derive(Default)]
-pub struct Stuck(Mutex<Line>);
+pub struct Stuck(Mutex<Line>, pub Crowd);
 
 #[derive(Default)]
 struct Line {
@@ -96,6 +96,110 @@ pub struct Waits<'a> {
     alone: Option<Instant>,
     /// The same in the budget, of which other databases have parts.
     stays: Option<Stays>,
+    crowd: Option<InCrowd<'a>>,
+}
+
+/// Everybody of a database who waits for memory, in the order they came: those who wait where they are, with what they have, and
+/// those in the budget's queue, who keep their text.
+///
+/// What they hold together may be what the first one lacks. Then nobody gets on, however long they wait, and all would be
+/// refused at the same moment. So the last one goes, and a moment later the next one, until there is room for the first.
+/// Only if it helps that one: when it's others who have the memory, everybody waits as long as they may.
+#[derive(Default)]
+pub struct Crowd(Mutex<Crowded>);
+
+#[derive(Default)]
+struct Crowded {
+    all: VecDeque<Member>,
+    came: u64,
+    /// Since when nobody has got on for that reason, and when the next one may go.
+    still: Option<Instant>,
+    next: Option<Instant>,
+}
+
+struct Member {
+    number: u64,
+    holds: usize,
+    needs: usize,
+    /// It is trying once more.
+    tries: bool,
+}
+
+/// One of them, until it's dropped.
+pub struct InCrowd<'a> {
+    of: &'a Crowd,
+    number: u64,
+    goes: bool,
+}
+
+/// Between two who go: whoever has room then sees it.
+pub const NEXT: Duration = Duration::from_millis(100);
+
+impl Crowd {
+    pub fn join(&self) -> InCrowd<'_> {
+        let mut c = self.0.lock().unwrap();
+        c.came += 1;
+        let number = c.came;
+        c.all.push_back(Member { number, holds: 0, needs: 0, tries: false });
+        InCrowd { of: self, number, goes: false }
+    }
+
+    /// What all of them hold.
+    pub fn holds(&self) -> usize {
+        self.0.lock().unwrap().all.iter().map(|m| m.holds).sum()
+    }
+}
+
+impl InCrowd<'_> {
+    /// It is the last one, and has to go. It holds `holds` and needs `needs` more in `room`, of which all `statements` of the
+    /// database have so much, and may wait for `patience`.
+    pub fn is_to_go(&mut self, holds: usize, needs: usize, room: &Hold, statements: usize, patience: Duration) -> bool {
+        let (first, waiting) = {
+            let mut c = self.of.0.lock().unwrap();
+            let Some(me) = c.all.iter_mut().find(|m| m.number == self.number) else { return false };
+            (me.holds, me.needs, me.tries) = (holds, needs, false);
+            let first = c.all.front().map_or((0, 0), |f| (f.holds, f.needs));
+            if c.all.len() < 2 || c.all.back().is_none_or(|l| l.number != self.number) || c.all.iter().any(|m| m.tries) {
+                return false;
+            }
+            (first, c.all.iter().map(|m| m.holds).sum::<usize>())
+        };
+        // (Asked without the lock, as in `is_its_turn`.) What there is for the first one when all who don't wait are gone, and when
+        // all are but itself.
+        let (now, then) = (room.could_have(statements.saturating_sub(waiting)), room.could_have(statements.saturating_sub(first.0)));
+        let (most, held) = room.of_database();
+        // Nobody outside can help when it is the database's own part that is full.
+        let own = most.saturating_sub(held.saturating_sub(statements.saturating_sub(waiting))) < first.1;
+        let mut c = self.of.0.lock().unwrap();
+        if now >= first.1 || then < first.1 {
+            c.still = None;
+            return false;
+        }
+        let at = Instant::now();
+        if at < *c.still.get_or_insert(at) + if own { UNSURE } else { patience / 12 } || c.next.is_some_and(|n| at < n) {
+            return false;
+        }
+        c.next = Some(at + NEXT);
+        self.goes = true;
+        true
+    }
+
+    fn tries(&self) {
+        let mut c = self.of.0.lock().unwrap();
+        c.still = None;
+        c.all.iter_mut().filter(|m| m.number == self.number).for_each(|m| m.tries = true);
+    }
+}
+
+impl Drop for InCrowd<'_> {
+    fn drop(&mut self) {
+        let mut c = self.of.0.lock().unwrap();
+        c.all.retain(|m| m.number != self.number);
+        // Somebody got on, or has no time left.
+        if !self.goes {
+            c.still = None;
+        }
+    }
 }
 
 /// So long it may seem so. What is held and what statements hold of that aren't counted at one moment: a place that is given to
@@ -104,7 +208,7 @@ const UNSURE: Duration = Duration::from_millis(500);
 
 impl Stuck {
     pub fn nobody(&self) -> Waits<'_> {
-        Waits { of: self, holds: 0, number: None, alone: None, stays: None }
+        Waits { of: self, holds: 0, number: None, alone: None, stays: None, crowd: None }
     }
 }
 
@@ -125,6 +229,7 @@ impl Waits<'_> {
             }
         }
         self.stays.get_or_insert_with(|| room.stays()).may(has, lacks)
+            && !self.crowd.get_or_insert_with(|| self.of.1.join()).is_to_go(has, lacks, room, statements.load(Relaxed), place.patience())
     }
 
     /// It found no room (once more), though what it lacked may have been there: then it goes to the end of the line, or nobody
@@ -169,6 +274,7 @@ impl Waits<'_> {
         drop(all);
         self.alone = None;
         self.stays.iter_mut().for_each(Stays::go_on);
+        self.crowd.iter().for_each(InCrowd::tries);
         true
     }
 }
@@ -291,7 +397,7 @@ impl Place {
     }
 
     /// And with that what the store holds for it.
-    fn holds(&self) -> usize {
+    pub fn holds(&self) -> usize {
         self.has() + self.drawn.load(Relaxed)
     }
 

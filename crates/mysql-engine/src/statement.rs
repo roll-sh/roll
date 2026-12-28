@@ -812,12 +812,12 @@ impl Session {
         // What there is beside what sessions and transactions hold. (The two aren't counted at one moment, and a
         // transaction may end.)
         let mut looks = 0;
-        let (most, all) = loop {
+        let all = loop {
             let (most, held) = hold.of_database();
             let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
             let all = most.saturating_sub(others + place.has());
             if all > wanted {
-                break (most, all);
+                break all;
             }
             // (A session keeps some bytes, also when nobody else is there.)
             let never = most.saturating_sub(place.has()) <= wanted;
@@ -830,15 +830,34 @@ impl Session {
             looks += 1;
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
         };
+        // Of the owner's part and the node's others may have much, and keep it, as those who wait do with what they have: whoever
+        // asked for more than is left beside them would wait in vain, and everybody behind them.
+        let (statements, crowd) = (&self.engine.held, &self.engine.turns.stuck.1);
+        let goes = statements.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(place.has() + crowd.holds());
+        let could = all.min(hold.could_have(goes));
         // Not all of it, unless it must be: somebody else has room beside it.
-        let fair = all.min(most / 4 * 3);
+        let fair = could / 4 * 3;
         let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
         // Nor then: whoever waits behind it keeps their text, and a session that is over some bytes. All there was a moment ago
-        // may never be there again.
-        let n = if n > wanted { n } else { wanted + ((all - wanted) / 2).min(LEAST) };
+        // may never be there again. (Nor may there be enough now: others may go, and it asks for no more than it must.)
+        let most = if could > wanted { could } else { all };
+        let n = if n > wanted { n } else { wanted + ((most - wanted) / 2).min(LEAST) };
         let began = std::time::Instant::now();
         let until = tokio::time::Instant::now() + place.patience_left();
-        let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
+        let got = async {
+            let (mut got, mut waits) = (std::pin::pin!(hold.wait_more(n, until)), crowd.join());
+            loop {
+                tokio::select! {
+                    biased;
+                    got = &mut got => return got,
+                    () = tokio::time::sleep(crate::exec::place::NEXT) => {}
+                }
+                if waits.is_to_go(place.holds(), n, &hold, statements.load(std::sync::atomic::Ordering::Relaxed), place.patience()) {
+                    return Err(if could < all { budget::Full::Node } else { budget::Full::Database });
+                }
+            }
+        };
+        let got = self.killer.wait("Waiting for memory", std::pin::pin!(got)).await?;
         place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
