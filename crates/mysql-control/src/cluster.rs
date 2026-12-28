@@ -7,7 +7,7 @@ use crate::engine::{Engine, Stored};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use roll_crypto::ring::hmac;
-use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure};
+use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure, has_closed};
 use roll_cluster::{Cluster, Guard, Route};
 use roll_edge::splice::{self, Hop, Signer};
 use std::collections::HashMap;
@@ -342,9 +342,9 @@ impl Front {
     }
 
     /// The owner's side: a connection another node sent here goes on, if its database is this node's.
-    pub fn handler(self: &Arc<Self>) -> splice::Handler {
+    pub fn handler(self: &Arc<Self>) -> splice::StayingHandler {
         let me = self.clone();
-        Arc::new(move |mut io, hop| {
+        Arc::new(move |mut io, hop, under| {
             let me = me.clone();
             Box::pin(async move {
                 let Some(m) = &me.cluster else { return };
@@ -359,7 +359,11 @@ impl Front {
                     Ok(Ok(Some((from, resume)))) => {
                         let cluster = m.cluster.clone();
                         let entry = m.entries.of(&from, move |url| cluster.is_alive(url), missing(&m.cluster));
-                        me.serve(Box::new(By::new(io, entry)), resume, Link::default(), hop.hops).await
+                        // The other node closes its end when the client does its own. (Whether the client takes its
+                        // answer that node looks after itself.)
+                        let gone = entry.0.clone();
+                        let link = Link::new(|| Heard::All, move || gone.is_cancelled() || under.as_ref().is_some_and(|u| u.with(has_closed).unwrap_or(true)));
+                        me.serve(Box::new(By::new(io, entry)), resume, link, hop.hops).await
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => tracing::warn!(db = hop.tenant, error = %e, "mysql: a connection from another node was refused"),
@@ -748,7 +752,7 @@ mod tests {
         let link = Link::new(move || {
             counted.fetch_add(1, SeqCst);
             *its.lock()
-        });
+        }, || false);
         let talk = Talk::new();
         talk.says(false);
         let ended = talk.stands_still(|| true, Duration::from_secs(1), &link);

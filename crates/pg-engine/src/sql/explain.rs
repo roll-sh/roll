@@ -791,6 +791,26 @@ impl ExNode {
     }
 }
 
+impl ExNode {
+    /// The other paths of what is `kept` nodes below it and deeper go: the nodes above it have chosen. (Each holds what
+    /// is below it again, with its own: a join of a join of a join .. would double with every one.)
+    fn decided_below(&mut self, kept: usize) {
+        if kept == 0 {
+            (self.alt, self.partial, self.safe_alt, self.presort) = (None, None, None, None);
+            self.partials = Vec::new();
+        } else {
+            for n in [&mut self.alt, &mut self.partial, &mut self.safe_alt].into_iter().flatten() {
+                n.decided_below(kept);
+            }
+            self.partials.iter_mut().for_each(|n| n.decided_below(kept));
+            if let Some(p) = &mut self.presort {
+                p.0.decided_below(kept);
+            }
+        }
+        self.children.iter_mut().for_each(|n| n.decided_below(kept.saturating_sub(1)));
+    }
+}
+
 /// A converted plan node and the names of its output columns: as it computes them, and as
 /// the node above refers to them.
 struct Built {
@@ -6302,6 +6322,9 @@ impl Builder<'_, '_> {
             self.push_level(true);
         }
         let mut b = self.convert(p);
+        if matches!(&**p, Plan::Join { .. } | Plan::SetOp { .. } | Plan::Agg { .. } | Plan::Distinct { .. }) {
+            b.node.decided_below(3);
+        }
         if apart {
             self.pop_level();
         }

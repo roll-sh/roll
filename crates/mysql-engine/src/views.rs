@@ -153,7 +153,7 @@ fn parse(text: &str) -> Result<Box<ast::Query>> {
 }
 
 /// What a view's query fails with when what it stands on isn't there any more.
-const GONE: [u16; 5] = [1049, 1054, 1146, 1305, 1356];
+const GONE: [u16; 6] = [1049, 1054, 1146, 1305, 1356, 1630];
 
 fn invalid(v: &View) -> String {
     format!("View '{}.{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", v.schema, v.name)

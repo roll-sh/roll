@@ -157,7 +157,8 @@ impl Code {
         let m = m.clone();
         tokio::spawn(async move {
             let key = format!("{}{}", crate::cluster::AGENTS_KEY, m.owner_id);
-            let found = match me.while_owner(&key, me.look(&m, &s)).await {
+            // The next owner looks again, so a handoff doesn't wait for this one.
+            let found = match me.while_owner_yielding(&key, me.look(&m, &s)).await {
                 Some(Ok(None)) => Found::Nothing,
                 Some(Ok(Some(why))) => Found::Work(why),
                 Some(Err(e)) => {

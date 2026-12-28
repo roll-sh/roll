@@ -2223,10 +2223,9 @@
         },
         "temporary": {
           "lifetime": {
-            "idle_hours": 24
+            "idle_minutes": 30
           },
-          "expires_at": 1762086400000,
-          "waiting": "it hosts the gateway"
+          "expires_at": 1762001800000
         },
         "created_at": 1762000000000,
         "last_seen": 1762000000000

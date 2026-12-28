@@ -2498,7 +2498,8 @@ PATCH  /v1/code/agents/{owner}/machines/{machine} {name?, color?, kind?, role?, 
        as sky, red and violet), `kind` a MachineKind (laptop | desktop | server | cloud | container),
        `role` management | gateway | development | checks | temporary or 1 to 32 characters of the
        owner's own on one line, `tags` up to 16 of up to 32 characters (trimmed, each once in any
-       case), `temporary` a MachineLifetime ({idle_hours: 1…8784} | {at: ms in the future}); `null`
+       case), `temporary` a MachineLifetime ({idle_minutes: 1…1440}, a sandbox only (400 for another machine): deleted
+       instead of going to sleep | {idle_hours: 1…8784} | {at: ms in the future}); `null`
        clears any (the dashboard then makes a colour from the id, a kind from the OS; `temporary:
        null` is Keep). None of them, an empty name or an unknown colour, kind, role, tag or lifetime
        → 400; changing the lifetime of a machine that already expired → 409
@@ -2886,7 +2887,7 @@ with `Machine.sandbox` set. The owner or an admin manages them (401 anonymous, 4
 A live bot turn in the admin's own signed-in chat can also read this owner's list and usage. Its
 list omits account, plan limit and secrets metadata. A change from that bot returns HTTP 202
 `{approval: BotRequest}` for the person, including on DELETE. A create takes only `name`, `size`,
-`temporary` (`{idle_hours}`) and `idle_minutes` in that case. The card expires after ten minutes, binds the target, price and image, and applies
+`temporary` (`{idle_minutes}` or `{idle_hours}`) and `idle_minutes` in that case. The card expires after ten minutes, binds the target, price and image, and applies
 once through the usual operations only on approval. The bot never receives a machine token.
 Requests record what the owner wants and the owner's reconciler makes the backend match (at
 once for start, stop and delete; creates in the background) and every change of what the canvas

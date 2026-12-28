@@ -443,6 +443,8 @@ struct Conn {
     repl: Option<crate::repl::walsender::Mode>,
     /// The snapshot its last CREATE_REPLICATION_SLOT exported.
     exported: Option<crate::repl::walsender::Exported>,
+    /// The walsender's client has sent CopyDone (`Wire::done_receiving`).
+    done_receiving: bool,
     /// ErrorResponses sent so far.
     errors: u64,
     /// A message was cut off where an error stopped reading it (COPY FROM STDIN's
@@ -461,6 +463,10 @@ impl crate::repl::walsender::Wire for Conn {
 
     fn end(&mut self) {
         self.fatal = true;
+    }
+
+    fn done_receiving(&mut self) -> &mut bool {
+        &mut self.done_receiving
     }
 
     fn leave(&mut self) {
@@ -1070,6 +1076,7 @@ fn handle(
         sent: Vec::new(),
         repl: None,
         exported: None,
+        done_receiving: false,
         errors: 0,
         sync_lost: false,
         log: crate::log::Conn::new(peer, stream.local_addr().ok(), false),
@@ -3027,7 +3034,7 @@ fn simple_batch(
         }
         send_notices(c, s);
         // (The rows a SELECT made before failing went out before the error.)
-        let r = out.and_then(|o| outcome(c, s, o, &[]));
+        let r = out.and_then(|o| outcome(c, s, o, &[], i + 1 == stmts.len()));
         if let Err(e) = r {
             let _ = s.end_batch();
             c.error(&e.in_chars(sql));
@@ -3041,8 +3048,9 @@ fn simple_batch(
     Ok(())
 }
 
-/// Send a statement's results: rows and the command tag, or run a COPY.
-fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16]) -> Result<()> {
+/// Send a statement's results: rows and the command tag, or run a COPY. (`last`: a simple query's
+/// last statement, whose implicit transaction commits before its tag goes out.)
+fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16], last: bool) -> Result<()> {
     match o {
         Outcome::Done(r) => {
             if let Some(cols) = &r.cols
@@ -3084,6 +3092,10 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16]) -> Result
             c.msg(b'c', |_| {});
             for n in &out.trailing {
                 c.notice(n);
+            }
+            if last {
+                s.end_batch()?;
+                send_notices(c, s);
             }
             command_complete(c, &out.tag);
             Ok(())
@@ -3142,6 +3154,10 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16]) -> Result
             };
             let r = s.copy_in_stream(cin, &mut read);
             c.sync_lost |= lost.get();
+            let r = match r {
+                Ok(r) if last => s.end_batch().map(|()| r),
+                r => r,
+            };
             send_notices(c, s);
             command_complete(c, &r?.tag);
             Ok(())
@@ -3346,7 +3362,7 @@ fn execute_msg(c: &mut Conn, s: &mut Session, body: &[u8]) -> Result<()> {
             data_rows(c, s, &r, &formats)?;
             command_complete(c, &r.tag);
         }
-        o => outcome(c, s, o, &formats)?,
+        o => outcome(c, s, o, &formats, false)?,
     }
     Ok(())
 }

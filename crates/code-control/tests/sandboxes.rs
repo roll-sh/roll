@@ -2786,3 +2786,50 @@ async fn a_temporary_sandbox_with_work_that_isnt_pushed_stays() {
     tokio::spawn(opens_ports(d, service));
     w.until(&id, "deleted", |s| s.is_null() || s["status"] == "deleting").await;
 }
+
+/// One that goes when it's idle stays while something runs there, however long, and is deleted, not
+/// put to sleep, once nothing does; with work that isn't pushed it sleeps instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temporary_sandbox_is_deleted_once_its_idle() {
+    let w = world(|c| c.minute = IDLE).await;
+    w.a.code.set_expiry_every(Duration::from_millis(50));
+    for (left, stays) in [("roll:done\n", false), ("web\t1\t0\t0\nroll:done\n", true)] {
+        let made = w.create(json!({ "name": "sitting", "temporary": { "idle_minutes": 1 } })).await;
+        let (id, machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
+        assert_eq!(made["machine"]["temporary"]["lifetime"], json!({ "idle_minutes": 1 }));
+        w.until(&id, "running", status_is("running")).await;
+        let token = w.mock.lock().creates.iter().find(|c| c["metadata"]["roll_sandbox"] == id.as_str()).unwrap()["env"]["ROLL_AGENT_TOKEN"].as_str().unwrap().to_string();
+        let (mut d, _) = Daemon::connect(&w.url, &token).await;
+        // A command that outlasts its idle time.
+        let using = |runs| DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 1, memory: None, disk: None, cleared: None, ports: Vec::new(), runs } };
+        for _ in 0..12 {
+            d.send(&using(1)).await;
+            tokio::time::sleep(IDLE / 4).await;
+        }
+        assert_eq!(w.sandbox(&id).await.unwrap()["desired"], "running", "up while a command runs");
+        w.until(&id, "idle", |s| s.is_null() || s["desired"] != "running").await;
+        drop(d);
+        // Up again for the look at what's on it.
+        w.instance_is(&id, "running").await;
+        let (service, _) = answers(Arc::new(parking_lot::Mutex::new(left))).await;
+        let (d, _) = Daemon::connect(&w.url, &token).await;
+        let link = tokio::spawn(opens_ports(d, service));
+        if stays {
+            w.until(&id, "asleep with work on it", |s| s["status"] == "stopped" && s["desired"] == "asleep").await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.machine(&machine).await.unwrap()["temporary"]["waiting"] != "it has work that isn't pushed: web (1 changed file)" {
+                assert!(Instant::now() < deadline, "never waited");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        } else {
+            w.until(&id, "deleted", |s| s.is_null() || s["status"] == "deleting").await;
+        }
+        link.abort();
+    }
+    // roll can't tell when a person's own machine is idle.
+    let (_, v) = w.req("POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "studio" }))).await;
+    let studio = v["machine"]["id"].as_str().unwrap();
+    for (what, want) in [(json!({ "idle_minutes": 30 }), StatusCode::BAD_REQUEST), (json!({ "idle_hours": 1 }), StatusCode::OK)] {
+        assert_eq!(w.req("PATCH", &format!("/v1/code/agents/acme/machines/{studio}"), Some(json!({ "temporary": what }))).await.0, want);
+    }
+}

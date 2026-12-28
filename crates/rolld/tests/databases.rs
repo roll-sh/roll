@@ -262,4 +262,11 @@ async fn a_node_without_them_has_nothing_of_them() {
         let (status, v) = rolld.api(Method::GET, ADMIN, path, Value::Null).await;
         assert!(status == StatusCode::NOT_FOUND && v["error"].as_str().unwrap().contains("is off on this node"), "{path}: {status} {v}");
     }
+    // Nor does a project take a card of one: a release from before them would fail on it after a rollback.
+    let (_, p) = rolld.api(Method::POST, ADMIN, "/v1/workspace/projects", json!({ "name": "shop" })).await;
+    let project = format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap());
+    for (what, body) in [("resources/sqlite/sq-1", json!({ "x": 0, "y": 0 })), ("homes/mysql/my-1", Value::Null)] {
+        let (status, v) = rolld.api(Method::PUT, ADMIN, &format!("{project}/{what}"), body).await;
+        assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("is off here"), "{what}: {status} {v}");
+    }
 }

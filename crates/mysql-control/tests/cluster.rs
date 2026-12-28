@@ -25,7 +25,7 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
-    handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+    handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
     let internal = mysql_control::api::router(node.mysql.clone())
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
         .merge(router(Signer::new(SECRET).unwrap(), handlers))
@@ -301,4 +301,128 @@ async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_r
             assert!(fair(&e), "{e:?}");
         }
     }
+}
+
+/// Goes between a client and a node, and away as it's told: the client's own socket is somewhere in its driver.
+async fn between(port: u16, how: tokio::sync::oneshot::Receiver<&'static str>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut client = listener.accept().await.unwrap().0;
+        let mut node = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        node.set_nodelay(true).unwrap();
+        let how = tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut client, &mut node) => return,
+            how = how => how.unwrap(),
+        };
+        match how {
+            "reset" => node.set_zero_linger().unwrap(),
+            "half" => {
+                tokio::io::AsyncWriteExt::shutdown(&mut node).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            _ => {}
+        }
+    });
+    here
+}
+
+/// A client that came by another node goes away while its statement computes: that ends, and its row is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_ends_with_its_client_wherever_that_came_in() {
+    let (shared, store) = (Shared::new("mysql_gone"), MemoryStore::new());
+    let (a, ca) = join(&shared, &store, "node-a").await;
+    let (b, cb) = join(&shared, &store, "node-b").await;
+    let (id, url) = a.create("d").await;
+    let mut c = a.connect(&url).await.unwrap();
+    let numbers: Vec<String> = (1..=300).map(|n| format!("({n})")).collect();
+    for sql in ["CREATE TABLE t (id INT PRIMARY KEY, v BIGINT)", "INSERT INTO t VALUES (1, 0), (2, 0)", "CREATE TABLE s (n INT PRIMARY KEY)", &format!("INSERT INTO s VALUES {}", numbers.join(", "))] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let home = |c: &Cluster| c.owns(&format!("mysql:db:{id}")) && c.preferred(&format!("mysql:db:{id}")).is_some_and(|n| n.id == c.node_id());
+    let settled = async {
+        while !home(&ca) && !home(&cb) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), settled).await.expect("some node has it");
+    let (owner, other) = if home(&ca) { (&a, &b) } else { (&b, &a) };
+    let (mut looks, mut locks) = (owner.connect(&url).await.unwrap(), owner.connect(&url).await.unwrap());
+    let joins = "SELECT COUNT(*) FROM s a JOIN s b JOIN s c JOIN s d WHERE a.n + b.n + c.n + d.n = -1".to_string();
+    let calls = format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM s", "QUOTE(".repeat(20), ")".repeat(20));
+    let mut late = Vec::new();
+    for (name, sql) in [("rows", joins), ("long calls", calls)] {
+        for how in ["close", "reset", "half"] {
+            let (go, goes) = tokio::sync::oneshot::channel();
+            let port = between(other.port, goes).await;
+            let opts = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap()).tcp_port(port).prefer_socket(false);
+            let mut c = Conn::new(opts).await.unwrap();
+            c.query_drop("BEGIN").await.unwrap();
+            c.query_drop("SELECT v FROM t WHERE id = 1 FOR UPDATE").await.unwrap();
+            let id: u64 = c.query_first("SELECT CONNECTION_ID()").await.unwrap().unwrap();
+            let sql = sql.clone();
+            let runs = tokio::spawn(async move { c.query_drop(sql).await });
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(!runs.is_finished(), "{name}: it is over already");
+            let began = std::time::Instant::now();
+            go.send(how).unwrap();
+            let mut free = None;
+            while free.is_none() && began.elapsed() < Duration::from_secs(5) {
+                if locks.query_drop("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT").await.is_ok() {
+                    free = Some(began.elapsed());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            println!("by another node, {name}, {how}: its row was free after {free:?}");
+            if free.is_none_or(|f| f > Duration::from_secs(2)) {
+                late.push(format!("{name}, {how}: {free:?}"));
+                let _ = looks.query_drop(format!("KILL {id}")).await;
+            }
+        }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+/// Silent through long calls, by the node that has the database and by the other one, while others come and go there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_client_of_another_node_isnt_taken_for_gone() {
+    let (shared, store) = (Shared::new("mysql_silent"), MemoryStore::new());
+    let (a, _ca) = join(&shared, &store, "node-a").await;
+    let (b, _cb) = join(&shared, &store, "node-b").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, url) = a.create("d").await;
+    let mut c = a.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE s (n INT PRIMARY KEY)").await.unwrap();
+    c.query_drop("INSERT INTO s VALUES (1), (2), (3)").await.unwrap();
+    let calls = format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM s", "QUOTE(".repeat(20), ")".repeat(20));
+    let want: u64 = c.query_first(&calls).await.unwrap().unwrap();
+    let mut all = vec![];
+    for node in [&a, &b, &a, &b] {
+        let mut c = node.connect(&url).await.unwrap();
+        let calls = calls.clone();
+        all.push(tokio::spawn(async move {
+            let (began, mut n) = (std::time::Instant::now(), 0);
+            c.query_drop("SET @mine = 7").await.unwrap();
+            while began.elapsed() < Duration::from_secs(8) {
+                assert_eq!(c.query_first::<u64, _>(&calls).await.unwrap(), Some(want));
+                assert_eq!(c.query_first::<u64, _>("SELECT @mine").await.unwrap(), Some(7));
+                n += 1;
+            }
+            n
+        }));
+    }
+    let mut others = 0;
+    while !all.iter().all(|t| t.is_finished()) {
+        for node in [&a, &b] {
+            let mut c = node.connect(&url).await.unwrap();
+            c.query_drop("SELECT 1 + 1").await.unwrap();
+            drop(c);
+            others += 1;
+        }
+    }
+    let mut n = vec![];
+    for t in all {
+        n.push(t.await.unwrap());
+    }
+    println!("{n:?} answers each by nodes a, b, a, b, while {others} others came and went");
 }

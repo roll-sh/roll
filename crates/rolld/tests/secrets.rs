@@ -89,6 +89,11 @@ impl Rolld {
             cmd.env("PATH", empty);
         }
         let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+        if !docker {
+            // It makes no network, and can't ask Docker which routes in its range are Docker's own:
+            // a range no network is made in, or one of a test beside it keeps it from starting.
+            cmd.env("ROLL_APPS_NETWORKS", "198.18.0.0/16");
+        }
         let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
         // A sealed start writes it too: the API answers the unseal, the rest come once unsealed.
         let addrs = started.addrs(&mut child).await;
