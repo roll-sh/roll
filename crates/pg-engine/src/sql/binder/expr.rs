@@ -4830,8 +4830,16 @@ impl Binder<'_, '_> {
                     }
                 })
                 .collect();
-            let v = crate::sql::expr::build_array(elem, vals, multidims)?;
-            return Ok(Expr::Const(v, arr_ty));
+            let arr = Expr::Const(crate::sql::expr::build_array(elem, vals, multidims)?, arr_ty);
+            // (Of the collation its elements derive: `ARRAY['a'::text::name]` isn't under name's own.)
+            if arr.ty().collatable() && !self.const_colls.is_empty() {
+                let mut coll = super::Coll::None;
+                for i in &items {
+                    coll = coll.merge(self.collation_of(i)?)?;
+                }
+                self.note_coll_of(&arr, coll);
+            }
+            return Ok(arr);
         }
         Ok(Expr::Array(items, arr_ty))
     }

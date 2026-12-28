@@ -1,0 +1,96 @@
+> create table nc1(k text collate "en-x-icu", i int, n name, ns name[], ts text[], tc text[] collate "de-x-icu")
+-- CREATE TABLE
+
+> insert into nc1 values('a',0,'a','{a}','{a}','{a}'),('B',1,'b','{b}','{b}','{b}')
+-- INSERT 0 2
+
+> select i from nc1 where k::name = any (array['a'::text::name, 'b'::text::name]::name[])
+i:int4
+0
+-- SELECT 1
+
+> select i from nc1 where k::name = any (array['a'::text::name, 'b'::text::name])
+i:int4
+0
+-- SELECT 1
+
+> select i from nc1 where k::name = any (array['a'::name, 'b'::text::name])
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k::name = 'a'::text::name
+i:int4
+0
+-- SELECT 1
+
+> select i from nc1 where k::name < 'a'::text::name
+i:int4
+-- SELECT 0
+
+> select i from nc1 where k::name = any (array['a','b']::name[])
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k::name = any (array['a'::text,'b']::name[])
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k::name = any (ns)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k::name = any (ts::name[])
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k::name = any (tc::name[])
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k = any (ts)
+i:int4
+0
+-- SELECT 1
+
+> select i from nc1 where k = any (tc)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select i from nc1 where k = any (array['a'::text::name, 'b']::text[])
+i:int4
+0
+-- SELECT 1
+
+> select collation for ('a'::text::name), collation for (array['a'::text::name]), collation for (array['a'::text::name]::name[]), collation for (ts::name[]), collation for (tc::name[]), collation for (ns::text[]), collation for (tc::varchar[]), collation for (array['a','b']::name[]), collation for ('{a}'::name[]), collation for (null::name) from nc1 limit 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"default" | "default" | "default" | "C" | NULL | "C" | "de-x-icu" | "C" | "C" | "C"
+-- SELECT 1
+
+> select i from nc1 where k::name > ('a'::text::name)::name
+i:int4
+1
+-- SELECT 1
+
+> select i from nc1 where k::name > lower('A')::name
+i:int4
+1
+-- SELECT 1
+
+> select i from nc1 where k::name > (i::text)::name order by 1
+i:int4
+0
+1
+-- SELECT 2
+
+> select i from nc1 where k::name > ('a'::text collate "C")::name
+i:int4
+-- SELECT 0
+
+> select i from nc1 where k::name = (select 'a'::text::name)
+i:int4
+0
+-- SELECT 1
+
+> drop table nc1
+-- DROP TABLE
+
