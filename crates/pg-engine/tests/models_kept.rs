@@ -553,3 +553,43 @@ fn gist_model_entries_have_their_rows_keys() {
         assert!(GIST_KEYS[0].load(Relaxed) > same + 300, "{t} {index}: keys compared");
     }
 }
+
+/// A GIN index's pages are as they were after a clean restart, its pending list too, with the writes no plan had asked about
+/// yet and those made since; nothing reads the table's rows for them. (Made of the rows, every row would count as built and
+/// the list as empty.) After a VACUUM, which empties the list, the file is no smaller, though what the build read isn't known any more.
+#[test]
+fn a_gin_indexs_pages_outlive_a_clean_restart() {
+    let make = "CREATE TABLE g (id int PRIMARY KEY, a int[]) WITH (autovacuum_enabled = off); INSERT INTO g SELECT i, ARRAY[i % 50, i, i + 1] FROM generate_series(1, 2000) i; CREATE INDEX g_a ON g USING gin (a); \
+                INSERT INTO g SELECT i, ARRAY[i % 50, i, i + 1] FROM generate_series(2001, 3500) i";
+    let size = "SELECT pg_relation_size('g_a')";
+    let more = |a: i32| format!("INSERT INTO g SELECT i, ARRAY[i % 50, i, i + 1] FROM generate_series({a}, {a} + 799) i");
+    let sizes = |restarts: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut eng = open(dir.path());
+        let mut out = Vec::new();
+        for (i, writes) in [make.to_string(), more(4000), format!("{}; DELETE FROM g WHERE id < 100", more(5000)), more(6000)].iter().enumerate() {
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            exec(&mut s, writes);
+            // (The third's writes are asked about by nobody before the restart.)
+            if i != 2 {
+                out.push(rows(&mut s, size));
+            }
+            drop(s);
+            if restarts {
+                eng.shutdown();
+                drop(eng);
+                eng = open(dir.path());
+            }
+        }
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        out.push(rows(&mut s, size));
+        s.query("VACUUM g").unwrap();
+        (out, rows(&mut s, size))
+    };
+    let (kept, vacuumed) = sizes(true);
+    let (never, _) = sizes(false);
+    assert_eq!(kept, never);
+    assert!(kept.windows(2).any(|w| w[0] != w[1]), "{kept:?}");
+    let bytes = |d: &[String]| d[0].trim_start_matches("[Int8(").trim_end_matches(")]").parse::<i64>().unwrap();
+    assert!(bytes(&vacuumed) >= bytes(kept.last().unwrap()), "{vacuumed:?} {kept:?}");
+}
