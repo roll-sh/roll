@@ -1,0 +1,724 @@
+> CREATE SCHEMA a365_ob
+-- CREATE SCHEMA
+
+> SET search_path = a365_ob
+-- SET
+
+> CREATE TABLE src AS SELECT g k, 'x' || g s FROM generate_series(1, 20) g
+-- SELECT 20
+
+> CREATE TABLE lim(n int)
+-- CREATE TABLE
+
+> CREATE TABLE audit(i int, w text)
+-- CREATE TABLE
+
+> ANALYZE src
+-- ANALYZE
+
+> CREATE FUNCTION okk(x int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES (x, 'check'); RETURN x <= (SELECT n FROM lim); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION up() RETURNS int LANGUAGE plpgsql AS $$ BEGIN UPDATE lim SET n = n + 1; RETURN (SELECT n FROM lim); END $$
+-- CREATE FUNCTION
+
+> CREATE DOMAIN d AS int CHECK (okk(VALUE))
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dn AS int NOT NULL
+-- CREATE DOMAIN
+
+> CREATE TYPE co AS (x d, y int)
+-- CREATE TYPE
+
+> CREATE TYPE pl AS (x int, y int)
+-- CREATE TYPE
+
+> CREATE TYPE en AS ENUM ('a', 'b')
+-- CREATE TYPE
+
+> CREATE FUNCTION sf(a int, b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES (b, 'agg'); RETURN a + b; END $$
+-- CREATE FUNCTION
+
+> CREATE AGGREGATE ag(int) (SFUNC = sf, STYPE = int, INITCOND = '0')
+-- CREATE AGGREGATE
+
+> CREATE FUNCTION im(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE NOTICE 'im %', x; RETURN x; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ct(x int) RETURNS pl LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit VALUES (x, 'cast'); RETURN ROW(x, x)::pl; END $$
+-- CREATE FUNCTION
+
+> CREATE CAST (int AS pl) WITH FUNCTION ct(int)
+-- CREATE CAST
+
+> CREATE FUNCTION lt(a pl, b pl) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN INSERT INTO audit VALUES ((a).x, 'op'); RETURN (a).x < (b).x; END $$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<< (LEFTARG = pl, RIGHTARG = pl, FUNCTION = lt)
+-- CREATE OPERATOR
+
+> CREATE FUNCTION g1() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT k::d FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g2() RETURNS SETOF d LANGUAGE sql AS $$ SELECT 1; SELECT k FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g3() RETURNS SETOF int[] LANGUAGE sql AS $$ SELECT 1; SELECT ARRAY[k]::d[] FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g4() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT (ROW(k, 1)::co).y FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g5() RETURNS SETOF int LANGUAGE sql SET enable_hashagg = off AS $$ SELECT 1; SELECT ag(k)::int FROM src WHERE k < 8 GROUP BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g6() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT im(k) FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g7() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT (k::pl).x FROM src WHERE k < 8 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g8() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT k FROM src WHERE ROW(k, 1)::pl <<< ROW(8, 1)::pl $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g9() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT (ag(k) OVER (ORDER BY k))::int FROM src WHERE k < 8 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g10() RETURNS SETOF co LANGUAGE sql AS $$ SELECT 1; SELECT k, 2 FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g11() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT (SELECT count(*)::int FROM audit WHERE okk(k)) FROM src WHERE k < 8 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g12() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT k FROM src WHERE k < 8 AND (k::dn) IS NOT NULL $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g13(OUT a d, OUT b int) RETURNS SETOF record LANGUAGE sql AS $$ SELECT 1; SELECT k, k FROM src WHERE k < 8 ORDER BY k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g14() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT s.k FROM src s JOIN (SELECT k::d AS k FROM src WHERE k < 8 OFFSET 0) t ON s.k = t.k $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g15() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT k FROM src WHERE k < 8 AND CASE WHEN k > 2 THEN im(k) END > 0 $$
+-- CREATE FUNCTION
+
+> UPDATE lim SET n = 2
+-- UPDATE 0
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 1
+
+> SELECT up(), g1()
+ERROR 23514: value for domain d violates check constraint "d_check"
+CONTEXT: SQL function "g1" statement 2
+OBJECTS: schema=a365_ob datatype=d constraint=d_check
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g1() LIMIT 2
+g1:int4
+1
+2
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+7 | check
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g2()
+up:int4 | g2:int4
+3 | 1
+4 | 2
+5 | 3
+6 | 4
+7 | 5
+8 | 6
+9 | 7
+-- SELECT 7
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g2() LIMIT 2
+g2:int4
+1
+2
+-- SELECT 2
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g3()
+ERROR 23514: value for domain d violates check constraint "d_check"
+CONTEXT: SQL function "g3" statement 2
+OBJECTS: schema=a365_ob datatype=d constraint=d_check
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g3() LIMIT 2
+g3:int4[]
+{1}
+{2}
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+7 | check
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g4()
+up:int4 | g4:int4
+3 | 1
+4 | 1
+5 | 1
+6 | 1
+7 | 1
+8 | 1
+9 | 1
+-- SELECT 7
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g4() LIMIT 2
+g4:int4
+1
+1
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g5()
+up:int4 | g5:int4
+3 | 1
+4 | 2
+5 | 3
+6 | 4
+7 | 5
+8 | 6
+9 | 7
+-- SELECT 7
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g5() LIMIT 2
+g5:int4
+1
+2
+-- SELECT 2
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g6()
+NOTICE 00000: im 1
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 3
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 4
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 5
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 6
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 7
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+up:int4 | g6:int4
+3 | 1
+4 | 2
+5 | 3
+6 | 4
+7 | 5
+8 | 6
+9 | 7
+-- SELECT 7
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g6() LIMIT 2
+NOTICE 00000: im 1
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 2
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 3
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 4
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 5
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 6
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+NOTICE 00000: im 7
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g6" statement 2
+g6:int4
+1
+2
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g7()
+up:int4 | g7:int4
+3 | 1
+4 | 2
+5 | 3
+6 | 4
+7 | 5
+8 | 6
+9 | 7
+-- SELECT 7
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+7 | cast
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g7() LIMIT 2
+g7:int4
+1
+2
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+2 | cast
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g8()
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL statement "INSERT INTO audit VALUES ((a).x, 'op')"
+CONTEXT: PL/pgSQL function lt(pl,pl) line 1 at SQL statement
+CONTEXT: SQL function "g8" statement 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g8() LIMIT 2
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL statement "INSERT INTO audit VALUES ((a).x, 'op')"
+CONTEXT: PL/pgSQL function lt(pl,pl) line 1 at SQL statement
+CONTEXT: SQL function "g8" statement 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g9()
+up:int4 | g9:int4
+3 | 1
+4 | 3
+5 | 6
+6 | 10
+7 | 15
+8 | 21
+9 | 28
+-- SELECT 7
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g9() LIMIT 2
+g9:int4
+1
+3
+-- SELECT 2
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g10()
+up:int4 | g10:user
+3 | (1,2)
+4 | (2,2)
+5 | (3,2)
+6 | (4,2)
+7 | (5,2)
+8 | (6,2)
+9 | (7,2)
+-- SELECT 7
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+7 | check
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g10() LIMIT 2
+g10:user
+(1,2)
+(2,2)
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+2 | check
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g11()
+up:int4 | g11:int4
+3 | 0
+4 | 0
+5 | 0
+6 | 0
+7 | 0
+8 | 0
+9 | 0
+-- SELECT 7
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g11() LIMIT 2
+g11:int4
+0
+0
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g12()
+up:int4 | g12:int4
+3 | 1
+4 | 2
+5 | 3
+6 | 4
+7 | 5
+8 | 6
+9 | 7
+-- SELECT 7
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g12() LIMIT 2
+g12:int4
+1
+2
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g13()
+up:int4 | g13:record
+3 | (1,1)
+4 | (2,2)
+5 | (3,3)
+6 | (4,4)
+7 | (5,5)
+8 | (6,6)
+9 | (7,7)
+-- SELECT 7
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g13() LIMIT 2
+g13:record
+(1,1)
+(2,2)
+-- SELECT 2
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g14()
+ERROR 23514: value for domain d violates check constraint "d_check"
+CONTEXT: SQL function "g14" statement 2
+OBJECTS: schema=a365_ob datatype=d constraint=d_check
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g14() LIMIT 2
+g14:int4
+1
+2
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+7 | check
+-- SELECT 1
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 2
+-- UPDATE 1
+
+> INSERT INTO lim SELECT 2 WHERE NOT EXISTS (SELECT FROM lim)
+-- INSERT 0 0
+
+> SELECT up(), g15()
+NOTICE 00000: im 3
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+NOTICE 00000: im 4
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+NOTICE 00000: im 5
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+NOTICE 00000: im 6
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+NOTICE 00000: im 7
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+up:int4 | g15:int4
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+-- SELECT 5
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> UPDATE lim SET n = 9
+-- UPDATE 1
+
+> SELECT g15() LIMIT 2
+NOTICE 00000: im 3
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+NOTICE 00000: im 4
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+CONTEXT: SQL function "g15" statement 2
+g15:int4
+3
+4
+-- SELECT 2
+
+> SELECT count(*), w FROM audit GROUP BY w ORDER BY w
+count:int8 | w:text
+-- SELECT 0
+
+> TRUNCATE audit
+-- TRUNCATE TABLE
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_ob CASCADE
+-- DROP SCHEMA
+
