@@ -475,8 +475,11 @@ longest. So a thousand statements of one customer have the time of one customer,
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
-that compute, not for those that want to. What no place covers is reading what clients send and sending them answers:
-that grows with their connections, of which an owner has a bounded number.
+that compute, not for those that want to. Every command counts, not only statements.
+
+What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
+owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,
+writing it out and merging its tables.
 
 What a point read of one customer takes beside another's connections, with two processors for the node and two for the
 clients (`--example shares`, GitHub's arm64 runner, kernel 7.0, 28 December 2026; medians of three rounds of 8 s):
