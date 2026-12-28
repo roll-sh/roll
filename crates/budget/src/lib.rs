@@ -85,17 +85,31 @@ struct Held {
     all: Counts,
     /// What of it can go.
     spare: Counts,
+    /// The same by owner and database. (A database that got another owner may keep something of both.)
+    spared: HashMap<Arc<str>, HashMap<Arc<str>, usize>>,
     /// What of it those hold who wait for more and keep what they have ([`Stays`]), with what is in use of their databases'
     /// `spare`.
     stay: Counts,
-    /// That, which is there once for all of a database who wait: for how many, and how much.
-    in_use: HashMap<Arc<str>, (usize, usize)>,
-    /// Who can give it up.
-    keepers: Vec<(Who, Weak<dyn Spares>)>,
+    /// That, which is there once for all of a database who wait: for how many, how much, and for whom it is counted. (The
+    /// database may get another owner while they do.)
+    in_use: HashMap<Arc<str>, (usize, usize, Who)>,
+    /// Who can give it up, by database.
+    keepers: Vec<(Arc<str>, Weak<dyn Spares>)>,
     /// When it was last asked for for those who wait.
     looked: Option<Instant>,
     /// In the order they came.
     waiting: VecDeque<Waiting>,
+}
+
+/// Somebody who may give something up for one who finds no room.
+struct Keeper {
+    keeps: usize,
+    /// They are of the same database.
+    own: bool,
+    /// So much of what they keep is counted for the same owner.
+    theirs: usize,
+    idle: usize,
+    spares: Arc<dyn Spares>,
 }
 
 struct Waiting {
@@ -151,8 +165,25 @@ impl Counts {
 impl Held {
     fn count(&mut self, who: &Who, n: usize, spare: bool) {
         self.all.count(who, n);
-        if spare {
+        if spare && n > 0 {
             self.spare.count(who, n);
+            *self.spared.entry(who.owner.clone()).or_default().entry(who.database.clone()).or_default() += n;
+        }
+    }
+
+    fn uncount(&mut self, who: &Who, n: usize, spare: bool) {
+        self.all.uncount(who, n);
+        if spare {
+            self.spare.uncount(who, n);
+            if let Some(its) = self.spared.get_mut(&who.owner) && let Some(kept) = its.get_mut(&who.database) {
+                *kept -= n;
+                if *kept == 0 {
+                    its.remove(&who.database);
+                    if its.is_empty() {
+                        self.spared.remove(&who.owner);
+                    }
+                }
+            }
         }
     }
 
@@ -164,18 +195,19 @@ impl Held {
 
     /// One more who waits, of a database that is using so much of what it keeps to spare.
     fn stays(&mut self, who: &Who, has: usize, in_use: usize) {
-        let (waiting, before) = self.in_use.entry(who.database.clone()).or_default();
+        let (waiting, n, of) = self.in_use.entry(who.database.clone()).or_insert_with(|| (0, 0, who.clone()));
         *waiting += 1;
-        self.stay.uncount(who, std::mem::replace(before, in_use));
+        self.stay.uncount(of, *n);
+        (*n, *of) = (in_use, who.clone());
         self.stay.count(who, has + in_use);
     }
 
     fn goes_on(&mut self, who: &Who, has: usize) {
         self.stay.uncount(who, has);
-        if let Some((waiting, in_use)) = self.in_use.get_mut(&who.database) {
+        if let Some((waiting, in_use, of)) = self.in_use.get_mut(&who.database) {
             *waiting -= 1;
             if *waiting == 0 {
-                self.stay.uncount(who, *in_use);
+                self.stay.uncount(of, *in_use);
                 self.in_use.remove(&who.database);
             }
         }
@@ -251,27 +283,31 @@ impl Budget {
             }
             let full = sum(node) > self.part(sum(owner));
             h.keepers.retain(|k| k.1.strong_count() > 0);
-            // Whose can help: of the database, or of its owner, or everybody's.
-            let of = h.keepers.iter().filter(|(k, _)| full || k.database == who.database || sum(owner) > owners && k.owner == who.owner);
-            let of: Vec<_> = of.filter_map(|(k, s)| Some((h.spare.databases.get(&k.database).copied()?, k.clone(), s.upgrade()?))).collect();
-            (owner, database, node, of)
+            // Whose can help: of the database, or who keep something of its owner's, or everybody's.
+            let of_owner = h.spared.get(&who.owner);
+            let of = h.keepers.iter().filter_map(|(database, spares)| {
+                let (own, theirs) = (*database == who.database, of_owner.and_then(|o| o.get(database)).copied().unwrap_or(0));
+                let helps = full || own || sum(owner) > owners && theirs > 0;
+                Some(Keeper { keeps: h.spare.databases.get(database).copied().filter(|_| helps)?, own, theirs, idle: 0, spares: spares.upgrade()? })
+            });
+            (owner, database, node, of.collect::<Vec<_>>())
         };
         // What is in use stays.
-        let idle: Vec<usize> = keepers.iter().map(|k| k.2.idle()).collect();
-        let can = |of: &dyn Fn(&Who) -> bool| keepers.iter().zip(&idle).filter(|(k, _)| of(&k.1)).map(|(_, n)| n).sum::<usize>();
-        let (own, theirs, all) = (can(&|k| k.database == who.database), can(&|k| k.owner == who.owner), can(&|_| true));
+        keepers.iter_mut().for_each(|k| k.idle = k.spares.idle());
+        let can = |of: fn(&Keeper) -> usize| keepers.iter().map(of).sum::<usize>();
+        let (own, theirs, all) = (can(|k| if k.own { k.idle } else { 0 }), can(|k| k.idle.min(k.theirs)), can(|k| k.idle));
         if !fits(owner.saturating_sub(theirs), database.saturating_sub(own), node.saturating_sub(all)) {
             return None;
         }
         // The first bound that `add` would go past, by how much, and whose go for it.
-        let (over, whose): (usize, &dyn Fn(&Who) -> bool) = match () {
-            _ if sum(database) > its => (sum(database) - its, &|k| k.database == who.database),
-            _ if sum(owner) > owners => (sum(owner) - owners, &|k| k.owner == who.owner),
-            _ => (sum(node).saturating_sub(self.part(sum(owner))), &|_| true),
+        let (over, whose): (usize, fn(&Keeper) -> bool) = match () {
+            _ if sum(database) > its => (sum(database) - its, |k| k.own),
+            _ if sum(owner) > owners => (sum(owner) - owners, |k| k.theirs > 0),
+            _ => (sum(node).saturating_sub(self.part(sum(owner))), |_| true),
         };
         // Whoever keeps most of it gives first.
-        keepers.sort_by_key(|k| std::cmp::Reverse(k.0));
-        Some((over, keepers.into_iter().filter(|k| whose(&k.1)).map(|k| k.2).collect()))
+        keepers.sort_by_key(|k| std::cmp::Reverse(k.keeps));
+        Some((over, keepers.into_iter().filter(whose).map(|k| k.spares).collect()))
     }
 
     /// Have so much given up that there is room for `n`, if there can be, without the lock: whether to try once more.
@@ -315,7 +351,7 @@ impl Budget {
     pub fn keeps_spares(&self, who: &Who, spares: Weak<dyn Spares>) {
         let mut h = self.held.lock();
         h.keepers.retain(|k| k.1.strong_count() > 0);
-        h.keepers.push((who.clone(), spares));
+        h.keepers.push((who.database.clone(), spares));
     }
 
     /// `n` of it, as soon as there is so much, but no later than `until`. Those of the same owner or database get it in the order
@@ -487,12 +523,7 @@ impl Budget {
         if n == 0 {
             return;
         }
-        let mut h = self.held.lock();
-        h.all.uncount(who, n);
-        if spare {
-            h.spare.uncount(who, n);
-        }
-        drop(h);
+        self.held.lock().uncount(who, n, spare);
         self.grant();
     }
 }
@@ -621,7 +652,7 @@ impl Hold {
     pub fn spare_in_use(&self) -> usize {
         let (spare, keepers) = {
             let h = self.budget.held.lock();
-            let of = h.keepers.iter().filter(|(k, _)| k.database == self.who.database);
+            let of = h.keepers.iter().filter(|k| k.0 == self.who.database);
             (h.spare.of(&self.who).1, of.filter_map(|k| k.1.upgrade()).collect::<Vec<_>>())
         };
         spare.saturating_sub(keepers.iter().map(|k| k.idle()).sum())
@@ -708,7 +739,7 @@ mod tests {
 
     fn nothing_is_left(b: &Budget) -> bool {
         let h = b.held.lock();
-        [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty()) && h.in_use.is_empty() && h.waiting.is_empty()
+        [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty()) && h.spared.is_empty() && h.in_use.is_empty() && h.waiting.is_empty()
     }
 
     #[tokio::test(start_paused = true)]
@@ -771,6 +802,28 @@ mod tests {
         fn has(&self) -> Vec<u32> {
             self.0.lock().iter().map(|i| i.0).collect()
         }
+    }
+
+    /// What is kept is found by whom it's counted for, whoever the database belonged to when it was loaded.
+    #[test]
+    fn what_a_database_keeps_goes_for_its_owner_before_and_after() {
+        let b = Budget::make(Share { node: 400, owner: 80, database: 70 }, 1, 70, (10, 10));
+        let (before, after) = (Who::new("a", "1"), Who::new("b", "1"));
+        let shelf = Shelf::of(&b, &before);
+        (1..=3).for_each(|n| shelf.put(&b, &before, n).unwrap());
+        (4..=6).for_each(|n| shelf.put(&b, &after, n).unwrap());
+        // For another database of the owner it had.
+        let mut theirs = b.nothing(&Who::new("a", "2"));
+        assert!(!theirs.fits(81));
+        theirs.grow(60).unwrap();
+        assert_eq!(shelf.has(), [2, 3, 4, 5, 6]);
+        theirs.shrink_to(0);
+        // And for one of the owner it has now. (What is older goes before that is found, though it's no help.)
+        let mut its = b.nothing(&Who::new("b", "3"));
+        its.grow(70).unwrap();
+        assert_eq!(shelf.has(), [6]);
+        drop((theirs, its, shelf));
+        assert!(nothing_is_left(&b));
     }
 
     #[tokio::test(start_paused = true)]
@@ -978,6 +1031,17 @@ mod tests {
         wa.go_on();
         assert!(again.may(50, 200, 50) && !again.may(50, 210, 50));
         drop((wa, again));
+        assert!(nothing_is_left(&all));
+        // The database gets another owner while they wait: what it's using is that one's then, and nothing stays counted.
+        let sold = of("b", "1");
+        let (mut before, mut after) = (a.stays(), sold.stays());
+        assert!(before.may(100, 50, 50) && after.may(100, 40, 60));
+        assert_eq!(all.held.lock().stay.owners, HashMap::from([("a".into(), 100), ("b".into(), 160)]));
+        before.go_on();
+        assert!(before.may(100, 40, 30));
+        assert_eq!(all.held.lock().stay.owners, HashMap::from([("a".into(), 130), ("b".into(), 100)]));
+        drop(before);
+        drop(after);
         assert!(nothing_is_left(&all));
     }
 
