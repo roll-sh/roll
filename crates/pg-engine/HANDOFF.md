@@ -50595,6 +50595,16 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   `Perms::needed`), or in the expressions that are run by themselves (`Perms::expressions`). **Never relax this for an operator's function, a C function or a renamed
   built-in** (stricter than 18.6 where one is planned away, and in a merge join, where 18.6 asks for none): the engine compares the keys of a hash or merge join, reads
   an index and sends a clause to a foreign server without calling it, and the plan may have the keys only, so that neither a node nor the walk asks. Golden `a369_execute_joins`.
+- A multi-column sublink with a user's or an extension's operator in it computes its whole comparison in the sub-select's plan and tests that against true
+  (`Binder::user_op_sublink`, as one column did: `Subquery::test_op`), so every row is compared: no hash table. Stricter: `ROW(..) < ROW(..)` asks for the operators' functions,
+  18.6 runs the family's comparison function and asks for none. Golden `a369_row_sublink_operators`.
+- **A stored definition can only be asked what the build that stored it asked** (`binder::decisions`; a table of an older version is not made again, whatever `DECISIONS_VERSION` says):
+  a new question has no answer in the views, CHECKs and defaults there are, and that is an internal error at each use. Ask with `Reading::known` and take none for "as that
+  build did it" (`Binder::has_user_op`: NOT IN's `<>`, a row's operators).
+- DDL that names a function asks for it by `Ddl::require_execute`, a built-in one too (CREATE OPERATOR, AGGREGATE, CONVERSION, a range's `subtype_diff`, estimators). CREATE CAST asks for
+  none, as 18.6. Golden `a369_operator_functions`.
+- A function registered in `sql/func` that 18.6's pg_proc doesn't have is found as pg_catalog's, before an extension's of the same name: don't add any. (`gen_random_bytes` is one, and stays until stored
+  defaults that name it have somewhere to go: taken out, each use of one is an internal error.)
 - Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
   (`bind_call` binds without planning), and a prepared statement somebody else ran first
   doesn't keep a function's value for who may not run it.
