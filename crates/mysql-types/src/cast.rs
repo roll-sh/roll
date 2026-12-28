@@ -1180,7 +1180,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     members.iter().position(|m| to.collation.eq(m, &b[..end])).map(|i| i as u64 + 1).or_else(|| {
                         // A number in quotes is a member's place when no member reads so.
                         let n: u64 = std::str::from_utf8(&ascii(&b, to)).ok()?.parse().ok()?;
-                        (1..=members.len() as u64).contains(&n).then_some(n)
+                        (0..=members.len() as u64).contains(&n).then_some(n)
                     })
                 }
             };
