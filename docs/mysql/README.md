@@ -410,10 +410,14 @@ counts for both, down to 32 MB, which any database has.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
-  numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs about 60,000, and a SELECT about 100,000 operators
-  such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing sets 315 aside;
-  a pair of numbers takes about 1,100 in the plan and an operator with a constant about 700. The rows of an `INSERT` aren't
-  bound by this: they are read some at a time.
+  numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
+  102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
+  sets 315 aside; a pair of numbers takes about 1,100 in the plan and an operator with a constant about 700. The rows of
+  an `INSERT` aren't bound by this: they are read some at a time.
+- What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
+  goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
+  37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
+  turns, for a database half as many at once as there are processors and for a node as many: so often that can be there.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).

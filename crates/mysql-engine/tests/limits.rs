@@ -150,6 +150,7 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     a_file_in_a_row(&n).await;
     many_at_once(&n).await;
     what_is_bound_for_each_row(&n).await;
+    many_plans(&n).await;
     // Nothing of it is still counted.
     let held = n.room.0.held();
     assert!(held < 4 << 20, "{held}");
@@ -180,6 +181,14 @@ async fn what_is_bound_for_each_row(n: &Node) {
         let (said, mb, _) = cost(&mut s, sql).await;
         assert!(said.replace("Decimal(", "").replace(")", "") == answer && mb < 32, "{sql}: {mb} MB, {said}");
     }
+    // Each holds a constant of 20 MB for the one that it calls.
+    run(&mut s, "CREATE FUNCTION holds0(x INT) RETURNS INT DETERMINISTIC RETURN x").await;
+    for i in 1..=12 {
+        assert_eq!(run(&mut s, &format!("CREATE FUNCTION holds{i}(x INT) RETURNS INT DETERMINISTIC RETURN LOCATE(holds{}(x), REPEAT('1', 20000000))", i - 1)).await, "");
+    }
+    assert_eq!(cost(&mut s, "SELECT holds2(n) FROM each_row WHERE id = 0").await.0, "1\n");
+    let (said, mb, _) = cost(&mut s, "SELECT holds12(n) FROM each_row WHERE id = 0").await;
+    assert!(said.starts_with("1041") && mb < (SHARE as isize >> 20) + 64, "{mb} MB, {said}");
     // As long as a list may be here: parsing counts 475 bytes for each number, of which 315 are for the plan. That takes
     // 338, and while it is made more: the list as it was bound is there beside the one that knows how it compares.
     let long = (0..200_000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
@@ -190,6 +199,29 @@ async fn what_is_bound_for_each_row(n: &Node) {
     let rows: String = (0..600_000).map(|i| format!("{}({i},{i},0)", if i > 0 { "," } else { "" })).collect();
     run(&mut s, "CREATE TABLE in_pieces (id INT PRIMARY KEY, n INT, s INT)").await;
     assert_eq!(run(&mut s, &format!("INSERT INTO in_pieces VALUES {rows}; SELECT COUNT(*) FROM in_pieces; DROP TABLE in_pieces")).await, "600000\n");
+}
+
+/// What a plan holds is counted for as long as the statement runs, a constant that was computed too: many at once don't add
+/// up to more than there is.
+async fn many_plans(n: &Node) {
+    let list = (0..20_000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    for (what, condition) in [("a constant of 29 MB", "CONCAT(n, 'y') <> REPEAT('x', 30000000)".to_string()), ("a list of 20,000 numbers", format!("n IN ({list})"))] {
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let all = (0..8).map(|i| {
+            let (engine, sql) = (n.engine.clone(), format!("SELECT COUNT(*) FROM each_row WHERE id = {i} AND SLEEP(0.3) = 0 AND {condition}"));
+            tokio::spawn(async move {
+                let mut s = engine.connect(login(Some("test"))).await.unwrap();
+                run(&mut s, &sql).await
+            })
+        });
+        for said in futures::future::join_all(all).await {
+            assert_eq!(said.unwrap(), "1\n");
+        }
+        let mb = (PEAK.load(Relaxed) - before) >> 20;
+        println!("{mb:>5} MB for eight at once that hold {what} each");
+        assert!(mb < (SHARE as isize >> 20) + 64, "{mb} MB");
+    }
 }
 
 /// Each names the one before it twice, and is bound twice for it.

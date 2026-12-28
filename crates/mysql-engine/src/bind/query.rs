@@ -706,7 +706,11 @@ impl Binder<'_> {
                         let b = self.block();
                         let name = |&(t, c): &(usize, usize)| b.tables[t].columns[c].name.clone();
                         let right: Vec<String> = right_star.iter().map(name).collect();
-                        left_star.iter().map(name).filter(|n| right.iter().any(|r| same_name(n, r))).collect()
+                        // (Each name goes through all of the other side's, here and below: tables may be wide.)
+                        left_star.iter().map(name).filter(|n| {
+                            crate::bounds::step();
+                            right.iter().any(|r| same_name(n, r))
+                        }).collect()
                     }
                     Some(JoinOn::On(e)) => {
                         let hidden = self.hide(0..start);
@@ -718,7 +722,10 @@ impl Binder<'_> {
                     None => vec![],
                 };
                 if j.natural || matches!(j.on, Some(JoinOn::Using(_))) {
-                    let pairs = shared.iter().map(|name| Ok((self.named_in(&left_star, name)?, self.named_in(&right_star, name)?))).collect::<Bound<Vec<_>>>()?;
+                    let pairs = shared.iter().map(|name| {
+                        crate::bounds::step();
+                        Ok((self.named_in(&left_star, name)?, self.named_in(&right_star, name)?))
+                    }).collect::<Bound<Vec<_>>>()?;
                     if let Some(r) = &mut self.resolved {
                         r.joins.insert(Resolved::key(j.right.span), pairs);
                     }
@@ -727,6 +734,7 @@ impl Binder<'_> {
                 let mut star = Vec::new();
                 let (mut l, mut r) = (left_star, right_star);
                 for name in &shared {
+                    crate::bounds::step();
                     let (a, b) = (self.shared(&mut l, name)?, self.shared(&mut r, name)?);
                     for (t, c) in [a, b] {
                         self.may_read(&self.blocks.last().unwrap().tables[t], c)?;

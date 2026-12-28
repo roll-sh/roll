@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 const EVERY: u32 = 64;
 /// What is there more than was counted, before it's counted too.
 const STEP: usize = 256 << 10;
-/// As much of constants isn't counted here: the longest value there can be, `max_allowed_packet`.
-const A_VALUE: usize = 64 << 20;
+/// At most so much is left out for constants: some may be gone and nobody said so.
+const CONSTANTS: usize = 64 << 20;
 
 thread_local! {
     /// The innermost that is at work on this thread.
@@ -38,7 +38,7 @@ struct Bounds<'a> {
     /// How long others had the thread meanwhile.
     waited: Cell<Duration>,
     /// Bytes of constants that were computed.
-    constants: Cell<usize>,
+    constants: Cell<isize>,
     work: RefCell<Work>,
     left: Cell<u32>,
 }
@@ -49,7 +49,8 @@ struct Ended(Error);
 /// Runs `f`, and ends it with 1041 when it holds more than a statement may or than its database has room for, with 3024
 /// when the statement's time is over or it works at this for longer than any may, and with 1317 when it is killed. What
 /// `f` made and still holds is counted in `grown`, less what is counted for it anyway: a plan of the usual size with the
-/// text it is made of, and a long constant where it is used.
+/// text it is made of, and what functions of constants answered, which is the statement's until its last copy is gone
+/// (`mysql_types::Work`).
 pub fn bounded<T>(grown: &Grown, work: &Work, options: &WorkOptions, f: impl FnOnce() -> T) -> Result<T> {
     let b = Bounds { grown, counted: grown.bytes(), measure: thread_heap::Measure::begin(), options, began: Instant::now(), waited: Cell::default(), constants: Cell::new(0), work: RefCell::new(work.clone()), left: Cell::new(EVERY) };
     struct Around(*const Bounds<'static>);
@@ -93,13 +94,13 @@ pub fn long_step() {
     }
 }
 
-/// A constant of so many bytes was computed. A row or a variable that it is for counts it, and it's there only once.
-pub fn constant(bytes: usize) {
+/// A function of constants answered `made` bytes, and its arguments of `gone` bytes aren't there any more.
+pub fn constant(made: usize, gone: usize) {
     let b = AT_WORK.get();
-    if bytes > 0 && !b.is_null() {
+    if made + gone > 0 && !b.is_null() {
         // SAFETY: as above.
         let constants = unsafe { &(*b).constants };
-        constants.set(constants.get().saturating_add(bytes));
+        constants.set(constants.get().saturating_add_unsigned(made).saturating_sub_unsigned(gone));
     }
 }
 
@@ -140,7 +141,7 @@ impl Bounds<'_> {
         if holds > most {
             return Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", most >> 20)));
         }
-        let more = holds.saturating_sub(self.grown.is_planned() + self.constants.get().min(A_VALUE));
+        let more = holds.saturating_sub(self.grown.is_planned() + (self.constants.get().max(0) as usize).min(CONSTANTS));
         // Some of it was counted where it was made: a view's columns.
         let counted = self.grown.bytes().saturating_sub(self.counted);
         if more > counted + STEP { self.grown.add(more - counted) } else { Ok(()) }
