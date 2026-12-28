@@ -18,6 +18,15 @@ Known, and left as they are (whoever finds them again needn't report them):
   - An integer key beside 0.5 in an outer join (0.5 = t.id) finds the row 1 there.
   - A constant that is no number in a list (i IN (1, NULL, 'x')) of a statement that changes rows: which rows get as far as it, and so the error
     1292, seems to change with an index there. Here it's the same with and without one.
+  - A word in a TEXT column where a function wants a whole number, in a change: x | 0, x << 1, LEFT('abc', x), ELT(x, 'a', 'b') and
+    '2024-01-01' + INTERVAL x DAY are 1292 here and done there. (Of a VARCHAR both refuse it.) Nothing is changed.
+  - d BETWEEN '2024-02-30' AND '2024-02-29 12:00' of a DATE, both sent: with an index on d nothing there, and what is up to the end without
+    one. Here always that. (query/date_ranges_sent)
+  - 1e-400 into a DECIMAL: 1366 there (1292 of a CAST), 0 here.
+  - A number with a word after a blank ('5 x'), or a blank alone, in a VARCHAR(60) or VARBINARY(60) beside a number, in a change: done there,
+    1292 here.
+  - ts IN (0, 20240301) and ts BETWEEN 0 AND 20300101 of a TIMESTAMP: 0 is before all days there; here all of them are numbers then, and
+    nothing is found. ts > 20400101 finds every row there in a query, and none here.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
