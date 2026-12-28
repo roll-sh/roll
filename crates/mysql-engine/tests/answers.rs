@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use support::*;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 async fn all(c: &mut Client, sql: &str) {
     for s in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let said = c.run(s).await;

@@ -258,10 +258,7 @@ impl Session {
     pub(crate) async fn view_columns(&mut self, v: &View) -> Result<Vec<Output>> {
         let env = self.env();
         let q = parse(&v.query)?;
-        let grown = self.grown.mark();
-        let bound = self.bind_view(&env, &[], &q, Naming::Free).await;
-        self.grown.back(grown);
-        let mut columns = bound?.0;
+        let mut columns = self.bind_view(&env, &[], &q, Naming::Free).await?.0;
         for (c, n) in columns.iter_mut().zip(&v.columns) {
             c.name = n.clone();
         }

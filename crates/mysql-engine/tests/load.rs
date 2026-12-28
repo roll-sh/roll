@@ -11,6 +11,10 @@ use futures::StreamExt;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, Row};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 async fn load(c: &mut Conn, file: &'static str, sql: &str) -> String {
     // In pieces, wherever they end.
     let pieces: Vec<_> = file.as_bytes().chunks(7).map(|b| Ok(b.to_vec().into())).collect();

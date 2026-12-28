@@ -7,6 +7,7 @@ use crate::kept::{Kept, Room};
 use crate::plan::NODE;
 use mysql_types::{Error, Result};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The views a statement may expand to, one named twice counted twice.
@@ -14,7 +15,7 @@ const MOST: usize = 1000;
 
 /// The views bound for a session's statement, and the bytes of what became of them and of its tables.
 #[derive(Default)]
-pub struct Grown(Arc<Mutex<(usize, Kept)>>, Killer, Mutex<HashSet<usize>>);
+pub struct Grown(Arc<Mutex<(usize, Kept)>>, Killer, Mutex<HashSet<usize>>, Arc<AtomicUsize>);
 
 /// How far it had grown at a time.
 #[derive(Clone, Copy)]
@@ -22,7 +23,7 @@ pub struct Mark(usize, usize);
 
 impl Grown {
     pub fn new(room: Option<Arc<dyn Room>>, killer: Killer, all: All) -> Grown {
-        Grown(Arc::new(Mutex::new((0, Kept::in_place(room, &killer, all)))), killer, Default::default())
+        Grown(Arc::new(Mutex::new((0, Kept::in_place(room, &killer, all)))), killer, Default::default(), Arc::default())
     }
 
     pub fn mark(&self) -> Mark {
@@ -30,11 +31,30 @@ impl Grown {
         Mark(all.0, all.1.bytes())
     }
 
+    /// What is counted now.
+    pub fn bytes(&self) -> usize {
+        self.0.lock().unwrap().1.bytes()
+    }
+
     /// What was bound since is gone.
     pub fn back(&self, to: Mark) {
-        let mut all = self.0.lock().unwrap();
-        all.0 = to.0;
-        all.1.is(to.1);
+        back(&self.0, to);
+    }
+
+    /// So much is counted already for the plan, with the statement's tree ([`Kept::plan`]), until what this returns is
+    /// dropped.
+    pub fn planned(&self, bytes: usize) -> Planned {
+        Planned(self.3.clone(), self.3.swap(bytes, Relaxed))
+    }
+
+    pub fn is_planned(&self) -> usize {
+        self.3.load(Relaxed)
+    }
+
+    /// What is bound from here on is gone when this is dropped: made before the plan, it goes after it. For whatever
+    /// binds something, runs it and lets go of it, as a statement may do that for each of its rows.
+    pub fn until_dropped(&self) -> Until {
+        Until(self.0.clone(), self.mark())
     }
 
     /// A statement, or a part of it, is bound from its beginning.
@@ -81,6 +101,30 @@ impl Grown {
     pub fn hold(&self, bytes: usize) -> Result<Held> {
         self.add(bytes)?;
         Ok(Held(self.0.clone(), bytes))
+    }
+}
+
+fn back(all: &Mutex<(usize, Kept)>, to: Mark) {
+    let mut all = all.lock().unwrap();
+    all.0 = to.0;
+    all.1.is(to.1);
+}
+
+/// [`Grown::planned`], and what it was before: a program may EXECUTE a text of its own.
+pub struct Planned(Arc<AtomicUsize>, usize);
+
+impl Drop for Planned {
+    fn drop(&mut self) {
+        self.0.store(self.1, Relaxed);
+    }
+}
+
+/// [`Grown::until_dropped`]
+pub struct Until(Arc<Mutex<(usize, Kept)>>, Mark);
+
+impl Drop for Until {
+    fn drop(&mut self) {
+        back(&self.0, self.1);
     }
 }
 
