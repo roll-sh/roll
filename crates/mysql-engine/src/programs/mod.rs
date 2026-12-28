@@ -264,6 +264,13 @@ impl Session {
                 }
                 out => break out?,
             }
+            // Somebody else may have compiled it meanwhile.
+            if let Some(p) = self.engine.catalog.kept.body(b.compiled()) {
+                if tries > 0 {
+                    self.has_room_enough();
+                }
+                return Ok(p);
+            }
         };
         let bytes = bytes + source.capacity();
         // From here on it is counted as large as it is: for itself if there is room, or else as the statement's.
