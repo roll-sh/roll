@@ -145,7 +145,8 @@ async fn every_place_comes_back_whatever_becomes_of_its_statement() {
     assert!(cores.is_empty());
 }
 
-/// One connection of an owner stays, and their other databases are used once: those are forgotten all the same.
+/// One connection of an owner stays, and their other databases are used once: those are forgotten all the same. (It counts the memory of
+/// all that runs: `--test-threads=1`.)
 #[tokio::test]
 async fn databases_nobody_uses_are_forgotten_beside_one_that_is_used() {
     let cores = Cores::new(1);
@@ -378,4 +379,134 @@ async fn who_pauses_after_each_round_has_no_more_than_their_share() {
         all.push(of(1));
     }
     assert!(all.iter().all(|had| *had < 2.0 * 16.0 / 31.0), "{all:?}");
+}
+
+/// Commands of `piece` one after the other, each found on a socket, until `over`. What was computed, and the longest that one took. (They
+/// sleep on their thread, so the machine needn't have as many processors.)
+fn commands(cores: &Arc<Cores>, owner: &str, piece: Duration, over: &Arc<AtomicBool>) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (runs, over, sum, longest) = (cores.runs(&Who::new(owner, "d")), over.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let told = (sum.clone(), longest.clone());
+    tokio::spawn(async move {
+        while !over.load(SeqCst) {
+            let asked = Instant::now();
+            Timed::new(&runs, Some(asked), Gate::new(&runs, std::pin::pin!(async { std::thread::sleep(piece) }))).await;
+            sum.fetch_add(piece.as_millis() as usize, SeqCst);
+            longest.fetch_max(asked.elapsed().as_millis() as usize, SeqCst);
+            tokio::time::sleep(MS).await;
+        }
+    });
+    told
+}
+
+/// One statement in slices of 5 ms until `over`.
+fn statement(cores: &Arc<Cores>, owner: &str, over: &Arc<AtomicBool>) -> Arc<AtomicUsize> {
+    let (runs, over, sum) = (cores.runs(&Who::new(owner, "d")), over.clone(), Arc::new(AtomicUsize::new(0)));
+    let told = sum.clone();
+    tokio::spawn(async move {
+        let work = std::pin::pin!(async {
+            while !over.load(SeqCst) {
+                std::thread::sleep(5 * MS);
+                sum.fetch_add(5, SeqCst);
+                tokio::task::yield_now().await;
+            }
+        });
+        Timed::new(&runs, Some(Instant::now()), Gate::new(&runs, work)).await;
+    });
+    told
+}
+
+/// Six places. One customer has four connections with commands of 4 ms, another one long statement: nobody ever lacks a place. Then the
+/// other has forty statements. Whoever took what nobody wanted owes nothing for it: they go on with their half.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn who_took_only_what_was_free_owes_nothing() {
+    let mut all = vec![];
+    for before in [1, 2, 3, 4, 5, 6] {
+        let (cores, over) = (Cores::new(6), Arc::new(AtomicBool::new(false)));
+        let short: Vec<_> = (0..4).map(|_| commands(&cores, "short", 4 * MS, &over)).collect();
+        let long = statement(&cores, "long", &over);
+        let sum = || short.iter().map(|(s, _)| s.load(SeqCst)).sum::<usize>();
+        tokio::time::sleep(Duration::from_secs(before)).await;
+        let (had, others) = (sum(), long.load(SeqCst));
+        let waited = short.iter().map(|(_, l)| l.swap(0, SeqCst)).max().unwrap();
+        let more: Vec<_> = (0..40).map(|_| statement(&cores, "long", &over)).collect();
+        let (began, mut each) = (Instant::now(), vec![]);
+        for _ in 0..12 {
+            let was = sum();
+            tokio::time::sleep(100 * MS).await;
+            each.push(sum() - was);
+        }
+        let took = began.elapsed();
+        over.store(true, SeqCst);
+        tokio::time::sleep(300 * MS).await;
+        let longest = short.iter().map(|(_, l)| l.load(SeqCst)).max().unwrap();
+        println!("{before} s beside one statement: the short commands had {had} ms, it {others} ms, the longest took {waited} ms. Then beside forty for {took:?}: in each tenth of a second they had {each:?} ms, the longest took {longest} ms; the forty had {} ms", more.iter().map(|m| m.load(SeqCst)).sum::<usize>());
+        all.push(longest);
+    }
+    assert!(all.iter().all(|longest| *longest < 200), "the longest command of 4 ms, in ms: {all:?}");
+}
+
+/// Two places, and one customer with commands of 4 ms on two connections. Another has two pieces at once and then pauses: 60 ms are enough
+/// for nobody to wait, and for all to begin anew. The small ones have no less for that. (They have little either way: a place that they
+/// leave for a moment is taken for a whole piece.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_new_beginning_cant_be_brought_about() {
+    let mut all = vec![];
+    for (piece, pause) in [(100, 0), (100, 60), (300, 0), (300, 60)] {
+        let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+        let small: Vec<_> = (0..2).map(|_| commands(&cores, "small", 4 * MS, &over)).collect();
+        let runs: Vec<_> = (0..2).map(|_| cores.runs(&Who::new("pauses", "d"))).collect();
+        let (began, had) = (Instant::now(), Arc::new(AtomicUsize::new(0)));
+        while began.elapsed() < Duration::from_secs(5) {
+            let round: Vec<_> = runs.iter().map(|r| {
+                let (r, had) = (r.clone(), had.clone());
+                tokio::spawn(async move {
+                    let _place = r.beside().await;
+                    tokio::time::sleep(piece * MS).await;
+                    had.fetch_add(piece as usize, SeqCst);
+                })
+            }).collect();
+            for r in round {
+                r.await.unwrap();
+            }
+            tokio::time::sleep(pause * MS).await;
+        }
+        let of = |ms: usize| ms as f64 / began.elapsed().as_millis() as f64;
+        let small = of(small.iter().map(|(s, _)| s.load(SeqCst)).sum());
+        over.store(true, SeqCst);
+        println!("pieces of {piece} ms, a pause of {pause} ms: who pauses has {:.2} places, the small commands {small:.2}", of(had.load(SeqCst)));
+        all.push(small);
+    }
+    // (While the other pauses they alone have the places, and with the cap's first rule they had 0.45 to 0.5 beside pieces of 300 ms.)
+    assert!(all[1] > 0.28 && all[3] > 0.25, "{all:?}");
+}
+
+/// Two places, six customers who always wait with pieces of 20 ms, and one with pieces of 100 ms on so many connections. One that asks
+/// while another of its pieces runs hasn't rested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_pieces_on_several_connections_have_their_share() {
+    let mut all = vec![];
+    for connections in [1, 2, 3, 6] {
+        let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+        let hold = |owner: String, piece: u64| {
+            let (runs, over, had) = (cores.runs(&Who::new(&owner, "d")), over.clone(), Arc::new(AtomicUsize::new(0)));
+            let told = had.clone();
+            tokio::spawn(async move {
+                while !over.load(SeqCst) {
+                    let (_place, since) = (runs.beside().await, Instant::now());
+                    tokio::time::sleep(Duration::from_millis(piece)).await;
+                    had.fetch_add(since.elapsed().as_millis() as usize, SeqCst);
+                }
+            });
+            told
+        };
+        let others: Vec<_> = (0..18).map(|n| hold(format!("o{}", n % 6), 20)).collect();
+        let one: Vec<_> = (0..connections).map(|_| hold("one".into(), 100)).collect();
+        let began = Instant::now();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        over.store(true, SeqCst);
+        let of = |all: &[Arc<AtomicUsize>]| all.iter().map(|h| h.load(SeqCst)).sum::<usize>() as f64 / began.elapsed().as_millis() as f64;
+        println!("{connections} connections with pieces of 100 ms: {:.3} places, each of the others {:.3}; fair is {:.3}", of(&one), of(&others) / 6.0, 2.0 / 7.0);
+        all.push(of(&one));
+    }
+    assert!(all.iter().all(|had| (0.7..1.4).contains(&(had * 3.5))), "{all:?}");
 }
