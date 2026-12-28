@@ -1204,3 +1204,38 @@ fn a_sub_select_asks_its_plan_once() {
     }
     assert!(per_row.is_empty(), "{}", per_row.join("\n"));
 }
+
+/// Not as PostgreSQL 18.6, on purpose: what planning made of a function's call while a role that may run it ran the statement (a
+/// constant, the function's body in place of the call) isn't given to another role of the session that may not. 18.6 keeps the
+/// plan, whose node for the call is gone, and answers; it refuses as this does wherever the function would run again.
+#[test]
+fn a_kept_plan_gives_nothing_of_a_function_its_runner_may_not_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept_rights");
+    s.query(
+        "CREATE ROLE ku; CREATE TABLE t (a int); INSERT INTO t VALUES (1); GRANT SELECT ON t TO ku;
+         CREATE FUNCTION im(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 + 40; END';
+         CREATE FUNCTION sq(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + 40';
+         CREATE FUNCTION sd(int) RETURNS int LANGUAGE plpgsql IMMUTABLE SECURITY DEFINER AS 'BEGIN RETURN $1 + 40; END';
+         REVOKE EXECUTE ON FUNCTION im(int), sq(int), sd(int) FROM PUBLIC",
+    )
+    .unwrap();
+    for (name, call, first) in [("im", "im(1)", 41), ("sq", "sq(a) FROM t", 41), ("sd", "sd(1)", 41)] {
+        s.query(&format!("PREPARE p_{name} AS SELECT {call}")).unwrap();
+        for mode in ["auto", "force_generic_plan", "force_custom_plan"] {
+            s.query(&format!("SET plan_cache_mode = {mode}")).unwrap();
+            let run = format!("EXECUTE p_{name}");
+            assert_eq!(one(&mut s, &run), Some(Value::Int4(first)), "{name}, {mode}");
+            s.query("SET ROLE ku").unwrap();
+            for _ in 0..2 {
+                let e = s.query(&run).unwrap_err();
+                assert_eq!((e.code, &*e.message), ("42501", &*format!("permission denied for function {name}")), "{mode}");
+            }
+            s.query("RESET ROLE").unwrap();
+            assert_eq!(one(&mut s, &run), Some(Value::Int4(first)), "{name}, {mode}");
+        }
+        s.query(&format!("GRANT EXECUTE ON FUNCTION {name}(int) TO ku; SET ROLE ku")).unwrap();
+        assert_eq!(one(&mut s, &format!("EXECUTE p_{name}")), Some(Value::Int4(first)));
+        s.query("RESET ROLE").unwrap();
+    }
+}
