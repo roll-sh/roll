@@ -182,9 +182,11 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// What a row that is kept has of a value: a number has the digits of its type, a quotient no more.
+/// What a row that is kept has of a value: a number has the digits of its type, a quotient no more. (Or those it has, where the
+/// type says so: `typing::with_its_digits`.)
 pub fn stored(v: &mut Value, ty: &Type) {
     if let Value::Decimal(d) = v
+        && ty.scale != mysql_types::types::NOT_FIXED
         && d.scale() != ty.scale
         && let Ok(all) = d.round(ty.scale)
     {
@@ -362,7 +364,8 @@ enum State {
     Distinct(Option<Box<Cursor>>, Box<Dedup>),
     Limit { input: Box<Cursor>, skip: u64, left: u64 },
     /// UNION ALL: its arms one after the other.
-    Arms(VecDeque<Run>),
+    /// The arms of a UNION ALL, and the types of its columns where a number among them is a DECIMAL.
+    Arms(VecDeque<Run>, Vec<Type>),
 }
 
 impl Cursor {
@@ -527,7 +530,9 @@ impl Cursor {
             }
             Op::Set { first, rest } => {
                 if rest.iter().all(|(op, all, _)| *op == SetOp::Union && *all) {
-                    return Ok(State::Arms(std::iter::once(first).chain(rest.iter().map(|(_, _, q)| q)).map(|q| Run::new(q)).collect()));
+                    let exact = !rest.is_empty() && first.columns.iter().any(|c| c.ty.kind == mysql_types::Kind::Decimal);
+                    let types = if exact { first.columns.iter().map(|c| c.ty.clone()).collect() } else { vec![] };
+                    return Ok(State::Arms(std::iter::once(first).chain(rest.iter().map(|(_, _, q)| q)).map(|q| Run::new(q)).collect(), types));
                 }
                 let types: Vec<Type> = first.columns.iter().map(|c| c.ty.clone()).collect();
                 let mut rows = cx.all(first).await?;
@@ -677,9 +682,12 @@ impl Cursor {
                 }
                 Ok(None)
             }
-            (State::Arms(arms), _) => {
+            (State::Arms(arms, types), _) => {
                 while let Some(run) = arms.front_mut() {
-                    if let Some(rows) = run.next(cx).await? {
+                    if let Some(mut rows) = run.next(cx).await? {
+                        if !types.is_empty() {
+                            rows.iter_mut().for_each(|r| r.iter_mut().zip(&*types).for_each(|(v, t)| stored(v, t)));
+                        }
                         return Ok(Some(rows));
                     }
                     arms.pop_front();

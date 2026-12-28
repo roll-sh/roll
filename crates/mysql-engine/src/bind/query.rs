@@ -258,6 +258,7 @@ impl Binder<'_> {
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
+        let into_texts = std::mem::take(&mut self.into_texts);
         if s.options.calc_found_rows && self.first != Some(Resolved::key(s.span)) {
             return Err(Error::new(1234, "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'").into());
         }
@@ -314,7 +315,10 @@ impl Binder<'_> {
 
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
-            let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"))?;
+            self.stored = into_texts.get(n) == Some(&true) && params::is_sum(&i.ast);
+            let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"));
+            self.stored = false;
+            let e = e?;
             if once_more && !walk::is_plain(&i.ast) && !window::has_window(&e) && !crate::bounds::doubles() {
                 self.block().made.push((n, phase, e.clone()));
             }

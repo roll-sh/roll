@@ -80,7 +80,8 @@ fn number(v: &Value, ty: &Type, want: &Type, env: &mut Env) -> Result<(Value, Ty
     };
     let as_exact = |d: Decimal| -> Value {
         let most = Decimal::max(65, 30);
-        let d = d.round(30).unwrap_or(if d.is_negative() { -most } else { most });
+        // (With the digits it has: what shows more of them pads it.)
+        let d = if d.scale() > 30 { d.round(30).unwrap_or(if d.is_negative() { -most } else { most }) } else { d };
         Value::Decimal(if d.abs() > most { if d.is_negative() { -most } else { most } } else { d })
     };
     let Some(text) = text else {
@@ -460,10 +461,27 @@ impl Binder<'_> {
             CastType::DateTime(_) => Type::temporal(Kind::DateTime, 6),
             CastType::Time(_) => Type::temporal(Kind::Time, 6),
             CastType::Json => Type::new(Kind::Json),
-            CastType::Year => Type::new(Kind::Year),
+            // (A whole number: 5 is 2005, and a text that is none ends a change.)
+            CastType::Year => {
+                let its = self.expr_as(e, &whole(false))?;
+                return self.whole_year(e, its);
+            }
             _ => self.text_type(),
         };
         self.expr_as(e, &ty)
+    }
+
+    /// '5.5' that is sent isn't one either: a query has the 5 of it.
+    fn whole_year(&mut self, e: &ast::Expr, its: Expr) -> Bound<Expr> {
+        let (ast::ExprKind::Param(n), ExprKind::Const(Value::Decimal(d))) = (&e.kind, &its.kind) else { return Ok(its) };
+        let Some((Value::Bytes(sent), _)) = self.params.get(*n as usize).filter(|_| d.scale() > 0) else { return Ok(its) };
+        let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(sent));
+        if self.types.env.writing && self.types.env.mode.strict {
+            return Err(Error::new(1292, message).into());
+        }
+        let whole_of = d.truncate(0).ok().and_then(|d| d.to_i128()).and_then(|n| i64::try_from(n).ok()).unwrap_or(0);
+        self.note_sent(e.span, 1292, message);
+        Ok(typing::constant(Value::Int(whole_of), whole(false)))
     }
 
     pub(super) fn aggregated(&mut self, f: AggregateFunc, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
@@ -488,12 +506,16 @@ impl Binder<'_> {
         self.stored = to.is_string() && is_sum(e);
         let bound = self.expr_as(e, to);
         self.stored = false;
-        bound
+        let mut bound = bound?;
+        if to.is_string() {
+            typing::with_its_digits(&mut bound);
+        }
+        Ok(bound)
     }
 }
 
 /// Sums and products of what stands there, and of nothing that is a text on the way.
-fn is_sum(e: &ast::Expr) -> bool {
+pub(super) fn is_sum(e: &ast::Expr) -> bool {
     use ast::{BinaryOp::*, ExprKind as A, UnaryOp};
     match &e.kind {
         A::Param(_) | A::Literal(_) | A::Column(_) => true,

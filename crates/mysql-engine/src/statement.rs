@@ -929,6 +929,8 @@ impl Session {
             S::Insert(i) => Some(What::Insert(i)),
             S::Update(u) => Some(What::Update(u)),
             S::Delete(d) => Some(What::Delete(d)),
+            // (`CREATE TABLE … SELECT IFNULL(b, ?)`: who isn't told that b is a BIGINT sends a double, and the new column is one.)
+            S::CreateTable(c) => c.query.as_ref().map(|q| What::Query(q)),
             _ => None,
         };
         if let Some(what) = change.filter(|_| parsed.params > 0) {

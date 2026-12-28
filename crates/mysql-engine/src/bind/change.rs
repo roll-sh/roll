@@ -124,12 +124,27 @@ impl Binder<'_> {
                         name: n.name.name.clone(),
                     }));
                 }
-                let q = self.query(&q)?;
+                let texts = columns.iter().map(|c| Ok(table.columns[*c].ty.to_type()?.is_string())).collect::<Result<Vec<_>, Error>>()?;
+                if self.has_params && matches!(q.body, ast::QueryBody::Select(_)) {
+                    self.into_texts = texts.clone();
+                }
+                let q = self.query(&q);
+                self.into_texts.clear();
+                let mut q = q?;
                 if q.counts.is_some() {
                     return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());
                 }
                 if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
+                }
+                if let Some(list) = q.listed_mut() {
+                    let its: Vec<Option<Type>> = list.iter_mut().zip(&texts).map(|(e, text)| {
+                        if *text {
+                            typing::with_its_digits(e);
+                        }
+                        text.then(|| e.ty.clone())
+                    }).collect();
+                    q.columns.iter_mut().zip(its).for_each(|(c, ty)| if let Some(ty) = ty.filter(|t| t.kind == mysql_types::Kind::Decimal) { c.ty = ty });
                 }
                 Some(q)
             }
