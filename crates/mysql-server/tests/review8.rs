@@ -424,3 +424,82 @@ async fn as_many_sorts_as_places_dont_stop_the_node() {
     }
     assert!(stuck.is_empty(), "the node stands still with so many places: {stuck:?}");
 }
+
+/// `connections` of `owners` customers in long calls on so many places, every so manieth sorts instead. Then the clients that wait, one of
+/// another customer, and what its sort and its join take alone.
+async fn beside_long_calls(places: usize, owners: usize, connections: usize, sorts: usize) -> (Vec<Client>, Client, [Duration; 2]) {
+    let memory = budget::Budget::new(budget::Share { node: 6 << 30, owner: 2 << 30, database: 1 << 30 });
+    let addr = several(Config { cores: budget::cores::Cores::new(places), memory, sleep_after: Duration::from_secs(600), ..quick() }, owners + 1).await;
+    let rows = (1..=3000).map(|n| format!("({n}, {})", n * 7919 % 3001)).collect::<Vec<_>>().join(", ");
+    for n in 1..=owners + 1 {
+        let mut c = Client::connect(addr, &format!("app.my-{n}")).await;
+        for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, v INT)", &format!("INSERT INTO d.t VALUES {rows}")] {
+            c.query(sql).await.unwrap();
+        }
+    }
+    let calls = format!("SELECT SUM(LENGTH({}CONCAT(id, '\\''){})) FROM d.t", "QUOTE(".repeat(18), ")".repeat(18));
+    let mut other = Client::connect(addr, &format!("app.my-{}", owners + 1)).await;
+    let mut alone = [Duration::MAX; 2];
+    for (sql, least) in [SORT, JOIN].into_iter().zip(&mut alone) {
+        for _ in 0..3 {
+            let began = Instant::now();
+            other.query(sql).await.unwrap();
+            *least = began.elapsed().min(*least);
+        }
+    }
+    let mut many = vec![];
+    for k in 0..connections {
+        let mut c = Client::connect(addr, &format!("app.my-{}", k % owners + 1)).await;
+        c.command(&[&b"\x03"[..], if sorts > 0 && k % sorts == 0 { SORT.as_bytes() } else { calls.as_bytes() }].concat()).await;
+        many.push(c);
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    (many, other, alone)
+}
+
+const SORT: &str = "SELECT COUNT(*) FROM (SELECT v FROM d.t ORDER BY v DESC, id LIMIT 2900) q";
+const JOIN: &str = "SELECT COUNT(*) FROM d.t a JOIN d.t b ON b.id <= 40 WHERE a.v + b.v = -1";
+
+/// Six hundred connections of six customers in long calls, and sorts beside: those hold a place while they look for a thread, and the
+/// calls hold threads while they wait for a place. Another customer's sort and join still end. (How soon is the next test's.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_calls_dont_take_all_threads_from_sorts() {
+    let (_many, mut other, alone) = beside_long_calls(2, 6, 600, 5).await;
+    let threads = std::fs::read_dir("/proc/self/task").unwrap().count();
+    for (sql, alone) in [SORT, JOIN].into_iter().zip(alone) {
+        let began = Instant::now();
+        other.command(&[b"\x03", sql.as_bytes()].concat()).await;
+        assert!(tokio::time::timeout(Duration::from_secs(150), other.io.peek(&mut [0; 1])).await.is_ok(), "{threads} threads, and no answer: {sql}");
+        other.result().await;
+        println!("{threads} threads; alone {alone:?}, beside 600 connections {:?}: {sql}", began.elapsed());
+    }
+}
+
+/// How much of the processors a customer gets who joins without a pause, beside others in long calls. To be run optimised:
+/// `ROLL_PLACES=2 cargo test --release -p mysql-server --test review8 -- --ignored --exact who_joins_beside_long_calls_gets_a_fair_share --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn who_joins_beside_long_calls_gets_a_fair_share() {
+    let places = std::env::var("ROLL_PLACES").map_or(2, |p| p.parse().unwrap());
+    let mut less = vec![];
+    for (owners, connections) in [(6, 12), (30, 60)] {
+        let (_many, mut other, [_, alone]) = beside_long_calls(places, owners, connections, 0).await;
+        let (began, mut took) = (Instant::now(), vec![]);
+        while began.elapsed() < Duration::from_secs(20) {
+            let one = Instant::now();
+            // (The test's client itself waits 20 s for an answer.)
+            other.command(&[b"\x03", JOIN.as_bytes()].concat()).await;
+            assert!(tokio::time::timeout(Duration::from_secs(100), other.io.peek(&mut [0; 1])).await.is_ok(), "no answer within 100 s");
+            other.result().await;
+            took.push(one.elapsed());
+        }
+        let all: Duration = took.iter().sum();
+        let (share, fair) = (alone.as_secs_f64() * took.len() as f64 / all.as_secs_f64(), (places as f64 / (owners + 1) as f64).min(1.0));
+        took.sort();
+        println!("{places} places, {owners} customers with {connections} connections in long calls: a join takes {alone:?} alone, beside them {:?} (median of {}, longest {:?}); {share:.3} of a processor, fair is {fair:.3}", took[took.len() / 2], took.len(), took[took.len() - 1]);
+        if share < fair / 3.0 {
+            less.push((owners, share, fair));
+        }
+    }
+    assert!(less.is_empty(), "(customers in long calls, share, fair): {less:?}");
+}

@@ -240,3 +240,142 @@ async fn long_calls_and_short_slices_have_the_same() {
     }
     assert!(all.iter().all(|h| h[0].min(h[1]) * 3 > h[0].max(h[1]) * 2), "{all:?}");
 }
+
+/// Commands of one connection after the other: each is given up in the middle of a sort, which goes on for long on its own thread.
+/// The next command has no more than its turn for that, and waits as others do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_sort_that_outlives_its_command_is_no_pass_for_the_next() {
+    let cores = Cores::new(2);
+    let (left, other) = (cores.runs(&Who::new("a", "d")), cores.runs(&Who::new("b", "d")));
+    // (Neither is alone, and the first had much.)
+    command(&other, 1).await;
+    left.had(Duration::from_millis(900));
+    for round in 0..5 {
+        let its = left.clone();
+        let over = Arc::new(AtomicBool::new(false));
+        let ends = over.clone();
+        let sorts = async move {
+            let work = std::pin::pin!(async {
+                let place = its.beside().await;
+                tokio::task::spawn_blocking(move || {
+                    let _place = place;
+                    while !ends.load(SeqCst) {
+                        std::thread::sleep(MS);
+                    }
+                }).await.unwrap();
+            });
+            Timed::new(&its, None, Gate::new(&its, work)).await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(150), sorts).await.is_err());
+        // The sort has one place, and this the other.
+        let second = tokio::time::timeout(Duration::from_secs(5), other.beside()).await.expect("there are two places");
+        left.had(Duration::from_millis(900));
+        let went = tokio::time::timeout(Duration::from_millis(150), command(&left, 1)).await.is_ok();
+        assert!(!went, "round {round}: it computed without a place beside a sort that nobody waits for");
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(5), command(&left, 1)).await.expect("its turn comes");
+        over.store(true, SeqCst);
+        let both = async { (left.beside().await, other.beside().await) };
+        drop(tokio::time::timeout(Duration::from_secs(5), both).await.expect("both places come back"));
+    }
+}
+
+/// Commands that sort in their gates, of three owners on as many connections as fit: killed, given up, and the connection goes on with
+/// the next. Nobody stands still, and nothing is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sorts_in_their_gates_on_connections_that_go_on() {
+    for places in [1usize, 2, 4] {
+        let cores = Cores::new(places);
+        let (began, done) = (Instant::now(), Arc::new(AtomicUsize::new(0)));
+        let mut all = vec![];
+        for n in 0..24u64 {
+            let (runs, done) = (cores.runs(&Who::new(&format!("o{}", n % 3), &format!("d{}", n % 5))), done.clone());
+            all.push(tokio::spawn(async move {
+                let mut seed = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut dice = |of: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % of };
+                while began.elapsed() < Duration::from_secs(8) {
+                    let (its, how, wait) = (runs.clone(), dice(4), Duration::from_micros(dice(40_000)));
+                    let task = tokio::spawn(async move {
+                        let inner = its.clone();
+                        let work = std::pin::pin!(async {
+                            for _ in 0..3 {
+                                compute(3 * MS);
+                                tokio::task::yield_now().await;
+                                compute(3 * MS);
+                                let place = inner.beside().await;
+                                tokio::task::spawn_blocking(move || { let _place = place; compute(4 * MS) }).await.unwrap();
+                                tokio::task::block_in_place(|| { compute(2 * MS); inner.go_on(|| Ok::<_, ()>(())).unwrap() });
+                            }
+                        });
+                        Timed::new(&its, None, Gate::new(&its, work)).await;
+                    });
+                    tokio::time::sleep(wait).await;
+                    match how {
+                        0 => task.abort(),
+                        1 => runs.end(),
+                        _ => {}
+                    }
+                    match tokio::time::timeout(Duration::from_secs(20), task).await.expect("nobody goes on") {
+                        Err(e) if e.is_panic() => panic!("{e}"),
+                        _ => _ = done.fetch_add(1, SeqCst),
+                    }
+                }
+            }));
+        }
+        for t in all {
+            tokio::time::timeout(Duration::from_secs(40), t).await.expect("nobody goes on").unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let there = all_places(&cores, places).await;
+        println!("{places} places: {} commands with sorts, {there} places are there, and somebody waits: {}", done.load(SeqCst), cores.wanted());
+        assert!(there == places && !cores.wanted());
+    }
+}
+
+/// Sixteen places, thirty owners who never pause, and one with eight connections in longer pieces, who pauses a moment after each round.
+/// A piece counts when it is over: until then its owner is still the one who had the least, and has the next place too. (Who has a place
+/// here sleeps, so the machine needn't have as many processors.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_pauses_after_each_round_has_no_more_than_their_share() {
+    let mut all = vec![];
+    for pause in [0, 60] {
+        let cores = Cores::new(16);
+        let (began, lasts) = (Instant::now(), Duration::from_secs(8));
+        let sums: Vec<_> = (0..2).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let mut tasks = vec![];
+        for n in 0..60 {
+            let (runs, sum) = (cores.runs(&Who::new(&format!("o{}", n % 30), "d")), sums[0].clone());
+            tasks.push(tokio::spawn(async move {
+                while began.elapsed() < lasts {
+                    let (_place, one) = (runs.beside().await, Instant::now());
+                    tokio::time::sleep(20 * MS).await;
+                    sum.fetch_add(one.elapsed().as_millis() as usize, SeqCst);
+                }
+            }));
+        }
+        let (runs, sum) = ((0..8).map(|_| cores.runs(&Who::new("one", "d"))).collect::<Vec<_>>(), sums[1].clone());
+        tasks.push(tokio::spawn(async move {
+            while began.elapsed() < lasts {
+                let round: Vec<_> = runs.iter().map(|r| {
+                    let (r, sum) = (r.clone(), sum.clone());
+                    tokio::spawn(async move {
+                        let (_place, one) = (r.beside().await, Instant::now());
+                        tokio::time::sleep(100 * MS).await;
+                        sum.fetch_add(one.elapsed().as_millis() as usize, SeqCst);
+                    })
+                }).collect();
+                for r in round {
+                    r.await.unwrap();
+                }
+                tokio::time::sleep(pause * MS).await;
+            }
+        }));
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let of = |n: usize| sums[n].load(SeqCst) as f64 / began.elapsed().as_millis() as f64;
+        println!("a pause of {pause} ms after each round: the one has {:.2} places, each of the others {:.2}; fair is {:.2}", of(1), of(0) / 30.0, 16.0 / 31.0);
+        all.push(of(1));
+    }
+    assert!(all.iter().all(|had| *had < 2.0 * 16.0 / 31.0), "{all:?}");
+}
