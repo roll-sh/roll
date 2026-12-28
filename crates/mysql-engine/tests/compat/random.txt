@@ -34,7 +34,8 @@ Known, and left as they are (whoever finds them again needn't report them):
     column and a whole number it is a BIGINT UNSIGNED here, and a DECIMAL(20,0) there. The values are the same.
   - How wide a chosen or calculated DOUBLE or DECIMAL is said to be, by one: a sign more there. And the flag `binary` of a UNION's columns.
   - No note 1265 where a quotient loses digits in a DECIMAL column of INSERT ... SELECT.
-  - A DOUBLE of 1e20 into a VARCHAR(4): 1e20 there, 1406 here.
+  - A DOUBLE that is too long for its text column is shortened there (1e10 in a VARCHAR(8) is 1e10). Here it's 1406 in strict mode, and cut
+    without it: 10000000, another number (docs/mysql).
   - 1e-400 into a DECIMAL: 1366 there (1292 of a CAST), 0 here.
   - A number with a word after a blank ('5 x'), or a blank alone, in a VARCHAR(60) or VARBINARY(60) beside a number, in a change: done there,
     1292 here.
@@ -52,6 +53,14 @@ Known, and left as they are (whoever finds them again needn't report them):
     DATETIME (1292; here of today); a text '2024-02-29T10:00' into a TIME (1292; here 10:00:00); a DATETIME cast to JSON into a TIME (3156;
     here its time of day).
   - A quotient that a cursor fetches into a variable: 7.3333 there, 7.333333333 here, as with SELECT ... INTO on both.
+  - A quotient's digits past those that are shown (0.333333333 for 0.3333), where MySQL's plan decides whether they count. These can find other rows:
+    a join on one (t JOIN r ON t.c = r.a / r.b): mostly all digits here. A derived table that is kept, with DISTINCT, GROUP BY, UNION or LIMIT,
+    joined with one that isn't: 0.3333 = 0.333333333 is false there, true here. c IN (... UNION ...): all digits there, the shown ones here.
+    And these store or show other digits: INSERT ... SELECT out of the table itself, or with DISTINCT, whose row is found by a whole key (all there,
+    the shown ones here); WHERE a = 1 GROUP BY id with an index on (a, b).
+  - IF, CASE and COALESCE in a query show each value with its own decimals there, all with the same here: IF(x > 1, 3 / x, x) is 0.4138 there
+    and 0.413793 here. A quotient of what they choose ends earlier there: COALESCE(q, 0.5) / 7 is 0.0714285710, here 0.0714285714.
+  - optimizer_switch: derived_merge and derived_condition_pushdown aren't followed.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
