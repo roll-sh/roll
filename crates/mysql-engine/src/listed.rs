@@ -70,6 +70,7 @@ impl Session {
                     all.changed += c.changed;
                     all.affected += c.affected;
                     all.duplicates += c.duplicates;
+                    all.left += c.left;
                     all.made_id = all.made_id.or(c.made_id);
                     all.given_id = c.given_id.or(all.given_id);
                 }

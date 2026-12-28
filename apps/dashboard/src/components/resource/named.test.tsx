@@ -1,4 +1,5 @@
 import { useSyncExternalStore, type ReactNode } from "react";
+import { Cable, ScrollText } from "lucide-react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { AnyRouter } from "@tanstack/react-router";
 import { expect, it } from "vitest";
@@ -22,7 +23,7 @@ it("writes a place's name where no tab does, with its buttons in the same line a
   const address = new Address(router);
   const { rerender } = render(
     <At address={address}>
-      <PlaceBody place={{ id: "sources", name: "Sources", more: true }}>
+      <PlaceBody place={{ id: "sources", name: "Sources", icon: Cable, more: true }}>
         {tools}
         <PlaceTitle>Postgres</PlaceTitle>
       </PlaceBody>
@@ -37,7 +38,7 @@ it("writes a place's name where no tab does, with its buttons in the same line a
 
   rerender(
     <At address={address}>
-      <PlaceBody place={{ id: "logs", name: "Logs" }}>{tools}</PlaceBody>
+      <PlaceBody place={{ id: "logs", name: "Logs", icon: ScrollText }}>{tools}</PlaceBody>
     </At>,
   );
   expect(screen.queryByRole("heading")).toBeNull();

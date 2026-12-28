@@ -976,7 +976,7 @@ fn covered_reply(r: &Reply) {
 }
 
 fn usage() -> MachineUsage {
-    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }), cleared: Some(DiskFreed { at: 1_760_000_000_000, bytes: 5 << 30 }), ports: vec![ListeningPort { port: 3000, name: "next-server".into() }, ListeningPort { port: 5173, name: String::new() }] }
+    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }), cleared: Some(DiskFreed { at: 1_760_000_000_000, bytes: 5 << 30 }), ports: vec![ListeningPort { port: 3000, name: "next-server".into() }, ListeningPort { port: 5173, name: String::new() }], runs: 1 }
 }
 
 fn deltas() -> Vec<Delta> {
@@ -1614,7 +1614,7 @@ fn asleep() -> Vec<Machine> {
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), appearance: MachineAppearance { role: Some(MachineRole::Custom("eval box".into())), ..MachineAppearance::default() }, temporary: Some(Temporary { lifetime: MachineLifetime::At(T + 3_600_000), expires_at: T + 3_600_000, waiting: None }), ..machine() },
-        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), ..machine() },
+        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), temporary: Some(Temporary { lifetime: MachineLifetime::IdleMinutes(30), expires_at: T + 1_800_000, waiting: None }), ..machine() },
         Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None, disk: None, preview: None, public_ports: Vec::new() }), ..machine() },
     ]
 }

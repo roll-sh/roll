@@ -256,7 +256,9 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `get_agent_automation_catalog` | every trigger and step kind, with each config's JSON Schema | `GET …/automations/catalog` |
 | `test_agent_automation` | what a spec would do with an event, saving and running nothing | `POST …/automations/test` |
 | `list_agent_sandboxes`, `get_agent_sandbox_usage` | the owner's sandboxes, sizes, rates, limits and a month's usage | `GET /agents/{owner}/sandboxes`, `GET …/usage` |
-| `create_agent_sandbox`, `start_agent_sandbox`, `stop_agent_sandbox` | create with an explicit size and optional name, start or stop one. Storage charges can continue while stopped | `POST /agents/{owner}/sandboxes`, `POST …/{id}/start`, `POST …/{id}/stop` |
+| `create_agent_sandbox`, `start_agent_sandbox`, `stop_agent_sandbox` | create with an explicit size and optional name, start or stop one. A new one is deleted once nobody has used it for 3 days (`delete_after_hours`), unless `keep`; `temporary` deletes it after 30 idle minutes (`idle_minutes`). Storage charges can continue while stopped | `POST /agents/{owner}/sandboxes`, `POST …/{id}/start`, `POST …/{id}/stop` |
+| `run_agent_sandbox_command`, `read_agent_sandbox_run` | run a shell command on a sandbox and answer its exit code and the end of its output; one that takes longer goes on, and is read until it ends | `POST …/{id}/runs`, `GET …/{id}/runs/{run}` |
+| `list_agent_sandbox_runs`, `stop_agent_sandbox_run` | the commands run on a sandbox; stop one | `GET …/{id}/runs`, `POST …/{id}/runs/{run}/stop` |
 | `resize_agent_sandbox_disk` | make its disk larger now, or set how large it gets by itself | `POST …/{id}/disk` |
 | `update_agent_sandbox`, `delete_agent_sandbox` | change the image (discarding running processes or a sleep checkpoint), or delete the machine and disk | `POST …/{id}/update`, `DELETE …/{id}` |
 | `get_change_runs` | a change's CI runs at its head: each check's decision, outcome (exit code, or why it couldn't run and whose), summary, timings and cost; the failed ones listed | `GET /changes/{id}/runs` |

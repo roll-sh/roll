@@ -49,7 +49,8 @@ it("a source's new key is sent once and gone from the page after it; one that's 
   expect(send).toHaveBeenCalledTimes(2);
   expect(send).toHaveBeenLastCalledWith("PATCH", "/v1/secrets/projects/prj_1/github-apps/gha_1", { private_key: TYPED });
   nowhere("example-new");
-  expect(unfinished()).toBe(false);
+  // The page lets go of it in an effect, which can run after the text is there.
+  await waitFor(() => expect(unfinished()).toBe(false));
 });
 
 const cert = { id: "pct_1", name: "web", directory_url: "https://acme-v02.api.letsencrypt.org/directory", domains: ["example.com"], dns_provider: "cloudflare", status: "issued", serial: "01", not_after: 1, renewals_asked: 0, created_at: 1, created_by: "usr_1" } as PublicCert;
@@ -84,5 +85,5 @@ it("another DNS login takes the old one's place once and is gone from the page; 
   expect(send).toHaveBeenCalledTimes(2);
   expect(send).toHaveBeenLastCalledWith("PATCH", "/v1/secrets/projects/prj_1/public-certs/pct_1", { dns_credential: "example-dns" });
   nowhere("example-dns");
-  expect(unfinished()).toBe(false);
+  await waitFor(() => expect(unfinished()).toBe(false));
 });

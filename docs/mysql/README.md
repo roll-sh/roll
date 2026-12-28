@@ -45,6 +45,10 @@ What `mysql-control` decides:
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
+- **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
+  parent was deleted more than a day ago: what the branch no longer needs of its parent is deleted at once, and a query
+  that ran at that moment was still reading it. Ask again. Nothing that is stored is touched. (roll's own log says
+  "the object … is gone".)
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
@@ -56,7 +60,12 @@ What `mysql-control` decides:
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
-    10 seconds.
+    10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
+    by then: their way goes through the old one.
+  - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
+    own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
+    after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
+    there. The databases themselves had moved at once, and a busy client waited 0.2 to 1.6 s at most for an answer meanwhile.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
     run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
     (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
@@ -71,6 +80,15 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
+- **A client that closes its connection** while its statement runs ends that, as KILL would: it is rolled back, and what was
+  committed before stays. MySQL goes on computing for it, with its locks, until somebody uses KILL. Here the statement's own
+  task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
+  other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
+  next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
+  taken for one that left; if it has sent more ahead than the sockets take, it isn't noticed either when it does leave, until
+  that is read, because its end waits behind it (a reset is noticed). One that closes only its sending half is: MySQL would still send it the answer.
+  (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
+  as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
   let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
   its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
@@ -110,6 +128,9 @@ What differs from MySQL:
 
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
+
+What is old in a program's body (`FOUND_ROWS()`, `@x := 1`, `BINARY x`, `utf8`) is warned of when it is made, not when it
+runs. MySQL's also warns at a connection's first `CALL` when a character set is old, because it reads the text again.
 
 ## Moving a database in and out
 
@@ -239,6 +260,14 @@ Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
+## SQL_CALC_FOUND_ROWS
+
+`FOUND_ROWS()` after it is the number of rows without the LIMIT, prepared and in stored programs too. It's an option of a
+statement's first SELECT; error 1234 anywhere else, as in MySQL. Refused with 1235, where MySQL takes it: in
+`INSERT ... SELECT` and `CREATE TABLE ... SELECT`, and in parentheses that have clauses of their own
+(`(SELECT SQL_CALC_FOUND_ROWS ... LIMIT 4) LIMIT 1`). All rows are made, as there: a second query with `COUNT(*)` is
+often cheaper.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -269,6 +298,15 @@ in `tests/compat/pending.txt`.
 - Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
   snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
   snapshot's row stays.
+- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written, but evaluate what a trigger
+  or a function can change in the select list for each row just before that is written, as MySQL does. **Not the same**: a
+  user variable in the select list of a derived table or a common table expression, which MySQL takes into the query
+  around it, is evaluated while the rows are read here.
+- At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
+  those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
+  or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
+  with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
+  that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -396,11 +434,29 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
 
 - Queries in one another, by subquery, derived or common table or view, are 64 at most with the outermost one. More is
   error 1473, as in MySQL.
-- Anything else nests 256 levels: error 1436 beyond. MySQL takes thousands of an expression's. Conditions with `AND` and
-  `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
+- Anything else nests 256 levels, in a view, a program or a table's definition too: error 1436 beyond. Conditions with
+  `AND` and `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
+- A view's columns take the place of their names in what reads it, so that conditions on them find an index. Where views
+  build on each other that can double with each. One whose columns would be over 512 levels high, or of over 4,000 parts
+  that other views brought, is read as a table of its own instead, whole: a condition finds no index there, as MySQL's
+  would. Every copy is counted first: error 1041 without room.
+- No text makes work that doubles with each level by how it is bound, planned or run: what a statement names several times
+  or compares with several things is made once (`BETWEEN`, `(a, b) IN (…)`, an item of the select list in GROUP BY, HAVING
+  and ORDER BY, a common table). `crates/mysql-engine/tests/doubling.rs` goes through every way to nest and says which
+  grow; `nothing_doubles_with_each_level` holds some of them in the gate. What still grows is what the text asks for: every
+  row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
+- A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
+
+**Left for later: longer sums.** A flat `a + b + c …` of over 250 columns is refused, where MySQL 8.4.13 took 3,000. (It took
+at least 4,096 levels of nearly every expression, and its process ended on 8,000.) There are two ways. The limit of the
+parser (`Mode::max_depth`) goes from 256 to 1,000: one number, and what a level that fails has to drop grows with it, so the
+parser's `deeper` has to ask for more, and every test of depth has to hold anew. Or a chain of one operator becomes one flat
+node, as `AND` and `OR` are, for `+`, `-`, `*` and `||`: no more depth, but a new kind of node for the binder, the types
+(each step has its own scale and rounding, `1 - 2 - 3` its order), the evaluation and what is printed.
 
 Whoever writes a walk through a tree gives it such a call on each level. What a call asks for is twice what is used until
 the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half of that, and one that needs more ends there.
@@ -471,6 +527,55 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
+
+### What a parameter is
+
+As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
+driver sends it as. PHP sends every number as a text, and Node large ones and decimals. (`bind/params.rs`; each rule was
+asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the same.)
+
+- Beside an integer a text of digits is an integer, and any other number a `DECIMAL(65,30)`; beside a `DECIMAL` every
+  number is one. So amounts and large ids are calculated with exactly. A double that was sent as one stays one.
+- What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
+  the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
+- `SET column = ?` stores what was sent, as a literal would be stored.
+- A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
+  `IF` and `CASE` only where a row gets to it.
+- `PREPARE` tells the client these types. mysql2 for Node sends whole numbers as integers where it is told of one.
+
+**Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
+integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
+in both.
+
+**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with:
+a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
+stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
+BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
+doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it.
+That isn't copied.
+
+**What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
+changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
+operator value` isn't among them, whether the value is written, a variable or sent. Of 4,955 changes at random over such
+columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
+
+| Condition | MySQL refuses because |
+| --- | --- |
+| `ti IN (1e0, 0x32, da, f)`, `dt IN (dt, en, vb)`, `vb NOT IN (en, ts)`, `v IN (v, '25:61:00')` with a date's type on the left: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
+| `o.i NOT IN (o.ts, o.u, t.v, …)` | a text in the list is no number |
+| `i = da` between an integer and a DATE column, in a join, a list or a subquery (`u IN (SELECT da …)`) | the integer is no date |
+| `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
+| `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
+| `NULLIF(da, 2) <> v` | 2 is no date |
+| `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
+| `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
+| a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
+| `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
+
+Queries over the same mixtures answer with other rows in 50 of 2,400 at random: a text or an ENUM column beside a date
+column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), and `i IN (SELECT da …)`. Compare columns of
+one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
+`tests/compat/sql/review`, and listed in `pending.txt`.
 
 ### What a function may take
 

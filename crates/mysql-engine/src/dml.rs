@@ -31,6 +31,8 @@ pub struct Changed {
     /// What a client is told: REPLACE counts the rows it deleted, ON DUPLICATE KEY UPDATE an update as 2.
     pub affected: u64,
     pub duplicates: u64,
+    /// Rows that ON DUPLICATE KEY UPDATE left as they were: counted for a client that asks for those found.
+    pub left: u64,
     /// The first value AUTO_INCREMENT made: `LAST_INSERT_ID()` from now on.
     pub made_id: Option<u64>,
     /// The last value written into that column by hand: the client is told that one then.
@@ -344,9 +346,15 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let fires = me.fires(true, RowEvent::Insert);
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
-    let (mut queried, from_types): (Option<Reader>, Vec<Type>) = match &i.source {
-        Source::Query(q) => (Some(Reader::new(cx.all(q).await?)), q.columns.iter().map(|c| c.ty.clone()).collect()),
-        Source::Values(_) => (None, vec![]),
+    let (mut queried, from_types, mut late): (Option<Reader>, Vec<Type>, _) = match &i.source {
+        Source::Query(q) => {
+            let types = q.columns.iter().map(|c| c.ty.clone()).collect();
+            match q.held_back() {
+                Some((read, late)) => (Some(Reader::new(cx.joined(&read).await?)), types, Some((late, Expressions::new(q.subqueries.clone())))),
+                None => (Some(Reader::new(cx.all(q).await?)), types, None),
+            }
+        }
+        Source::Values(_) => (None, vec![], None),
     };
     for n in 0.. {
         let mut answer = match (&mut queried, &i.source) {
@@ -359,6 +367,13 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         };
         cx.step().await?;
         cx.env.row = numbering.rows_before + n as u64 + 1;
+        if let Some((late, expressions)) = &mut late {
+            let of = late.row_of(&mut answer);
+            for (at, e) in &late.columns {
+                answer[*at] = expressions.value(cx, e, &of).await?;
+            }
+            answer.iter_mut().zip(&from_types).for_each(|(v, ty)| crate::exec::stored(v, ty));
+        }
         let beside = answer.split_off(answer.len().min(i.columns.len()));
         let mut row: Row = vec![Value::Null; table.columns.len()];
         let mut given = vec![false; table.columns.len()];
@@ -545,6 +560,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 // The client is told the number of the row that was there.
                 out.given_id = auto.and_then(|at| cast::to_i64(&both[at], &types[at], cx.env).ok()).map(|n| n as u64).or(out.given_id);
             } else {
+                out.left += 1;
                 out.duplicates -= 1;
             }
             cx.fire(me, false, RowEvent::Update, Some(&old), Some(&mut both)).await?;

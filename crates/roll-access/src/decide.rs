@@ -430,6 +430,9 @@ impl Access {
     pub(crate) async fn judge(self: &Arc<Self>, held: &Held, loc: &Located<'_>, agent: bool, at: i64, with: &With<'_>) -> Result<Decision> {
         let (row, policy) = (loc.row, with.policy);
         let session = held.session.is_some();
+        if (session || held.person) && !held.admin && self.tried_out(row.product) {
+            return Ok(Decision::deny(format!("roll {} is off on this node (ROLL_PRODUCTS)", row.product)));
+        }
         // A person's session: its standing rules, its elevations unless the route is decided by
         // standing rules alone (D16), and what they own of the product.
         let mut named = held.named.clone();

@@ -327,8 +327,7 @@ impl Ddl<'_, '_> {
                 format!("permission denied for foreign server {}", srv.name),
             ));
         }
-        let schema = self.cat.schema_oid(&s.local_schema)?;
-        self.require_schema_create(schema)?;
+        self.schema_to_create_in(&s.local_schema)?;
         let fdw = self.cat.fdws.get(&srv.fdw).cloned();
         let name = fdw.as_ref().map_or(String::new(), |f| f.name.clone());
         let pg_fdw = fdw.as_ref().is_some_and(|w| {

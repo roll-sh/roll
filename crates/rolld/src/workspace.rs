@@ -4,6 +4,8 @@
 //! (`ROLL_SYSTEM_DATABASE`) it's that database's `workspace` schema, which every node shares
 //! without leases (each read-then-write is one transaction).
 
+use crate::products::{Product, Products};
+use roll_workspace::Kind;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +17,17 @@ pub fn open(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<roll_workspac
     let pg = code_sql::PgOptions { max_connections: args.db_budget()?.workspace, ca: args.code.code_db_ca.clone(), ..Default::default() };
     // Opening blocks on the database.
     Ok(Arc::new(tokio::task::block_in_place(|| roll_workspace::Workspace::open(&target, pg))?))
+}
+
+/// The kinds of the products that aren't released and are off here ([`roll_workspace::Workspace::not_yet`]).
+pub fn not_yet(on: Products) -> Vec<Kind> {
+    let off = |k: &Kind| Product::UNRELEASED.iter().any(|p| !on.on(*p) && p.name() == k.product());
+    Kind::ALL.into_iter().filter(off).collect()
+}
+
+/// The kinds that are `products`' resources.
+pub fn kinds_of(products: Products) -> Vec<Kind> {
+    Kind::ALL.into_iter().filter(|k| products.iter().any(|p| p.name() == k.product())).collect()
 }
 
 /// An org's roll code owner (docs/orgs.md): the org's name is a roll code owner's, in one namespace

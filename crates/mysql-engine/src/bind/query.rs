@@ -24,11 +24,35 @@ pub(super) fn too_deep() -> Fail {
 
 /// The highest expression of a derived table that is taken into the query around it.
 const MERGED: usize = 24;
+/// The nodes of the largest expression of a derived table that is taken in, and of all of its; a view's as far as they
+/// come from other views. Where each level names the one below twice they double: beyond this it stays a table,
+/// whose columns are slots.
+pub(super) const LARGEST: usize = 4_000;
+pub(super) const LARGE: usize = 8 * LARGEST;
 
 impl Binder<'_> {
     /// A statement's own query. [`Fail::Missing`] when relations are to be loaded first.
     pub fn query(&mut self, q: &ast::Query) -> Bound<Query> {
-        let out = self.nested(q).map(|(q, _)| q);
+        let counting = match first(&q.body) {
+            Some((s, true)) if s.options.calc_found_rows => return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in parentheses with a LIMIT of their own").into()),
+            Some((s, _)) if s.options.calc_found_rows => Some(s.span),
+            _ => None,
+        };
+        let out = match counting {
+            None => self.nested(q).map(|(q, _)| q),
+            // All its rows are asked for.
+            Some(at) => {
+                self.first = Some(Resolved::key(at));
+                self.blocks.push(Block::default());
+                let limit = q.limit.as_ref().map(|l| self.limit(l)).transpose();
+                self.blocks.pop();
+                let window = match limit? {
+                    None => (0, u64::MAX),
+                    Some(l) => (l.offset.as_ref().map_or(Ok(0), number)?, number(&l.count)?),
+                };
+                self.nested(&ast::Query { limit: None, ..q.clone() }).map(|(q, _)| Query { counts: Some(window), ..q })
+            }
+        };
         match std::mem::take(&mut self.missing) {
             names if names.is_empty() => out,
             names => Err(Fail::Missing(names)),
@@ -73,6 +97,7 @@ impl Binder<'_> {
             if w.tables.iter().filter(|o| same_name(&o.name.name, &t.name.name)).count() > 1 {
                 return Err(Error::new(1066, format!("Not unique table/alias: '{}'", t.name.name)).into());
             }
+            let before = (self.varying, self.varying_ctes);
             let query = match w.recursive.then(|| self.recursive(t)).transpose()?.flatten() {
                 Some(found) => found,
                 None => self.nested(&t.query)?,
@@ -81,7 +106,7 @@ impl Binder<'_> {
             if !query.1.is_empty() {
                 return Err(Error::unsupported("a common table expression that reads an outer query").into());
             }
-            let query = renamed(query.0, &t.columns)?;
+            let query = Query { free: (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
             self.ctes.push(Cte { name: t.name.name.clone(), what: CteIs::Query(Arc::new(query)) });
         }
         Ok(())
@@ -218,9 +243,11 @@ impl Binder<'_> {
     fn select(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking]) -> Bound<(Query, BTreeSet<usize>)> {
         let depth = self.blocks.len();
         self.blocks.push(Block { select: true, ..Block::default() });
-        let mut out = self.select_in(s, order, limit, locking, false);
+        let at = Resolved::key(s.span);
+        let mut out = self.select_in(s, order, limit, locking, self.grouped.contains(&at));
         let mut b = self.blocks.pop().unwrap();
         if self.regroup.take_if(|at| *at == depth).is_some() {
+            self.grouped.insert(at);
             self.blocks.push(Block { select: true, ..Block::default() });
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
@@ -230,8 +257,11 @@ impl Binder<'_> {
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
-        if s.options.calc_found_rows {
-            return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
+        if s.options.calc_found_rows && self.first != Some(Resolved::key(s.span)) {
+            return Err(Error::new(1234, "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'").into());
+        }
+        if let Some((code, message)) = crate::old::in_select(s) {
+            self.note(s.span, code, message);
         }
         let mut from = From::default();
         let star = self.tables_of(&s.from, &mut from)?;
@@ -239,7 +269,7 @@ impl Binder<'_> {
         self.lock_items(locking, &mut from.items)?;
 
         if let Some(f) = &s.filter {
-            let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
+            let e = self.during("where clause", Phase::Input, |b| b.truth(f))?;
             conjuncts(e, &mut from.filter);
         }
 
@@ -249,9 +279,6 @@ impl Binder<'_> {
         }
         self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
 
-        if s.options.no_cache {
-            self.note(s.span, 1681, "'SQL_NO_CACHE' is deprecated and will be removed in a future release.");
-        }
         self.block().window_names = s.windows.clone();
         let groups = grouped || !s.group_by.is_empty()
             || items.iter().any(|i| self.groups(&i.ast))
@@ -265,8 +292,12 @@ impl Binder<'_> {
             };
             let key = self.during("group statement", Phase::Input, |b| b.expr(&e))?;
             let keys = &mut self.block().keys;
-            if s.rollup || !keys.contains(&key) {
+            let n = keys.iter().position(|k| *k == key).filter(|_| !s.rollup).unwrap_or(keys.len());
+            if n == keys.len() {
                 keys.push(key);
+            }
+            if !walk::is_plain(&e) {
+                self.block().item_keys.push(((e.span.start, e.span.end), n));
             }
         }
         self.block().rollup = s.rollup;
@@ -275,6 +306,9 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"))?;
+            if !walk::is_plain(&i.ast) && !window::has_window(&e) {
+                self.block().made.push((n, phase, e.clone()));
+            }
             exprs.push(e);
         }
         let mut columns = Vec::with_capacity(items.len());
@@ -296,14 +330,20 @@ impl Binder<'_> {
 
         let mut having = Vec::new();
         if let Some(h) = &s.having {
-            conjuncts(self.during("having clause", phase, |b| b.expr(h))?, &mut having);
+            conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
         }
 
         // What ORDER BY sorts by is a column of the answer, or one more after them.
         let width = exprs.len();
         let mut by = Vec::with_capacity(order.len());
         for (n, o) in order.iter().enumerate() {
-            let at = match position(&o.expr, width, "order clause")? {
+            // The name of a window's result is that one: made once more it would be another.
+            let named = |c: &ast::ColumnName| c.table.is_none() && !self.is_local(c);
+            let window = match &o.expr.kind {
+                ast::ExprKind::Column(c) if named(c) => (0..width).find(|n| items[*n].aliased && items[*n].name.eq_ignore_ascii_case(&c.name.name) && window::has_window(&exprs[*n])),
+                _ => None,
+            };
+            let at = match position(&o.expr, width, "order clause")?.or(window) {
                 Some(at) => at,
                 None => {
                     let e = match self.during("order clause", phase, |b| b.expr(&o.expr)) {
@@ -320,7 +360,7 @@ impl Binder<'_> {
             if at >= width && s.options.distinct && self.settings.only_full_group_by {
                 let b = self.block();
                 // Over groups a slot is a key's, or an aggregate's.
-                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) });
+                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) }).filter(|s| *s < b.width);
                 let named = named.map_or(String::new(), |s| format!("'{}' ", b.name_of(s)));
                 return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column {named}which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }
@@ -349,11 +389,13 @@ impl Binder<'_> {
         }
 
         // Everything that reads a row of the join: what stands over groups reads theirs.
-        let merged = planner::merge(&mut from, &b.lent);
+        let grown = self.settings.grown;
+        let merged = planner::merge(&mut from, &b.lent, &|nodes| grown.copies(nodes))?;
         let mut over: Vec<&mut Expr> = keys.iter_mut().chain(aggregates.iter_mut().flat_map(|a| a.exprs_mut())).collect();
         if !groups {
             over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
         }
+        grown.copies(planner::growth(over.iter().map(|e| &**e), &merged))?;
         over.iter_mut().for_each(|e| planner::put(e, &merged));
         put_parts(&mut from, &parts, types);
         planner::unnest(&mut from, &b.subqueries);
@@ -394,9 +436,13 @@ impl Binder<'_> {
         let alone = b.subqueries.is_empty() && b.reads.is_empty() && self.varying == varying && from.tree.is_some()
             && from.items.iter().all(|i| matches!(i, Item::Table { lock: None, .. } | Item::Derived { lateral: false, .. } | Item::Working { .. } | Item::Rows { .. }));
         // (Expressions taken in stand inside others: they may not be high themselves.)
-        let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED);
+        let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED) && {
+            let sizes: Vec<usize> = exprs.iter().chain(from.conditions()).map(Expr::nodes).collect();
+            sizes.iter().all(|n| *n <= LARGEST) && sizes.iter().sum::<usize>() <= LARGE
+        };
         let plain = (simple && alone && !self.rereads).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
+        self.may_look(&mut from);
         let planner::Planned { mut node, ordered } = planner::join(from);
         if first && ordered {
             let one = Limit { offset: None, count: typing::constant(Value::UInt(1), Type::int(Kind::BigInt, true)) };
@@ -534,11 +580,33 @@ impl Binder<'_> {
                     };
                     Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
                 }
-                ast::ExprKind::Param(_) | ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
+                ast::ExprKind::Param(n) => {
+                    self.described.insert(*n, params::whole(true));
+                    let v = match self.params.get(*n as usize) {
+                        Some((v, _)) => v,
+                        None if self.settings.executes == PREPARE => &Value::Null,
+                        None => return Err(unbound(self.settings.executes).into()),
+                    };
+                    Ok(typing::constant(Value::UInt(limit_of(v, self.settings.executes)?), Type::int(Kind::BigInt, true)))
+                }
+                ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
                 _ => Err(Error::unsupported("this expression in LIMIT").into()),
             }
         };
         Ok(Limit { offset: l.offset.as_ref().map(&mut one).transpose()?, count: one(&l.count)? })
+    }
+
+    /// An expression where only an integer can be: see [`whole`].
+    pub(super) fn integer(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        let mut out = self.expr(e)?;
+        if let ast::ExprKind::Param(n) = e.kind {
+            self.described.insert(n, params::whole(false));
+        }
+        if let (ast::ExprKind::Param(_), ExprKind::Const(v)) = (&e.kind, &out.kind) && !v.is_null() {
+            let v = whole(v, self.settings.executes)?;
+            out = typing::constant(v.clone(), Type::int(Kind::BigInt, matches!(v, Value::UInt(_))));
+        }
+        Ok(out)
     }
 
     /// The scans that give the clustered keys MATCH needs.
@@ -637,7 +705,7 @@ impl Binder<'_> {
                     }
                     Some(JoinOn::On(e)) => {
                         let hidden = self.hide(0..start);
-                        let bound = self.during("on clause", Phase::Input, |b| b.expr(e));
+                        let bound = self.during("on clause", Phase::Input, |b| b.truth(e));
                         self.show(hidden);
                         conjuncts(bound?, &mut on);
                         vec![]
@@ -658,7 +726,7 @@ impl Binder<'_> {
                     for (t, c) in [a, b] {
                         self.may_read(&self.blocks.last().unwrap().tables[t], c)?;
                     }
-                    let (x, y) = (self.at(a), self.at(b));
+                    let (x, y) = (self.at(a)?, self.at(b)?);
                     on.push(self.types.compare(crate::plan::Compare::Eq, x, y)?);
                     let (kept, gone) = if keep_right { (b, a) } else { (a, b) };
                     self.block().tables[gone.0].joined.insert(gone.1);
@@ -724,9 +792,9 @@ impl Binder<'_> {
     }
 
     /// A column of the block by its place, as an input row has it.
-    pub(super) fn at(&mut self, (t, c): (usize, usize)) -> Expr {
-        let b = self.block();
-        b.input(t, c)
+    pub(super) fn at(&mut self, (t, c): (usize, usize)) -> Bound<Expr> {
+        self.copies(self.blocks.len() - 1, t, c)?;
+        Ok(self.block().input(t, c))
     }
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
@@ -741,6 +809,7 @@ impl Binder<'_> {
             }
             return match what {
                 CteIs::Query(query) => {
+                    self.varying_ctes += !query.free as usize;
                     let columns = query.columns.iter().map(Column::of).collect();
                     let slots = self.add(None, alias, columns)?;
                     Ok(self.item(items, Item::Derived { slots, query, lateral: false }))
@@ -909,6 +978,13 @@ impl Binder<'_> {
         Ok(Columns::new(columns, self.settings.grown.hold(size)?))
     }
 
+    /// The planner may ask how much there is of what a read locks up to its LIMIT.
+    pub(super) fn may_look(&self, f: &mut From) {
+        if f.limit.is_some() && f.items.iter().any(|i| matches!(i, Item::Table { lock: Some(_), .. })) {
+            f.looks = Some((self.settings.looks.clone(), self.settings.env.clone()));
+        }
+    }
+
     /// A new table of the block, and its slots.
     pub(super) fn add(&mut self, schema: Option<String>, alias: String, columns: Vec<Column>) -> Bound<Range<usize>> {
         let columns = self.held(columns)?;
@@ -959,7 +1035,7 @@ impl Column {
 }
 
 impl Output {
-    fn plain(name: String, e: &Expr) -> Output {
+    pub(crate) fn plain(name: String, e: &Expr) -> Output {
         Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None }
     }
 }
@@ -1030,6 +1106,70 @@ pub(super) fn renamed(mut q: Query, names: &[Ident]) -> Result<Query, Error> {
         }
     }
     Ok(q)
+}
+
+/// A parameter where only an integer can be. The protocol's texts are read as one, and its doubles are when they have no
+/// fraction (a driver that knows no integers sends them); `EXECUTE … USING` takes neither.
+pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
+    let wrong = || Error::new(1210, format!("Incorrect arguments to {by}"));
+    match v {
+        Value::Int(_) | Value::UInt(_) | Value::Null => Ok(v.clone()),
+        _ if by == "EXECUTE" => Err(wrong()),
+        Value::Real(r) if *r >= 0.0 && r.fract() == 0.0 && *r < u64::MAX as f64 => Ok(Value::UInt(*r as u64)),
+        Value::Bytes(b) => {
+            let b = b.trim_ascii_start();
+            let b = b.strip_prefix(b"+").unwrap_or(b);
+            let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            // One below 0 or past the end is as large as can be: all rows.
+            let below = b.starts_with(b"-") && b[1..].iter().take_while(|c| c.is_ascii_digit()).any(|c| *c != b'0');
+            Ok(Value::UInt(match std::str::from_utf8(&b[..digits]) {
+                _ if below => u64::MAX,
+                Ok("") => 0,
+                Ok(n) => n.parse().unwrap_or(u64::MAX),
+                Err(_) => 0,
+            }))
+        }
+        _ => Err(wrong()),
+    }
+}
+
+/// A parameter that whoever runs the statement gave no value: never a NULL, which nobody would notice.
+pub(crate) fn unbound(by: &str) -> Error {
+    Error::new(1210, format!("Incorrect arguments to {by}"))
+}
+
+/// The number of a LIMIT that is a parameter.
+fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
+    match whole(v, by)? {
+        Value::Null => Ok(0),
+        Value::UInt(n) => Ok(n),
+        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("{} integer value is out of range in '{by}'", if by == "EXECUTE" { "unsigned" } else { "signed" }))),
+        _ => unreachable!("an integer"),
+    }
+}
+
+/// A bound LIMIT's number.
+fn number(e: &Expr) -> Result<u64, Error> {
+    match e.kind {
+        ExprKind::Const(Value::Int(n)) => Ok(n.max(0) as u64),
+        ExprKind::Const(Value::UInt(n)) => Ok(n),
+        _ => Err(Error::unsupported("this expression in LIMIT")),
+    }
+}
+
+/// Whether FOUND_ROWS() is all there are without the LIMIT.
+pub(crate) fn counts(b: &QueryBody) -> bool {
+    first(b).is_some_and(|(s, _)| s.options.calc_found_rows)
+}
+
+/// The first SELECT of a query, and whether it stands in parentheses that have clauses of their own.
+fn first(b: &QueryBody) -> Option<(&ast::Select, bool)> {
+    match b {
+        QueryBody::Select(s) => Some((s, false)),
+        QueryBody::SetOperation(s) => first(&s.first),
+        QueryBody::Nested(q) => walk::deeper(|| first(&q.body)).map(|(s, _)| (s, true)),
+        QueryBody::Values(_) | QueryBody::Table(_) => None,
+    }
 }
 
 /// How many rows a LIMIT lets through and passes over, when it says so by itself.

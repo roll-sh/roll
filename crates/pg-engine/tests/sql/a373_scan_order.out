@@ -1,0 +1,244 @@
+> CREATE TABLE b (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT i, i % 5 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE c (k int, o int)
+-- CREATE TABLE
+
+> INSERT INTO c SELECT i % 9, i FROM generate_series(1, 200) i
+-- INSERT 0 200
+
+> CREATE TABLE e (k int)
+-- CREATE TABLE
+
+> CREATE INDEX ON b (id)
+-- CREATE INDEX
+
+> ANALYZE b, c, e
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE FUNCTION runs(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$DECLARE l text; BEGIN
+>   FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+>     IF l !~ 'Memory|Rows Removed' THEN RETURN NEXT regexp_replace(regexp_replace(l, 'rows=\S+ ', ''), 'Plan \d+', 'Plan', 'g'); END IF; END LOOP; END$$
+-- CREATE FUNCTION
+
+> SELECT runs('SELECT id FROM b WHERE (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5 AND EXISTS (SELECT 1 FROM e WHERE e.k = b.x OR e.k = b.id)')
+runs:text
+                                  Filter: (k = b.x)
+                            ->  Seq Scan on c d (actual loops=40)
+                      ->  Materialize (actual loops=8000)
+                      ->  Seq Scan on c (actual loops=40)
+                      Join Filter: (c.o > d.o)
+                ->  Nested Loop (actual loops=40)
+          ->  Aggregate (actual loops=40)
+        Filter: ((SubPlan) > 5)
+        SubPlan
+  ->  Seq Scan on b (actual loops=1)
+  ->  Seq Scan on e (actual loops=40)
+  Join Filter: ((e.k = b.x) OR (e.k = b.id))
+Nested Loop Semi Join (actual loops=1)
+-- SELECT 13
+
+> SELECT runs('SELECT id FROM b WHERE EXISTS (SELECT 1 FROM e WHERE e.k = b.x OR e.k = b.id) AND (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5')
+runs:text
+                                  Filter: (k = b.x)
+                            ->  Seq Scan on c d (actual loops=40)
+                      ->  Materialize (actual loops=8000)
+                      ->  Seq Scan on c (actual loops=40)
+                      Join Filter: (c.o > d.o)
+                ->  Nested Loop (actual loops=40)
+          ->  Aggregate (actual loops=40)
+        Filter: ((SubPlan) > 5)
+        SubPlan
+  ->  Seq Scan on b (actual loops=1)
+  ->  Seq Scan on e (actual loops=40)
+  Join Filter: ((e.k = b.x) OR (e.k = b.id))
+Nested Loop Semi Join (actual loops=1)
+-- SELECT 13
+
+> SELECT runs('SELECT id FROM b WHERE coalesce(x + 100 IN (SELECT c.k FROM c JOIN c d ON d.o > c.o WHERE c.o > b.id), true) AND x = ANY (SELECT k FROM e WHERE e.k > b.id OFFSET 0) AND id > 3 AND x <> 2')
+runs:text
+                            Filter: (o > b.id)
+                      ->  Seq Scan on c (actual loops=30)
+                ->  Materialize (actual loops=6000)
+                ->  Seq Scan on c d (actual loops=30)
+                Join Filter: (d.o > c.o)
+              Filter: (k > b.id)
+          ->  Nested Loop (actual loops=30)
+        ->  Seq Scan on e (never executed)
+        Filter: ((x <> 2) AND COALESCE((ANY ((x + 100) = (SubPlan).col1)), true))
+        Filter: (b.x = "ANY_subquery".k)
+        Index Cond: (id > 3)
+        Index Searches: 1
+        SubPlan
+  ->  Index Scan using b_id_idx on b (actual loops=1)
+  ->  Subquery Scan on "ANY_subquery" (never executed)
+Nested Loop Semi Join (actual loops=1)
+-- SELECT 16
+
+> SELECT runs('SELECT id FROM b WHERE id < 4 AND (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5 AND (SELECT max(k) FROM e WHERE e.k = b.x) > 0')
+runs:text
+                            Filter: (k = b.x)
+                        Filter: ((k IS NOT NULL) AND (k = b.x))
+                      ->  Seq Scan on c d (never executed)
+                  ->  Seq Scan on e (actual loops=3)
+                ->  Materialize (never executed)
+                ->  Seq Scan on c (never executed)
+                Join Filter: (c.o > d.o)
+            ->  Limit (actual loops=3)
+          ->  Nested Loop (never executed)
+          InitPlan
+    ->  Aggregate (never executed)
+    ->  Result (actual loops=3)
+  Filter: (((SubPlan) > 0) AND ((SubPlan) > 5))
+  Index Cond: (id < 4)
+  Index Searches: 1
+  SubPlan
+  SubPlan
+Index Scan using b_id_idx on b (actual loops=1)
+-- SELECT 18
+
+> SELECT runs('SELECT b.id, c.o FROM b JOIN c ON c.k = b.id WHERE (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5 AND (SELECT max(k) FROM e WHERE e.k = b.x) > 0 AND c.o < 9')
+runs:text
+                                        Filter: (k = b.x)
+                                    Filter: ((k IS NOT NULL) AND (k = b.x))
+                                  ->  Seq Scan on c d (never executed)
+                              ->  Seq Scan on e (actual loops=8)
+                            ->  Materialize (never executed)
+                            ->  Seq Scan on c c_1 (never executed)
+                            Join Filter: (c_1.o > d.o)
+                        ->  Limit (actual loops=8)
+                      ->  Nested Loop (never executed)
+                      InitPlan
+                ->  Aggregate (never executed)
+                ->  Result (actual loops=8)
+              Filter: (((SubPlan) > 0) AND ((SubPlan) > 5))
+              Index Cond: (id = c.k)
+              Index Searches: 8
+              SubPlan
+              SubPlan
+        ->  Index Scan using b_id_idx on b (actual loops=8)
+        Cache Key: c.k
+        Cache Mode: logical
+        Filter: (o < 9)
+  ->  Memoize (actual loops=8)
+  ->  Seq Scan on c (actual loops=1)
+Nested Loop (actual loops=1)
+-- SELECT 24
+
+> SELECT runs('SELECT x, count(*) FROM b WHERE (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5 AND (SELECT max(k) FROM e WHERE e.k = b.x) > 0 GROUP BY x')
+runs:text
+                                        Filter: (k = b.x)
+                                    Filter: ((k IS NOT NULL) AND (k = b.x))
+                                  ->  Seq Scan on c d (never executed)
+                              ->  Seq Scan on e (actual loops=40)
+                            ->  Materialize (never executed)
+                            ->  Seq Scan on c (never executed)
+                            Join Filter: (c.o > d.o)
+                        ->  Limit (actual loops=40)
+                      ->  Nested Loop (never executed)
+                      InitPlan
+                ->  Aggregate (never executed)
+                ->  Result (actual loops=40)
+              Filter: (((SubPlan) > 0) AND ((SubPlan) > 5))
+              SubPlan
+              SubPlan
+        ->  Seq Scan on b (actual loops=1)
+        Sort Key: b.x
+  ->  Sort (actual loops=1)
+  Group Key: b.x
+GroupAggregate (actual loops=1)
+-- SELECT 20
+
+> BEGIN
+-- BEGIN
+
+> SELECT runs('DELETE FROM b WHERE (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5 AND (SELECT max(k) FROM e WHERE e.k = b.x) > 0')
+runs:text
+                                  Filter: (k = b.x)
+                              Filter: ((k IS NOT NULL) AND (k = b.x))
+                            ->  Seq Scan on c d (never executed)
+                        ->  Seq Scan on e (actual loops=40)
+                      ->  Materialize (never executed)
+                      ->  Seq Scan on c (never executed)
+                      Join Filter: (c.o > d.o)
+                  ->  Limit (actual loops=40)
+                ->  Nested Loop (never executed)
+                InitPlan
+          ->  Aggregate (never executed)
+          ->  Result (actual loops=40)
+        Filter: (((SubPlan) > 0) AND ((SubPlan) > 5))
+        SubPlan
+        SubPlan
+  ->  Seq Scan on b (actual loops=1)
+Delete on b (actual loops=1)
+-- SELECT 17
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM b WHERE (SELECT sum(1 / (c.o - 7)) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 0 AND (SELECT max(o) FROM c WHERE c.k = b.x) < 0
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM b WHERE (SELECT max(o) FROM c WHERE c.k = b.x) < 0 AND (SELECT sum(1 / (c.o - 7)) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 0
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM b WHERE (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 1000000 AND (SELECT max(1 / (o - 3)) FROM c WHERE c.k = b.x) > 0
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM b WHERE (SELECT max(1 / (o - 3)) FROM c WHERE c.k = b.x) > 0 AND (SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 1000000
+ERROR 22012: division by zero
+
+> CREATE ROLE a373_reader
+-- CREATE ROLE
+
+> GRANT SELECT ON b, c, e TO a373_reader
+-- GRANT
+
+> ALTER TABLE b ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON b USING ((SELECT count(*) FROM c d JOIN c ON c.o > d.o WHERE d.k = b.x) > 5)
+-- CREATE POLICY
+
+> SET ROLE a373_reader
+-- SET
+
+> SELECT runs('SELECT id FROM b WHERE (SELECT max(k) FROM e WHERE e.k = b.x) > 0 AND 1 / (id - 100) >= 0')
+runs:text
+                            Filter: (k = b.x)
+                        Filter: ((k IS NOT NULL) AND (k = b.x))
+                      ->  Seq Scan on c d (actual loops=40)
+                  ->  Seq Scan on e (actual loops=40)
+                ->  Materialize (actual loops=8000)
+                ->  Seq Scan on c (actual loops=40)
+                Join Filter: (c.o > d.o)
+            ->  Limit (actual loops=40)
+          ->  Nested Loop (actual loops=40)
+          InitPlan
+    ->  Aggregate (actual loops=40)
+    ->  Result (actual loops=40)
+  Filter: (((SubPlan) > 5) AND ((1 / (id - 100)) >= 0) AND ((SubPlan) > 0))
+  SubPlan
+  SubPlan
+Seq Scan on b (actual loops=1)
+-- SELECT 16
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a373_reader
+-- DROP OWNED
+
+> DROP ROLE a373_reader
+-- DROP ROLE
+

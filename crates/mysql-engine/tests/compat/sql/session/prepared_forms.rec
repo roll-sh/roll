@@ -1,0 +1,96 @@
+>>> f3039a9f s1 CREATE TABLE t (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> f786f630 s1 INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 73aff3ca s1 SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE n > ? ORDER BY id LIMIT ?
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> dfb944e3 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 7ca978cc s1 SELECT id, LAG(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# l longlong(21) charset 63
+  = id | l
+  1 | 0
+  2 | 10
+  3 | 20
+  rows 3
+>>> 2ef0c052 s1 SELECT id, LAG(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# l longlong(21) charset 63
+  = id | l
+  1 | 0
+  2 | 10
+  3 | 20
+  rows 3
+>>> a523caf4 s1 SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# l longlong(11) charset 63
+  = id | l
+  1 | \N
+  2 | 20
+  3 | 20
+  rows 3
+>>> 3b050230 s1 SELECT id, LEAD(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# l longlong(21) charset 63
+  = id | l
+  1 | 20
+  2 | 30
+  3 | 0
+  rows 3
+>>> 9524e254 s1 SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# l longlong(11) charset 63
+  = id | l
+  1 | \N
+  2 | 20
+  3 | 20
+  rows 3
+>>> 024caa86 s1 SELECT id, NTILE(?) OVER (ORDER BY id) l FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# l longlong(21) charset 63 not_null unsigned
+  = id | l
+  1 | 1
+  2 | 1
+  3 | 2
+  rows 3
+>>> 3763be8e s1 SELECT DATE_FORMAT('2024-02-09', ?) d
+# d medium_blob(2621280,31) charset 255
+  = d
+  09/02/2024
+  rows 1
+>>> 80a7867e s1 SELECT GROUP_CONCAT(id ORDER BY id SEPARATOR ',') a, CONCAT_WS(?, 1, 2) b FROM t
+# a long_blob(65536,31) charset 255
+# b medium_blob(262192,31) charset 255
+  = a | b
+  1,2,3 | 1,2
+  rows 1
+>>> de27bc21 s1 VALUES ROW(?, ?), ROW(?, 4)
+# column_0 longlong(21) charset 63 binary
+# column_1 longlong(21) charset 63 binary
+  = column_0 | column_1
+  1 | 2
+  3 | 4
+  rows 2
+>>> 8c5fc83e s1 WITH RECURSIVE x AS (SELECT 1 k UNION ALL SELECT k + 1 FROM x WHERE k < ?) SELECT k FROM x ORDER BY 
+# k longlong(2) charset 63
+  = k
+  1
+  2
+  rows 2
+>>> 98550b6f s1 SELECT id FROM t WHERE id = ? UNION ALL SELECT id FROM t WHERE id = ? ORDER BY id
+# id long(11) charset 63 not_null
+  = id
+  1
+  2
+  rows 2
+>>> ed40c009 s1 DROP TABLE t
+  ok 0

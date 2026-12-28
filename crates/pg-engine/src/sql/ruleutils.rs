@@ -2163,7 +2163,7 @@ pub fn bind_stored(
     kind: Stored,
 ) -> Option<Expr> {
     use super::binder::{Binder, Clause};
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let clause = match kind {
         Stored::Default(_) => Clause::Default,
@@ -2240,7 +2240,7 @@ pub fn domain_check(
     sql: &str,
     pretty: bool,
 ) -> Option<String> {
-    let mut b = super::binder::Binder::new(ctx, vec![]);
+    let mut b = super::binder::Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let node = super::binder::ast::parse_expr(sql).ok()?;
     let e = b.bind_domain_check(&node, base).ok()?;
@@ -2250,7 +2250,7 @@ pub fn domain_check(
 /// A domain's DEFAULT as Postgres stores it (typdefault, and what `pg_get_expr` prints of
 /// typdefaultbin): the expression coerced to the base type, deparsed.
 pub fn domain_default(ctx: &ExecCtx, base: &crate::types::DataType, sql: &str) -> Option<String> {
-    let mut b = super::binder::Binder::new(ctx, vec![]);
+    let mut b = super::binder::Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let node = super::binder::ast::parse_expr(sql).ok()?;
     let e = b.bind_scalar(&node, super::binder::Clause::Default).ok()?;
@@ -2265,7 +2265,7 @@ pub fn trigger_when(
     sql: &str,
     pretty: bool,
 ) -> Option<String> {
-    let mut b = super::binder::Binder::new(ctx, vec![]);
+    let mut b = super::binder::Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let e = b.bind_trigger_when(t, sql).ok()?;
     let mut cols: Vec<String> = t

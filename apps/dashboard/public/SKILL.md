@@ -91,13 +91,30 @@ start:
 | See their projects | `roll projects` |
 | Deploy the folder you're in | `roll up` |
 | Read an app's logs | `roll logs` |
-| Start a sandbox beside an app | `roll apps sandbox create --help` |
-| Run a command in it | `roll apps sandbox exec --help` |
+| Build or test the folder you're in on a sandbox, once | `roll sandbox run --get dist -- npm run build` |
+| Keep a sandbox for a whole task | `roll sandbox create <name>`, `roll sandbox exec <name> -- <command>` |
 | Work with a database | `roll db --help`, `roll redis --help` |
 | Run something with a project's secrets | `roll run -- <command>` |
 
-Prefer a sandbox over their computer for a long build, a big test run or code you don't trust.
-Remove it when you're done.
+### Sandboxes
+
+Prefer a sandbox over their computer for a long build, a big test run, a heavy install or code you
+don't trust. Quick reads, edits and a single small test stay where you are.
+
+- **One command:** `roll sandbox run -- <command>` makes a sandbox, sends the folder (without `.git`,
+  `.env` files and what git ignores), runs it, brings back what `--get` names, and deletes it. Its
+  exit code is the command's. If the command fails, the sandbox is kept asleep for an hour so you can
+  look inside.
+- **Several commands:** make one sandbox and use it for the whole task, not one for each command.
+  `roll sandbox run --in <name> -- <command>` sends the folder again and keeps what's installed.
+- **For one sitting**, add `--temporary` to `roll sandbox create`: it's deleted after 30 idle minutes
+  instead of going to sleep.
+- **Delete what you made** as soon as the work is done: `roll sandbox rm <name>`. One you forget goes to
+  sleep and is deleted after 3 days without use, but it can cost money until then. Pass `--keep` only
+  when they asked for one that stays, and check with `roll sandbox ls` before you finish.
+- **Exit code 137** most often means it ran out of memory (`roll sandbox sizes`), **124** that it ran past
+  `--timeout`, an hour unless you say.
+- If `roll` doesn't know `sandbox`, get the newest one with the install command above.
 
 If you work better with tools than with commands, `roll mcp install` adds roll's MCP server to the
 agents on this computer. That's a connection of its own, so only do it when they ask for it.

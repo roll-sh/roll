@@ -30,6 +30,13 @@ pub struct S3 {
     pub segments: AtomicU64,
     /// Of a thousand requests for a database's own objects, so many fail; a write may have happened.
     pub failing: AtomicU64,
+    /// How long after it stored something the answer comes.
+    pub answers: Mutex<Duration>,
+    /// Writes of up to so many bytes to keys with this in them wait until it's gone from here.
+    pub stuck: Mutex<Vec<(&'static str, u64)>>,
+    /// Every request whose key has this in it is refused, and does nothing. And how many were.
+    pub away: Mutex<Option<&'static str>>,
+    pub refused: AtomicU64,
     /// How uploads in parts end from now on, the keys of all that were begun, and how many were completed.
     pub parts: Mutex<Parts>,
     pub begun: Mutex<Vec<String>>,
@@ -107,6 +114,14 @@ impl S3 {
         if fails { Err(Error::Generic { store: "test", source: "the network".into() }) } else { Ok(()) }
     }
 
+    fn there(&self, key: &Path) -> Result<()> {
+        if !self.away.lock().is_some_and(|of| key.as_ref().contains(of)) {
+            return Ok(());
+        }
+        self.refused.fetch_add(1, Relaxed);
+        Err(Error::Generic { store: "test", source: "it's away".into() })
+    }
+
     async fn wait(&self, bytes: u64) {
         if !self.latency.is_zero() {
             tokio::time::sleep(self.latency + Duration::from_micros(bytes * 1_000_000 / THROUGHPUT)).await;
@@ -130,8 +145,16 @@ impl ObjectStore for S3 {
             self.segments.fetch_add(1, Relaxed);
         }
         self.wait(n).await;
+        while self.stuck.lock().iter().any(|of| n <= of.1 && to.as_ref().contains(of.0)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.check(to)?;
+        self.there(to)?;
         let r = self.inner.put_opts(to, body, opts).await;
+        let answers = *self.answers.lock();
+        if !answers.is_zero() {
+            tokio::time::sleep(answers).await;
+        }
         self.check(to)?;
         r
     }
@@ -143,6 +166,7 @@ impl ObjectStore for S3 {
     }
     async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
         self.gets.fetch_add(1, Relaxed);
+        self.there(from)?;
         let r = self.inner.get_opts(from, opts).await;
         let n = r.as_ref().map_or(0, |r| r.range.end - r.range.start);
         self.got.fetch_add(n, Relaxed);

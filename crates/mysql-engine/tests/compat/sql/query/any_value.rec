@@ -1,0 +1,93 @@
+>>> d2998b52 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, v VARCHAR(9), d DATE, e ENUM('b','a'))
+  ok 0
+>>> 87a5e372 s1 INSERT INTO t VALUES (1, 1, 'x', '2024-01-01', 'b'), (2, 1, 'x', '2024-01-01', 'b'), (3, 2, 'y', '20
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> c885f148 s1 SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n
+# n long(11) charset 63 num from test.t
+# x var_string(36) charset 255
+  = n | x
+  1 | x
+  2 | y
+  3 | \N
+  rows 3
+>>> afbabf7a s1 SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY x
+# n long(11) charset 63 num from test.t
+# x var_string(36) charset 255
+  = n | x
+  3 | \N
+  1 | x
+  2 | y
+  rows 3
+>>> 7d6f5c49 s1 SELECT n, ANY_VALUE(d) x, COUNT(*) FROM t GROUP BY n ORDER BY x DESC
+# n long(11) charset 63 num from test.t
+# x date(10) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null
+  = n | x | COUNT(*)
+  1 | 2024-01-01 | 2
+  2 | 2023-01-01 | 1
+  3 | \N | 1
+  rows 3
+>>> fc40858a s1 SELECT n, UPPER(ANY_VALUE(v)) x, ANY_VALUE(UPPER(v)) y FROM t GROUP BY n ORDER BY n
+# n long(11) charset 63 num from test.t
+# x var_string(36) charset 255
+# y var_string(36) charset 255
+  = n | x | y
+  1 | X | X
+  2 | Y | Y
+  3 | \N | \N
+  rows 3
+>>> fad013ce s1 SELECT n % 2 g FROM t GROUP BY g ORDER BY ANY_VALUE(n % 2)
+# g longlong(11) charset 63 num
+  = g
+  0
+  1
+  rows 2
+>>> f12cee4c s1 SELECT n FROM t GROUP BY n ORDER BY ANY_VALUE(v), n
+# n long(11) charset 63 num from test.t
+  = n
+  3
+  1
+  2
+  rows 3
+>>> c358f379 s1 SELECT n FROM t GROUP BY n HAVING ANY_VALUE(v) = 'x'
+  error 1054 42S22 Unknown column 'v' in 'having clause'
+>>> ec93a17d s1 SELECT ANY_VALUE(v) x, COUNT(*) c FROM t WHERE n = 1
+# x var_string(36,31) charset 255
+# c longlong(21) charset 63 not_null binary
+  = x | c
+  x | 2
+  rows 1
+>>> c3c90975 s1 SELECT ANY_VALUE(v) x, COUNT(*) c FROM t WHERE n = 9
+# x var_string(36,31) charset 255
+# c longlong(21) charset 63 not_null binary
+  = x | c
+  \N | 0
+  rows 1
+>>> 7ce57727 s1 SELECT ANY_VALUE(v) FROM t WHERE id = 3
+# ANY_VALUE(v) var_string(36,31) charset 255
+  = ANY_VALUE(v)
+  y
+  rows 1
+>>> 1824a7ed s1 SELECT v, n FROM t GROUP BY n ORDER BY n
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 2e989dd2 s1 SELECT n, v FROM t GROUP BY n
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> dfd6ce32 s1 SELECT a.n, ANY_VALUE(b.v) x, SUM(a.id) s FROM t a JOIN t b ON a.id = b.id GROUP BY a.n ORDER BY a.n
+# n long(11) charset 63 num from test.a (t.n)
+# x var_string(36) charset 255
+# s newdecimal(33) charset 63
+  = n | x | s
+  1 | x | 3
+  2 | y | 3
+  3 | \N | 4
+  rows 3
+>>> 845688ad s1 SELECT n, ANY_VALUE(e) x FROM t GROUP BY n ORDER BY n
+# n long(11) charset 63 num from test.t
+# x var_string(4) charset 255
+  = n | x
+  1 | b
+  2 | a
+  3 | \N
+  rows 3
+>>> ed40c009 s1 DROP TABLE t
+  ok 0

@@ -146,7 +146,6 @@ fn shown(v: &View, here: Option<&str>, style: Style<'_>) -> Result<String> {
 
 fn parse(text: &str) -> Result<Box<ast::Query>> {
     let parsed = mysql_parser::parse(text.as_bytes(), &Default::default()).map_err(from_parser)?;
-    walk::check_kept(parsed.height)?;
     match parsed.statement.kind {
         StatementKind::Query(q) => Ok(q),
         _ => Err(Error::new(1033, "Incorrect information in the catalog: a view")),
@@ -154,7 +153,7 @@ fn parse(text: &str) -> Result<Box<ast::Query>> {
 }
 
 /// What a view's query fails with when what it stands on isn't there any more.
-const GONE: [u16; 5] = [1049, 1054, 1146, 1305, 1356];
+const GONE: [u16; 6] = [1049, 1054, 1146, 1305, 1356, 1630];
 
 fn invalid(v: &View) -> String {
     format!("View '{}.{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", v.schema, v.name)
@@ -198,7 +197,7 @@ impl Session {
             return Err(Error::new(1351, "View's SELECT contains a variable or parameter"));
         }
         let env = self.env();
-        let (columns, found) = self.bind_view(&env, &v.query, Naming::Any).await?;
+        let (columns, found) = self.bind_view(&env, &[], &v.query, Naming::Any).await?;
         // It would be made of itself.
         if self.programs.uses(&name) {
             return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)));
@@ -260,7 +259,7 @@ impl Session {
         let env = self.env();
         let q = parse(&v.query)?;
         let grown = self.grown.mark();
-        let bound = self.bind_view(&env, &q, Naming::Free).await;
+        let bound = self.bind_view(&env, &[], &q, Naming::Free).await;
         self.grown.back(grown);
         let mut columns = bound?.0;
         for (c, n) in columns.iter_mut().zip(&v.columns) {

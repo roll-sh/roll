@@ -358,7 +358,10 @@ enum Claim<'a> {
 /// `Ddl::note_lock`; "serializable snapshot <pid>": a SERIALIZABLE transaction about to be
 /// registered with its snapshot; "serializable commit <pid>": one's commit visible, SSI not
 /// told yet; "index models <table>": a modelled table's rows read for the models of
-/// indexes it lacks, `sizing::ensure`), and how many threads wait there now.
+/// indexes it lacks, `sizing::ensure`; "claim <database>", "opened <database>", "publish <database>",
+/// "prepared shared <database>": an opening about to be claimed (under `open`), done but not told, about to
+/// be told (under `SharedLocks`' lock), and its prepared transactions' locks on shared objects about to be held
+/// in the others (under `TwoPhase`'s list)), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
 
 /// Whether `HOLD` names a point: all that is read where none does.
@@ -810,7 +813,14 @@ impl Engine {
             r.databases.iter().filter(|d| r.prepared_dbs.contains(&d.oid)).cloned().collect()
         };
         for e in &prepared {
-            engine.open_db(e)?;
+            // (One with a transaction that can't be read stays shut alone. What it is, which database's and which ids it
+            // has, is known, or the server doesn't start: nothing here could keep others off what it wrote.)
+            if let Err(err) = engine.open_db(e) {
+                if engine.twophase.why_shut(e.oid).is_none() {
+                    return Err(err);
+                }
+                tracing::error!(database = %e.name, code = err.code, error = %err, "database stays closed");
+            }
         }
         // (`Duration::MAX`: databases stay open, performance mode's; no thread to wake.)
         if engine.opts.idle_close != Duration::MAX {
@@ -986,6 +996,7 @@ impl Engine {
                 }
                 self.reopenable.wait(&mut open);
             }
+            hold_at(|| format!("claim {}", entry.name));
             // (It may have been dropped or renamed meanwhile.)
             if !self
                 .registry
@@ -1002,7 +1013,14 @@ impl Engine {
             }
             open.opening.insert(entry.oid, None);
         }
-        Ok(Claim::Mine(Opening { engine: self, oid: entry.oid }))
+        let mine = Opening { engine: self, oid: entry.oid };
+        // (Not tried again: its prepared transactions' ids run on as they are. Nor by those that waited for the opening that has
+        // just failed, so it is asked after the wait; and not under `open`, which `SharedLocks::opened` takes under its own
+        // lock, which `TwoPhase::hold_shared` takes under the list's.)
+        if let Some(e) = self.twophase.why_shut(entry.oid) {
+            return Err(e.fatal());
+        }
+        Ok(Claim::Mine(mine))
     }
 
     /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
@@ -1021,7 +1039,9 @@ impl Engine {
         self.settle_shared(&db)?;
         info!(database = %entry.name, "opened database");
         // (Open from here; `_opening` goes after it, and wakes those waiting.)
+        hold_at(|| format!("opened {}", entry.name));
         self.shared_objects.opened(&db, || {
+            hold_at(|| format!("publish {}", entry.name));
             self.open.lock().dbs.insert(entry.oid, db.clone());
         });
         if self.twophase.in_database(entry.oid) > 0 {
@@ -3539,6 +3559,9 @@ impl Cluster for Engine {
         // Built-in templates bootstrap fresh storage, but a pending
         // prepared transaction still prevents using one as the source.
         let bootstrap = matches!(t, "template0" | "template1");
+        if let Some(e) = self.twophase.why_shut(src.oid) {
+            return Err(e);
+        }
         if (!bootstrap || self.twophase.in_database(src.oid) != 0)
             && let (n, p) = self.count_other_backends(src.oid)
             && n + p > 0
@@ -3634,8 +3657,10 @@ impl Cluster for Engine {
                 "cannot drop the currently open database",
             ));
         }
+        // (Its prepared transactions can't be read: they go with it. There is nobody there, and no other way.)
+        let shut = self.twophase.why_shut(entry.oid).is_some();
         let prepared = self.twophase.in_database(entry.oid);
-        if force && prepared > 0 {
+        if force && prepared > 0 && !shut {
             // TerminateOtherDBBackends.
             return Err(Error::new(
                 code::OBJECT_IN_USE,
@@ -3648,7 +3673,8 @@ impl Cluster for Engine {
                 self.terminate_backend(pid);
             }
         }
-        if let (n, p) = self.count_other_backends(entry.oid)
+        if !shut
+            && let (n, p) = self.count_other_backends(entry.oid)
             && n + p > 0
         {
             return Err(Self::busy_with(name, n, p));
@@ -3658,12 +3684,18 @@ impl Cluster for Engine {
             let mut r = self.registry.lock();
             r.databases.retain(|d| d.oid != entry.oid);
             r.changing = r.changing.filter(|c| c.db != entry.oid);
+            r.prepared_dbs.remove(&entry.oid);
             self.save(&r)?;
         }
+        self.twophase.dropped(entry.oid, &self.xids);
         self.open.lock().kept.remove(&entry.oid);
         let _ = crate::storage::durable::remove_dir_all(&self.db_dir(entry.oid));
         drop(closed);
         self.publish(forget)
+    }
+
+    fn open_shut(&self, db: u32) -> Result<()> {
+        self.open_db(&self.entry_of(db)?).map(|_| ())
     }
 
     fn rename_database(&self, oid: u32, to: &str) -> Result<()> {
@@ -3675,6 +3707,9 @@ impl Cluster for Engine {
                 code::DUPLICATE_DATABASE,
                 format!("database \"{to}\" already exists"),
             ));
+        }
+        if let Some(e) = self.twophase.why_shut(entry.oid) {
+            return Err(e);
         }
         if let (n, p) = self.count_other_backends(entry.oid)
             && n + p > 0

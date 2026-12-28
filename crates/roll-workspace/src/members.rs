@@ -937,6 +937,7 @@ impl Workspace {
                     return Err(Error::Forbidden(format!("{} {} isn't yours: only its owner, an admin or the operator makes a project its home", kind.as_str(), r#ref)));
                 }
                 None => {
+                    self.begun(kind, actor.user.is_some())?;
                     c.execute("INSERT INTO homes (kind, ref, project_id, set_by, set_at) VALUES (?, ?, ?, ?, ?)", params![kind.as_str(), r#ref, project, actor.id, now])?;
                 }
             }

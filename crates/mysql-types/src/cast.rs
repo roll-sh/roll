@@ -603,9 +603,10 @@ pub fn text_type(bytes: u32, c: Collation) -> Type {
     Type::string(kind, length, c)
 }
 
-/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays.
+/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays. (Its errors name no column, as
+/// those of one inside an expression do.)
 pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
-    cast_as(v, from, to, "cast", env)
+    cast_as(v, from, to, "(null)", env)
 }
 
 /// [`cast`]; `what` is the expression, for messages that name it.
@@ -668,7 +669,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             if r.fits(to.length, to.scale) && !(to.unsigned && r.is_negative()) {
                 Value::Decimal(r)
             } else {
-                env.strict(1264, format!("Out of range value for column '{what}' at row {}", env.row))?;
+                env.strict(1264, format!("Out of range value for column '{what}' at row 1"))?;
                 Value::Decimal(clamp_decimal(&r, to))
             }
         }
@@ -928,6 +929,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 Value::Json(_) => json_number(v, from, "DOUBLE", name, env)?,
                 _ => to_f64(v, from, env)?,
             };
+            // Only a parameter can be one: no column holds NaN or an infinity.
+            if !r.is_finite() {
+                range(env)?;
+                r = 0.0;
+            }
             if to.unsigned && r < 0.0 {
                 range(env)?;
                 r = 0.0;

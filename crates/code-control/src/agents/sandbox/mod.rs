@@ -37,6 +37,8 @@ pub mod docker;
 pub mod machines;
 pub mod ports;
 mod reconcile;
+mod runs;
+pub(crate) mod unpushed;
 pub mod store;
 mod wake;
 
@@ -229,6 +231,11 @@ pub struct SandboxConfig {
     /// A running sandbox whose machine did nothing for this long goes to sleep (is stopped until
     /// a command wakes it); zero keeps sandboxes up.
     pub idle_stop: Duration,
+    /// A minute of a lifetime in idle minutes (tests shorten it).
+    pub minute: Duration,
+    /// A thread that shows nothing for this long (no record, no output, next to no CPU) no longer
+    /// keeps its sandbox up; zero: it always does.
+    pub stuck_stop: Duration,
     /// How long a command to a sleeping (or stopped) sandbox waits for it to wake and connect.
     pub wake_timeout: Duration,
 }
@@ -270,6 +277,8 @@ impl Default for SandboxConfig {
             sweep_every: Duration::from_secs(10 * 60),
             api_url: None,
             idle_stop: Duration::from_secs(30 * 60),
+            minute: Duration::from_secs(60),
+            stuck_stop: Duration::from_secs(2 * 3600),
             wake_timeout: Duration::from_secs(180),
         }
     }
@@ -424,6 +433,9 @@ impl SandboxConfig {
         c.api_url = get("ROLL_SANDBOX_API_URL");
         if let Some(d) = get("ROLL_SANDBOX_IDLE_STOP") {
             c.idle_stop = parse_duration(&d).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_IDLE_STOP is a duration (300, 300s, 5m), not {d:?}"))?;
+        }
+        if let Some(d) = get("ROLL_SANDBOX_STUCK_STOP") {
+            c.stuck_stop = parse_duration(&d).ok_or_else(|| anyhow::anyhow!("ROLL_SANDBOX_STUCK_STOP is a duration (7200, 120m, 2h), not {d:?}"))?;
         }
         if let Some(d) = get("ROLL_SANDBOX_WAKE_TIMEOUT") {
             c.wake_timeout = parse_duration(&d)

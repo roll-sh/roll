@@ -131,8 +131,8 @@ export const MACHINE_COLORS: readonly MachineColor[] = ["blue", "sky", "teal", "
  */
 export type MachineRole = string;
 
-/** How long a temporary machine lives: hours after it was last used, or until a time. */
-export type MachineLifetime = { idle_hours: number } | { at: Millis };
+/** How long a temporary machine lives: until its sandbox is idle this many minutes, hours after it was last used, or until a time. */
+export type MachineLifetime = { idle_minutes: number } | { idle_hours: number } | { at: Millis };
 
 /** `PATCH …/machines/{machine}`: what to set, `null` to clear it, absent to keep it (`temporary: null` is Keep). */
 export interface MachineStyle {
@@ -2095,6 +2095,8 @@ export interface MachineUsage {
   cleared?: DiskFreed;
   /** What listens on a sandbox and may be a page to open. */
   ports?: ListeningPort[];
+  /** Commands going on that were started from outside (`roll sandbox exec`). */
+  runs?: number;
 }
 
 export interface ListeningPort {
@@ -3146,7 +3148,7 @@ export const machineD = obj<Machine>({
     obj<MachineTemporary>({
       lifetime: Object.assign(
         (v: unknown, p: string, ctx: DecodeCtx): MachineLifetime =>
-          typeof v === "object" && v !== null && "at" in v ? obj<{ at: Millis }>({ at: int })(v, p, ctx) : obj<{ idle_hours: number }>({ idle_hours: int })(v, p, ctx),
+          typeof v === "object" && v !== null && "at" in v ? obj<{ at: Millis }>({ at: int })(v, p, ctx) : typeof v === "object" && v !== null && "idle_minutes" in v ? obj<{ idle_minutes: number }>({ idle_minutes: int })(v, p, ctx) : obj<{ idle_hours: number }>({ idle_hours: int })(v, p, ctx),
         {},
       ),
       expires_at: int,
@@ -3375,7 +3377,7 @@ const jsonObjectD: Decoder<Record<string, unknown>> = (v, p) => {
 };
 
 const gaugeD = obj<Gauge>({ used: int, total: int });
-const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })), ports: optional(array(obj<ListeningPort>({ port: int, name: optional(str) }))) });
+const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })), ports: optional(array(obj<ListeningPort>({ port: int, name: optional(str) }))), runs: optional(int) });
 export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   entity: obj<Mirrored>(mirroredFields),
   machine: obj<{ cursor: number; machine: Machine }>({ cursor: int, machine: machineD }),

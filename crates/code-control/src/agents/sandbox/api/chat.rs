@@ -1,6 +1,7 @@
 //! A signed-in manager's chat can inspect this owner's sandboxes and propose a change.
 //! Only a concrete operation is kept, never the incoming JSON, credentials or a route to replay.
 
+use agent_proto::MachineLifetime;
 use super::{Body, Desired, find, lifecycle, requested_size, size_json};
 use crate::agents::api::manageable;
 use crate::bots::{BotCaller, BotRow, credential, requests};
@@ -28,7 +29,15 @@ pub(super) fn owner(code: &Code, caller: &Caller, name: &str) -> Result<Owner> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
-    Create { name: String, size: String },
+    Create {
+        name: String,
+        size: String,
+        /// When it's deleted by itself; unset: it's kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lifetime: Option<MachineLifetime>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_minutes: Option<u32>,
+    },
     Start { id: String },
     Stop { id: String },
     Update { id: String },
@@ -50,7 +59,7 @@ impl Action {
             Self::Delete { .. } => ("Delete", "This permanently deletes the sandbox, its machine and all files on its disk."),
         };
         let (target, size, state) = match self {
-            Self::Create { name, size } => (name.clone(), requested_size(code, Some(&json!(size)))?.clone(), Value::Null),
+            Self::Create { name, size, .. } => (name.clone(), requested_size(code, Some(&json!(size)))?.clone(), Value::Null),
             Self::Start { id } | Self::Stop { id } | Self::Update { id } | Self::Disk { id, .. } | Self::Delete { id } => {
                 let mut s = find(code, &o.id, id)?;
                 if s.desired == Desired::Deleted {
@@ -79,6 +88,12 @@ impl Action {
         );
         let body = match self {
             Self::Disk { max_gb: Some(max), .. } => format!("{body}\nIt grows by itself up to {max} GB, at the same price a GB."),
+            Self::Create { lifetime: Some(MachineLifetime::IdleMinutes(m)), .. } => format!("{body}\nTemporary: it's deleted after {m} idle minutes."),
+            Self::Create { lifetime: Some(MachineLifetime::IdleHours(h)), .. } => {
+                let unused = if h % 24 == 0 { format!("{} days", h / 24) } else { format!("{h} hours") };
+                format!("{body}\nIt's deleted once nobody has used it for {}.", if *h == 24 { "a day" } else { &unused })
+            }
+            Self::Create { .. } => format!("{body}\nIt stays until someone deletes it."),
             _ => body,
         };
         Ok(json!({
@@ -121,8 +136,8 @@ pub(crate) async fn apply(code: &Arc<Code>, caller: &Caller, o: &Owner, data: &V
         return Err(Error::Conflict("The sandbox, image or price changed. Ask the bot for a new request.".into()));
     }
     let sandbox = match action {
-        Action::Create { name, size } => {
-            let body = Body(json!({ "name": name, "size": size }));
+        Action::Create { name, size, lifetime, idle_minutes } => {
+            let body = Body(json!({ "name": name, "size": size, "temporary": lifetime, "idle_minutes": idle_minutes }));
             let (_, Json(v)) = super::create(State(code.clone()), caller.clone(), Default::default(), Default::default(), Path(o.name.clone()), body).await?;
             v["sandbox"].clone()
         }

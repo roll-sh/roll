@@ -332,3 +332,32 @@ fn a_removed_left_join_leaves_the_clauses_above_it() {
         assert_eq!(got, want.iter().map(|v| Value::Int4(*v)).collect::<Vec<_>>(), "{sql}");
     }
 }
+
+/// PostgreSQL 18.6 answers this wrong, and the engine must not follow it: its Memoize over the scan of `t` is keyed by
+/// `COALESCE(g.y, o.v)` alone, though the scan's filter reads `o.v` too, so one `v` gets another's rows. Written here, not
+/// recorded: they are 18.7's (its key has both), and 18.6's own with `enable_memoize` off.
+#[test]
+fn a_memoize_answers_only_for_all_the_values_its_scan_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "memoize");
+    for q in [
+        "CREATE TABLE t (id int PRIMARY KEY, e int, f int)",
+        "INSERT INTO t SELECT i, i % 50, i % 5 FROM generate_series(1, 2000) i",
+        "CREATE INDEX t_e ON t (e)",
+        "CREATE TABLE g (id int, y int)",
+        "INSERT INTO g SELECT i, CASE WHEN i % 3 > 0 THEN i % 6 END FROM generate_series(1, 60) i",
+        "CREATE TABLE o (v int)",
+        "INSERT INTO o SELECT i % 5 FROM generate_series(1, 15) i",
+        "ANALYZE t, g, o",
+    ] {
+        s.query(q).unwrap();
+    }
+    let sql = "SELECT o.v, count(*)::int FROM o JOIN LATERAL (SELECT i.id FROM g LEFT JOIN LATERAL \
+               (SELECT i.id FROM t i WHERE i.e = coalesce(g.y, o.v) AND i.f <= o.v) i ON true) q ON true GROUP BY o.v ORDER BY o.v";
+    let want: Vec<Vec<Value>> = [3690, 4860, 6030, 6030, 7200].iter().zip(0..).map(|(n, v)| vec![Value::Int4(v), Value::Int4(*n)]).collect();
+    for setting in ["RESET enable_memoize", "SET enable_memoize = off"] {
+        s.query(setting).unwrap();
+        let r = s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(r.last().unwrap().rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>(), want, "{setting}: {sql}");
+    }
+}

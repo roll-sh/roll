@@ -89,7 +89,7 @@ function Cost({ usage, since }: { usage?: ServerlessUsage; since: number }) {
       <p>{p ? "While nobody uses it, only what's stored costs anything." : info && "Nothing is charged for it yet."}</p>
       {has && <p>{`This account has ${formatCount(has.databases)} of the ${has.plan} plan's ${formatCount(has.max_databases)} ${product.name} databases, and stores ${formatBytes(has.stored_bytes)} of its ${formatBytes(has.max_stored_bytes)}.`}</p>}
       {has && has.all_bytes >= has.max_all_bytes && (
-        <p data-full={has.all_bytes >= has.stops_at_bytes || undefined}>
+        <p data-full={has.all_bytes >= has.stops_at_bytes ? (has.stops_from_ms ? "soon" : "now") : undefined}>
           {`With their history and the deleted ones they store ${formatBytes(has.all_bytes)}. ${stops(has)}. What helps: keep a shorter history, delete a database for good, or change the plan.`}
         </p>
       )}

@@ -40,11 +40,11 @@ const QUERIES: [(&str, &str); 10] = [
 ];
 
 /// `{}` is the expression, `#` a number of its own.
-const STATEMENTS: [&str; 24] = [
+const STATEMENTS: [&str; 25] = [
     "SELECT {}", "SELECT id FROM t WHERE {} ORDER BY {}", "SELECT {}, SUM(id) FROM t GROUP BY {} HAVING {} WITH ROLLUP", "SELECT SUM({}) OVER (PARTITION BY {}) FROM t", "EXPLAIN SELECT id FROM t WHERE {}",
     "EXPLAIN FORMAT=TREE SELECT id FROM t WHERE {}", "SET @a = {}", "PREPARE s FROM 'SELECT 1 FROM t WHERE 1={}'", "EXECUTE s", "INSERT INTO t VALUES (#, {}, '') ON DUPLICATE KEY UPDATE n = {}", "UPDATE t SET n = {} WHERE {}",
     "DELETE FROM t WHERE id > 9 AND {}", "CREATE VIEW v# AS SELECT id, {} AS e FROM t WHERE {}", "SELECT * FROM v#; SHOW CREATE VIEW v#", "SELECT x.e FROM v# x JOIN v# y ON x.id = y.id WHERE x.e = 1",
-    "CREATE TABLE g# (id INT PRIMARY KEY, a INT AS ({}) STORED, b INT DEFAULT ({}), CHECK ({}))", "INSERT INTO g# (id) VALUES (1); SHOW CREATE TABLE g#; ALTER TABLE g# ADD c INT", "CREATE INDEX i# ON t ((id + {}))",
+    "CREATE TABLE g# (id INT PRIMARY KEY, a INT AS ({}) STORED, b INT DEFAULT ({}), CHECK ({}))", "INSERT INTO g# (id) VALUES (1); SHOW CREATE TABLE g#; ALTER TABLE g# ADD c INT", "CREATE TABLE i# (id INT PRIMARY KEY, KEY ((id + {})))", "INSERT INTO i# VALUES (1); SELECT * FROM i# WHERE id = 1",
     "CREATE TABLE q# (id INT) PARTITION BY HASH (id + {}) PARTITIONS 2", "CREATE TRIGGER w# BEFORE UPDATE ON k FOR EACH ROW SET NEW.n = {}", "UPDATE k SET n = 5; DROP TRIGGER w#",
     "CREATE FUNCTION f#(a INT) RETURNS INT DETERMINISTIC RETURN {}", "SELECT f#(1) FROM t; SHOW CREATE FUNCTION f#", "CREATE PROCEDURE p#() BEGIN IF {} THEN SELECT {}; END IF; END; CALL p#()",
 ];
@@ -63,13 +63,22 @@ fn around(open: &str, middle: &str, close: &str, depth: usize) -> String {
 async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<String> {
     let mut c = s.connect(Some("test")).await;
     let mut out = Vec::new();
+    // What could be made can be used, however high it is.
+    let mut made = false;
     for (sql, works) in statements {
         if std::env::var_os("ROLL_STACK").is_some() {
             // What was running when the process ended is what one wants to know.
             eprintln!("{of}: {}", sql.chars().take(90).collect::<String>());
         }
+        let began = std::time::Instant::now();
         let said = c.run(&sql).await;
-        let broke = said.lines().any(|l| l.starts_with("1105 "));
+        if began.elapsed().as_secs() > 1 {
+            eprintln!("{:.1?}: {of}: {}", began.elapsed(), sql.chars().take(90).collect::<String>());
+        }
+        let broke = said.lines().any(|l| l.starts_with("1105 ") || made && sql.len() < 300 && !sql.starts_with("CREATE") && l.starts_with("1436 ") && l.contains("the statement nests"));
+        if sql.starts_with("CREATE") {
+            made = said.lines().all(|l| l.starts_with("ok"));
+        }
         if broke || works && said.lines().any(|l| l.split(' ').next().is_some_and(|n| n.len() == 4 && n.parse::<u16>().is_ok())) {
             out.push(format!("{of}: {}: {said}", sql.chars().take(90).collect::<String>()));
         }
@@ -167,6 +176,8 @@ async fn queries_and_programs() {
 async fn definitions_of_definitions() {
     let mut views = vec![("CREATE VIEW x0 AS SELECT id, n FROM t".to_string(), true)];
     let mut merged = vec![("CREATE VIEW u0 AS SELECT id, n FROM t; CREATE VIEW o0 AS SELECT id FROM t".to_string(), true)];
+    // Each names the one before three times: as one expression the last would have 3^26 parts.
+    let mut doubled = vec![("CREATE VIEW d0 AS SELECT id, n FROM t".to_string(), true)];
     let mut functions = vec![("CREATE FUNCTION y0() RETURNS INT DETERMINISTIC RETURN 1".to_string(), true)];
     let mut triggers = vec![("CREATE TABLE z0 (id INT)".to_string(), true)];
     let mut generated = vec!["c0 INT".to_string()];
@@ -175,6 +186,9 @@ async fn definitions_of_definitions() {
         // (Every other one can't be merged into its reader.)
         views.push((format!("CREATE VIEW x{i} AS SELECT {}id, n + 1 AS n FROM x{of}", if i % 2 == 0 { "DISTINCT " } else { "" }), i <= 62));
         merged.push((format!("CREATE VIEW u{i} AS SELECT id, n + 1 AS n FROM u{of}; CREATE VIEW o{i} AS SELECT x.id FROM t LEFT JOIN o{of} x ON x.id = t.id"), i <= 62));
+        if i <= 26 {
+            doubled.push((format!("CREATE VIEW d{i} AS SELECT id, IF(n > 0, n, n) AS n FROM d{of}"), true));
+        }
         functions.push((format!("CREATE FUNCTION y{i}() RETURNS INT DETERMINISTIC RETURN y{of}() + 1"), true));
         triggers.push((format!("CREATE TABLE z{i} (id INT); CREATE TRIGGER zz{i} AFTER INSERT ON z{i} FOR EACH ROW INSERT INTO z{of} VALUES (NEW.id)"), true));
         generated.push(format!("c{i} INT AS (c{of} + 1)"));
@@ -186,6 +200,18 @@ async fn definitions_of_definitions() {
         triggers.push((format!("INSERT INTO z{i} VALUES (1)"), i == 30));
     }
     views.push(("SELECT COUNT(*) FROM information_schema.views".into(), false));
+    doubled.extend(["SELECT * FROM d26 WHERE id = 1", "SELECT a.n FROM d26 a JOIN d26 b ON a.id = b.id WHERE a.n > 0 ORDER BY a.n", "EXPLAIN SELECT * FROM d26", "CREATE TABLE dd AS SELECT * FROM d26", "UPDATE d7 SET id = 3 WHERE n = 2; UPDATE t SET id = 2 WHERE id = 3"].map(|q| (q.to_string(), true)));
+    doubled.push((format!("SELECT * FROM {}", around("(SELECT id, IF(n > 0, n, n) AS n FROM ", "t", ") x", 60)), true));
+    // Usual sizes of what is kept, as dumps have them.
+    let n = 200;
+    let (sum, ors) = (vec!["n"; n].join(" + "), format!("{}n = 0{}", "(".repeat(n), (1..=n).map(|i| format!(" OR n = {i})")).collect::<String>()));
+    let (ifs, case) = (around("IF(n = 9, 1, ", "0", ")", n), format!("CASE {} END", (0..2_500).map(|i| format!("WHEN n = {} THEN {i}", i + 5)).collect::<Vec<_>>().join(" ")));
+    let usual = [
+        format!("CREATE VIEW e1 AS SELECT id, {sum} AS a, {ifs} AS b, {case} AS c FROM t WHERE {ors}"), "SELECT a, b, c FROM e1 WHERE id = 1; SHOW CREATE VIEW e1".into(), "CREATE VIEW e2 AS SELECT id, a + a AS a FROM e1".into(), "SELECT a FROM e2".into(),
+        format!("CREATE PROCEDURE e3(n INT) BEGIN IF {ors} THEN SELECT {sum}, {ifs}; END IF; END"), "CALL e3(1)".into(), format!("CREATE FUNCTION e4(n INT) RETURNS INT DETERMINISTIC RETURN {sum} + {ifs}"), "SELECT e4(1)".into(),
+        format!("CREATE TABLE e5 (id INT PRIMARY KEY, n INT, a INT AS ({sum}) STORED, b INT AS ({ifs}), CHECK ({ors} OR n > 0))"), "INSERT INTO e5 (id, n) VALUES (1, 1); SELECT a, b FROM e5; SHOW CREATE TABLE e5".into(),
+        format!("CREATE TRIGGER e6 BEFORE INSERT ON e5 FOR EACH ROW SET NEW.n = (SELECT {} FROM t WHERE id = 1)", sum.replace('n', "t.n")), "INSERT INTO e5 (id, n) VALUES (2, 1); SELECT n FROM e5 WHERE id = 2".into(),
+    ].map(|q| (q, true)).to_vec();
     // As many as in MySQL, and what it says of more.
     views.push(("SELECT SUM(n) FROM x62".into(), true));
     let s = Server::start().await;
@@ -204,5 +230,42 @@ async fn definitions_of_definitions() {
     // One that would name itself can't be made: what it names is gone while it is.
     assert_eq!(c.run("CREATE VIEW c1 AS SELECT 1 AS a; CREATE VIEW c2 AS SELECT a FROM c1; ALTER VIEW c1 AS SELECT a FROM c2").await.lines().last().unwrap(), "1146 Table 'test.c1' doesn't exist");
     let generated = vec![(format!("CREATE TABLE gg ({}); INSERT INTO gg (c0) VALUES (1); SELECT c319 FROM gg; UPDATE gg SET c0 = 2", generated.join(", ")), false)];
-    all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
+    all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("views that name the one before twice".into(), doubled), ("usual lengths in what is kept".into(), usual), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
+}
+
+/// A line of text whose work doubled with each level would keep a worker busy for ever. (`doubling.rs` goes through
+/// every way to nest, and says which grow.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_doubles_with_each_level() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
+    let mut texts: Vec<String> = [
+        ("(", " BETWEEN 0 AND 1)"), ("((1, ", ") IN ((1, 1), (id, 2)))"), ("((1, 2) IN ((", ", 2), (3, 4)))"), ("(SELECT (1, 2) IN ((3, 4), (", ", 2)))"), ("(SELECT ", " GROUP BY 1)"), ("(SELECT ", " AS a ORDER BY a)"), ("(SELECT ", " AS a FROM t GROUP BY a HAVING a + 1 > 0 LIMIT 1)"),
+        ("(SELECT ", " AS a HAVING a > 0 ORDER BY a)"),
+    ].iter().map(|(open, close)| format!("SELECT LENGTH({}) FROM t", around(open, "1", close, 60))).collect();
+    texts.push(format!("SELECT 1 FROM t z {} WHERE z.id = 1", (0..60).map(|i| format!("NATURAL RIGHT JOIN t b{i}")).collect::<Vec<_>>().join(" ")));
+    let ctes: Vec<String> = (0..60).map(|i| format!("c{} AS (SELECT x.a FROM c{i} x JOIN c{i} y ON x.a = y.a)", i + 1)).collect();
+    for explain in ["", "EXPLAIN ", "EXPLAIN FORMAT=TREE "] {
+        texts.push(format!("{explain}WITH c0 AS (SELECT 1 AS a), {} SELECT * FROM c60", ctes.join(", ")));
+    }
+    for sql in texts {
+        let began = std::time::Instant::now();
+        let killer = c.0.killer();
+        let (over, hears) = std::sync::mpsc::channel::<()>();
+        // From a thread of its own: the workers may be at work.
+        let most = std::time::Duration::from_secs(20);
+        let late = std::thread::spawn(move || if hears.recv_timeout(most).is_err() {
+            killer.kill_query();
+            if hears.recv_timeout(most).is_err() {
+                eprintln!("a statement goes on for ever, though it was killed");
+                std::process::exit(101);
+            }
+        });
+        let said = c.run(&sql).await;
+        over.send(()).ok();
+        late.join().unwrap();
+        println!("{:.1?} {}", began.elapsed(), sql.chars().take(60).collect::<String>());
+        assert!(!said.starts_with("1317"), "{sql}");
+    }
 }

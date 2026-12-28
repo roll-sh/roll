@@ -575,14 +575,13 @@ impl Session {
     fn copy_lock(&mut self, s: &pb::CopyStmt, params: &[Value]) -> Result<()> {
         let Some(rv) = s.relation.as_ref().filter(|_| s.query.is_none()) else { return Ok(()) };
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        let path = self.state.search_path();
         let mode = if s.is_from { crate::txn::locks::LockMode::RowExclusive } else { crate::txn::locks::LockMode::AccessShare };
         // (DoCopy runs under the snapshot PortalRunUtility took, from before the lock.)
         self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
         self.with_ctx(params, |ctx| {
             let mut last = None;
             // (One that isn't there, or can't be read, is refused by what looks at it next.)
-            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &path) {
+            while let Ok(Some(r)) = ctx.catalog().lookup(schema, &rv.relname, &ctx.search_path) {
                 if last == Some(r.oid()) {
                     break;
                 }
@@ -591,7 +590,7 @@ impl Session {
                 txn.lock_relation(r.oid(), mode, crate::txn::locks::WaitPolicy::Block, &|| rv.relname.clone())?;
                 last = Some(r.oid());
                 drop(txn);
-                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &path), Ok(Some(n)) if n.oid() == r.oid()) {
+                if !matches!(ctx.catalog().lookup(schema, &rv.relname, &ctx.search_path), Ok(Some(n)) if n.oid() == r.oid()) {
                     ctx.txn.borrow_mut().release_locks_since(mark);
                 }
             }
@@ -676,7 +675,7 @@ impl Session {
             };
             // (CopyFrom's FREEZE checks: after the COPY started, CopyInResponse sent.)
             let mut refused = None;
-            let t = match cat.lookup(schema, &rv.relname, &self.state.search_path())? {
+            let t = match cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat))? {
                 Some(Relation::Table(t)) => {
                     // CopyFrom refuses FREEZE before it asks a foreign table's wrapper.
                     if format.freeze && (t.partkey.is_some() || t.is_foreign()) {
@@ -856,11 +855,11 @@ impl Session {
                     Some(rv.schemaname.as_str())
                 };
                 // A system catalog (pg_dump --schema=pg_catalog copies them all).
-                if cat.lookup(schema, &rv.relname, &self.state.search_path())?.is_none()
+                if cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat))?.is_none()
                     && let Some(st) = crate::catalog::system::SysTable::lookup(
                         schema,
                         &rv.relname,
-                        &self.state.search_path(),
+                        &self.state.lookup_path(&cat),
                     )
                 {
                     if st.is_view() {
@@ -885,7 +884,7 @@ impl Session {
                         crate::catalog::quote_ident(st.name())
                     );
                 }
-                let found = cat.lookup(schema, &rv.relname, &self.state.search_path())?;
+                let found = cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat))?;
                 let queried = match &found {
                     Some(Relation::Table(t)) if t.partkey.is_some() => self.copy_as_query(t)?,
                     _ => false,
@@ -1180,7 +1179,7 @@ impl Session {
             // path.)
             fmt.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(
                 ctx.txn.borrow().catalog(),
-                ctx.sess.search_path(),
+                ctx.search_path.clone(),
             )));
             let mut rd = CopyReader {
                 c,
@@ -2396,9 +2395,9 @@ impl crate::session::Session {
         self.ensure_txn();
         let cat = self.txn.as_ref()?.borrow().catalog();
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        let rel = match cat.lookup(schema, &rv.relname, &self.state.search_path()) {
+        let rel = match cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat)) {
             Ok(Some(r)) => r,
-            Ok(None) if crate::catalog::system::SysTable::lookup(schema, &rv.relname, &self.state.search_path()).is_some() => return None,
+            Ok(None) if crate::catalog::system::SysTable::lookup(schema, &rv.relname, &self.state.lookup_path(&cat)).is_some() => return None,
             Ok(None) => return Some(crate::catalog::no_such_relation(schema, &rv.relname)),
             Err(e) => return Some(e),
         };

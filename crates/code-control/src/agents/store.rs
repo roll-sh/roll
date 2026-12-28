@@ -164,7 +164,7 @@ pub struct TemporaryRow {
     pub lifetime: MachineLifetime,
     /// When it was last used (a command sent to it, or the lifetime set), unix ms.
     pub used_at: i64,
-    /// The `ends()` its owner was told about an hour before.
+    /// The `ends()` its owner was told about ahead.
     pub warned: Option<i64>,
     /// Why it's past its time and still here.
     pub waiting: Option<String>,
@@ -341,12 +341,23 @@ pub fn used(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<MachineRow>>
     db.write(|c| {
         let Some(m) = machine_on(c, id)?.filter(|m| !m.revoked) else { return Ok(None) };
         let Some(t) = &m.temporary else { return Ok(None) };
-        if !matches!(t.lifetime, MachineLifetime::IdleHours(_)) || t.expired_at.is_some() || now - t.used_at < 60_000 {
+        if matches!(t.lifetime, MachineLifetime::At(_)) || t.expired_at.is_some() || now - t.used_at < 60_000 {
             return Ok(None);
         }
         let cursor = take_cursors(c, &m.owner_id, 1)?;
         c.execute("UPDATE agent_machines SET used_at = ?, expiry_waiting = NULL, cursor = ? WHERE id = ?", params![now, cursor as i64, id])?;
         c.query_row(&format!("SELECT {MACHINE_COLS} FROM agent_machines WHERE id = ?"), [id], machine_row).optional()
+    })
+}
+
+/// A sandbox went to sleep: one that lives while it's in use (`IdleMinutes`) is at its end now.
+/// Whether it is.
+pub fn idled(db: &code_sql::Db, id: &str) -> code_sql::Result<bool> {
+    let now = code_sql::now_ms();
+    db.write(|c| {
+        let Some(MachineLifetime::IdleMinutes(m)) = machine_on(c, id)?.filter(|m| !m.revoked).and_then(|m| m.temporary).map(|t| t.lifetime) else { return Ok(false) };
+        c.execute("UPDATE agent_machines SET used_at = ? WHERE id = ?", params![now - i64::from(m) * 60_000, id])?;
+        Ok(true)
     })
 }
 
@@ -368,7 +379,7 @@ pub fn temporary_machines(db: &code_sql::Db, owner_id: &str) -> code_sql::Result
 pub enum Claim {
     /// Nothing to do (kept, used again, gone, or already done).
     Nothing,
-    /// Tell its owner it goes in an hour (once per end).
+    /// Tell its owner it goes soon (once per end).
     Warn(MachineRow),
     /// It waits for `why`: tell its owner (once per reason).
     Wait(MachineRow),
@@ -376,11 +387,12 @@ pub enum Claim {
     Expire(MachineRow),
 }
 
-/// Claim the next step of a temporary machine's expiry: `blocked` says why it can't go now
+/// Claim the next step of a temporary machine's expiry: `warn_ms` says how long ahead its owner is
+/// told (`None`: never), and `blocked` says why it can't go now
 /// (read inside the write, on the record as it is). A warning is claimed once per end, a wait
 /// once per reason, an expiry once, and a claimed expiry is handed out again until the machine is
 /// gone, so a crash between the claim and the act repeats the act.
-pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: i64, blocked: &dyn Fn(&Conn<'_>, &MachineRow) -> code_sql::Result<Option<String>>) -> code_sql::Result<Claim> {
+pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: &dyn Fn(agent_proto::MachineLifetime) -> Option<i64>, blocked: &dyn Fn(&Conn<'_>, &MachineRow) -> code_sql::Result<Option<String>>) -> code_sql::Result<Claim> {
     db.write(|c| {
         let Some(m) = machine_on(c, id)?.filter(|m| !m.revoked) else { return Ok(Claim::Nothing) };
         let Some(t) = m.temporary.clone() else { return Ok(Claim::Nothing) };
@@ -389,7 +401,7 @@ pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: i64, blocked
         }
         let ends = t.ends();
         if now < ends {
-            if now >= ends - warn_ms && t.warned != Some(ends) {
+            if warn_ms(t.lifetime).is_some_and(|ahead| now >= ends - ahead) && t.warned != Some(ends) {
                 c.execute("UPDATE agent_machines SET expiry_warned = ? WHERE id = ?", params![ends, id])?;
                 return Ok(Claim::Warn(m));
             }

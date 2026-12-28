@@ -199,6 +199,7 @@ async fn start_node(env: &Env, id: &str, f: &(dyn Fn(&mut Config) + Send + Sync)
             }
             next.run(req)
         }))
+        .layer(axum::middleware::from_fn_with_state(code.clone(), code_control::agents::public::route))
         .layer(axum::middleware::from_fn_with_state(code.cluster().expect("a cluster node").clone(), roll_cluster::accept_forwarded));
     // A server of our own (not axum::serve) so a kill can drop every open connection.
     let conns: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
@@ -1624,6 +1625,57 @@ async fn a_command_waiting_for_its_machine_moves_with_the_lease() {
         other => panic!("{other:?}"),
     }
     assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
+}
+
+/// A call to a model through the gateway's public address may wait minutes for its answer. It
+/// doesn't hold a handoff: it's told to try again, and the owner's other requests go on. Two such
+/// calls held one for 30 s each and undid a deploy (2026-12-27).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_call_waiting_for_its_model_doesnt_hold_a_handoff() {
+    use agent_proto::TunnelFrame;
+    use futures::{SinkExt, StreamExt};
+    use roll_crypto::sha2::{Digest, Sha256};
+    use tokio_tungstenite::tungstenite::Message;
+    let net = net_with("gateway-wait", 2, Arc::new(|c: &mut Config| c.gateway_public_url = Some("http://gateway.localhost".into()))).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let m = net.ok(0, "POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "studio" }))).await;
+    let (mid, minted) = (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string());
+    let owner = net.nodes[0].code.owner_or_404("acme").unwrap().id;
+    let lease = format!("agents:{owner}");
+    let o = net.owner(&lease).expect("adding the machine took the lease");
+    let (mut ws, _) = agent_link(&net.nodes[o].url, &minted).await.expect("linked");
+
+    let key = roll_auth::credentials::new_secret("rgk_");
+    let plan = json!({ "host": mid, "urls": [], "public": { "on": true, "slug": "acme-abcd" } });
+    let db = net.nodes[o].code.db.sql();
+    db.execute("INSERT INTO agent_gateway_plans (owner_id, json, updated_at) VALUES (?, ?, 1)", code_sql::params![owner, plan.to_string()]).unwrap();
+    db.execute("INSERT INTO agent_gateway_slugs (slug, owner_id, created_at) VALUES ('acme-abcd', ?, 1)", code_sql::params![owner]).unwrap();
+    db.execute(
+        "INSERT INTO agent_gateway_keys (key_hash, owner_id, client_id, name, public, created_at) VALUES (?, ?, 'gwc_1', 'laptop', 1, 1)",
+        code_sql::params![hex::encode(Sha256::digest(key.as_bytes())), owner],
+    )
+    .unwrap();
+    let ask = net.http.post(format!("{}/v1/messages", net.nodes[o].url)).header("host", "acme-abcd.gateway.localhost").bearer_auth(&key).body("{}");
+    let asked = tokio::spawn(async move { ask.send().await.unwrap().status() });
+    // The gateway takes the call, and its model thinks.
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("the call reaches the gateway") {
+            Some(Ok(Message::Binary(b))) => match TunnelFrame::decode(&b).unwrap() {
+                TunnelFrame::Open { stream, .. } => ws.send(Message::binary(TunnelFrame::Opened { stream }.encode())).await.unwrap(),
+                TunnelFrame::Data { .. } => break,
+                _ => {}
+            },
+            Some(Ok(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let failed = net.nodes[o].cluster().stats().handoff_failures;
+    assert!(net.nodes[o].cluster().handoff(&lease));
+    // Cut either way: at once, or with the lease once the handoff gave up on it and counted that.
+    assert_eq!(asked.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(net.nodes[o].cluster().stats().handoff_failures, failed, "it didn't wait for the model");
+    assert_eq!(net.req(1 - o, "GET", "/v1/code/agents/acme/machines", None).await.0, StatusCode::OK);
 }
 
 /// A round of looks at an owner's sandboxes doesn't hold a handoff: it ends after the look it's

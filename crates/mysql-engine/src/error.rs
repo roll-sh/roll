@@ -1,6 +1,9 @@
 //! Other crates' errors as a client sees them.
 
 use mysql_types::Error;
+use tenant_log::{for_the_log, is_damage};
+
+const STORAGE: &str = "Got error 168 - 'Unknown (generic) error from engine' from storage engine";
 
 pub fn from_store(e: kv_store::Error) -> Error {
     use kv_store::Error as E;
@@ -19,8 +22,22 @@ pub fn from_store(e: kv_store::Error) -> Error {
         // Of a COMMIT nobody knows here whether it was stored: never say that it failed.
         E::Gone(_) | E::Log(_) => Error::new(1053, "Server shutdown in progress: the database is moving, and what was just being committed may or may not be stored"),
         // What storage says names objects and hosts: that's for our log, not for a client.
-        E::Storage(_) => Error::new(1030, "Got error 168 - 'Unknown (generic) error from engine' from storage engine"),
+        E::Storage(e) => {
+            tracing::warn!(error = for_the_log(&e), "mysql: a statement ends with 1030: storage failed under it");
+            Error::new(1030, STORAGE)
+        }
     }
+}
+
+/// A database couldn't be opened: nothing was committed that anybody could wait for. Why is in the log.
+pub fn unopened(tenant: &str, e: kv_store::Error) -> Error {
+    use kv_store::Error as E;
+    let (E::Storage(why) | E::Log(tenant_log::Error::Storage(why))) = &e else { return from_store(e) };
+    match is_damage(why) {
+        true => tracing::error!(tenant, error = for_the_log(why), "mysql: a database can't be opened, and it isn't that storage is away: what is stored of it is damaged"),
+        false => tracing::warn!(tenant, error = for_the_log(why), "mysql: a database can't be opened: storage failed"),
+    }
+    Error::new(1030, STORAGE)
 }
 
 pub fn from_parser(e: mysql_parser::ParseError) -> Error {

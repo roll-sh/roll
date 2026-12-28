@@ -1,18 +1,13 @@
-2026-12-27, engine of bdbe3f5c8e: 12,303 statements over random schemas (seeds from 131000 and 132000 as customers write them, 133000 anything
-the grammar allows), 1,810 of them writes. 4,914 queries answered rows, 490,617 in all. MySQL has its binary log on.
-57 differ (0.5%); 44 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
-After every write all tables are compared, and each index of ours with its table: no index disagreed.
+2026-12-28, engine of 909cf48a7c (seeds from 191000, 192000 and 193000) and of fe6ca3e438 (199000, 200000, 201000): 16,527 statements over random
+schemas, customers' and anything the grammar allows, 2,368 of them writes. 39 differ (0.2%); 47 more aren't counted, as MySQL answers them
+differently itself. After every write all tables are compared, and each index of ours with its table: no index disagreed.
+None of the 39 is a wrong row of ours. They are, one by one or as a kind, below or in docs/mysql: which rows a SELECT ... FOR UPDATE locks,
+which collation error is said, how many decimals are shown, and errors of a constant that is no number or date.
 
-  9  what a transaction sees or locks: 1412 after another connection's ALTER, as decided (docs/mysql); and a job queue's SELECT ... ORDER BY ...
-     LIMIT ... FOR UPDATE, whose rows are right but which LOCKS TOO MUCH (up to the whole table when nothing matches)
- 37  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here; 1140
-  6  how many decimals IF and CASE show, a BIT or YEAR 0 in them, a long column's name cut by characters (by bytes there)
-  2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
-  1  1264 of a CAST in a subquery of a DELETE is missing
-  2  where ours seems right: 0 < ANY over a join, and = ALL over an empty subquery with a window function
-
-Words in the languages' collations (random/words.rs), the same engine: 21,475 statements over 103 collations, 2,627 of them writes; 15,854
-answered rows, 333,399 in all. None differs; 19 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
+Each query prepared, its literals as parameters (ROLL_RANDOM_PARAMS), 909cf48a7c: 5,066 statements, 838 of them writes, 11 differ. One of
+three runs was cut off by its time and isn't counted. Found: the number 0 beside a DATE or DATETIME.
+Words in the languages' collations, 909cf48a7c: 7,174 statements over 103 collations, 830 of them writes; one differs, a FIND_IN_SET as below.
+The scripts with their literals as parameters (ROLL_COMPAT=params), 909cf48a7c: 2,940 statements; 22 differ with numbers as texts, 19 as integers.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -33,3 +28,39 @@ Known, and left as they are (whoever finds them again needn't report them):
   - DELETE c, p with a trigger on c that updates p: MySQL's 1442 hangs on which table it reads first, ours always says it.
   - FIND_IN_SET of a word with more bytes than the whole list is 0 there, though the word is in it: ('á', 'a'), but not ('á', 'a,b'). Here it's
     found (docs/mysql, "Better on purpose").
+  - SELECT ... WHERE id IN (2, 5) ORDER BY id LIMIT 1 FOR UPDATE locks both rows here, one there. READ COMMITTED keeps rows locked that fail the
+    rest of the condition.
+  - x = ALL (SELECT CAST(...) ...) where no row passes the subquery's WHERE: 1264 there for a row that never gets through, here ALL of nothing.
+  - EXISTS (SELECT DISTINCT c ... LIMIT 1 OFFSET 2), and the same with GROUP BY c: MySQL drops the DISTINCT or the GROUP BY and finds a third row
+    where there are only two groups. Here there is none.
+  - A job queue with one or a few jobs left (WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE): while a worker holds it, another connection's
+    INSERT of a job waits here. There it depends on the index that the statistics choose: with KEY (state, prio) it waits too.
+  - A prepared statement that is executed again with a value of another type: MySQL keeps the type of the first execution (SELECT ? with 10, then
+    with 'x', is 0), here each execution has its own.
+  - A parameter beside an integer (? + 1, IFNULL(?, id), n / ?) has an integer's type there, whatever the client sent; here it's a DOUBLE when the
+    client sends one, as Node's driver does with every number. The values are the same, but n / ? is "0.9000" there and 0.9 here.
+  - A text parameter '2.5' where a whole number belongs (INTERVAL ? DAY, LEFT(s, ?), ROUND(x, ?)): 3 there, 2 with a warning here.
+  - A NULL parameter's COLLATION() is the connection's there, binary here.
+  - 1264 of a CAST that is a column by itself says '(null)' here, where MySQL names the column.
+  - SELECT MAX(e) FROM t of an ENUM with an index: the last by the member's position there, by its text here, as the manual says and as MySQL has
+    it with a GROUP BY.
+  - GREATEST(s, ?) of two texts that are equal but for case or accents: the last there, the first here.
+  - LIMIT ? with the text '-1' (or one too large): all rows there, 1210 here.
+  - NOT (NOT (x <> ANY (...))), and every other comparison with ANY or ALL under two NOTs: MySQL answers another question (7 = ALL of 0, 1, 5 is
+    true there). Held against the logic of three values, 222 of its 3,840 answers are wrong and none of ours.
+  - d BETWEEN ? AND '2023-12-31 23:59:59.6' of a DATE, prepared: MySQL rounds the end to the next day and finds that too; here it doesn't.
+  - d = ? of a DATE or DATETIME, prepared, with '2024-02-30': MySQL finds the rows with NULL, here none is found.
+  - d NOT IN (?, ?) of a DATE, prepared, with what is no date ('', '0', '2024') finds nothing on both. MySQL finds rows if the other value has a
+    time of day ('2023-12-31 23:59:59.6'); here it stays nothing. Written into the text both find them.
+  - SELECT COALESCE(e, NULL) r ... UNION SELECT NULL ORDER BY r of an ENUM or SET (IF and CASE beside NULL too): MySQL sorts by the member's
+    position there, though it sorts the same expression as a text without the UNION. Here it's a text in both.
+  - t BETWEEN 20240101 AND '2024-02-29 12:00:00.1226' of a DATETIME(3), a number and a text: MySQL rounds the end to the column's decimals and
+    finds .123 too. With two texts it doesn't, and here never.
+  - i = ? with the text '2.5' beside an INT: MySQL makes it 3 and finds 3. Here nothing is 2.5.
+  - DATETIME(3) = NULLIF(itself, ...) is false there for a value with decimals, true here.
+  - LIMIT ?, ROWS ? PRECEDING and NTILE(?) take a DOUBLE here (older versions of Node's driver send one); 1210 there.
+  - CREATE TABLE ... SELECT ? with a text makes a VARCHAR here, a TEXT there. CREATE TABLE ... REPLACE SELECT says 1235 here.
+  - 1e-320 beside a whole number counts as 0 here, and 2^64 as a DOUBLE as the largest BIGINT UNSIGNED. A BIGINT beside 9007199254740993e0 is
+    compared exactly here, as DOUBLEs there.
+  - INSERT IGNORE of several rows, a trigger sets a NOT NULL column of one to NULL: MySQL stops there without a word, leaves the rows after it out
+    too and says that none was stored. Here 0 is stored with a warning, as IGNORE does it without a trigger. UPDATE IGNORE likewise.

@@ -145,7 +145,7 @@ async fn a_client_that_vanished_holds_nothing_for_long() {
         Link::new(move || {
             looks.fetch_add(1, SeqCst);
             if gone.load(SeqCst) { Heard::Gone } else { Heard::Waiting }
-        })
+        }, || false)
     };
     let mut sleeps = connect(link()).await;
     sleeps.query("set kept").await.unwrap();
@@ -176,7 +176,7 @@ async fn a_client_that_takes_nothing_isnt_waited_for_without_end() {
     let (acceptor, connector) = tls_ends();
     for (tls, there, killed) in [false, true].into_iter().flat_map(|tls| [(tls, true, false), (tls, false, false), (tls, true, true)]) {
         let (client, end) = tokio::io::duplex(4096);
-        let (node, link) = (s.node.clone(), Link::new(move || if there { Heard::Waiting } else { Heard::Gone }));
+        let (node, link) = (s.node.clone(), Link::new(move || if there { Heard::Waiting } else { Heard::Gone }, || false));
         let acceptor = tls.then(|| acceptor.clone());
         let served = tokio::spawn(async move {
             let (io, resume) = node.accept(Box::new(end), "127.0.0.1:1".parse().unwrap(), acceptor.as_ref()).await.unwrap();

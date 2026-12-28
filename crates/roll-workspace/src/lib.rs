@@ -383,6 +383,10 @@ pub struct Workspace {
     /// roll-access's grants as they are now, for an invite's inviter at accept time.
     grants: std::sync::OnceLock<std::sync::Arc<dyn roll_auth::Grants>>,
     web_url: std::sync::OnceLock<String>,
+    /// [`Workspace::not_yet`].
+    not_yet: std::sync::OnceLock<Vec<Kind>>,
+    /// [`Workspace::trial`].
+    trial: std::sync::OnceLock<Vec<Kind>>,
     on_event: std::sync::RwLock<Vec<members::OnEvent>>,
     on_homed: std::sync::RwLock<Vec<members::OnHomed>>,
     in_delete: std::sync::RwLock<Vec<InDelete>>,
@@ -455,7 +459,7 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
+        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), not_yet: Default::default(), trial: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
         // The cursors' key, made now where this node may write (a read region's comes from its home).
         let _ = ws.feed_key();
         Ok(ws)
@@ -506,14 +510,14 @@ impl Workspace {
                 .collect();
             let mut by_project: HashMap<String, Vec<Resource>> = HashMap::new();
             for (project, resource) in resources {
-                by_project.entry(project).or_default().push(resource);
+                by_project.entry(project).or_default().extend(resource);
             }
             Ok(projects
                 .into_iter()
                 .map(|mut p| {
                     p.resources = by_project.remove(&p.id).unwrap_or_default();
                     p.org = orgs.get(&p.owner).cloned();
-                    p
+                    self.seen(scope, p)
                 })
                 .collect())
         })
@@ -526,7 +530,7 @@ impl Workspace {
             if let Scope::Member(user) = scope {
                 p.role = groups::effective_role(c, id, user)?;
             }
-            Ok(p)
+            Ok(self.seen(scope, p))
         })
     }
 
@@ -590,7 +594,7 @@ impl Workspace {
             // The icon's picture can be 200 KiB: only that it changed.
             let data = serde_json::json!({ "name": change.name, "description": change.description, "icon": icon.is_some() });
             events::emit(c, id, now, events::Kind::ProjectUpdated, id, events::actor_of(scope), data)?;
-            Ok(p)
+            Ok(self.seen(scope, p))
         })
     }
 
@@ -623,7 +627,8 @@ impl Workspace {
     /// registered. The project, its canvas, members and homes are kept apart to be restored
     /// ([`Workspace::restore`]); its pending invites end.
     pub fn delete(&self, scope: Scope<'_>, id: &str, request: &axum::http::request::Parts) -> Result<()> {
-        let project = self.get(scope, id)?;
+        // (With what it doesn't show whoever asks: that goes with it, or keeps it.)
+        let project = Project { resources: self.get(Scope::All, id)?.resources, ..self.get(scope, id)? };
         // The homes and the canvas the products' hooks were asked about: what came meanwhile (a create
         // placed in the project between them and this write) wasn't, so the delete is refused, never
         // left with something that lost its owner to a project that's gone. The canvas counts too:
@@ -640,6 +645,10 @@ impl Workspace {
                 return Err(Error::Conflict(format!("something got a home in project {id} while it was being deleted: try again")));
             }
             let canvas: Vec<(String, String)> = c.query("SELECT kind, ref FROM resources WHERE project_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            // (Nobody here can say what goes with it, or lead anybody to it.)
+            if let Some((kind, _)) = canvas.iter().find(|(kind, _)| Kind::parse(kind).is_err()) {
+                return Err(Error::Conflict(format!("project {id} has a {kind} on its canvas, which this server doesn't know: it runs another release of roll. Try again later")));
+            }
             if canvas.iter().any(|(kind, r#ref)| !project.resources.iter().any(|r| r.kind.as_str() == kind && &r.r#ref == r#ref)) {
                 return Err(Error::Conflict(format!("something was put in project {id} while it was being deleted: try again")));
             }
@@ -674,7 +683,7 @@ impl Workspace {
     pub fn deleted(&self, id: &str) -> Result<Option<Project>> {
         self.db.read(|c| {
             let Some(mut project) = c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM deleted_projects WHERE id = ?"), [id], project_row).optional()? else { return Ok(None) };
-            project.resources = c.query(&format!("SELECT {RESOURCE_COLUMNS} FROM deleted_resources r {PROVISIONING_JOIN} WHERE r.project_id = ? ORDER BY r.added_at, r.kind, r.ref"), [id], |r| resource_row(r, 0))?;
+            project.resources = resources(c, "deleted_resources", id)?;
             Ok(Some(project))
         })
     }
@@ -858,6 +867,38 @@ impl Workspace {
         }
     }
 
+    /// Kinds of products that aren't released and that this node doesn't run: nothing of them is put in a project. There is
+    /// nothing of them to put, and a release from before they were made reads the same rows after a rollback. Set once, by rolld.
+    pub fn not_yet(&self, kinds: Vec<Kind>) {
+        let _ = self.not_yet.set(kinds);
+    }
+
+    /// Kinds of products that only roll's admins have yet: a member puts none in a project, and sees none that an admin put
+    /// there. Set once, by rolld.
+    pub fn trial(&self, kinds: Vec<Kind>) {
+        let _ = self.trial.set(kinds);
+    }
+
+    fn tried(&self, kind: Kind) -> bool {
+        self.trial.get().is_some_and(|k| k.contains(&kind))
+    }
+
+    /// `p` as `scope` sees it.
+    fn seen(&self, scope: Scope<'_>, mut p: Project) -> Project {
+        if matches!(scope, Scope::Member(_)) {
+            p.resources.retain(|r| !self.tried(r.kind));
+        }
+        p
+    }
+
+    /// `member`: it's not the operator nor roll's admin who puts it there.
+    pub(crate) fn begun(&self, kind: Kind, member: bool) -> Result<()> {
+        match self.not_yet.get().is_some_and(|k| k.contains(&kind)) || (member && self.tried(kind)) {
+            true => Err(Error::BadRequest(format!("roll {} is off here, so there is nothing of it to put in a project", kind.product()))),
+            false => Ok(()),
+        }
+    }
+
     /// Put a resource in project `id` at (`x`, `y`): add it, move it on the canvas, or move it
     /// out of another project of the same owner. `added_at` is kept while it stays in the same
     /// project.
@@ -900,6 +941,7 @@ impl Workspace {
                     params![id, x, y, added_at, owner, kind.as_str(), r#ref],
                 )?;
             } else {
+                self.begun(kind, matches!(scope, Scope::Member(_)))?;
                 c.execute(
                     "INSERT INTO resources (owner, kind, ref, project_id, x, y, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     params![owner, kind.as_str(), r#ref, id, x, y, added_at],
@@ -1015,16 +1057,27 @@ fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<Project> {
     Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, secrets_at, resources: Vec::new() })
 }
 
-/// A resource from columns `kind, ref, x, y, added_at` starting at `at`.
-fn resource_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Resource> {
+/// What is on a project's canvas, by `table`: `resources` or `deleted_resources`.
+fn resources(c: &code_sql::Conn<'_>, table: &str, project: &str) -> code_sql::Result<Vec<Resource>> {
+    let sql = format!("SELECT {RESOURCE_COLUMNS} FROM {table} r {PROVISIONING_JOIN} WHERE r.project_id = ? ORDER BY r.added_at, r.kind, r.ref");
+    Ok(c.query(&sql, [project], |r| resource_row(r, 0))?.into_iter().flatten().collect())
+}
+
+/// A resource from columns `kind, ref, x, y, added_at` starting at `at`. `None`: a kind that only another release knows, which
+/// wrote it here before a rollback or during a deploy. Its card is missing until a release that knows it reads it, and nothing
+/// else is.
+fn resource_row(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Option<Resource>> {
     let kind: String = r.get(at)?;
-    let kind = Kind::parse(&kind).map_err(|e| code_sql::Error::Conversion(e.to_string()))?;
+    let Ok(kind) = Kind::parse(&kind) else {
+        tracing::debug!(kind, "a card of a kind that this roll doesn't know");
+        return Ok(None);
+    };
     let state: Option<String> = r.get(at + 5)?;
     let provisioning = match state {
         Some(state) => Some(ProvisioningState { state: if state == "failed" { Provisioning::Failed } else { Provisioning::Creating }, error: r.get(at + 6)?, at: r.get(at + 7)? }),
         None => None,
     };
-    Ok(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)?, provisioning })
+    Ok(Some(Resource { kind, r#ref: r.get(at + 1)?, x: r.get(at + 2)?, y: r.get(at + 3)?, added_at: r.get(at + 4)?, provisioning }))
 }
 
 pub(crate) fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<ShortcutOrg> {
@@ -1043,7 +1096,7 @@ pub(crate) fn load(c: &code_sql::Conn<'_>, id: &str) -> Result<Project> {
     let project = c.query_row(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?"), [id], project_row).optional()?;
     let mut project = project.ok_or_else(|| not_found(id))?;
     project.org = org_named(c, &project.owner)?;
-    project.resources = c.query(&format!("SELECT {RESOURCE_COLUMNS} FROM resources r {PROVISIONING_JOIN} WHERE r.project_id = ? ORDER BY r.added_at, r.kind, r.ref"), [id], |r| resource_row(r, 0))?;
+    project.resources = resources(c, "resources", id)?;
     Ok(project)
 }
 
@@ -1151,4 +1204,76 @@ fn forget_deleted_rows(c: &code_sql::Conn<'_>, id: &str) -> Result<()> {
     members::forget_aside(c, id)?;
     c.execute("DELETE FROM deleted_projects WHERE id = ?", [id])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a rollback a newer release's cards are there still: they are missing from their projects, and nobody's list fails.
+    /// The project isn't deleted by a server that can't say what would go with it.
+    #[test]
+    fn a_card_of_another_releases_kind_fails_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Workspace::new(db).unwrap();
+        let id = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(Scope::All, &id, Kind::Postgres, "prj_1", 1.0, 2.0).unwrap();
+        ws.db.execute("INSERT INTO resources (owner, kind, ref, project_id, x, y, added_at) VALUES ('', 'hologram', 'h-1', ?1, 0, 0, 1)", [&id]).unwrap();
+        for p in [ws.list(Scope::All).unwrap().remove(0), ws.get(Scope::All, &id).unwrap()] {
+            assert_eq!(p.resources.iter().map(|r| r.r#ref.as_str()).collect::<Vec<_>>(), ["prj_1"]);
+        }
+        let request = axum::http::Request::new(()).into_parts().0;
+        let no = ws.delete(Scope::All, &id, &request).unwrap_err().to_string();
+        assert!(no.contains("has a hologram on its canvas, which this server doesn't know"), "{no}");
+        ws.db.execute("DELETE FROM resources WHERE kind = 'hologram'", ()).unwrap();
+        ws.delete(Scope::All, &id, &request).unwrap();
+    }
+
+    /// Nothing is put in a project of what isn't on yet; a card that is there already still moves.
+    #[test]
+    fn what_isnt_on_yet_goes_in_no_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Workspace::new(db).unwrap();
+        let id = ws.create("", "shop", "", None).unwrap().id;
+        ws.place(Scope::All, &id, Kind::Sqlite, "sq-there", 0.0, 0.0).unwrap();
+        ws.not_yet(vec![Kind::Sqlite]);
+        let home = |r: &str| ws.set_home(&Actor::operator(), &id, Kind::Sqlite, r, false);
+        for no in [ws.place(Scope::All, &id, Kind::Sqlite, "sq-new", 0.0, 0.0).map(|_| ()), home("sq-new")] {
+            assert!(matches!(&no, Err(Error::BadRequest(m)) if m.contains("roll sqlite is off here")), "{no:?}");
+        }
+        assert_eq!(ws.place(Scope::All, &id, Kind::Sqlite, "sq-there", 5.0, 0.0).unwrap().x, 5.0);
+        ws.place(Scope::All, &id, Kind::Mysql, "my-new", 0.0, 0.0).unwrap();
+    }
+
+    /// What is only tried out is there for roll's admins: a member puts none in a project, and isn't shown an admin's.
+    #[test]
+    fn what_is_tried_out_is_no_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Workspace::new(db).unwrap();
+        ws.trial(vec![Kind::Sqlite]);
+        let id = ws.create("usr_a", "shop", "", None).unwrap().id;
+        let member = Scope::Member("usr_a");
+        ws.place(Scope::All, &id, Kind::Sqlite, "sq-1", 0.0, 0.0).unwrap();
+        ws.place(member, &id, Kind::Redis, "rd-1", 0.0, 0.0).unwrap();
+        let no = ws.place(member, &id, Kind::Sqlite, "sq-2", 0.0, 0.0);
+        assert!(matches!(&no, Err(Error::BadRequest(m)) if m.contains("roll sqlite is off here")), "{no:?}");
+        let refs = |p: Project| p.resources.into_iter().map(|r| r.r#ref).collect::<Vec<_>>();
+        for seen in [ws.list(member).unwrap().remove(0), ws.get(member, &id).unwrap(), ws.update(member, &id, &Change::default()).unwrap()] {
+            assert_eq!(refs(seen), ["rd-1"]);
+        }
+        assert_eq!(refs(ws.get(Scope::All, &id).unwrap()).len(), 2);
+        // It doesn't keep a member's project either, and what is asked before a delete is told of it.
+        let told = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let t = told.clone();
+        ws.before_delete(Box::new(move |d| {
+            t.lock().unwrap().extend(d.project.resources.iter().map(|r| r.r#ref.clone()));
+            Ok(())
+        }));
+        ws.delete(member, &id, &axum::http::Request::new(()).into_parts().0).unwrap();
+        told.lock().unwrap().sort();
+        assert_eq!(*told.lock().unwrap(), ["rd-1", "sq-1"]);
+    }
 }

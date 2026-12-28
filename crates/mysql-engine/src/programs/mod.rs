@@ -175,7 +175,6 @@ pub fn read(text: &[u8], made: &Made) -> Result<ast::Statement> {
     let mut vars = Vars::default();
     vars.set_made(made)?;
     let parsed = mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?;
-    crate::walk::check_kept(parsed.height)?;
     Ok(parsed.statement)
 }
 
@@ -365,6 +364,7 @@ impl Session {
         self.vars = std::mem::take(&mut s.vars);
         self.temporary = std::mem::take(&mut s.temporary);
         self.transaction.holds |= s.transaction.holds;
+        self.transaction.stored |= s.transaction.stored;
         self.counts = std::mem::take(&mut s.counts);
     }
 

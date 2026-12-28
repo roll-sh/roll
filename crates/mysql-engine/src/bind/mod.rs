@@ -12,6 +12,7 @@ mod expr;
 mod grown;
 mod json;
 mod partitions;
+mod params;
 pub mod parts;
 mod query;
 pub mod rules;
@@ -19,6 +20,10 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
+pub(crate) use query::{counts, unbound};
+
+/// What [`Settings::executes`] is while a statement is only described: its parameters have no values yet.
+pub(crate) const PREPARE: &str = "PREPARE";
 pub use grown::Grown;
 
 use crate::access::account::Known;
@@ -42,6 +47,8 @@ pub enum Fail {
     /// Relations to load, all that were met so far.
     Missing(Vec<Called>),
     Error(Error),
+    /// Only parameters, of which nobody has said yet what they are; and what they are then (`params`).
+    Open(Box<Type>),
 }
 
 impl From<Error> for Fail {
@@ -63,9 +70,15 @@ pub struct Settings<'a> {
     pub database: Option<&'a str>,
     pub only_full_group_by: bool,
     /// The statement's text and where in it spans begin to count: `BINARY a` and `CAST(a AS BINARY)` are
-    /// one tree. Empty when it was warned of before (a prepared statement, a view).
+    /// one tree. Empty where nothing is said of it any more: a view's, or a long INSERT's after its first rows.
     pub text: (&'a [u8], u32),
+    /// What is old in it was said before: when a statement was prepared, or the program was made that it's in.
+    pub said: bool,
     pub user_vars: &'a UserVars,
+    /// What runs a prepared statement, by its name in messages.
+    pub executes: &'static str,
+    /// Nothing in the statement gives a user variable a value.
+    pub given: bool,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a SystemVariables<'a>,
     /// LOCK TABLES'.
@@ -79,6 +92,7 @@ pub struct Settings<'a> {
     /// `CURRENT_USER()`, where it isn't the session's.
     pub user: Option<&'a str>,
     pub grown: &'a Grown,
+    pub looks: &'a Arc<crate::planner::Looks>,
 }
 
 /// Whose rights names are bound with: the session's, and inside a view its definer's.
@@ -163,10 +177,35 @@ pub struct Binder<'a> {
     views: u32,
     /// Where those are, to know one that names itself.
     above: Vec<usize>,
+    /// The nodes of other views' columns that were copied into this one's, while it is bound among its reader's
+    /// tables: it can still be a table of its own. `large` once they were too many.
+    copied: Option<usize>,
+    large: bool,
     /// What is bound is a view's own query, though no view is around it.
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    /// Common tables named so far that may differ at every evaluation.
+    varying_ctes: usize,
+    /// The statement has parameters at all.
+    has_params: bool,
+    /// What the open expression that is bound next is.
+    wanted: Option<Type>,
+    /// And where it stands.
+    sits: params::Sits,
+    /// It stands in COALESCE, IF or CASE, which don't look at each of their arguments.
+    skipped: bool,
+    /// It is a sum that goes straight into a text column, with as many digits as what was sent has.
+    stored: bool,
+    /// What MySQL would say at prepare of each parameter.
+    pub described: BTreeMap<u32, Type>,
+    /// Where the statement's first SELECT stands: the only one that may have SQL_CALC_FOUND_ROWS.
+    first: Option<(u32, u32)>,
+    /// SELECTs, by where they stand, whose rows are one group because a query inside them asks for an aggregate of theirs:
+    /// known when they are bound again.
+    grouped: std::collections::HashSet<(u32, u32)>,
+    /// It has given a user variable a value.
+    pub assigns: bool,
     pub naming: Naming,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, Cow<'static, str>)>,
@@ -231,6 +270,11 @@ struct Block {
     window_names: Vec<(Ident, ast::WindowSpec)>,
     /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
     aliases: Vec<(String, ast::Expr)>,
+    /// Of the select list's items those that hold more than plain expressions, where they stand in the text: which key
+    /// one is, and what became of it, by its place in the list. A query in one is there once, however often it is named:
+    /// it would be bound and run twice for each level otherwise.
+    item_keys: Vec<((u32, u32), usize)>,
+    made: Vec<(usize, Phase, Expr)>,
     /// Tables whose rows a MATCH ranks, by first slot: where the row's clustered key goes. And what
     /// was searched for so far: the same MATCH twice is one search.
     row_keys: BTreeMap<usize, usize>,
@@ -302,19 +346,18 @@ struct Column {
 
 impl<'a> Binder<'a> {
     fn note(&mut self, at: ast::Span, code: u16, message: impl Into<Cow<'static, str>>) {
-        if !self.settings.text.0.is_empty() {
+        if !self.settings.said && !self.settings.text.0.is_empty() {
             self.notes.insert(at.start, (code, message.into()));
         }
     }
 
-    fn old_name(&mut self, at: ast::Span, charset: &str) {
-        if let Some((code, message)) = crate::typing::old_charset(charset) {
-            self.note(at, code, message);
-        }
+    /// Of a value that was sent: said each time it is, whatever was said of the text when it was prepared.
+    fn note_sent(&mut self, at: ast::Span, code: u16, message: String) {
+        self.notes.insert(at.start, (code, message.into()));
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, stored: false, described: BTreeMap::new(), first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -396,6 +439,7 @@ impl<'a> Binder<'a> {
             for inner in &mut self.blocks[at + 1..] {
                 inner.reads.insert(at);
             }
+            self.copies(at, table, column)?;
             let b = &mut self.blocks[at];
             let input = b.input(table, column);
             if up > 0 && b.phase == Phase::Input {
@@ -478,8 +522,12 @@ impl Binder<'_> {
                 named(i) || matches!(&i.1.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
             });
         }
-        let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
+        let Some(item) = item else { return Ok(None) };
         let phase = b.phase;
+        if !b.collecting && let Some((.., made)) = b.made.iter().find(|(n, p, _)| std::ptr::eq(&b.aliases[*n], item) && *p == phase) {
+            return Ok(Some(made.clone()));
+        }
+        let item = item.1.clone();
         // A view keeps the column that is meant.
         if let (ast::ExprKind::Column(c), Some(r)) = (&item.kind, self.resolved.as_mut()) && let Some((t, c)) = find(self.blocks.last().unwrap(), c, clause)? {
             let t = &self.blocks.last().unwrap().tables[t];

@@ -2,6 +2,7 @@
 
 use crate::peers::Connections;
 use crate::results::Results;
+use crate::socket::Link;
 use futures::future::BoxFuture;
 use bytes::Bytes;
 use mysql_proto::Value;
@@ -65,7 +66,7 @@ pub trait Database: Send + Sync + 'static {
 }
 
 /// Who a session is for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Start<'a> {
     pub connection_id: u32,
     pub user: &'a str,
@@ -80,6 +81,9 @@ pub struct Start<'a> {
     /// Of [`mysql_proto::cap`]: FOUND_ROWS, IGNORE_SPACE, INTERACTIVE and LOCAL_FILES change what a
     /// session does.
     pub capabilities: u32,
+    /// To its client: a statement that computes for long without a pause has to ask it ([`Link::has_closed`]), as
+    /// nobody listens meanwhile. If it has closed that is the same as [`Session::interrupt`].
+    pub link: &'a Link,
     /// The collation's id the client starts with. Not when waking.
     pub charset: u16,
     /// The current database to start in. Not when waking.

@@ -879,48 +879,7 @@ async fn sign_in_as(http: &reqwest::Client, api: &str, outbox: &std::path::Path,
 
 /// [`sign_in`] with the operator's invite `body` (`{email, admin?, handle?}`).
 async fn sign_in_invited(http: &reqwest::Client, api: &str, outbox: &std::path::Path, body: serde_json::Value) -> String {
-    let email = body["email"].as_str().unwrap().to_string();
-    let email = email.as_str();
-    let invite: serde_json::Value = http
-        .post(format!("{api}/v1/accounts/invites"))
-        .bearer_auth(TOKEN)
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let start: serde_json::Value = http
-        .post(format!("{api}/v1/accounts/email/start"))
-        .json(&serde_json::json!({ "email": email, "invite": invite["token"] }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let mut code = None;
-    for _ in 0..200 {
-        let mails = std::fs::read_dir(outbox).into_iter().flatten().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.'));
-        code = mails
-            .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
-            .filter(|m| m["to"].as_str() == Some(email))
-            .find_map(|m| m["subject"].as_str().filter(|s| s.contains("sign-in code")).map(|s| s[..6].to_string()));
-        if code.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let verify = http
-        .post(format!("{api}/v1/accounts/email/verify"))
-        .json(&serde_json::json!({ "challenge": start["challenge"], "code": code.expect("a sign-in mail") }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(verify.status(), 200);
-    let set = verify.headers()["set-cookie"].to_str().unwrap();
-    set.split(';').next().unwrap().to_string()
+    common::sign_in(http, api, TOKEN, outbox, body).await
 }
 
 /// The stack rolld's threads get in [`mcp_search_with_a_project_token`]: less than the 2 MiB they
@@ -2165,6 +2124,7 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_builds_a_service_from_her_own_repo_and_not_from_one_she_cant_read() {
     let home = tempfile::tempdir().unwrap();
+    let _made = common::AppsLeftovers::of(home.path());
     let env = vec![
         ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),

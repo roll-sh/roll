@@ -268,8 +268,10 @@ async fn serve(code: Arc<Code>, domain: Domain, at: Option<At>, req: Request) ->
     match code.cluster().cloned() {
         Some(cluster) if req.extensions().get::<roll_cluster::Forwarded>().is_none() => {
             let lease = format!("{}{}", crate::cluster::AGENTS_KEY, m.owner_id);
-            let c = code.clone();
-            cluster.dispatch(&lease, req, move |req, guard| async move { crate::cluster::hold(here(&c, &domain, &at, m, req).await, guard) }).await
+            let (c, grace) = (code.clone(), crate::cluster::grace(&cluster));
+            let moving = || page(StatusCode::SERVICE_UNAVAILABLE, "Try again", "<p>roll is moving this sandbox's connection to another server.</p>");
+            let on_owner = move |req, guard| async move { crate::cluster::hold_briefly(here(&c, &domain, &at, m, req), guard, grace, Default::default()).await.unwrap_or_else(moving) };
+            cluster.dispatch(&lease, req, on_owner).await
         }
         _ => here(&code, &domain, &at, m, req).await,
     }

@@ -7,6 +7,7 @@
 #                                   cargo run -p mysql-server --example serve -- 127.0.0.1:5180 $(run.sh users)
 #   run.sh capture PORT [name ...]  the same against the real 8.4.13, then what each sent, from its general log, as scripts for
 #                                   tests/compat/sql/apps in ~/apps/scripts (read them before they go there)
+# (`woocommerce` and `plugins` send some 4,500 statements, with their plugins' texts in them: those scripts aren't in the repository.)
 # The command line tools (`tools`) are the real server's, in ~/ref/mysql (libraries beside them in lib).
 cd "$(dirname "$0")" || exit 1
 export S=~/apps/src R=~/apps/rt
@@ -19,6 +20,11 @@ setup() {
   mkdir -p $R ~/apps/www ~/apps/node
   [ -x $R/go/bin/go ] || get "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz" $R &
   [ -x $R/jre/bin/java ] || get https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse $R/jre --strip-components=1 &
+  [ -x $R/jdk/bin/javac ] || get https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse $R/jdk --strip-components=1 &
+  [ -x $R/maven/bin/mvn ] || get https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.tar.gz $R/maven --strip-components=1 &
+  for p in woocommerce.11.4.1 wordpress-seo redirection wp-statistics; do
+    [ -d ~/apps/plugins/${p%%.*} ] || { mkdir -p ~/apps/plugins && curl -sSfL https://downloads.wordpress.org/plugin/$p.zip -o ~/apps/plugins/$p.zip && python3 -m zipfile -e ~/apps/plugins/$p.zip ~/apps/plugins; } &
+  done
   [ -x $R/php/php ] || get https://dl.static-php.dev/static-php-cli/bulk/php-8.4.23-cli-linux-x86_64.tar.gz $R/php &
   [ -f $R/metabase.jar ] || curl -sSfL https://downloads.metabase.com/latest/metabase.jar -o $R/metabase.jar &
   curl -sSfL https://getcomposer.org/download/latest-stable/composer.phar -o $R/composer.phar &
@@ -34,6 +40,8 @@ setup() {
   (Y=http://deb.debian.org/debian/pool/main/liby/libyaml; D=$(mktemp -d); cd "$D" && F=$(curl -sSf $Y/ | grep -o 'libyaml-0-2_[^"]*amd64.deb' | sort -u | tail -1) && curl -sSfO "$Y/$F" && dpkg -x "$F" . && cp -P usr/lib/x86_64-linux-gnu/libyaml* $R/ruby/lib/)
   ruby_ $R/ruby/bin/ruby $R/ruby/bin/gem install --no-document -q activerecord trilogy &
   (mkdir -p ~/apps/gorm && cp go/main.go ~/apps/gorm/ && cd ~/apps/gorm && { [ -f go.mod ] || go mod init gormapp; } && go get gorm.io/gorm gorm.io/driver/mysql && go build -o app .) 2>&1 | tail -2 &
+  [ -f ~/apps/hibernate/lib/hibernate-core-7.4.18.Final.jar ] || (mkdir -p ~/apps/hibernate && cp java/pom.xml ~/apps/hibernate/ && cd ~/apps/hibernate \
+    && JAVA_HOME=$R/jdk $R/maven/bin/mvn -q -B dependency:copy-dependencies -DoutputDirectory=lib) &
   [ -f ~/apps/www/laravel/vendor/autoload.php ] || php $R/composer.phar create-project -q --no-interaction --prefer-dist laravel/laravel ~/apps/www/laravel &
   wait
   ls $R ~/apps/www ~/apps/gems/gems ~/apps/gorm/app ~/apps/www/laravel/vendor/autoload.php
@@ -42,6 +50,7 @@ setup() {
 declare -A APPS=(
   [drizzle]="cd ~/apps/node && node drizzle.mjs" [typeorm]="cd ~/apps/node && node typeorm.cjs" [prisma]="bash ~/apps/node/prisma.sh" [nodeorms]="cd ~/apps/node && node more.cjs"
   [sqlalchemy]="~/apps/py/bin/python $S/py/alchemy.py" [django]="bash $S/py/djangoapp.sh" [gorm]="~/apps/gorm/app" [rails]="ruby_ $R/ruby/bin/ruby $S/ruby/rails.rb"
+  [hibernate]="bash $S/java/hibernate.sh" [woocommerce]="bash $S/php/woocommerce.sh" [plugins]="bash $S/php/plugins.sh"
   [wordpress]="bash $S/php/wordpress.sh" [laravel]="bash $S/php/laravel.sh" [pma]="bash $S/php/pma.sh" [tools]="bash $S/tools.sh" [metabase]="~/apps/py/bin/python $S/metabase.py")
 
 [ "$1" = users ] && { echo -n root:root; printf ' %s:app-pw' "${!APPS[@]}"; echo ' driver:p@ss:w/ord'; exit; }

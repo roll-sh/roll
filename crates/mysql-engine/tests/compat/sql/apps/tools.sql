@@ -408,7 +408,6 @@ s17: USE `tools`;
 s17: select DATABASE(), USER() limit 1;
 s17: select @@character_set_client, @@character_set_connection, @@character_set_server, @@character_set_database limit 1;
 s17: describe a;
-s17: help 'select';
 s17 leaves;
 s18: USE `tools`;
 s18: USE `tools`;

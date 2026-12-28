@@ -8,7 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
-mod scan;
+pub(crate) mod scan;
 mod sort;
 pub mod spill;
 pub(crate) mod place;
@@ -160,6 +160,24 @@ impl<'a> Cx<'a> {
                 }
             }
             Ok((out, charge))
+        })
+    }
+
+    /// Of all rows those after `skip`, `limit` at the most; and how many there are.
+    pub fn counted<'s>(&'s mut self, q: &'s Query, skip: u64, limit: u64) -> Deep<'s, Result<(Vec<Row>, u64)>> {
+        nested(async move {
+            let mut run = Run::new(q);
+            let (mut out, mut charge, mut met) = (Vec::new(), self.charge(), 0);
+            while let Some(batch) = run.next(self).await? {
+                for r in batch {
+                    met += 1;
+                    if met > skip && (out.len() as u64) < limit {
+                        charge.row(&r)?;
+                        out.push(r);
+                    }
+                }
+            }
+            Ok((out, met))
         })
     }
 }
@@ -419,7 +437,7 @@ impl Cursor {
                         let rows = rows?;
                         // The plan holds the query, so the address stays its own while the statement runs.
                         if !lateral {
-                            let at = if cx.outer.is_empty() && cx.working.is_empty() { &mut cx.results } else { &mut block.derived };
+                            let at = if (cx.outer.is_empty() || query.free) && cx.working.is_empty() { &mut cx.results } else { &mut block.derived };
                             at.insert(key, rows.clone());
                         }
                         rows

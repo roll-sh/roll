@@ -7,7 +7,7 @@ use crate::engine::{Engine, Stored};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use roll_crypto::ring::hmac;
-use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure};
+use mysql_server::{End, Heard, Io, Link, Node, Owner, Refused, Resume, Socket, Tenure, has_closed};
 use roll_cluster::{Cluster, Guard, Route};
 use roll_edge::splice::{self, Hop, Signer};
 use std::collections::HashMap;
@@ -342,9 +342,9 @@ impl Front {
     }
 
     /// The owner's side: a connection another node sent here goes on, if its database is this node's.
-    pub fn handler(self: &Arc<Self>) -> splice::Handler {
+    pub fn handler(self: &Arc<Self>) -> splice::StayingHandler {
         let me = self.clone();
-        Arc::new(move |mut io, hop| {
+        Arc::new(move |mut io, hop, under| {
             let me = me.clone();
             Box::pin(async move {
                 let Some(m) = &me.cluster else { return };
@@ -359,7 +359,11 @@ impl Front {
                     Ok(Ok(Some((from, resume)))) => {
                         let cluster = m.cluster.clone();
                         let entry = m.entries.of(&from, move |url| cluster.is_alive(url), missing(&m.cluster));
-                        me.serve(Box::new(By::new(io, entry)), resume, Link::default(), hop.hops).await
+                        // The other node closes its end when the client does its own. (Whether the client takes its
+                        // answer that node looks after itself.)
+                        let gone = entry.0.clone();
+                        let link = Link::new(|| Heard::All, move || gone.is_cancelled() || under.as_ref().is_some_and(|u| u.with(has_closed).unwrap_or(true)));
+                        me.serve(Box::new(By::new(io, entry)), resume, link, hop.hops).await
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => tracing::warn!(db = hop.tenant, error = %e, "mysql: a connection from another node was refused"),
@@ -418,7 +422,7 @@ impl Front {
             },
             () = async {
                 t.leaving.cancelled().await;
-                talk.rests(cfg.idle_grace, cfg.spread).await
+                talk.rests(cfg.idle_grace, cfg.spread, link).await
             } => {}
             () = t.over.cancelled() => {}
         }
@@ -512,17 +516,20 @@ impl Talk {
         }
     }
 
-    /// Returns when nobody waits for an answer and the client has been silent for `silent` (it may be in
-    /// a transaction), and then some time of `spread`, so that not all come back at once.
-    async fn rests(&self, silent: Duration, spread: Duration) {
+    /// Returns when nobody waits for an answer, the client has all that was sent to it (one that reads slowly is in the middle of
+    /// its answer), and nothing was said for `silent` (it may be in a transaction), and then some time of `spread`, so that not
+    /// all come back at once. An owner that pauses for longer than that in the middle of an answer can't be told from one that
+    /// is done: what passes isn't read.
+    async fn rests(&self, silent: Duration, spread: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
+            let waits = waits || client.heard() == Heard::Waiting;
             if waits || since.elapsed() < silent {
                 tokio::time::sleep(if waits { Duration::from_millis(50) } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
-            if self.last.lock().1 == since {
+            if self.last.lock().1 == since && client.heard() != Heard::Waiting {
                 return;
             }
         }
@@ -609,6 +616,19 @@ mod tests {
         assert!(!tokio::join!(take(&mut to, true), gone).0.is_ok_and(|taken| taken), "it runs here, and where it's given next");
         let (mut from, mut to) = tokio::io::duplex(64);
         assert!(!take(&mut to, false).await.unwrap() && wanted(&mut from).await.is_err());
+    }
+
+    /// A node that stops lets a client read its answer to the end, however slowly: the owner has long sent the last of it.
+    #[tokio::test]
+    async fn who_still_reads_an_answer_doesnt_rest() {
+        let has = Arc::new(Mutex::new(Heard::Waiting));
+        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false));
+        let silent = Duration::from_millis(50);
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "it asked, and hasn't been answered");
+        talk.says(false);
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "the answer is on its way");
+        *has.lock() = Heard::All;
+        tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, &link)).await.expect("it has all of it");
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an
@@ -748,7 +768,7 @@ mod tests {
         let link = Link::new(move || {
             counted.fetch_add(1, SeqCst);
             *its.lock()
-        });
+        }, || false);
         let talk = Talk::new();
         talk.says(false);
         let ended = talk.stands_still(|| true, Duration::from_secs(1), &link);

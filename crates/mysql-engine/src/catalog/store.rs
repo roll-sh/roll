@@ -94,14 +94,42 @@ impl Catalog {
         if self.counts.lock().unwrap().get(&t.id).is_some_and(lately) {
             return Ok(r);
         }
+        // Seldom, and wherever a statement is by then: in a trigger's, a function's.
+        crate::walk::deep(self.recounted(schema, name, &r, t, stats)).await
+    }
+
+    async fn recounted(&self, schema: &str, name: &str, r: &Arc<Relation>, t: &Table, stats: &Stats) -> Result<Arc<Relation>> {
         let rows = row_estimate(&self.db, t).await?;
         self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         if rows.abs_diff(stats.rows) * 5 <= stats.rows {
-            return Ok(r);
+            return Ok(r.clone());
         }
-        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..(**stats).clone() }).await?)), ..(**t).clone() })));
-        self.replace(schema, name, &r, &new);
+        let new = Arc::new(Relation::Table(Arc::new(Table { stats: Some(Arc::new(self.looked_at(t, Stats { rows, ..stats.clone() }).await?)), ..t.clone() })));
+        self.replace(schema, name, r, &new);
         Ok(new)
+    }
+
+    /// How many entries these ranges have now, counted while they are few. (Counted, because an estimate knows entries
+    /// that are deleted too, and every job that is done was one that waits. A backlog has thousands.)
+    pub async fn look(&self, ranges: &[kv_store::KeyRange]) -> Result<crate::planner::Looked> {
+        const FEW: usize = 4096;
+        let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
+        let (mut seen, mut about) = (0, 0);
+        for r in ranges {
+            let options = kv_store::ScanOptions { keys_only: true, limit_hint: FEW, ..Default::default() };
+            let mut scan = tx.scan(r.clone(), options).map_err(from_store)?;
+            while seen < FEW {
+                match scan.next_batch().await.map_err(from_store)?.len() {
+                    0 => break,
+                    n => seen += n,
+                }
+            }
+            if seen >= FEW {
+                about += self.db.estimate_within(r, FEW).await.map_err(from_store)?.rows as usize;
+            }
+        }
+        tx.rollback().await.map_err(from_store)?;
+        Ok(crate::planner::Looked { least: seen as f64, about: seen.max(about) as f64 })
     }
 
     /// What is known of a table's indexes, found anew when it is twice as large as it was then, or half:

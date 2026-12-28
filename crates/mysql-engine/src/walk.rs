@@ -4,7 +4,7 @@ use futures::future::BoxFuture;
 use std::pin::Pin;
 use std::panic::Location;
 use std::task::{Context, Poll};
-use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
+use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, Select, SelectItem, TableRef, TableRefKind, WindowSpec};
 
 /// Calls `f` with at least `least` bytes of stack before it, on a new one of `more` if there are fewer. `least` is
 /// twice what the longest way takes from here to the next that asks, unoptimised. Debug builds hold it to that with
@@ -110,17 +110,6 @@ const LEVEL_STACK: usize = 1 << 20;
 /// a stack for each of them, and the kernel's work is many times theirs. And less than a worker has in all.
 pub const STEP_STACK: usize = 3 << 19;
 pub const MORE_STACK: usize = 8 << 20;
-/// The highest tree kept in a definition: a view is part of other statements, whose height isn't its own.
-const KEPT: u32 = 64;
-
-/// 1436 for a definition whose tree is too high to be kept.
-pub fn check_kept(height: u32) -> Result<(), mysql_types::Error> {
-    if height > KEPT {
-        return Err(mysql_types::Error::new(1436, format!("Thread stack overrun: a definition may nest {KEPT} levels")));
-    }
-    Ok(())
-}
-
 /// Calls `f`, which takes a tree of this height apart.
 #[track_caller]
 pub fn tall<T>(height: u32, f: impl FnOnce() -> T) -> T {
@@ -238,6 +227,8 @@ pub trait Names {
     fn variable(&mut self) {}
     /// Any expression, before those under it.
     fn expression(&mut self, _: &mut Expr) {}
+    /// A SELECT, before all that is in it.
+    fn select(&mut self, _: &Select) {}
 }
 
 pub fn names(q: &mut Query, f: &mut impl Names) {
@@ -255,6 +246,7 @@ pub fn names(q: &mut Query, f: &mut impl Names) {
 fn body(b: &mut QueryBody, f: &mut impl Names) {
     match b {
         QueryBody::Select(s) => {
+            f.select(s);
             s.from.iter_mut().for_each(|t| table(t, f));
             f.items(&mut s.items);
             for i in &mut s.items {

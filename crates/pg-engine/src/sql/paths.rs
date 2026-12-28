@@ -45,7 +45,7 @@ pub(crate) fn expr_volatile_deep(e: &Expr) -> bool {
 mod mergeappend;
 pub use mergeappend::{PartOrder, count_members, partition_order, plan_ordered_append};
 mod rowmarks;
-pub use rowmarks::{Copies, KeptCopies, has_ctes, level_scans, locks_rows, pinned, pulled_up, with_rows};
+pub use rowmarks::{Copies, KeptCopies, level_scans, locks_rows, pinned, pulled_up, with_rows};
 pub(crate) use rowmarks::{OWN_LOCK, PUSHED_LEVEL};
 pub(crate) mod sublinkcopy;
 pub(crate) use sublinkcopy::make_copy as make_subquery_copy;
@@ -5830,13 +5830,63 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// create_scan_plan's order_qual_clauses, for the level's scans whose filter has a sub-select beside another condition: by what its
+    /// plan costs. (The binder orders the others as it adds them, `order_restrictions`, where a sub-select is only dear. A scan
+    /// under row security keeps that order, `order_scan_quals`.)
+    fn order_scans(&self, plan: &mut Plan) {
+        use crate::sql::binder::optimize as opt;
+        fn mixed(s: &ScanPlan) -> bool {
+            let Some(Expr::And(parts)) = &s.filter else { return false };
+            let mut sub = false;
+            s.filter.iter().for_each(|f| f.walk(&mut |x| sub |= matches!(x, Expr::Subquery(q) if q.call.is_none())));
+            sub && parts.len() > 1
+        }
+        fn wants(p: &Plan) -> bool {
+            match p {
+                Plan::Scan(s) => mixed(s),
+                // (A level of its own, planned before.)
+                Plan::Barrier { .. } => false,
+                _ => crate::sql::explain::plan_inputs(p).into_iter().any(|c| wants(c)),
+            }
+        }
+        fn go(p: &mut Plan, order: &dyn Fn(&ScanPlan) -> Option<Expr>) {
+            match p {
+                Plan::Scan(s) => {
+                    if let Some(f) = order(s) {
+                        s.filter = Some(f);
+                    }
+                }
+                Plan::Barrier { .. } => {}
+                _ => {
+                    for c in crate::sql::explain::plan_inputs_mut(p) {
+                        if wants(c) {
+                            go(Arc::make_mut(c), order);
+                        }
+                    }
+                }
+            }
+        }
+        if !wants(plan) {
+            return;
+        }
+        let secured = opt::level_secured(plan);
+        go(plan, &|s| {
+            if !mixed(s) {
+                return None;
+            }
+            let mut parts = Vec::new();
+            opt::conjuncts(s.filter.clone()?, &mut parts);
+            Some(Expr::And(opt::order_scan_quals(parts, Vec::new(), s.secured.is_some(), secured, self.ctx)))
+        });
+    }
+
     /// A filter's quals in the order they are checked (order_qual_clauses).
     fn order_filter(&self, input: &Plan, pred: &mut Expr) {
         if matches!(pred, Expr::And(_)) {
             let mut parts = Vec::new();
             crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
             let secured = Some(crate::sql::binder::optimize::level_secured(input));
-            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
+            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, true, self.ctx));
         }
     }
 
@@ -6182,6 +6232,9 @@ impl Planner<'_, '_> {
         if let Plan::Barrier { input, secure: false, .. } = p {
             let dirs = self.group_dirs.take();
             self.group_sort_lim.take();
+            // (A lock of this level's went into it only if it has one: none goes into an IN's sub-select.)
+            let own = OWN_LOCK.get() && rowmarks::locks_rows(input);
+            let _own = crate::scoped::set(&OWN_LOCK, own, "rowmarks::OWN_LOCK");
             let removed = plan_level_ordered(self.ctx, take(input), needed, lim, dirs);
             self.removed.set(self.removed.get() + removed);
             return;
@@ -8234,6 +8287,7 @@ fn plan_level_ordered(
     }
     p.push_pw_targets(plan);
     p.minmax_aggs(plan);
+    p.order_scans(plan);
     rowmarks::hoist(plan);
     crate::sql::binder::optimize::subplan_classes(&p.cat, plan);
     // A sub-select output a projection reads twice: a copy per place, each run apart
@@ -8708,6 +8762,7 @@ impl Planner<'_, '_> {
                     names: Default::default(),
                     qual: false,
                     tlist: false,
+                    joined: Default::default(),
                 }))
             })
             .collect();

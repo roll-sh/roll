@@ -100,9 +100,11 @@ impl Binder<'_> {
         let wrong = || Error::new(3586, "Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type");
         if rows {
             let FrameOffset::Rows(e) = offset else { return Err(Error::new(3596, "Window '<unnamed window>': INTERVAL can only be used with RANGE frames.").into()) };
-            let n = match self.expr(e)?.kind {
+            let n = match self.integer(e)?.kind {
                 ExprKind::Const(Value::Int(n)) => Some(n).filter(|n| *n >= 0),
                 ExprKind::Const(Value::UInt(n)) => i64::try_from(n).ok(),
+                // While the statement is prepared nobody knows it.
+                _ if matches!(e.kind, ast::ExprKind::Param(_)) && self.settings.executes == PREPARE => Some(0),
                 _ => None,
             }.ok_or_else(wrong)?;
             return Ok(Edge::Rows(if back { -n } else { n }));
@@ -137,15 +139,36 @@ impl Binder<'_> {
         if a.distinct || !a.order_by.is_empty() {
             return Err(Error::unsupported("<window function>(DISTINCT ..)").into());
         }
-        let args = self.exprs(&a.args)?;
+        let mut args = self.aggregated(a.func, &a.args)?;
+        if matches!(a.func, ast::AggregateFunc::Min | ast::AggregateFunc::Max) {
+            args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
+        }
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable, weight) = (func.ty.clone(), func.nullable, func.coercibility);
         let made = Aggregate { func: Some(Collect(Arc::new(func))), grouping: vec![], distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
         Ok(typing::weighing(self.over(WindowKind::Aggregate(made), ty, nullable, over)?, weight))
     }
 
+    /// LAG(value, how far, what else) and its like: how far is an integer, and what else of the value's type.
+    fn reached(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
+        let mut out = match list {
+            [v, _, other] => { let (a, b) = self.pair(v, other)?; vec![a, b] }
+            [v, ..] => vec![self.expr(v)?],
+            [] => vec![],
+        };
+        if let Some(n) = list.get(1) {
+            // (Of a text the digits at its beginning count, as in a LIMIT.)
+            out.insert(1, self.integer(n)?);
+        }
+        out.into_iter().map(|e| Ok(self.types.text(e)?)).collect()
+    }
+
     pub(super) fn window_call(&mut self, w: &ast::WindowCall) -> Bound<Expr> {
-        let args = self.exprs(&w.args)?;
+        let args: Vec<Expr> = match w.func {
+            ast::WindowFunc::Ntile => w.args.iter().map(|a| self.integer(a)).collect::<Bound<_>>()?,
+            ast::WindowFunc::Lag | ast::WindowFunc::Lead | ast::WindowFunc::NthValue => self.reached(&w.args)?,
+            _ => self.exprs(&w.args)?.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
+        };
         let name = ranking_name(w.func);
         let func = mysql_types::agg::Window::by_name(name).ok_or_else(|| Error::unsupported(name))?;
         let (ty, nullable) = self.types.window(func, &args);
@@ -188,7 +211,7 @@ fn ranking_name(f: ast::WindowFunc) -> &'static str {
     }
 }
 
-fn has_window(e: &Expr) -> bool {
+pub(super) fn has_window(e: &Expr) -> bool {
     e.any(&mut |e| matches!(e.kind, ExprKind::Slot(n) if n >= WINDOW_SLOTS))
 }
 

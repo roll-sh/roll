@@ -7,8 +7,10 @@ pub(crate) mod chat;
 use super::reconcile::seal_scope;
 use super::store::{self, Created, NewSandbox, SandboxRow};
 use super::{BackendError, BackendState, Desired, Seen, Size};
+use agent_proto::MachineLifetime;
 use crate::pricing::usd;
 use crate::agents::api::{machine_name, new_machine_token};
+use crate::agents::store::TemporaryRow;
 use chat::Action;
 use crate::api::{Body, Q};
 use crate::{Caller, Code, Error, Result, hash_token};
@@ -39,12 +41,16 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/sandboxes/{id}/update", post(update))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/disk", post(disk))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/ports/{port}", put(super::ports::share))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/runs", get(super::runs::list).post(super::runs::start))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}", get(super::runs::read))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}/stop", post(super::runs::stop))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/files", get(super::runs::fetch).put(super::runs::send))
         .route("/v1/code/sandboxes/visit", post(super::ports::visit))
 }
 
 /// The inventory a bot in a manager's chat may inspect. Its env never leaves the server, nor
 /// does where it runs (the backend) or what it costs roll: only its price.
-fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
+fn sandbox_summary(code: &Code, s: &SandboxRow, temporary: Option<&TemporaryRow>) -> Value {
     let backend = code.sandboxes.backend.as_deref();
     let update_available = backend.is_some_and(|b| s.update_available(b));
     json!({
@@ -71,18 +77,32 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
         // How large its disk gets by itself, and at most; null where it can't change.
         "disk_max_gb": s.disk_max_gb,
         "disk_limit_gb": s.disk_max_gb.map(|_| code.sandbox_disk_limit(s)),
+        // Minutes with nothing going on after which it goes to sleep (null: it never does), and
+        // when a temporary one is deleted unless it's used again (null: it's kept).
+        "idle_minutes": Some(code.sandbox_idle(s)).filter(|d| !d.is_zero()).map(|d| d.as_secs().div_ceil(60)),
+        "expires_at": temporary.map(|t| match t.lifetime {
+            // From the last thing that went on, not only the last command.
+            MachineLifetime::IdleMinutes(_) => t.lifetime.ends(t.used_at.max(s.last_active_at.unwrap_or(0)).max(code.agents.touched(&s.machine_id).unwrap_or(0)).max(0) as u64) as i64,
+            _ => t.ends(),
+        }),
     })
 }
 
 /// Keep the owner's billing and secret configuration out of the inventory shared with a bot.
-pub(super) fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
-    let mut v = sandbox_summary(code, s);
+fn sandbox_whole(code: &Code, s: &SandboxRow, temporary: Option<&TemporaryRow>) -> Value {
+    let mut v = sandbox_summary(code, s, temporary);
     v["secrets_by"] = json!(s.secrets_by);
     v["secrets_dropped"] = json!(s.secrets_dropped);
     v["secrets_unset"] = json!(s.secrets_unset);
     v["account"] = json!(s.account);
     v["plan_limit"] = json!(s.plan_limit);
     v
+}
+
+/// One sandbox as its owner reads it.
+pub(super) fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
+    let m = crate::agents::store::machine(code.db.sql(), &s.machine_id).ok().flatten();
+    sandbox_whole(code, s, m.and_then(|m| m.temporary).as_ref())
 }
 
 /// A sandbox's error as its owner reads it. The reconciler records only roll's own words (and a
@@ -147,8 +167,11 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     let o = chat::owner(&code, &caller, &owner)?;
     let rows = store::live(code.db.sql(), &o.id)?;
     let max = code.sandbox_max(&o.id);
-    let view = if caller.bot().is_some() { sandbox_summary } else { sandbox_json };
-    let sandboxes: Vec<Value> = rows.iter().map(|s| view(&code, s)).collect();
+    let view = if caller.bot().is_some() { sandbox_summary } else { sandbox_whole };
+    // One read for all of them: this list is asked for all the time.
+    let temporary: std::collections::HashMap<String, TemporaryRow> =
+        crate::agents::store::temporary_machines(code.db.sql(), &o.id)?.into_iter().filter_map(|m| Some((m.id, m.temporary?))).collect();
+    let sandboxes: Vec<Value> = rows.iter().map(|s| view(&code, s, temporary.get(&s.machine_id))).collect();
     Ok(Json(json!({
         "sandboxes": sandboxes,
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
@@ -173,7 +196,20 @@ fn requested_size<'a>(code: &'a Code, value: Option<&Value>) -> Result<&'a Size>
     .ok_or_else(|| Error::Invalid(format!("size is one of {}", sizes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "))))
 }
 
-/// `POST …/sandboxes {name?, size?, copy_of?, env?, secrets?, project?, role?, color?, tags?, temporary?}`: a
+/// The longest a sandbox may ask to stay up with nothing going on, in minutes.
+const MAX_IDLE_MINUTES: u64 = 24 * 60;
+
+fn idle_minutes(b: &Value) -> Result<Option<u32>> {
+    match b.get("idle_minutes") {
+        None | Some(Value::Null) => Ok(None),
+        Some(n) => match n.as_u64().filter(|n| (1..=MAX_IDLE_MINUTES).contains(n)) {
+            Some(n) => Ok(Some(n as u32)),
+            None => Err(Error::Invalid(format!("idle_minutes is 1 to {MAX_IDLE_MINUTES}"))),
+        },
+    }
+}
+
+/// `POST …/sandboxes {name?, size?, copy_of?, env?, secrets?, project?, role?, color?, tags?, temporary?, idle_minutes?}`: a
 /// machine and its sandbox (with the machine's role, colour, tags and lifetime, as `PATCH
 /// …/machines/{machine}` takes them), created
 /// in the background (`status: creating` until the backend runs it). On roll's machines it bills
@@ -194,10 +230,17 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
     let cfg = &code.config.sandboxes;
     let mut size = requested_size(&code, b.get("size"))?.clone();
     if let Some(bot) = caller.bot() {
-        if b.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size"))) {
-            return Err(Error::Invalid("A bot can request a sandbox by name and size only.".into()));
+        if b.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size" | "temporary" | "idle_minutes"))) {
+            return Err(Error::Invalid("A bot can request a sandbox by name, size, temporary and idle_minutes only.".into()));
         }
-        return chat::propose(&code, bot, &o, Action::Create { name, size: size.name });
+        let lifetime = match b.get("temporary") {
+            None | Some(Value::Null) => None,
+            Some(t) => {
+                crate::agents::api::machine_patch(&json!({ "temporary": t }))?;
+                Some(serde_json::from_value(t.clone()).ok().filter(|l| !matches!(l, MachineLifetime::At(_))).ok_or_else(|| Error::Invalid("A bot can make a sandbox temporary with {idle_minutes} or {idle_hours} only.".into()))?)
+            }
+        };
+        return chat::propose(&code, bot, &o, Action::Create { name, size: size.name, lifetime, idle_minutes: idle_minutes(&b)? });
     }
     let env = parse_env(b.get("env"))?;
     // The machine's role, colour, tags and lifetime, checked before anything is made.
@@ -208,6 +251,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
         }
     }
     let look = if look.is_empty() { None } else { Some(crate::agents::api::machine_patch(&Value::Object(look))?) };
+    let idle_minutes = idle_minutes(&b)?;
     let project = match b.get("project") {
         None | Some(Value::Null) => None,
         Some(Value::String(p)) if !p.is_empty() && p.len() <= 64 => Some(p.clone()),
@@ -325,6 +369,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, hea
         project: project.as_deref(),
         copy_of: copy.as_ref().map(|s| s.id.as_str()),
         nonce: nonce.as_deref(),
+        idle_minutes,
     };
     let (s, mut m) = match store::create(code.db.sql(), &new)? {
         Created::Ok(s, m) => (s, m),
@@ -516,6 +561,12 @@ async fn lifecycle(code: &Code, owner_id: &str, id: &str, desired: Desired) -> R
     let s = find(code, owner_id, id)?;
     if s.desired == Desired::Deleted {
         return Err(Error::Conflict(format!("sandbox {id} is being deleted")));
+    }
+    // Stopped by hand, a temporary one has its idle time from now.
+    if desired == Desired::Stopped
+        && let Some(m) = crate::agents::store::machine(code.db.sql(), &s.machine_id)?
+    {
+        crate::agents::api::used(code, &m).await;
     }
     let s = want(code, owner_id, id, desired).await?.ok_or_else(|| Error::NotFound(format!("sandbox {id}")))?;
     Ok(Json(sandbox_json(code, &s)))

@@ -35,7 +35,8 @@ impl Cuts {
     /// new databases and branches are refused at the bound.
     pub const NOW: Option<Cuts> = None;
 
-    /// **Proposed** (2026-12-27): a week, and never less than a day.
+    /// **Decided** by the user on 2026-12-27: a week before anything is cut, and the last day always stays. The steps between are
+    /// proposed.
     pub fn proposed() -> Cuts {
         Cuts { grace_ms: 7 * DAY_MS, reach: [14, 7, 5, 3, 2, 1].map(|d| d * DAY_MS).into() }
     }
@@ -119,7 +120,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn crowded(&self) -> Result<Vec<String>> {
+    pub(crate) fn crowded(&self) -> Result<Vec<String>> {
         Ok(self.sql().query("SELECT account FROM crowded ORDER BY account", params![], |r| r.get(0))?)
     }
 

@@ -49,6 +49,7 @@ import { Address, askedOf, cardHref } from "../resource/address";
 import { meanwhile } from "./closed";
 import { cardOfAddress, Coming, ComingOver } from "../resource/coming";
 import { opensPage, type CardKind, type PageCard } from "../resource/page";
+import { CardSidebar } from "../resource/side";
 import { canvasOf, cardOf } from "../resource/calm";
 import { confirmAction } from "../confirm-dialog";
 import { forgetKnown } from "@/lib/known";
@@ -110,6 +111,7 @@ const WITH_COLUMN = 940;
 const FIRST = { x: 48, y: 48 };
 /** The same list each time, or every click draws every card anew. */
 const NOTHING_STAGED: Staged[] = [];
+const NO_CARDS: ReadonlyMap<string, PageCard> = new Map();
 const EVERY_KIND: ReadonlySet<ResourceKind> = new Set(RESOURCE_KINDS);
 /** Where the Secrets card goes until somebody puts it somewhere: in a gap among the cards here, or beside the first one. */
 const secretsBeside = (cards: readonly Card[]) => spotWithin(cards) ?? (cards.length ? spotNear([...cards], { x: cards[0].x + CARD_W + GAP_X, y: cards[0].y }) : FIRST);
@@ -805,6 +807,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     <AppShell
       bleed
       crumbOnPhone
+      sidebar={<CardSidebar address={address} id={project.id} project={project} cards={canvas ? pageCards : NO_CARDS} />}
       crumb={
         <>
           <ProjectCrumb project={project} org={owningOrg} settings={() => settings()} />
@@ -1161,10 +1164,7 @@ function ProjectLoading({ id, address, canvas }: { id: string; address: Address;
     if (page) ResourcePages.warm();
   }, [page]);
   return (
-    <AppShell
-      bleed
-      crumb={<SkeletonCrumb />}
-    >
+    <AppShell bleed sidebar={<CardSidebar address={address} id={canvas ? id : ""} />} crumb={<SkeletonCrumb />}>
       {page ? (
         <Coming address={address} id={id} />
       ) : (

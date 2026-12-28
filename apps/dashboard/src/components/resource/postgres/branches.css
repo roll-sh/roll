@@ -1,0 +1,338 @@
+/* Branches: what came from what, and what each of them takes. */
+.pgb-list {
+  flex: 1;
+  min-height: 0;
+  padding: 0 calc(var(--pad) - 12px) 28px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.pgb-head,
+.pgb-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(170px, 21cqw, 280px) clamp(130px, 14cqw, 190px) 84px;
+  align-items: center;
+  column-gap: clamp(16px, 2.4cqw, 40px);
+  padding: 0 12px;
+}
+.pgb-head {
+  height: 32px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pgb-head > span:nth-child(4) {
+  text-align: right;
+}
+.pgb-branch {
+  position: relative;
+  border-radius: 10px;
+}
+.pgb-branch[data-selected] {
+  background: color-mix(in oklab, var(--fg) 3.5%, transparent);
+}
+.pgb-row {
+  position: relative;
+  min-height: 62px;
+}
+.pgb-hit {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.pgb-branch:not([data-selected]) .pgb-hit:hover {
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+.pgb-hit:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.pgb-row > :not(.pgb-hit) {
+  position: relative;
+  min-width: 0;
+  pointer-events: none;
+}
+.pgb-row :is(button, [title]) {
+  pointer-events: auto;
+}
+.pgb-row small {
+  display: block;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pgb-row b {
+  font-weight: 470;
+  font-variant-numeric: tabular-nums;
+}
+.pgb-row .pg-money {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.pgb-name {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-left: var(--in);
+}
+.pgb-name > div {
+  min-width: 0;
+}
+.pgb-name > div > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.pgb-name strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 540;
+  letter-spacing: -0.015em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pgb-name em {
+  color: var(--muted);
+  font-style: normal;
+  font-weight: 400;
+}
+.pgb-name .pg-more {
+  margin: -3px 0;
+}
+.pgb-branch:is(:hover, [data-selected]) .pg-more {
+  opacity: 1;
+}
+.pgb-name .rp-copy {
+  margin-left: -7px;
+}
+/* The branch itself: full while it runs, a ring while it sleeps. */
+.pgb-name > i {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--kind);
+}
+.pgb-name > i[data-state="suspended"] {
+  background: var(--canvas);
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--kind) 55%, var(--raised));
+}
+.pgb-name > i:is([data-state="busy"], [data-state="starting"]) {
+  background: var(--accent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+.pgb-name > i[data-state="bad"] {
+  background: var(--danger);
+}
+/* From one dot to the next, behind everything in the row. */
+.pgb-rails {
+  position: absolute;
+  inset: 0 auto 0 16px;
+  pointer-events: none;
+}
+.pgb-rails i {
+  --rail: 1px solid color-mix(in oklab, var(--kind) 38%, var(--raised));
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.pgb-rails i[data-more] {
+  border-left: var(--rail);
+}
+.pgb-rails i[data-turn]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -1px;
+  width: 19px;
+  height: 31px;
+  border-bottom: var(--rail);
+  border-left: var(--rail);
+  border-bottom-left-radius: 9px;
+}
+.pgb-rails i[data-turn]:not([data-more])::before {
+  left: 0;
+}
+.pgb-rails i[data-starts] {
+  top: 36px;
+  border-left: var(--rail);
+}
+.pgb-naming .pgb-rails i[data-turn]::before {
+  height: 25px;
+}
+.pgb-size {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 10px;
+}
+.pgb-size em {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  overflow: hidden;
+}
+.pgb-size em i {
+  display: block;
+  height: 100%;
+  background: color-mix(in oklab, var(--kind) 62%, var(--raised));
+  transform-origin: left;
+  transition: transform 260ms var(--ease-out-soft);
+}
+.pgb-branch[data-selected] .pgb-size em i {
+  background: var(--kind);
+}
+.pgb-now [data-bad] {
+  color: var(--danger);
+}
+.pgb-failed {
+  padding: 0 12px 10px calc(var(--in) + 35px);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.pgb-failed .pg-small {
+  margin-left: 4px;
+  color: var(--accent);
+}
+.pgb-chosen {
+  padding: 0 12px 12px calc(var(--in) + 26px);
+  animation: pgb-in 200ms var(--ease-out-soft);
+}
+.pgb-chosen > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.pgb-chosen .rp-place {
+  gap: 7px;
+  color: var(--soft);
+  font-size: 12.5px;
+}
+.pgb-chosen .rp-place:hover {
+  color: var(--fg);
+}
+.pgb-chosen .rp-place:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.pgb-chosen .rp-place[data-bad]:hover {
+  color: var(--danger);
+}
+.pgb-chosen p {
+  overflow: hidden;
+  padding: 6px 9px 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+}
+.pgb-chosen p b {
+  color: var(--soft);
+  font-weight: 470;
+}
+@keyframes pgb-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+.pgb-naming {
+  padding: 0 12px;
+}
+.pgb-fields {
+  display: flex;
+  align-items: center;
+  height: 50px;
+  gap: 6px;
+  padding-left: 12px;
+  white-space: nowrap;
+}
+.pgb-fields > span {
+  overflow: hidden;
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+.pgb-fields > span[data-bad] {
+  color: var(--danger);
+}
+.pgb-first {
+  max-width: 60ch;
+  padding: 22px 12px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.pgb-gone {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding: 14px 12px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.pgb .pg-only {
+  padding-right: 9px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pgb-chosen,
+  .pgb-name > i {
+    animation: none !important;
+  }
+  .pgb-size em i {
+    transition: none;
+  }
+}
+/* The name and its size, and under them what it does and costs. */
+@container rb (max-width: 760px) {
+  .pgb-head {
+    display: none;
+  }
+  .pgb-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 2px;
+    min-height: 74px;
+    padding-block: 11px;
+  }
+  .pgb-size {
+    display: block;
+    text-align: right;
+  }
+  .pgb-size em {
+    display: none;
+  }
+  .pgb-now {
+    grid-row: 2;
+    overflow: hidden;
+    padding-left: calc(var(--in) + 23px);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pgb-row .pgb-now > small {
+    display: inline;
+  }
+  .pgb-now small:not(:empty)::before {
+    content: " · ";
+  }
+  .pgb-row .pgb-now b {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 400;
+  }
+  .pgb-row .pgb-now b[data-bad] {
+    color: var(--danger);
+  }
+  .pgb-row .pg-money {
+    color: var(--muted);
+    font-size: 12px;
+  }
+}
+@media (pointer: coarse) {
+  .pgb-chosen .rp-place {
+    min-height: 40px;
+  }
+}

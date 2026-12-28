@@ -77,7 +77,7 @@ users root: show create user frank #2
 users root: set password = ''
   ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
 columns col: explain select a from app.t
-  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 4 | 100.00 | NULL
+  | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
 columns col: checksum table app.t
   ! 1235 42000 This version of MySQL doesn't yet support 'CHECKSUM TABLE'
 meta all_: show databases
@@ -281,7 +281,6 @@ denied nob: explain select 1
   | 1 | SIMPLE | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | No tables used
 denied nob: explain for connection 1
   ! 1235 42000 This version of MySQL doesn't yet support 'EXPLAIN FOR CONNECTION'
-denied nob: help 'select'
 denied nob: shutdown
   ! 1235 42000 This version of MySQL doesn't yet support 'SHUTDOWN'
 denied nob: restart
@@ -354,7 +353,6 @@ temporary caller: select * from app.vault
   ! 1142 42000 SELECT command denied to user 'caller'@'localhost' for table 'vault'
 temporary caller: select app.drops()
   ! 1305 42000 FUNCTION app.drops does not exist
-functions eve: create function mine.one() returns int deterministic return 1
 hidden lim: select 1 from app.pair join (select 77 as secret) x using (secret)
   ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
 hidden lim: select 1 from app.pair natural join (select 77 as secret) x

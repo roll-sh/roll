@@ -434,6 +434,8 @@ def mgmt(method, path, body=None):
 def default_exchange_permission():
     # The default exchange is checked as amq.default: an empty write pattern doesn't let a user
     # publish to it, and binding to it is refused before the read check.
+    if "MGMT_URL" not in os.environ:
+        return "skipped: its users are made over the management API, and there's no MGMT_URL"
     q = f"{P}.amq-default"
     c = connect()
     ch = c.channel()

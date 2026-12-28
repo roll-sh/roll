@@ -7,7 +7,7 @@
 import { Check, ChevronRight, Plus, X } from "lucide-react";
 import { useState, type CSSProperties, type KeyboardEvent } from "react";
 import { MACHINE_COLORS, type Machine, type MachineColor, type MachineLifetime, type MachineRole, type MachineStyle } from "@/lib/agents-api";
-import { checkTags, DEFAULT_LIFETIME, IDLE_CHOICES, isPreset, lifetimeLabel, MAX_ROLE, MAX_TAG, parseRole, PRESET_ROLES, ROLE_LABEL, ROLE_MEANS, roleLabel } from "@/lib/machine-roles";
+import { checkTags, DEFAULT_LIFETIME, IDLE_CHOICES, isPreset, lifetimeLabel, MAX_ROLE, MAX_TAG, parseRole, PRESET_ROLES, ROLE_LABEL, ROLE_MEANS, roleLabel, WHEN_IDLE } from "@/lib/machine-roles";
 import { useGatewayManage } from "./gateway/manage";
 import { useGatewayPlan } from "./gateway/shared";
 import { tint } from "./identity";
@@ -162,24 +162,27 @@ export function TagsField({ value, onChange }: { value: readonly string[]; onCha
 }
 
 const AT = "at";
+const IDLE = "idle";
 const toLocal = (ms: number) => {
   const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60_000);
   return d.toISOString().slice(0, 16);
 };
 
-/** Temporary: off, or a lifetime ("delete N hours after last used", or "delete at <date>"). */
-export function LifetimePicker({ value, onChange, sandbox }: { value: MachineLifetime | null; onChange: (l: MachineLifetime | null) => void; sandbox: boolean }) {
+/** Temporary: off, or a lifetime ("delete after 30 idle minutes" for a sandbox, "N hours after last used", or "at <date>"). */
+export function LifetimePicker({ value, onChange, sandbox, start = DEFAULT_LIFETIME }: { value: MachineLifetime | null; onChange: (l: MachineLifetime | null) => void; sandbox: boolean; /** What turning it on sets. */ start?: MachineLifetime }) {
   const on = !!value;
-  const choice = !value ? null : "at" in value ? AT : String(value.idle_hours);
+  const choice = !value ? null : "at" in value ? AT : "idle_minutes" in value ? IDLE : String(value.idle_hours);
   const hours = value && "idle_hours" in value && !(IDLE_CHOICES as readonly number[]).includes(value.idle_hours) ? [value.idle_hours] : [];
+  const idle = value && "idle_minutes" in value ? value : WHEN_IDLE;
   const options = [
+    ...(sandbox ? [{ value: IDLE, label: lifetimeLabel(idle) }] : []),
     ...[...IDLE_CHOICES, ...hours].map((h) => ({ value: String(h), label: lifetimeLabel({ idle_hours: h }) })),
     { value: AT, label: "Delete on a date…" },
   ];
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <label className="flex items-center gap-2 text-[12.5px] text-muted">
-        <Switch size="sm" checked={on} onCheckedChange={(c) => onChange(c ? DEFAULT_LIFETIME : null)} aria-label="Temporary" />
+        <Switch size="sm" checked={on} onCheckedChange={(c) => onChange(c ? start : null)} aria-label="Temporary" />
         Temporary
       </label>
       {value && (
@@ -189,7 +192,7 @@ export function LifetimePicker({ value, onChange, sandbox }: { value: MachineLif
             className="w-64"
             value={choice}
             options={options}
-            onChange={(v) => onChange(v === AT ? { at: Date.now() + 7 * 86_400_000 } : { idle_hours: Number(v) })}
+            onChange={(v) => onChange(v === IDLE ? idle : v === AT ? { at: Date.now() + 7 * 86_400_000 } : { idle_hours: Number(v) })}
           />
           {"at" in value && (
             <input
@@ -208,7 +211,7 @@ export function LifetimePicker({ value, onChange, sandbox }: { value: MachineLif
       )}
       {value && (
         <p className="max-w-[56ch] text-[12px] leading-snug text-subtle">
-          {sandbox ? "Then it's deleted, with anything not pushed on it" : "Then it's unlinked from roll; nothing on its disk is touched"}. You get a notice an hour before, and Keep takes the lifetime off. While it hosts the gateway or runs threads, it waits and asks.
+          {sandbox ? "Then it's deleted, unless it has work that isn't pushed" : "Then it's unlinked from roll; nothing on its disk is touched"}. {choice === IDLE ? "A running command, an agent at work or an open terminal keeps it" : "You're told before"}, and Keep takes the lifetime off. While it hosts the gateway or runs threads, it waits and asks.
         </p>
       )}
     </div>
@@ -284,9 +287,9 @@ export function SandboxLookFields({ value, onChange }: { value: SandboxLook; onC
   return (
     <fieldset className="flex flex-col gap-2.5 rounded-xl border border-line px-3 py-2.5" data-sandbox-look>
       <legend className="sr-only">Role, colour and lifetime</legend>
-      <RolePicker value={value.role ?? undefined} onChange={(role) => onChange({ ...value, role, temporary: role === "temporary" && !value.temporary ? DEFAULT_LIFETIME : value.temporary })} />
+      <RolePicker value={value.role ?? undefined} onChange={(role) => onChange({ ...value, role, temporary: role === "temporary" && !value.temporary ? WHEN_IDLE : value.temporary })} />
       <MachineColorPicker value={value.color ?? undefined} onChange={(c) => onChange({ ...value, color: c ?? null })} />
-      <LifetimePicker value={value.temporary} sandbox onChange={(temporary) => onChange({ ...value, temporary })} />
+      <LifetimePicker value={value.temporary} sandbox start={WHEN_IDLE} onChange={(temporary) => onChange({ ...value, temporary })} />
     </fieldset>
   );
 }

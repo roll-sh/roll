@@ -5,6 +5,7 @@ mod common;
 
 use bytes::Bytes;
 use common::{Parts, S3, node};
+use pg_storage::Objects;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use sqlite_store::{Db, Error, MAX_PAGES, PAGE, Store, StoreConfig};
 use std::sync::Arc;
@@ -379,6 +380,137 @@ async fn failing_requests_lose_nothing() {
     assert!(db.snapshot().unwrap().read(&all).await.unwrap() == now);
     db.close().await.unwrap();
     assert!(failed > 10, "{failed} refused, {lost} closes failed");
+}
+
+/// The manifest can't be written for minutes, while the log can. The open database ends with the first state that isn't stored
+/// (`tests/back.rs` has why). Nobody is told that a commit failed that may be stored, and nothing is asked of storage but by whoever opens it.
+#[tokio::test(start_paused = true)]
+async fn a_state_that_isnt_stored_ends_the_open_database_and_costs_no_commit() {
+    let s3 = S3::new(TRIP);
+    let cfg = StoreConfig { flush_commits: 5, spill_bytes: 40 * PAGE, ..Default::default() };
+    let (store, mut db) = fresh(&s3, "away", cfg).await;
+    // (Its first commits go into the manifest, then it writes to the log.)
+    for v in 1..=4 {
+        commit(&db, [(1, image(v)), (2, image(100))], 2).await;
+    }
+    *s3.away.lock() = Some("manifest.json");
+    let began = tokio::time::Instant::now();
+    commit(&db, [(1, image(5))], 2).await;
+    // The flush is at its state now.
+    tokio::time::sleep(4 * TRIP).await;
+    let mut w = db.write(None, SOON).await.unwrap();
+    w.put(vec![(1, image(6))]).await.unwrap();
+    let sixth = w.commit(vec![], 2).await.unwrap().version;
+    let waits = tokio::spawn({
+        let db = db.clone();
+        async move { db.durable(sixth).await }
+    });
+    assert_eq!(db.snapshot().unwrap().read(&[1]).await.unwrap()[0], image(5), "it's read meanwhile");
+    tokio::time::timeout(DAY, db.lost()).await.expect("it goes on with a stack that may not be the stored one");
+    println!("given up {:.1?} after the last commit, {} requests refused", began.elapsed(), s3.refused.swap(0, Relaxed));
+    assert!(matches!(db.snapshot(), Err(Error::Storage(_))));
+    assert!(matches!(db.write(None, SOON).await, Err(Error::Storage(_))));
+    assert!(!waits.is_finished(), "the log says what became of a commit, not the state");
+    drop(db);
+    for _ in 0..10 {
+        assert!(matches!(store.open("sqlite/a").await, Err(Error::Storage(_))));
+    }
+    let heard = waits.await.unwrap();
+    assert!(matches!(heard, Ok(()) | Err(Error::Unknown)), "{heard:?}");
+    let asked = s3.refused.swap(0, Relaxed);
+    println!("{asked} requests for 10 opens, and the sixth commit heard {heard:?}");
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(asked <= 20 && s3.refused.load(Relaxed) == 0, "{asked}, then {}", s3.refused.load(Relaxed));
+
+    *s3.away.lock() = None;
+    db = store.open("sqlite/a").await.unwrap();
+    let read = db.snapshot().unwrap().read(&[1, 2]).await.unwrap();
+    assert!(read[0] == image(6) || read[0] == image(5) && heard.is_err(), "an acknowledged commit is gone");
+    assert_eq!(read[1], image(100));
+
+    // One that brings its own layers names them first. It isn't in the log yet, so that it failed is the truth.
+    for v in 11..=13 {
+        commit(&db, [(1, image(v))], 2).await;
+    }
+    *s3.away.lock() = Some("manifest.json");
+    let mut w = db.write(None, SOON).await.unwrap();
+    w.put((1..=100).map(|p| (p, image(200))).collect()).await.unwrap();
+    assert!(matches!(w.commit(vec![], 100).await, Err(Error::Storage(_))));
+    db.lost().await;
+    drop(db);
+    *s3.away.lock() = None;
+    db = store.open("sqlite/a").await.unwrap();
+    let now = db.snapshot().unwrap();
+    assert_eq!((now.pages(), now.read(&[1, 2]).await.unwrap()), (2, vec![image(13), image(100)]));
+}
+
+/// A large commit names its layers in the manifest before it's in the log. If its client goes away then, at whatever moment, or its
+/// node dies, the database rests afterwards as if nobody had come: nothing names them, and a close or a wake-up has nothing to write.
+#[tokio::test(start_paused = true)]
+async fn a_large_commit_that_never_came_leaves_nothing() {
+    let s3 = S3::new(TRIP);
+    let cfg = StoreConfig { spill_bytes: 40 * PAGE, ..Default::default() };
+    let (mut store, mut db) = fresh(&s3, "gone", cfg.clone()).await;
+    commit(&db, (1..=30).map(|p| (p, image(p as u8))), 30).await;
+    db.close().await.unwrap();
+    db = store.open("sqlite/a").await.unwrap();
+    let objects = Objects::over(s3.clone(), "gone");
+    *s3.answers.lock() = TRIP;
+    let mut halfway = 0;
+    for died in [false, true] {
+        for step in 0..40 {
+            let mut w = db.write(None, SOON).await.unwrap();
+            w.put((1..=100).map(|p| (p, image(200))).collect()).await.unwrap();
+            // (It has two or three layers by now.)
+            let done = tokio::time::timeout(TRIP / 4 * step, w.commit(vec![], 100)).await.is_ok();
+            assert!(!done || step > 4, "it takes some requests");
+            if done {
+                break;
+            }
+            let layers = async || objects.list("dblog/t/sqlite/a/o/").await.unwrap().into_iter().map(|o| o.0).collect::<Vec<_>>();
+            let text = async || String::from_utf8(objects.get("dblog/t/sqlite/a/manifest.json").await.unwrap().unwrap().to_vec()).unwrap();
+            if died {
+                drop(db);
+                let (named, there) = (text().await, layers().await);
+                halfway += u32::from(there.iter().any(|k| named.contains(k.as_str())));
+                store = node(&s3, "gone", cfg.clone()).await;
+                db = store.open("sqlite/a").await.unwrap();
+            } else {
+                // (The node goes on; the first write may still have to be known of.)
+                halfway += u32::from({
+                    let named = text().await;
+                    layers().await.iter().any(|k| named.contains(k.as_str()))
+                });
+                db.settled().await;
+                s3.take();
+            }
+            assert_eq!(db.snapshot().unwrap().pages(), 30);
+            db.close().await.unwrap();
+            assert!(died || s3.take()[2] == 0, "step {step}: it didn't rest");
+            let named = text().await;
+            assert!(layers().await.iter().all(|k| !named.contains(k.as_str())), "died: {died}, step {step}: layers that nobody needs are named");
+            // (What wakes up next writes nothing.)
+            db = store.open("sqlite/a").await.unwrap();
+            db.snapshot().unwrap().read(&[1]).await.unwrap();
+            db.close().await.unwrap();
+            let before = text().await;
+            db = store.open("sqlite/a").await.unwrap();
+            db.snapshot().unwrap().read(&[1]).await.unwrap();
+            db.close().await.unwrap();
+            assert!(text().await == before, "died: {died}, step {step}: a wake-up wrote something");
+            db = store.open("sqlite/a").await.unwrap();
+        }
+        assert!(std::mem::take(&mut halfway) > 0, "died: {died}: nobody went away while they were named");
+        // The last one was through.
+        db.close().await.unwrap();
+        db = store.open("sqlite/a").await.unwrap();
+        assert_eq!(db.snapshot().unwrap().pages(), 100);
+        let v = db.write(None, SOON).await.unwrap().commit(vec![(1, image(1))], 30).await.unwrap().version;
+        db.durable(v).await.unwrap();
+        db.settled().await;
+        db.close().await.unwrap();
+        db = store.open("sqlite/a").await.unwrap();
+    }
 }
 
 /// A layer over 8 MB is uploaded in parts. However such an upload fails, no page is lost, no manifest names

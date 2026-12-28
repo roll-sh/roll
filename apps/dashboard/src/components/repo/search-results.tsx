@@ -2,6 +2,7 @@ import { Link } from "@/components/link";
 import type { SearchResult } from "@/lib/code-api";
 import { groupMatches, highlightRanges, overlayNote, searchLinkRev, splitHighlights } from "@/lib/ai-review";
 import { contextRows } from "@/lib/search-context";
+import { listHead } from "./list-look";
 import { blobHref } from "./paths";
 
 /**
@@ -46,8 +47,8 @@ export function SearchResults({
   if (!files.length) {
     return (
       <div className="space-y-2">
-        <p className="rounded-xl border border-line bg-panel px-5 py-6 text-[13px] text-subtle">
-          {result.truncated ? "Nothing yet" : "No matches"} for <span className="font-mono text-muted">{query.q}</span> in {result.files_scanned.toLocaleString()} file
+        <p className="px-5 py-[10vh] text-center text-[13.5px] text-muted">
+          {result.truncated ? "Nothing yet" : "No matches"} for <span className="font-mono text-fg">{query.q}</span> in {result.files_scanned.toLocaleString()} file
           {result.files_scanned === 1 ? "" : "s"}
           {result.truncated ? <>, and there are more to look through{further && <> · {further}</>}</> : "."}
         </p>
@@ -77,24 +78,24 @@ export function SearchResults({
       </p>
       {note && <p className="text-[11px] text-subtle">{note}</p>}
       {files.map((f) => (
-        <section key={f.path} className="overflow-hidden rounded-xl border border-line bg-panel">
-          <h3 className="border-b border-line px-4 py-2 font-mono text-[12px]">
-            <Link href={blobHref(repo, rev, f.path)} className="inline-flex min-h-6 items-center text-fg hover:text-accent">
+        <section key={f.path}>
+          <h3 className={`${listHead} font-mono text-[12.5px]`}>
+            <Link href={blobHref(repo, rev, f.path)} className="inline-flex min-h-6 items-center min-w-0 truncate text-fg hover:underline">
               {f.path}
             </Link>
-            <span className="ml-2 text-subtle">{f.matches.length}</span>
+            <span className="text-subtle">{f.matches.length}</span>
           </h3>
           <ol className="py-1 font-mono text-[12px] leading-6">
             {contextRows(f.matches).map((m, k) =>
               m.gap ? (
-                <li key={`gap${k}`} aria-hidden className="px-4 text-subtle select-none">
+                <li key={`gap${k}`} aria-hidden className="px-3 text-subtle select-none">
                   <span className="inline-block w-10 text-right">⋯</span>
                 </li>
               ) : (
               <li key={m.line}>
                 {/* A match is a link to its line; the lines around it aren't (one stop a match). */}
                 {m.hit ? (
-                  <Link href={`${blobHref(repo, rev, f.path)}#L${m.line}`} className="flex gap-3 px-4 transition hover:bg-panel-2/60">
+                  <Link href={`${blobHref(repo, rev, f.path)}#L${m.line}`} className="flex gap-3 px-3 transition rounded-md hover:bg-fg/[0.035]">
                   <span className={`w-10 shrink-0 text-right tabular-nums select-none ${m.hit ? "text-muted" : "text-subtle"}`}>{m.line}</span>
                   <span className={`min-w-0 truncate whitespace-pre ${m.hit ? "text-muted" : "text-subtle"}`}>
                     {(m.hit ? splitHighlights(m.text, highlightRanges(m.text, query.q, query)) : [{ text: m.text, hit: false }]).map((s, i) =>
@@ -109,7 +110,7 @@ export function SearchResults({
                   </span>
                 </Link>
                 ) : (
-                  <div className="flex gap-3 px-4">
+                  <div className="flex gap-3 px-3">
                   <span className={`w-10 shrink-0 text-right tabular-nums select-none ${m.hit ? "text-muted" : "text-subtle"}`}>{m.line}</span>
                   <span className={`min-w-0 truncate whitespace-pre ${m.hit ? "text-muted" : "text-subtle"}`}>
                     {(m.hit ? splitHighlights(m.text, highlightRanges(m.text, query.q, query)) : [{ text: m.text, hit: false }]).map((s, i) =>

@@ -1,0 +1,1373 @@
+> CREATE SCHEMA a365once
+-- CREATE SCHEMA
+
+> SET search_path = a365once
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE SEQUENCE s
+-- CREATE SEQUENCE
+
+> CREATE TABLE src (id int, t text)
+-- CREATE TABLE
+
+> INSERT INTO src SELECT g, chr(96 + g % 3) FROM generate_series(1, 6) g
+-- INSERT 0 6
+
+> ANALYZE src
+-- ANALYZE
+
+> CREATE FUNCTION nv() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nt() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN chr(97 + (nextval('s') % 3)::int); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION r() RETURNS text LANGUAGE sql AS $$ SELECT (nextval('s') - 1) || ' drawn' || left(setval('s', 1, false)::text, 0) $$
+-- CREATE FUNCTION
+
+> SELECT r()
+r:text
+0 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, sum(nv() % 2), count(*) FROM src GROUP BY 1 ORDER BY 1
+k:int8 | sum:numeric | count:int8
+0 | 0 | 3
+1 | 3 | 3
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, max(nv() % 2 + 10), count(*) FILTER (WHERE nv() % 2 = 1) FROM src GROUP BY 1 ORDER BY 1
+k:int8 | max:int8 | count:int8
+0 | 10 | 0
+1 | 11 | 3
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, array_agg(id ORDER BY nv() % 2, id) FROM src GROUP BY 1 ORDER BY 1
+k:int8 | array_agg:int4[]
+0 | {2,4,6}
+1 | {1,3,5}
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nt() AS k, count(*), min(nt()) FROM src GROUP BY 1 ORDER BY 1
+k:text | count:int8 | min:text
+a | 2 | a
+b | 2 | b
+c | 2 | c
+-- SELECT 3
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nt() COLLATE "C" AS k, count(*), min(nt() COLLATE "C") FROM src GROUP BY 1 ORDER BY 1
+k:text | count:int8 | min:text
+a | 2 | a
+b | 2 | b
+c | 2 | c
+-- SELECT 3
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, id % 2 AS m, count(*) FROM src GROUP BY ROLLUP (1, 2) ORDER BY 1, 2
+k:int8 | m:int4 | count:int8
+0 | 0 | 3
+0 | NULL | 3
+1 | 1 | 3
+1 | NULL | 3
+NULL | NULL | 6
+-- SELECT 5
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, id % 2 AS m, count(*) FROM src GROUP BY CUBE (1, 2) ORDER BY 1, 2
+k:int8 | m:int4 | count:int8
+0 | 0 | 3
+0 | NULL | 3
+1 | 1 | 3
+1 | NULL | 3
+NULL | 0 | 3
+NULL | 1 | 3
+NULL | NULL | 6
+-- SELECT 7
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, id % 2 AS m, count(*), sum(nv() % 2) FROM src GROUP BY GROUPING SETS ((1), (2), (1, 2), ()) ORDER BY 1, 2
+k:int8 | m:int4 | count:int8 | sum:numeric
+0 | 0 | 3 | 0
+0 | NULL | 3 | 0
+1 | 1 | 3 | 3
+1 | NULL | 3 | 3
+NULL | 0 | 3 | 0
+NULL | 1 | 3 | 3
+NULL | NULL | 6 | 3
+-- SELECT 7
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, t, count(DISTINCT id) FROM src GROUP BY ROLLUP (1, 2) ORDER BY 1, 2
+k:int8 | t:text | count:int8
+0 | ` | 1
+0 | a | 1
+0 | b | 1
+0 | NULL | 3
+1 | ` | 1
+1 | a | 1
+1 | b | 1
+1 | NULL | 3
+NULL | NULL | 6
+-- SELECT 9
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT nv() % 2 AS k, t, count(*) FROM src GROUP BY ROLLUP (1, 2) ORDER BY 1, 2
+k:int8 | t:text | count:int8
+0 | ` | 1
+0 | a | 1
+0 | b | 1
+0 | NULL | 3
+1 | ` | 1
+1 | a | 1
+1 | b | 1
+1 | NULL | 3
+NULL | NULL | 6
+-- SELECT 9
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT nv() % 2 AS k, sum(nv() % 2), count(*) FROM src GROUP BY 1 ORDER BY 1
+k:int8 | sum:numeric | count:int8
+0 | 0 | 3
+1 | 3 | 3
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT nv() % 2 AS k, count(DISTINCT id), string_agg(t, '' ORDER BY t, id) FROM src GROUP BY 1 ORDER BY 1
+k:int8 | count:int8 | string_agg:text
+0 | 3 | `ab
+1 | 3 | `ab
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT count(DISTINCT nv() % 3) FROM src
+count:int8
+3
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT array_agg(DISTINCT nv() % 4) FROM src
+array_agg:int8[]
+{0,1,2,3}
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT array_agg(nv() ORDER BY nv() DESC) FROM src
+array_agg:int8[]
+{6,5,4,3,2,1}
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT array_agg(nv() % 3 ORDER BY nv() % 3) FROM src
+array_agg:int8[]
+{0,0,1,1,2,2}
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT array_agg(id ORDER BY nv() DESC) FROM src
+array_agg:int4[]
+{6,5,4,3,2,1}
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT count(DISTINCT nv() % 3), sum(DISTINCT nextval('s') % 3) FROM src
+count:int8 | sum:numeric
+3 | 3
+-- SELECT 1
+
+> SELECT r()
+r:text
+12 drawn
+-- SELECT 1
+
+> SELECT count(DISTINCT nv() % 3), count(DISTINCT id % 2), array_agg(id ORDER BY id DESC) FROM src
+count:int8 | count:int8 | array_agg:int4[]
+3 | 2 | {6,5,4,3,2,1}
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT array_agg(nv() ORDER BY id), array_agg(nv() ORDER BY id DESC) FROM src
+array_agg:int8[] | array_agg:int8[]
+{1,3,5,7,9,11} | {12,10,8,6,4,2}
+-- SELECT 1
+
+> SELECT r()
+r:text
+12 drawn
+-- SELECT 1
+
+> SELECT id % 2 AS g, array_agg(nv() % 4 ORDER BY nv() % 4) FROM src GROUP BY 1 ORDER BY 1
+g:int4 | array_agg:int8[]
+0 | {1,2,3}
+1 | {0,1,2}
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id % 2 AS g, count(DISTINCT nv() % 2), count(*) FROM src GROUP BY 1 ORDER BY 1
+g:int4 | count:int8 | count:int8
+0 | 2 | 3
+1 | 2 | 3
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT string_agg(nt(), ',' ORDER BY nt()) FROM src
+string_agg:text
+a,a,b,b,c,c
+-- SELECT 1
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT array_agg(DISTINCT nv() % 3) FILTER (WHERE nv() % 2 = 0) FROM src
+array_agg:int8[]
+{0,1,2}
+-- SELECT 1
+
+> SELECT r()
+r:text
+11 drawn
+-- SELECT 1
+
+> SELECT count(nv()), sum(nv()), max(nv()) FROM src
+count:int8 | sum:numeric | max:int8
+6 | 57 | 18
+-- SELECT 1
+
+> SELECT r()
+r:text
+18 drawn
+-- SELECT 1
+
+> SELECT id, sum(id) OVER (PARTITION BY nv() % 2), nv() % 2 AS k, (nv() % 2) * 100 AS k100 FROM src ORDER BY id
+id:int4 | sum:int8 | k:int8 | k100:int8
+1 | 9 | 1 | 100
+2 | 12 | 0 | 0
+3 | 9 | 1 | 100
+4 | 12 | 0 | 0
+5 | 9 | 1 | 100
+6 | 12 | 0 | 0
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, sum(nv() % 2) OVER (PARTITION BY nv() % 2) FROM src ORDER BY id
+id:int4 | sum:numeric
+1 | 3
+2 | 0
+3 | 3
+4 | 0
+5 | 3
+6 | 0
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, sum(id) FILTER (WHERE nv() % 2 = 1) OVER (PARTITION BY nv() % 2) FROM src ORDER BY id
+id:int4 | sum:int8
+1 | 9
+2 | NULL
+3 | 9
+4 | NULL
+5 | 9
+6 | NULL
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, rank() OVER (ORDER BY nv() % 3, id), rank() OVER (PARTITION BY nv() % 2 ORDER BY nv() % 3) FROM src ORDER BY id
+id:int4 | rank:int8 | rank:int8
+1 | 3 | 3
+2 | 1 | 1
+3 | 5 | 5
+4 | 4 | 3
+5 | 2 | 1
+6 | 6 | 5
+-- SELECT 6
+
+> SELECT r()
+r:text
+12 drawn
+-- SELECT 1
+
+> SELECT id, first_value(id) OVER w, last_value(id) OVER w FROM src WINDOW w AS (ORDER BY nv() % 3 DESC, id) ORDER BY nv() % 3 DESC, id
+id:int4 | first_value:int4 | last_value:int4
+2 | 2 | 2
+5 | 2 | 5
+1 | 2 | 1
+4 | 2 | 4
+3 | 2 | 3
+6 | 2 | 6
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, row_number() OVER (ORDER BY nt() COLLATE "C", id), nt() AS t FROM src ORDER BY id
+id:int4 | row_number:int8 | t:text
+1 | 3 | b
+2 | 5 | c
+3 | 1 | a
+4 | 4 | b
+5 | 6 | c
+6 | 2 | a
+-- SELECT 6
+
+> SELECT r()
+r:text
+12 drawn
+-- SELECT 1
+
+> SELECT id, sum(id) OVER (ORDER BY nv() RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM src ORDER BY id
+id:int4 | sum:int8
+1 | 3
+2 | 6
+3 | 9
+4 | 12
+5 | 15
+6 | 11
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT DISTINCT nv() % 2 AS k, count(*) OVER (PARTITION BY nv() % 2) FROM src ORDER BY 1
+k:int8 | count:int8
+0 | 3
+1 | 3
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT DISTINCT ON (nv() % 2) count(*) OVER (PARTITION BY nv() % 2) FROM src ORDER BY nv() % 2
+count:int8
+3
+3
+-- SELECT 2
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, generate_series(1, (nv() % 2)::int) AS g, count(*) OVER (PARTITION BY nv() % 2) FROM src ORDER BY id, g
+id:int4 | g:int4 | count:int8
+1 | 1 | 3
+3 | 1 | 3
+5 | 1 | 3
+-- SELECT 3
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, sum(count(*)) OVER (PARTITION BY nv() % 2) FROM src GROUP BY id ORDER BY id
+id:int4 | sum:numeric
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+5 | 3
+6 | 3
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT * FROM (SELECT id, nv() % 2 AS k, sum(id) OVER (PARTITION BY nv() % 2) AS n FROM src) q WHERE k = 1 ORDER BY id
+id:int4 | k:int8 | n:int8
+1 | 1 | 9
+3 | 1 | 9
+5 | 1 | 9
+-- SELECT 3
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, sum(id) OVER (PARTITION BY (SELECT nv() + src.id * 0) % 2) FROM src ORDER BY id
+id:int4 | sum:int8
+1 | 9
+2 | 12
+3 | 9
+4 | 12
+5 | 9
+6 | 12
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> SELECT id, sum(id) OVER (PARTITION BY (SELECT nv()) % 2) FROM src ORDER BY id
+id:int4 | sum:int8
+1 | 21
+2 | 21
+3 | 21
+4 | 21
+5 | 21
+6 | 21
+-- SELECT 6
+
+> SELECT r()
+r:text
+1 drawn
+-- SELECT 1
+
+> CREATE VIEW v AS SELECT id, nv() % 2 AS k, sum(id) OVER (PARTITION BY nv() % 2 ORDER BY id) AS n FROM src
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('v')
+pg_get_viewdef:text
+ SELECT id,
+    (nv() % (2)::bigint) AS k,
+    sum(id) OVER (PARTITION BY (nv() % (2)::bigint) ORDER BY id) AS n
+   FROM src;
+-- SELECT 1
+
+> SELECT * FROM v ORDER BY id
+id:int4 | k:int8 | n:int8
+1 | 1 | 1
+2 | 0 | 2
+3 | 1 | 4
+4 | 0 | 6
+5 | 1 | 9
+6 | 0 | 12
+-- SELECT 6
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF, VERBOSE) SELECT id, sum(id) OVER (PARTITION BY nv() % 2), nv() % 2 AS k FROM src
+QUERY PLAN:text
+WindowAgg
+  Output: id, sum(id) OVER w1, ((nv() % '2'::bigint))
+  Window: w1 AS (PARTITION BY ((nv() % '2'::bigint)))
+  ->  Sort
+        Output: ((nv() % '2'::bigint)), id
+        Sort Key: ((nv() % '2'::bigint))
+        ->  Seq Scan on a365once.src
+              Output: (nv() % '2'::bigint), id
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF, VERBOSE) SELECT id, rank() OVER (PARTITION BY nv() % 2 ORDER BY nt() DESC) FROM src ORDER BY id
+QUERY PLAN:text
+Sort
+  Output: id, (rank() OVER w1), (nt()), ((nv() % '2'::bigint))
+  Sort Key: src.id
+  ->  WindowAgg
+        Output: id, rank() OVER w1, (nt()), ((nv() % '2'::bigint))
+        Window: w1 AS (PARTITION BY ((nv() % '2'::bigint)) ORDER BY (nt()) ROWS UNBOUNDED PRECEDING)
+        ->  Sort
+              Output: (nt()), ((nv() % '2'::bigint)), id
+              Sort Key: ((nv() % '2'::bigint)), (nt()) DESC
+              ->  Seq Scan on a365once.src
+                    Output: nt(), (nv() % '2'::bigint), id
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT nv() % 2 AS k, id % 2 AS m, count(*) FROM src GROUP BY ROLLUP (1, 2)
+QUERY PLAN:text
+MixedAggregate (actual rows=5.00 loops=1)
+  Hash Key: (nv() % '2'::bigint), (id % 2)
+  Hash Key: (nv() % '2'::bigint)
+  Group Key: ()
+  Batches: 1  Memory Usage: 40kB
+  ->  Seq Scan on src (actual rows=6.00 loops=1)
+-- EXPLAIN
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id, sum(id) OVER (PARTITION BY nv() % 2) FROM src
+QUERY PLAN:text
+WindowAgg (actual rows=6.00 loops=1)
+  Window: w1 AS (PARTITION BY ((nv() % '2'::bigint)))
+  Storage: Memory  Maximum Storage: 17kB
+  ->  Sort (actual rows=6.00 loops=1)
+        Sort Key: ((nv() % '2'::bigint))
+        Sort Method: quicksort  Memory: 25kB
+        ->  Seq Scan on src (actual rows=6.00 loops=1)
+-- EXPLAIN
+
+> SELECT r()
+r:text
+6 drawn
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT o.id, (SELECT sum(x) FROM generate_series(1, nv()) x WHERE o.id > 0) FROM src o
+QUERY PLAN:text
+Seq Scan on src o (actual rows=6.00 loops=1)
+  SubPlan 1
+    ->  Aggregate (actual rows=1.00 loops=6)
+          ->  Result (actual rows=1.00 loops=6)
+                One-Time Filter: (o.id > 0)
+                ->  Function Scan on generate_series x (actual rows=1.00 loops=6)
+-- EXPLAIN
+
+> SELECT r()
+r:text
+1 drawn
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv() x) SELECT x FROM c WHERE o.id > 0) FROM src o
+QUERY PLAN:text
+Seq Scan on src o (actual rows=6.00 loops=1)
+  SubPlan 2
+    ->  Result (actual rows=1.00 loops=6)
+          One-Time Filter: (o.id > 0)
+          CTE c
+            ->  Result (actual rows=1.00 loops=1)
+          ->  CTE Scan on c (actual rows=1.00 loops=6)
+                Storage: Memory  Maximum Storage: 17kB
+-- EXPLAIN
+
+> SELECT r()
+r:text
+1 drawn
+-- SELECT 1
+
+> DROP VIEW v
+-- DROP VIEW
+
+> DROP FUNCTION r(), nv(), nt()
+-- DROP FUNCTION
+
+> DROP TABLE src
+-- DROP TABLE
+
+> DROP SEQUENCE s
+-- DROP SEQUENCE
+
+> SET client_min_messages = error
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET jit = off
+-- SET
+
+> CREATE SEQUENCE s
+-- CREATE SEQUENCE
+
+> CREATE TABLE src (id int)
+-- CREATE TABLE
+
+> INSERT INTO src SELECT generate_series(1, 4)
+-- INSERT 0 4
+
+> CREATE TABLE no (a int)
+-- CREATE TABLE
+
+> CREATE TABLE inn (k int)
+-- CREATE TABLE
+
+> INSERT INTO inn VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> ANALYZE src
+-- ANALYZE
+
+> ANALYZE inn
+-- ANALYZE
+
+> CREATE FUNCTION nv() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nv(int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN nextval('s'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wr(int) RETURNS TABLE (x bigint) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO no VALUES ($1); RETURN QUERY SELECT count(*) FROM no; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ws(int) RETURNS SETOF bigint LANGUAGE sql AS $$ INSERT INTO no VALUES ($1); SELECT count(*) FROM no $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION stf(int) RETURNS SETOF bigint LANGUAGE plpgsql STABLE AS $$ BEGIN PERFORM nextval('s'); RETURN QUERY SELECT 7::bigint; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION r() RETURNS text LANGUAGE sql AS $$ WITH d AS (DELETE FROM no RETURNING 1) SELECT (SELECT count(*) FROM d) || ' written, ' || (nextval('s') - 1) || ' drawn' || left(setval('s', 1, false)::text, 0) $$
+-- CREATE FUNCTION
+
+> SELECT r()
+r:text
+0 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM wr(1) WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM ws(1) x WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM wr(o.id)) FROM src o
+id:int4 | sum:numeric
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT r()
+r:text
+4 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM stf(1) x WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 7
+2 | 7
+3 | 7
+4 | 7
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM generate_series(1, nv()) x WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM generate_series(1, nextval('s')) x WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT x FROM wr(1) WHERE o.id > 0 LIMIT 1) FROM src o
+id:int4 | x:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id FROM src o WHERE EXISTS (SELECT FROM wr(1) WHERE x > o.id - 3)
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id FROM src o WHERE o.id IN (SELECT x FROM wr(1) WHERE o.id > 0)
+id:int4
+1
+-- SELECT 1
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT string_agg(a || ':' || b, ',') FROM ROWS FROM (wr(1), wr(o.id)) q (a, b)) FROM src o
+id:int4 | string_agg:text
+1 | 1:2
+2 | 1:3
+3 | 1:4
+4 | 1:5
+-- SELECT 4
+
+> SELECT r()
+r:text
+5 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT string_agg(a || ':' || n, ',') FROM wr(1) WITH ORDINALITY q (a, n) WHERE o.id > 0) FROM src o
+id:int4 | string_agg:text
+1 | 1:1
+2 | 1:1
+3 | 1:1
+4 | 1:1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, z.x FROM src o, LATERAL (SELECT x FROM wr(1) WHERE o.id > 0 OFFSET 0) z
+id:int4 | x:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, z.x FROM src o LEFT JOIN LATERAL (SELECT x + o.id AS x FROM ws(1) x OFFSET 0) z ON true
+id:int4 | x:int8
+1 | 2
+2 | 3
+3 | 4
+4 | 5
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT max(x) FROM wr(1), inn WHERE inn.k < o.id) FROM src o
+id:int4 | max:int8
+1 | NULL
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv() x) SELECT x FROM c WHERE o.id > 0) FROM src o
+id:int4 | x:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nextval('s') x) SELECT x FROM c WHERE o.id > 0) FROM src o
+id:int4 | x:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv() + o.id AS x) SELECT x FROM c) FROM src o
+id:int4 | x:int8
+1 | 2
+2 | 4
+3 | 6
+4 | 8
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 4 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv() x), d AS MATERIALIZED (SELECT x + nv() AS y FROM c) SELECT x * 100 + y FROM c, d WHERE o.id > 0) FROM src o
+id:int4 | ?column?:int8
+1 | 103
+2 | 103
+3 | 103
+4 | 103
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 2 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv() + o.id * 0 AS x), d AS MATERIALIZED (SELECT x + nv() AS y FROM c) SELECT x * 100 + y FROM c, d) FROM src o
+id:int4 | ?column?:int8
+1 | 103
+2 | 307
+3 | 511
+4 | 715
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 8 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv(k) x FROM inn) SELECT x FROM c WHERE o.id > 0 LIMIT 1) FROM src o
+id:int4 | x:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH c AS MATERIALIZED (SELECT nv(k) x FROM inn) SELECT x FROM c OFFSET o.id - 1 LIMIT 1) FROM src o
+id:int4 | x:int8
+1 | 1
+2 | 2
+3 | 3
+4 | NULL
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, (WITH RECURSIVE c (n, x) AS (SELECT 1, nv() UNION ALL SELECT n + 1, nv() FROM c WHERE n < 3) SELECT sum(x) FROM c WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 6
+2 | 6
+3 | 6
+4 | 6
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, z.x FROM src o, LATERAL (WITH c AS MATERIALIZED (SELECT nv() x) SELECT x FROM c WHERE o.id > 0 OFFSET 0) z
+id:int4 | x:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> WITH g AS MATERIALIZED (SELECT nv() x) SELECT o.id, (SELECT x FROM g WHERE o.id > 0), (WITH c AS MATERIALIZED (SELECT x + nv() AS y FROM g) SELECT y FROM c WHERE o.id > 0) FROM src o
+id:int4 | x:int8 | y:int8
+1 | 1 | 3
+2 | 1 | 3
+3 | 1 | 3
+4 | 1 | 3
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 2 drawn
+-- SELECT 1
+
+> WITH RECURSIVE t (n, x) AS (SELECT 1, 0::bigint UNION ALL SELECT t.n + 1, w.x FROM t, wr(1) w WHERE t.n < 4) SELECT * FROM t
+n:int4 | x:int8
+1 | 0
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> WITH RECURSIVE t (n, x) AS (SELECT 1, 0::bigint UNION ALL SELECT t.n + 1, w.x FROM t, LATERAL wr(t.n) w WHERE t.n < 4) SELECT * FROM t
+n:int4 | x:int8
+1 | 0
+2 | 1
+3 | 2
+4 | 3
+-- SELECT 4
+
+> SELECT r()
+r:text
+3 written, 0 drawn
+-- SELECT 1
+
+> SET enable_sort = off
+-- SET
+
+> SELECT o.id, (SELECT sum(n) FROM (SELECT nv(k) % 2 AS g, count(*) AS n FROM inn GROUP BY 1 OFFSET 0) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(g) FROM (SELECT DISTINCT nv(k) AS g FROM inn) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 6
+2 | 6
+3 | 6
+4 | 6
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(g) FROM (SELECT nv(k) AS g FROM inn EXCEPT SELECT 1000) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 6
+2 | 6
+3 | 6
+4 | 6
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(g) FROM (SELECT nv(k) AS g FROM inn UNION SELECT 1000) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 1006
+2 | 1006
+3 | 1006
+4 | 1006
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(g) FROM (SELECT nv(k) AS g FROM inn UNION ALL SELECT 1000) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 1006
+2 | 1015
+3 | 1024
+4 | 1033
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 12 drawn
+-- SELECT 1
+
+> RESET enable_sort
+-- RESET
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT o.id, (SELECT sum(n) FROM (SELECT nv(k) % 2 AS g, count(*) AS n FROM inn GROUP BY 1 OFFSET 0) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 12 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(g) FROM (SELECT DISTINCT nv(k) AS g FROM inn) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 6
+2 | 15
+3 | 24
+4 | 33
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 12 drawn
+-- SELECT 1
+
+> RESET enable_hashagg
+-- RESET
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> CREATE TABLE lot (k int)
+-- CREATE TABLE
+
+> INSERT INTO lot SELECT g % 7 FROM generate_series(1, 700) g
+-- INSERT 0 700
+
+> ANALYZE lot
+-- ANALYZE
+
+> SELECT o.id, (SELECT sum(q.x) FROM lot a JOIN (SELECT k, nv(k) x FROM inn OFFSET 0) q ON a.k = q.k AND a.k + o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 600
+2 | 600
+3 | 600
+4 | 600
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365once
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT o.id, (SELECT count(q.x) FROM lot a JOIN (SELECT k, nv(k) x FROM inn OFFSET 0) q ON a.k < q.k WHERE a.k + o.id > 0) FROM src o
+id:int4 | count:int8
+1 | 600
+2 | 600
+3 | 600
+4 | 600
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT count(q.x) FROM lot a LEFT JOIN (SELECT k, nv(k) x FROM inn OFFSET 0) q ON a.k < q.k WHERE a.k + o.id > 0) FROM src o
+id:int4 | count:int8
+1 | 600
+2 | 600
+3 | 600
+4 | 600
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 3 drawn
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET search_path = a365once
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT o.id, (SELECT x FROM (SELECT nv() x OFFSET 0) q WHERE o.id > 0) FROM src o
+id:int4 | x:int8
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 4 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM (SELECT nv(k) x FROM inn OFFSET 0) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 6
+2 | 15
+3 | 24
+4 | 33
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 12 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum(x) FROM (SELECT nv(k) x FROM inn ORDER BY 1 LIMIT 2) q WHERE o.id > 0) FROM src o
+id:int4 | sum:numeric
+1 | 3
+2 | 9
+3 | 15
+4 | 21
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 12 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum((SELECT sum(x) FROM wr(1) WHERE i.k > 0 AND o.id > 0)) FROM inn i) FROM src o
+id:int4 | sum:numeric
+1 | 3
+2 | 3
+3 | 3
+4 | 3
+-- SELECT 4
+
+> SELECT r()
+r:text
+1 written, 0 drawn
+-- SELECT 1
+
+> SELECT o.id, (SELECT sum((SELECT sum(x) FROM wr(o.id) WHERE i.k > 0)) FROM inn i) FROM src o
+id:int4 | sum:numeric
+1 | 3
+2 | 6
+3 | 9
+4 | 12
+-- SELECT 4
+
+> SELECT r()
+r:text
+4 written, 0 drawn
+-- SELECT 1
+
+> CREATE FUNCTION inq(int) RETURNS bigint LANGUAGE sql AS $$ SELECT sum((SELECT x FROM wr(1) WHERE i.k > 0)) FROM inn i $$
+-- CREATE FUNCTION
+
+> SELECT id, inq(id) FROM src
+id:int4 | inq:int8
+1 | 3
+2 | 6
+3 | 9
+4 | 12
+-- SELECT 4
+
+> SELECT r()
+r:text
+4 written, 0 drawn
+-- SELECT 1
+
+> CREATE FUNCTION inp(int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT sum((SELECT x FROM wr(1) WHERE i.k > 0)) FROM inn i); END $$
+-- CREATE FUNCTION
+
+> SELECT id, inp(id) FROM src
+id:int4 | inp:int8
+1 | 3
+2 | 6
+3 | 9
+4 | 12
+-- SELECT 4
+
+> SELECT r()
+r:text
+4 written, 0 drawn
+-- SELECT 1
+
+> CREATE FUNCTION fw() RETURNS bigint LANGUAGE sql AS $$ WITH c AS MATERIALIZED (SELECT nextval('s') x) SELECT x FROM c $$
+-- CREATE FUNCTION
+
+> CREATE TABLE t (a int, b bigint)
+-- CREATE TABLE
+
+> DO $$ DECLARE q record; o text := ''; BEGIN FOR q IN INSERT INTO t SELECT id FROM src RETURNING a, (SELECT fw()) AS f LOOP o := o || ' ' || q.f; END LOOP; PERFORM set_config('a.o', o, false); END $$
+-- DO
+
+> SELECT current_setting('a.o')
+current_setting:text
+ 1 1 1 1
+-- SELECT 1
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SELECT id, (SELECT fw()) FROM src
+id:int4 | fw:int8
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+-- SELECT 4
+
+> SELECT r()
+r:text
+0 written, 1 drawn
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365once CASCADE
+-- DROP SCHEMA
+
