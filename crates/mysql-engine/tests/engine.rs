@@ -2305,9 +2305,9 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
         }
     }
     // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
-    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = ''").await;
-    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2")] {
-        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = '', @nought = 0, @bare = '0'").await;
+    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2"), ("d > ?", "@nought", "1 2 3"), ("s > ?", "@nought", "1 2 3"), ("d >= ? AND d <= '2024-01-15'", "@nought", "2"), ("d BETWEEN ? AND '2024-01-15'", "@nought", "2"), ("d > ?", "@bare", "")] {
+        let said = c.run(&format!("PREPARE p FROM \"SELECT id FROM k WHERE {at} ORDER BY id\"; EXECUTE p USING {with}")).await;
         let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
         if ours != theirs {
             wrong += &format!("{at} {with}: {said}, not {theirs}\n");
@@ -2327,6 +2327,39 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
         if ours != theirs || !right {
             wrong += &format!("{at} {with}: {said}, not {theirs}; {gone}\n");
         }
+    }
+    // What is wrong with a value is said each time it is sent.
+    c.run("PREPARE p FROM 'SELECT id FROM k WHERE id = ?'").await;
+    for _ in 0..2 {
+        let said = c.run("EXECUTE p USING @x; SHOW WARNINGS").await;
+        if !said.contains("1292|Truncated incorrect INTEGER value: 'x'") {
+            wrong += &format!("a warning: {said}\n");
+        }
+    }
+    // A change ends when a row gets to a date, a time or bits that are none, and not before; at once for what is no number.
+    c.run("CREATE TABLE q (id INT PRIMARY KEY, n INT, d DATE, ti TIME, b BIT(8), k INT); INSERT INTO q VALUES (1, 1, '2024-01-01', '00:00:01', 1, 0), (2, 5, '2024-02-29', '10:00:00', 5, 0); CREATE TABLE qe LIKE q; CREATE TABLE qk LIKE q; ALTER TABLE qk ADD KEY (d), ADD KEY (ti); INSERT INTO qk SELECT * FROM q").await;
+    for column in ["d", "ti", "b", "n"] {
+        for (at, rows, empty) in [
+            ("{c} = ?", false, true), ("{c} <> ?", false, true), ("id = 9 AND {c} <> ?", true, true), ("{c} <> ? AND id = 9", true, true), ("id = 1 OR {c} <> ?", false, true), ("id > 0 OR {c} <> ?", true, true), ("IF(id > 0, 1, {c} <> ?)", true, true), ("{c} NOT BETWEEN '2024-01-01' AND ?", false, true),
+        ] {
+            if column != "d" && at.contains("BETWEEN") {
+                continue;
+            }
+            for (table, passes) in [("q", rows), ("qk", rows), ("qe", empty)] {
+                let sql = format!("UPDATE {table} SET k = k WHERE {}", at.replace("{c}", column));
+                let said = c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING @x")).await;
+                if said.lines().last().is_some_and(|l| l.starts_with("1292 ")) != (column == "n" || !passes) {
+                    wrong += &format!("{sql}: {said}\n");
+                }
+            }
+        }
+    }
+    if !c.run("PREPARE p FROM \"UPDATE q SET k = k WHERE d IN ('2024-01-01', ?)\"; EXECUTE p USING @x").await.lines().last().is_some_and(|l| l.starts_with("1292 ")) {
+        wrong += "a list that has the row's date and one that is none\n";
+    }
+    // One too small for a decimal isn't 0.
+    if c.run("SET @tiny = 1e-320; PREPARE p FROM 'SELECT 1 FROM k WHERE id - 1 = ? OR id = ?'; EXECUTE p USING @tiny, @tiny").await.contains('1') {
+        wrong += "1e-320 is 0\n";
     }
     // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
     c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;

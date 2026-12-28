@@ -735,7 +735,7 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
 /// and then whether one value of the column at most equals it. (Beside a double an integer is one too, and past 2^53
 /// several are the same one.)
 fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
-    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
+    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) || other.any(&mut |e| matches!(e.kind, ExprKind::Refused(_))) {
         return None;
     }
     // Nothing equals it, whatever is compared, or what is NULL.
