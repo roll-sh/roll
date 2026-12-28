@@ -1619,14 +1619,17 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Everything that serves until it fails; any of them ending ends the process.
     type Serving<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>>;
-    let mut serving: Vec<Serving<'_>> = vec![Box::pin(edge::serve(edge))];
+    // They're polled by one task, this one, which accepts most products' connections. So whatever does more than that has a task
+    // of its own (`apart`).
+    let mut serving: Vec<Serving<'_>> = vec![Box::pin(apart(edge::serve(edge)))];
     if let Some(p) = &postgres {
         let (proxy, addr) = (p.proxy.clone(), args.proxy);
         serving.push(Box::pin(async move { proxy.serve_listener(listen::bind(addr)?).await }));
-        serving.push(Box::pin(async {
-            reconciler::run(p.control.clone()).await;
+        let control = p.control.clone();
+        serving.push(Box::pin(apart(async move {
+            reconciler::run(control).await;
             Ok(())
-        }));
+        })));
     }
     let redis_listeners = redis.as_mut().and_then(|r| r.listeners.take());
     if let (Some(r), Some((resp, http))) = (&redis, redis_listeners) {
@@ -1644,10 +1647,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let kafka = streams.as_mut().and_then(|s| s.kafka.take());
     if let (Some(s), Some(kafka)) = (&streams, kafka) {
         serving.push(Box::pin(stream_broker::server::serve_on(s.broker.clone(), kafka)));
-        serving.push(Box::pin(async {
-            s.broker.clone().run().await;
+        let broker = s.broker.clone();
+        serving.push(Box::pin(apart(async move {
+            broker.run().await;
             Ok(())
-        }));
+        })));
     }
     if let Some(st) = storage_svc.as_mut() {
         let serve = st.serve();
@@ -1716,10 +1720,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         }
     };
     // Both listeners until both are done: the shared one may stop long before the other.
-    let api = async move {
+    let api = apart(async move {
         let (a, b) = tokio::join!(shared, own);
         a.and(b)
-    };
+    });
     tokio::pin!(api);
     // Written once the branches above it have been polled: every listener is bound by then. Under
     // the supervisor, once the edge has a certificate to serve, this process says it's ready
@@ -2262,6 +2266,14 @@ impl StopSignals {
             Signal::Stop
         }
     }
+}
+
+/// `work` on a task of its own, for as long as this is polled: what waits there keeps nothing waiting here, nor the other way round.
+async fn apart<T: Send + 'static, E: From<tokio::task::JoinError> + Send + 'static>(work: impl std::future::Future<Output = Result<T, E>> + Send + 'static) -> Result<T, E> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(work);
+    // (Dropped with this, it ends the task.)
+    task.join_next().await.expect("one task")?
 }
 
 /// The control API on `listener` until `stop` resolves, then its requests in flight. `stop` says
