@@ -187,8 +187,16 @@ async fn what_a_client_that_went_had_committed_stays() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(looks.query("SELECT v FROM d.t WHERE id = 11 FOR UPDATE NOWAIT").await.unwrap_err().0, 3572);
     drop(c);
-    until("its transaction is undone", || node.memory.held() < 1 << 20).await;
-    assert_eq!(looks.query("SELECT GROUP_CONCAT(id ORDER BY id) FROM d.t FOR UPDATE NOWAIT").await.unwrap(), ["1,2,3,10"]);
+    until("its memory is back", || node.memory.held() < 1 << 20).await;
+    // (Its rows are free a little later than that.)
+    let began = Instant::now();
+    let left = loop {
+        match looks.query("SELECT GROUP_CONCAT(id ORDER BY id) FROM d.t FOR UPDATE NOWAIT").await {
+            Err((3572, _)) if began.elapsed() < Duration::from_secs(5) => tokio::time::sleep(Duration::from_millis(5)).await,
+            left => break left.unwrap(),
+        }
+    };
+    assert_eq!(left, ["1,2,3,10"]);
 }
 
 /// Who says nothing for as long as a call takes, or has sent more, or doesn't read its answer yet, is there.
