@@ -524,6 +524,7 @@ struct LargeWriter<'a> {
 impl LargeWriter<'_> {
     async fn add(&mut self, value: &[u8]) -> Result<Large> {
         self.room(value.len()).await?;
+        self.fits(value.len() + 4);
         let stored = seal_to(&mut self.bytes, value)?;
         self.added(stored, value.len().try_into()?).await
     }
@@ -534,13 +535,26 @@ impl LargeWriter<'_> {
         let sealed = self.out.cache.read_large(&l.object, l.offset..l.offset + u64::from(l.stored)).await?;
         intact(&sealed).with_context(|| format!("a large value in {}", l.object))?;
         // (Nobody else has it: the first of an object is where it is to go.)
-        if self.bytes.is_empty() { self.bytes = sealed.into() } else { self.bytes.extend_from_slice(&sealed) }
+        if self.bytes.is_empty() {
+            self.bytes = sealed.into();
+        } else {
+            self.fits(sealed.len());
+            self.bytes.extend_from_slice(&sealed);
+        }
         self.added(l.stored as usize, l.raw).await
     }
 
     /// What is here goes first if so much more would be too much together.
     async fn room(&mut self, more: usize) -> Result<()> {
         if !self.bytes.is_empty() && self.bytes.len() + more > self.out.options.table_bytes { self.flush().await } else { Ok(()) }
+    }
+
+    /// Place for `more` beside what is here: for the whole object at once, as growing takes it twice.
+    fn fits(&mut self, more: usize) {
+        let need = self.bytes.len() + more;
+        if self.bytes.capacity() < need && !self.bytes.is_empty() {
+            self.bytes.reserve_exact(need.max(self.out.options.table_bytes) - self.bytes.len());
+        }
     }
 
     /// The last `stored` bytes are a value.

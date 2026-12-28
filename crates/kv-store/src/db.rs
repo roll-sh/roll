@@ -926,7 +926,8 @@ impl DbInner {
     pub async fn write_unversioned(&self, heads: Vec<Head>, bytes: usize, largest: usize, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
         let tenant = self.tenant()?;
         // (What of it is in memory still may have large values too.)
-        let turn = self.store.work.files(heads.len(), largest.max(self.store.options.table_bytes)).await;
+        let table = self.store.options.table_bytes;
+        let turn = self.store.work.files(heads.len(), largest.max(table + largest.min(table))).await;
         let window = self.store.work.window(heads.len());
         let heads = heads.into_iter().map(|h| h.for_all_of_it(window)).collect();
         Ok(turn.run(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, bytes, std::iter::empty(), HashSet::new()) })).await?)
