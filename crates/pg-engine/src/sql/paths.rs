@@ -4506,10 +4506,12 @@ fn bounds(ii: &IndexInfo, quals: &[IClause]) -> IndexBounds {
                     .or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4))
                     .ok()?
                     .def;
-                Some(Arc::new(FuncDef {
-                    coll: crate::catalog::partition::comparator(*f),
-                    ..(*lt).clone()
-                }))
+                // (Under the key's collation.)
+                let coll = match ii.colls.get(i).and_then(Option::as_deref) {
+                    Some(name) if name != "default" => crate::catalog::partition::comparator_under(*f, name, 0),
+                    _ => crate::catalog::partition::comparator(*f),
+                };
+                Some(Arc::new(FuncDef { coll, ..(*lt).clone() }))
             });
             b.order.push(SortKey {
                 expr: k.clone(),

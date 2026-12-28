@@ -411,7 +411,8 @@ fn call_comparator(f: u32, coll: Option<&str>, a: &Value, b: &Value) -> Option<O
         let called = match func.language == "c" {
             true => {
                 let types: Vec<DataType> = func.args.iter().map(|x| x.1.clone()).collect();
-                crate::ext::call_native(ctx, &func, &[a.clone(), b.clone()], &types)
+                let coll = coll.and_then(|n| collation::by_name(&cat, n));
+                crate::ext::call_native(ctx, &func, &[a.clone(), b.clone()], &types, coll.as_deref())
                     .unwrap_or_else(|| Err(crate::error::internal(format!("function {} has no code", func.name))))
                     .map(|v| v.as_i64())
             }
