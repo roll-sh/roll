@@ -9,6 +9,10 @@ mod support;
 
 use support::Server;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// What people write at the most, and has to work.
 const USUAL: usize = 30;
 
@@ -256,17 +260,19 @@ async fn nothing_doubles_with_each_level() {
         ("(", " BETWEEN 0 AND 1)"), ("((1, ", ") IN ((1, 1), (id, 2)))"), ("((1, 2) IN ((", ", 2), (3, 4)))"), ("(SELECT (1, 2) IN ((3, 4), (", ", 2)))"), ("(SELECT ", " GROUP BY 1)"), ("(SELECT ", " AS a ORDER BY a)"), ("(SELECT ", " AS a FROM t GROUP BY a HAVING a + 1 > 0 LIMIT 1)"),
         ("(SELECT ", " AS a HAVING a > 0 ORDER BY a)"),
     ].iter().map(|(open, close)| format!("SELECT LENGTH({}) FROM t", around(open, "1", close, 60))).collect();
-    texts.push(format!("SELECT 1 FROM t z {} WHERE z.id = 1", (0..60).map(|i| format!("NATURAL RIGHT JOIN t b{i}")).collect::<Vec<_>>().join(" ")));
+    // (A condition on `z` would make inner joins of them.)
+    texts.push(format!("SELECT 1 FROM t z {} LIMIT 1", (0..60).map(|i| format!("NATURAL RIGHT JOIN t b{i}")).collect::<Vec<_>>().join(" ")));
     let ctes: Vec<String> = (0..60).map(|i| format!("c{} AS (SELECT x.a FROM c{i} x JOIN c{i} y ON x.a = y.a)", i + 1)).collect();
     for explain in ["", "EXPLAIN ", "EXPLAIN FORMAT=TREE "] {
         texts.push(format!("{explain}WITH c0 AS (SELECT 1 AS a), {} SELECT * FROM c60", ctes.join(", ")));
     }
+    // (With `ROLL_STACK` each step is on a stack of its own, and takes fifty times as long.)
+    let most = std::time::Duration::from_secs(if std::env::var_os("ROLL_STACK").is_some() { 300 } else { 20 });
     for sql in texts {
         let began = std::time::Instant::now();
         let killer = c.0.killer();
         let (over, hears) = std::sync::mpsc::channel::<()>();
         // From a thread of its own: the workers may be at work.
-        let most = std::time::Duration::from_secs(20);
         let late = std::thread::spawn(move || if hears.recv_timeout(most).is_err() {
             killer.kill_query();
             if hears.recv_timeout(most).is_err() {

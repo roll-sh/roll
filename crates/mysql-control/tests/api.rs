@@ -15,6 +15,10 @@ use tenant_control::{Catalog, Database, Fut, Result, Usage};
 use tenant_log::{At, Log, State};
 use tower::ServiceExt;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// Answers each statement with the rows of the first entry whose text it contains, and keeps what
 /// it was asked.
 #[derive(Default)]

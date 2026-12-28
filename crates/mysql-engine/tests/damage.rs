@@ -6,6 +6,10 @@ mod support;
 use std::fmt::Write;
 use support::*;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 async fn sorted(c: &mut Client, q: &str) -> Vec<String> {
     let mut l: Vec<String> = c.run(q).await.lines().map(String::from).collect();
     l.sort();

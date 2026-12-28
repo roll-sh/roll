@@ -552,6 +552,9 @@ impl Binder<'_> {
             bound.push(its.next().expect("the left side"));
             columns.push(its);
         }
+        if crate::bounds::doubles() {
+            return Ok(None);
+        }
         let light = left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light);
         let mut made = Vec::with_capacity(rows.len());
         for r in rows {
@@ -724,6 +727,10 @@ impl Binder<'_> {
         let key = ProgramKind::Function.name(&n.schema, &n.name);
         let routine = match self.settings.functions.get(&key) {
             Some(Some(r)) => r.clone(),
+            // (Whoever has made one of such a name may wonder.)
+            Some(None) if mysql_parser::is_grammars_call(&n.name) => {
+                return Err(Error::new(1630, format!("FUNCTION {}.{} does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual", n.schema, n.name)).into());
+            }
             Some(None) => return Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into()),
             None => return Err(Fail::Missing(vec![Called { name: key, shared: false }])),
         };

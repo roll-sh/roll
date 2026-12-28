@@ -296,7 +296,7 @@ impl Binder<'_> {
             if n == keys.len() {
                 keys.push(key);
             }
-            if !walk::is_plain(&e) {
+            if !walk::is_plain(&e) && !crate::bounds::doubles() {
                 self.block().item_keys.push(((e.span.start, e.span.end), n));
             }
         }
@@ -306,7 +306,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"))?;
-            if !walk::is_plain(&i.ast) && !window::has_window(&e) {
+            if !walk::is_plain(&i.ast) && !window::has_window(&e) && !crate::bounds::doubles() {
                 self.block().made.push((n, phase, e.clone()));
             }
             exprs.push(e);

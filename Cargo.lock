@@ -6260,6 +6260,7 @@ dependencies = [
  "tempfile",
  "tenant-control",
  "tenant-log",
+ "thread-heap",
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-util",
@@ -6293,6 +6294,7 @@ dependencies = [
  "stacker",
  "tempfile",
  "tenant-log",
+ "thread-heap",
  "tokio",
  "tracing",
 ]
@@ -6347,6 +6349,7 @@ dependencies = [
  "socket2 0.6.5",
  "tempfile",
  "tenant-log",
+ "thread-heap",
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-util",
@@ -9817,6 +9820,7 @@ dependencies = [
  "tempfile",
  "tenant-control",
  "tenant-log",
+ "thread-heap",
  "tiberius",
  "tokio",
  "tokio-postgres",
@@ -10832,6 +10836,7 @@ dependencies = [
  "ryu",
  "search-test-support",
  "serde_json",
+ "thread-heap",
  "unicode-normalization",
 ]
 
@@ -12085,6 +12090,10 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "thread-heap"
+version = "0.1.0"
 
 [[package]]
 name = "thread_local"
