@@ -728,6 +728,11 @@ two products only once there are prices.
   client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
   merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
   aren't in it. For roll mysql neither are rolling back what a connection leaves open when it ends, and compressing an answer.
+- **To be settled before working time gets a price:** roll mysql bills the first piece of a command, until it first gives its
+  thread back, by the clock on the wall, and what comes after by the processor's. On a node with more to do than processors a
+  piece may wait in the middle, and that wait is billed: commands of 4 ms were told as five times what they had beside three
+  times as many busy threads as processors. To read the processor's clock from the start would cost point reads 2 to 3% (28
+  December 2026, x86-64 and arm64).
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And rows of a request whose client left before its end are counted nowhere, only its working time: without a price
   for that, whoever reads a hundred million rows and leaves just before the answer pays nothing.
