@@ -8,9 +8,9 @@ use tracing::info;
 
 /// mimalloc hands freed memory back to the OS; the system allocator on macOS keeps it.
 /// `Counting` keeps each Painless execution's memory account (an add per call on a
-/// thread-local counter).
+/// thread-local counter), and `budget::thread`'s what a thread has allocated (for roll mysql's binding).
 #[global_allocator]
-static GLOBAL: search_painless::Counting<mimalloc::MiMalloc> = search_painless::Counting(mimalloc::MiMalloc);
+static GLOBAL: search_painless::Counting<budget::thread::Counting<mimalloc::MiMalloc>> = search_painless::Counting(budget::thread::Counting(mimalloc::MiMalloc));
 
 /// `mi_option_purge_delay` (libmimalloc-sys doesn't export the constant).
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;

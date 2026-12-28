@@ -4,6 +4,8 @@
 //! node is open to them: its last quarter only to those who hold next to nothing, so that a few owners who take all they can
 //! don't keep the others out (docs/databases/README.md, "What a node gives away").
 
+pub mod thread;
+
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
