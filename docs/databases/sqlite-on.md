@@ -164,8 +164,9 @@ Checks, in this order:
    for p in $(pgrep -f '^roll-sqlite-workers'); do grep -E '^(Uid|CapEff|NoNewPrivs|Seccomp|Threads)' /proc/$p/status; ls -l /proc/$p/fd; grep -E 'open files|file size|core' /proc/$p/limits; done
    ```
 
-   `Uid` 10001, `CapEff` 0, `NoNewPrivs` 1, `Seccomp_filters` 2 (with 1 it's Docker's alone), only sockets open, and the limits 256, 0
-   and 0. The other one, their parent, has one thread, one filter and `NoNewPrivs` 0.
+   `Uid` 10001, `CapEff` 0, `NoNewPrivs` 1, `Seccomp_filters` 2 (with 1 it's Docker's alone), and the limits 256, 0 and 0. Open are
+   sockets, and `/dev/null` as 1 and 2: rolld starts it so, and what it writes there goes nowhere. Any other file is wrong. The other
+   process, their parent, has one thread, one filter and `NoNewPrivs` 0.
 5. The same `SELECT` after twenty minutes without use: it wakes. Then `roll sqlite restore switch-test --at 10m`, and
    `roll sqlite delete switch-test --forever`.
 6. After an hour: every alarm is OK, `StoreWait` (README.md, "What to watch") is some milliseconds, no line says
@@ -227,7 +228,9 @@ Afterwards:
 - Tried on 2026-12-28: rolld with roll sqlite in a Docker container with the fleet's user (uid 10001), Docker's own seccomp profile
   and no added rights, on x86-64. Its workers start, have their own filter besides Docker's, and answer.
 - On arm64 the same day, on GitHub's machines: `sqlite-worker/tests/confined.rs`, 17 of 17, on the machine itself and in such a container.
-  **Open:** a look at a worker in the fleet's own image there, and any of it on Graviton with ECS's kernel, which step 3 looks at.
+- A worker in the fleet's own image on arm64, the same day (GitHub's machine, kernel 7.0, Docker 28.0.4 with its own profile): all that
+  step 4 looks at is as it says there. Without use the worker ended after 3 s and its parent 7 s later, and with rolld killed no worker
+  was left after 0.1 s. **Open:** any of it on Graviton with ECS's kernel, which step 3 looks at.
 - `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
 - `rolld/tests/databases.rs`, `what_is_tried_out_is_there_for_admins_alone`: an admin, a person's session and a token of theirs
   with `*`, against a real rolld.
