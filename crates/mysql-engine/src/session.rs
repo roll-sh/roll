@@ -27,6 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// What is waited for in the middle of a statement, beside what it was refused.
+const MORE: usize = 256 << 10;
+
 /// The most prepared statements a session has, as `max_prepared_stmt_count` bounds a server's.
 const MAX_PREPARED: usize = 16_382;
 
@@ -373,7 +376,9 @@ impl Session {
     pub(crate) async fn waits_where_it_is(&self, waits: &mut budget::line::InMiddle<'_>, since: Instant, e: Error) -> Result<()> {
         let place = self.killer.place();
         let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
-        let room = room.hold();
+        // It only knows the first step that didn't fit, a little more than there was: with no more than that it would be refused at the
+        // next one, and next to nothing would seem to help another who waits.
+        let (lacks, room) = (lacks + MORE, room.hold());
         place.keeps_no_more();
         waits.was_refused(room.fits(lacks));
         loop {
