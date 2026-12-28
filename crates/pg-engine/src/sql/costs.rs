@@ -1210,7 +1210,19 @@ impl Est<'_> {
             }
             Expr::Call(..) => DEFAULT_INEQ_SEL,
             // function_selectivity of a function called (not inlined): its default.
-            Expr::Subquery(sq) if sq.call.is_some() => DEFAULT_INEQ_SEL,
+            // (An operator's: one without a RESTRICT function holds for half the rows, restriction_selectivity.)
+            Expr::Subquery(sq) if sq.call.is_some() => {
+                let c = sq.call.as_ref().expect("checked");
+                let estimated = |op: &str| {
+                    let name = op.strip_prefix("OPERATOR(").and_then(|x| x.strip_suffix(')')).and_then(|q| q.rsplit_once('.')).map_or(op, |q| q.1);
+                    self.cat.operators.values().any(|o| o.func == c.def.oid && o.name == name && o.restrict.is_some())
+                };
+                if c.oper.is_some_and(|op| !estimated(op)) { 0.5 } else { DEFAULT_INEQ_SEL }
+            }
+            // (A STRICT one, in its NULL check.)
+            Expr::Case { else_: Some(el), .. } if matches!(&**el, Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|c| c.def.strict)) => {
+                self.clause(el)
+            }
             Expr::ArrayOp {
                 left, right, op, all,
             } => {

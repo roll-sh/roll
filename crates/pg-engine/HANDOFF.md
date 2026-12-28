@@ -42338,6 +42338,15 @@ Golden a365_view_chains.
   (`read_first`, also of a Hash Right Semi Join; the scan's row, without what a sub-select in place of its name computes of it.)
 Golden a365_with_fails.
 
+## Outer joins a WHERE makes inner ones (agent 365, cand/a365-60, 2026-12-28)
+
+- **By relation, not by column** (find_nonnullable_rels; `nonnull_rels` in `reducejoins.rs`): `u.a = 1 OR u.b = 2` needs a row of `u`, though neither column to be non-null. Such an OR left the LEFT JOIN as it was. An anti join still goes by columns (`nonnull_cols`).
+  - Which relations those are goes down the plan in a set of its own (`rels`, `or_rels`), each as a column that is a plain column of it. That column may be NULL, so it is never counted among the non-null ones. At a column that is computed, a barrier view, a WITH or a function's statement it ends: a sub-select with a join of its own has a row though one side of that join has none.
+- **A user-defined function's call** is a `Subquery` with `call` set, a STRICT one's in a CASE that tests its arguments. What asks about an expression's strictness looks at `explain::planned_call(e)`, the call as the planner has it (or the body put in its place). The estimate of a STRICT one (a third of the rows) and a STRICT operator's name in EXPLAIN were lost to that CASE too.
+- **`explain::estimate_rel`**: a relation of a join group is costed without the level's InitPlans, which the level's top node pays for (SS_charge_for_initplans). With them a side computed by a sub-select seemed dear to start, so a hash join didn't read its first row before the build, and lost its error.
+- An operator without a RESTRICT function holds for half the rows, also where another operator of the same function has one.
+Golden a365_reduced_joins.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

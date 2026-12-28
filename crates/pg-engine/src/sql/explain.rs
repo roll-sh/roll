@@ -19235,6 +19235,15 @@ fn has_calls(e: &Expr) -> bool {
     any
 }
 
+/// `e`, a user-defined function's call (a STRICT one's NULL check around it), as the planner has it: `show_calls`. None: no such call.
+pub(crate) fn planned_call(e: &Expr) -> Option<Expr> {
+    let call = match e {
+        Expr::Case { operand: None, whens, else_: Some(e), .. } if whens.len() == 1 => &**e,
+        e => e,
+    };
+    matches!(call, Expr::Subquery(s) if s.call.is_some()).then(|| show_calls(e.clone()))
+}
+
 /// User-defined function calls run as subqueries as the planner leaves them: the call, or
 /// the body inlined in its place (not SubPlans). A STRICT call's NULL check goes with it.
 fn show_calls(e: Expr) -> Expr {
@@ -23033,6 +23042,17 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
 
 pub fn estimate(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
     estimate_in(plan, ctx, false, true)
+}
+
+/// `estimate` of one relation of a level: what the level's InitPlans cost isn't in it, the level's top node pays for them
+/// (SS_charge_for_initplans), so that no join of the level is chosen by it.
+pub fn estimate_rel(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {
+    let o = estimate_options();
+    let mut b = estimate_builder(plan, ctx, &o);
+    b.inits.push(Vec::new());
+    LEVELS_MADE.set(LEVELS_MADE.get() + 1);
+    let n = b.level_in(plan, true);
+    plan_estimate(&n, super::binder::plan_width(plan))
 }
 
 /// `estimate` for the run of a plan opening its nodes: of the plan itself, read off the tree

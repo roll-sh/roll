@@ -580,7 +580,7 @@ fn strict_items(e: &Expr, item: &dyn Fn(usize) -> u32) -> u32 {
             strict_items(left, item)
         }
         Expr::InList(x, ..) => strict_items(x, item),
-        _ => 0,
+        e => crate::sql::explain::planned_call(e).map_or(0, |call| strict_items(&call, item)),
     }
 }
 

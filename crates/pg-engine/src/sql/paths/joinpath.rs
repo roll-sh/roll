@@ -10861,7 +10861,7 @@ impl Planner<'_, '_> {
                     unique_keys: None,
                     cols: Vec::new(),
                 },
-                _ => crate::sql::explain::estimate(&Arc::new(plan.clone()), self.ctx),
+                _ => crate::sql::explain::estimate_rel(&Arc::new(plan.clone()), self.ctx),
             };
             let (rows, cols) = match &scan {
                 Some((sp, r)) => {
