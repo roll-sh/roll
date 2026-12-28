@@ -290,6 +290,9 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
     if q.transaction {
         // (One that writes takes its turn now, before it has read what another may change.)
         c.execute(plain(if q.read_only { "BEGIN" } else { "BEGIN IMMEDIATE" }), bounds(until, room)).await.map_err(at(0))?;
+        let waited = c.waited();
+        (until, later) = (until + waited, later.saturating_sub(waited));
+        c.may_wait(later);
     }
     let mut results = vec![];
     for (i, s) in q.statements.into_iter().enumerate() {

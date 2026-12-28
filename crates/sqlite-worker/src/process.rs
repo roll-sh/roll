@@ -576,8 +576,17 @@ pub(crate) fn allowed() -> Vec<usize> {
 /// What names the process `pid` for as long as this is kept, and nobody else once it's gone.
 #[cfg(target_os = "linux")]
 fn handle(pid: u32) -> Option<OwnedFd> {
+    static SAID: std::sync::Once = std::sync::Once::new();
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    if fd >= 0 {
+        return Some(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    }
+    let error = io::Error::last_os_error();
+    // (One that has ended meanwhile has none, and that says nothing of the system.)
+    if error.raw_os_error() != Some(libc::ESRCH) {
+        SAID.call_once(|| tracing::warn!(%error, "this system gives no handle of a process (pidfd): SQLite's processes are never stopped, and an owner's databases can take the processor time of the others'"));
+    }
+    None
 }
 
 /// Stop a process, or let it go on. Whether it's there.

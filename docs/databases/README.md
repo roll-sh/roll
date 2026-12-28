@@ -296,6 +296,10 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   What else it costs: nothing while an owner is alone (1.99 of 2 cores, 3.98 of 4). While others are there A has 1.7 to 1.9 of 2 cores,
   or 3.3 to 3.5 of 4, beside somebody who asks for little, and with 31 small databases 1.3 to 1.5 of 2. A small statement takes about 2 %
   longer. The fleet's own machines weren't measured ([sqlite-on.md](sqlite-on.md), step 4).
+
+  **No core is kept for rolld.** A real rolld on two cores, with 32 long statements of eight owners at work: its own API, roll redis and
+  roll mysql answer small requests in 0.6 to 1.5 ms (p50) and 3 to 4 ms (p99), where an idle node takes 0.1 to 0.8 and up to 1.1. Without
+  turns it was 0.7 to 2.5 and 3 to 7 ms. The workers run at a lower priority than rolld (`nice` 5), and rolld itself took a tenth of a core.
 - **What waits for its turn keeps what it has.** 28 statements that sort a million rows each held 36 to 177 MB in their worker, all
   together, and 28 that count held 5 MB. It's never more than the worker's `Limits` (168 MB, and some for its threads), the same as while they work.
   A reader keeps its version of the database meanwhile, which costs memory and holds nobody up: the writer goes on, and what is replaced

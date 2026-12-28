@@ -316,7 +316,11 @@ async fn turns(worker: Weak<Worker>, awaken: Arc<Notify>, seats: Arc<Seats>, pay
             drop(still);
             began = Instant::now();
             if began - asked >= ASKED {
-                (who, asked) = (payer(), began);
+                let now_who = payer();
+                if now_who != who && let Some(mut p) = places.take() && let Some(w) = worker.upgrade() {
+                    p.bind(&w, 0, 0);
+                }
+                (who, asked) = (now_who, began);
             }
             continue;
         }
