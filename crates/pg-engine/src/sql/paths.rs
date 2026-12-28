@@ -5526,6 +5526,8 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
     };
     let pw = |p: &Plan| crate::sql::binder::plan_width(p);
     match p {
+        // (WITH TIES compares the rows after the last by the ORDER BY's keys.)
+        Plan::Limit { with_ties: Some(keys), .. } => vec![pass(&keys.iter().map(|k| &k.expr).collect::<Vec<_>>())],
         Plan::Limit { .. } | Plan::Barrier { .. } => vec![pass(&[])],
         // (A function's statement is one of its own: it gives all it returns, read or not.)
         Plan::Context { input, .. } => vec![vec![true; pw(input)]],
