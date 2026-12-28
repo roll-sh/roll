@@ -1,8 +1,6 @@
 name: fleet
 
-# roll cloud end to end (scripts/test-fleet.sh): every product through a local fleet of rolld
-# containers behind HAProxy, under load, through a SIGKILL, a rolling restart and a scale-out.
-# Slow (~20 min with the image build); run on demand.
+# (A branch for trying only, never to be merged.)
 on:
   workflow_dispatch:
 
@@ -16,44 +14,21 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
-  e2e:
-    # arm64, like the fleet (Graviton).
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: scripts/test-fleet.sh
-        env:
-          ROLL_E2E_WORK: ${{ runner.temp }}/fleet
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fleet-logs
-          path: ${{ runner.temp }}/fleet/fleet.log
-          if-no-files-found: ignore
-  databases:
-    # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
-    # confine.rs), and everything before this ran on x86-64: the fleet is arm64.
-    runs-on: ubuntu-24.04-arm
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        what:
+          - clippy -p mysql-engine -p mysql-types -p mysql-server -p mysql-control --all-targets -- -D warnings
+          - test -p mysql-engine --test waiting -- --nocapture
+          - test -p mysql-engine --test limits --test bounds -- --nocapture
+          - test -p mysql-engine --test engine --test programs --test listed --test load
+          - test -p mysql-server
+          - test -p mysql-engine --lib --test answers --test dumps --test partitions --test online --test damage
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control
-      # roll mysql runs SQL in rolld itself. What bounds it is what it counts, and how deep a statement
-      # may go on its stack, whose frames are of another size here.
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-server --test memory
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-engine --test deep --test limits
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-engine --test deep
-        env:
-          ROLL_STACK: tight
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.99.1", components: clippy }
+      - run: ulimit -n 65535; cargo ${{ matrix.what }}
