@@ -1,0 +1,382 @@
+> create function norm(varchar) returns text immutable language sql as 'select upper($1)'
+-- CREATE FUNCTION
+
+> create table t(id int, o varchar(9) default lower('ABC'), check (lower(o) <> 'bad'))
+-- CREATE TABLE
+
+> create table c1(x int) inherits (t)
+-- CREATE TABLE
+
+> create table c2(id int, o varchar(9), y int)
+-- CREATE TABLE
+
+> alter table c2 inherit t
+ERROR 42804: child table is missing constraint "t_o_check"
+
+> create table c3() inherits (c1)
+-- CREATE TABLE
+
+> create view v as select id, lower(o) l, norm(o) n from t
+-- CREATE VIEW
+
+> create view v1 as select id, lower(o) l from only c1
+-- CREATE VIEW
+
+> create policy p on t using (lower(o) <> 'x')
+-- CREATE POLICY
+
+> create policy p1 on c1 using (lower(o) <> 'y')
+-- CREATE POLICY
+
+> create rule r as on delete to t where lower(old.o) = 'keep' do instead nothing
+-- CREATE RULE
+
+> create index ti on t (lower(o))
+-- CREATE INDEX
+
+> create index ci on c1 (norm(o))
+-- CREATE INDEX
+
+> create function f() returns bigint language sql return (select count(o) from t where lower(o) <> 'z')
+-- CREATE FUNCTION
+
+> create materialized view mv as select max(lower(o)) from t
+-- SELECT 1
+
+> insert into t values (1, 'T')
+-- INSERT 0 1
+
+> insert into c1 values (2, 'C1', 1)
+-- INSERT 0 1
+
+> insert into c3 values (3, 'C3', 1)
+-- INSERT 0 1
+
+> alter table t rename o to oo
+-- ALTER TABLE
+
+> select * from v order by 1
+id:int4 | l:text | n:text
+1 | t | T
+2 | c1 | C1
+3 | c3 | C3
+-- SELECT 3
+
+> select * from v1
+id:int4 | l:text
+2 | c1
+-- SELECT 1
+
+> select f()
+f:int8
+3
+-- SELECT 1
+
+> refresh materialized view mv
+-- REFRESH MATERIALIZED VIEW
+
+> select * from mv
+max:text
+t
+-- SELECT 1
+
+> insert into c3 values (4, 'BAD', 1)
+ERROR 23514: new row for relation "c3" violates check constraint "t_o_check"
+DETAIL: Failing row contains (4, BAD, 1).
+OBJECTS: schema=public table=c3 constraint=t_o_check
+
+> insert into c3(id) values (5)
+-- INSERT 0 1
+
+> select tablename, indexdef from pg_indexes where schemaname = 'public' order by 1, 2
+tablename:name | indexdef:text
+c1 | CREATE INDEX ci ON public.c1 USING btree (norm(oo))
+t | CREATE INDEX ti ON public.t USING btree (lower((oo)::text))
+-- SELECT 2
+
+> select conrelid::regclass, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid <> 0 order by 1
+conrelid:regclass | pg_get_constraintdef:text
+t | CHECK ((lower((oo)::text) <> 'bad'::text))
+c1 | CHECK ((lower((oo)::text) <> 'bad'::text))
+c3 | CHECK ((lower((oo)::text) <> 'bad'::text))
+-- SELECT 3
+
+> select polname, pg_get_expr(polqual, polrelid) from pg_policy order by 1
+polname:name | pg_get_expr:text
+p | (lower((oo)::text) <> 'x'::text)
+p1 | (lower((oo)::text) <> 'y'::text)
+-- SELECT 2
+
+> delete from t where id = 1
+-- DELETE 1
+
+> alter table c1 rename oo to z
+ERROR 42P16: cannot rename inherited column "oo"
+
+> alter table only t rename oo to z
+ERROR 42P16: inherited column "oo" must be renamed in child tables too
+
+> alter table t rename oo to id
+ERROR 42701: column "id" of relation "c1" already exists
+
+> alter table t rename id to x
+ERROR 42701: column "x" of relation "c1" already exists
+
+> alter table c1 rename x to y
+-- ALTER TABLE
+
+> select * from v order by 1
+id:int4 | l:text | n:text
+2 | c1 | C1
+3 | c3 | C3
+5 | abc | ABC
+-- SELECT 3
+
+> create table u(id int, w int)
+-- CREATE TABLE
+
+> insert into u values (1, 7)
+-- INSERT 0 1
+
+> create view nj as select * from t natural join u
+-- CREATE VIEW
+
+> create view uj as select * from t join u using (id)
+-- CREATE VIEW
+
+> alter table t add w int
+-- ALTER TABLE
+
+> select * from nj
+id:int4 | oo:varchar | w:int4
+-- SELECT 0
+
+> select * from uj
+id:int4 | oo:varchar | w:int4
+-- SELECT 0
+
+> alter table t add oo2 int, drop column w
+-- ALTER TABLE
+
+> select * from nj
+id:int4 | oo:varchar | w:int4
+-- SELECT 0
+
+> alter table t drop column id cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to view v
+DETAIL: drop cascades to view nj
+DETAIL: drop cascades to view uj
+DETAIL: drop cascades to view v1
+-- ALTER TABLE
+
+> alter table t rename oo to o
+-- ALTER TABLE
+
+> select pg_get_viewdef('v1')
+ERROR 42P01: relation "v1" does not exist
+
+> create table pt(k varchar(9), c text) partition by list (lower(k))
+-- CREATE TABLE
+
+> create table p1 partition of pt for values in ('x')
+-- CREATE TABLE
+
+> create table p2 partition of pt for values in ('y') partition by list (norm(c))
+-- CREATE TABLE
+
+> create table p2a partition of p2 for values in ('A')
+-- CREATE TABLE
+
+> create view pv as select lower(k) l, norm(c) from pt
+-- CREATE VIEW
+
+> alter table pt rename k to kk
+-- ALTER TABLE
+
+> alter table pt rename c to cc
+-- ALTER TABLE
+
+> insert into pt values ('X', 'q'), ('Y', 'a')
+-- INSERT 0 2
+
+> select tableoid::regclass, * from pt order by 1
+tableoid:regclass | kk:varchar | cc:text
+p1 | X | q
+p2a | Y | a
+-- SELECT 2
+
+> select * from pv order by 1
+l:text | norm:text
+x | Q
+y | A
+-- SELECT 2
+
+> select pg_get_partkeydef('pt'::regclass), pg_get_partkeydef('p2'::regclass)
+pg_get_partkeydef:text | pg_get_partkeydef:text
+LIST (lower((kk)::text)) | LIST (norm((cc)::character varying))
+-- SELECT 1
+
+> insert into pt values ('Y', 'b')
+ERROR 23514: no partition of relation "p2" found for row
+DETAIL: Partition key of the failing row contains (norm(cc::character varying)) = (B).
+OBJECTS: schema=public table=p2
+
+> create role a57tr
+-- CREATE ROLE
+
+> grant all on schema public to a57tr
+-- GRANT
+
+> create table s(id int, o varchar(9) default lower('S'), g text generated always as (lower(o)) virtual, check (lower(o) <> 'bad'))
+-- CREATE TABLE
+
+> create unique index su on s (lower(o)) where lower(o) <> 'w'
+-- CREATE INDEX
+
+> alter table s enable row level security
+-- ALTER TABLE
+
+> alter table s force row level security
+-- ALTER TABLE
+
+> create policy sp on s using (lower(o) <> 'hid') with check (lower(o) <> 'no')
+-- CREATE POLICY
+
+> create table sc() inherits (s)
+-- CREATE TABLE
+
+> create table lg(o varchar(9))
+-- CREATE TABLE
+
+> create rule lr as on insert to lg where lower(new.o) = 'skip' do instead nothing
+-- CREATE RULE
+
+> create rule sr as on delete to s do also insert into lg values (old.o)
+-- CREATE RULE
+
+> create function tf() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create trigger st before insert on s for each row when (lower(new.o) = 'trg') execute function tf()
+-- CREATE TRIGGER
+
+> alter table s owner to a57tr
+-- ALTER TABLE
+
+> alter table sc owner to a57tr
+-- ALTER TABLE
+
+> alter table lg owner to a57tr
+-- ALTER TABLE
+
+> set role a57tr
+-- SET
+
+> create view sv as select id, lower(o) l, g from s
+-- CREATE VIEW
+
+> create function sb(x varchar) returns text language sql begin atomic insert into s(id, o) values (1, x) on conflict (lower(o)) where lower(o) <> 'w' do update set id = s.id + 1 returning lower(o); end
+-- CREATE FUNCTION
+
+> create view sw as select * from sv where l <> 'zz'
+-- CREATE VIEW
+
+> create policy lp on lg using (exists (select from sw where lower(lg.o) = l))
+-- CREATE POLICY
+
+> create view lv as select lower(o) from lg
+-- CREATE VIEW
+
+> alter table s rename o to oo
+-- ALTER TABLE
+
+> alter table lg rename o to oo
+-- ALTER TABLE
+
+> alter table s rename g to gg
+-- ALTER TABLE
+
+> insert into s values (1, 'A'), (2, 'HID')
+-- INSERT 0 2
+
+> select sb('B')
+sb:text
+b
+-- SELECT 1
+
+> select * from sv order by 1
+id:int4 | l:text | g:text
+1 | a | a
+1 | b | b
+-- SELECT 2
+
+> select * from sw order by 1
+id:int4 | l:text | g:text
+1 | a | a
+1 | b | b
+-- SELECT 2
+
+> table lv
+lower:text
+-- SELECT 0
+
+> insert into s values (3, 'NO')
+ERROR 42501: new row violates row-level security policy for table "s"
+
+> insert into s values (3, 'BAD')
+ERROR 23514: new row for relation "s" violates check constraint "s_o_check"
+OBJECTS: schema=public table=s constraint=s_o_check
+
+> insert into s values (3, 'a')
+ERROR 23505: duplicate key value violates unique constraint "su"
+OBJECTS: schema=public table=s constraint=su
+
+> select pg_get_functiondef('sb'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.sb(x character varying)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (id, oo)
+   VALUES (1, sb.x) ON CONFLICT(lower((oo)::text))
+   WHERE (lower((oo)::text) <> 'w'::text) DO UPDATE SET id = (s.id + 1)
+   RETURNING lower((s.oo)::text) AS lower;
+END
+
+-- SELECT 1
+
+> alter table lg rename to lg2
+-- ALTER TABLE
+
+> alter table s rename to s2
+-- ALTER TABLE
+
+> select * from sw order by 1
+id:int4 | l:text | g:text
+1 | a | a
+1 | b | b
+-- SELECT 2
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename in ('lr', 'sr') order by 1
+pg_get_ruledef:text
+CREATE RULE lr AS
+    ON INSERT TO public.lg2
+   WHERE (lower((new.oo)::text) = 'skip'::text) DO INSTEAD NOTHING;
+CREATE RULE sr AS
+    ON DELETE TO public.s2 DO  INSERT INTO lg2 (oo)
+  VALUES (old.oo);
+-- SELECT 2
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop owned by a57tr cascade
+-- DROP OWNED
+
+> drop role a57tr
+-- DROP ROLE
+

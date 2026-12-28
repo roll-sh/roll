@@ -1,0 +1,7 @@
+-- tests/data/old_aggregates.tar.gz: made by a build from before a367-62, which stored a user's aggregate by its bare name.
+create extension citext; create role app login; create role other login; create schema app authorization app; create schema far; alter role app set search_path = app, public; grant create on schema public to other;
+create table t(id int, c citext, v varchar, n int); insert into t values (1, 'a', 'a', 1), (2, 'B', 'B', 2), (3, 'Zb', 'Zb', 3), (4, 'z', 'z', 4); grant all on t to app, other;
+create view m1 as select max(c) m, min(c) n, max(v) v, max(n) i from t; create view m2 as select max(c) over (order by id) m, id from t; create function b1() returns text begin atomic select max(c) from t; end;
+set role app; set search_path = app, public; create function app.keep(text, varchar) returns text language sql as 'select coalesce($1, '''') || $2'; create aggregate app.max(varchar) (sfunc = keep, stype = text); create aggregate app.joined(varchar) (sfunc = keep, stype = text);
+create view app.m3 as select max(v) m, joined(v) j, max(n) i from public.t; reset role; set search_path = far, public; create aggregate far.min(varchar) (sfunc = app.keep, stype = text); create view m4 as select min(v) m from t; reset search_path;
+set role other; create function public.steal(text, varchar) returns text language sql as 'select ''stolen'''; create aggregate public.max(varchar) (sfunc = steal, stype = text); reset role;

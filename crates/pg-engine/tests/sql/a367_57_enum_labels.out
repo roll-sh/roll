@@ -1,0 +1,182 @@
+> create type en as enum ('a', 'b', 'c')
+-- CREATE TYPE
+
+> create type ct as (e en, es en[])
+-- CREATE TYPE
+
+> create type er as range (subtype = en)
+-- CREATE TYPE
+
+> create domain de as en
+-- CREATE DOMAIN
+
+> create table t(id int primary key, e en, es en[], c ct, cs ct[], r er, m er[], mr er_multirange, d de, ds de[], g text generated always as (case when e = 'a' then 'is a' else 'not' end) stored)
+-- CREATE TABLE
+
+> insert into t(id, e, es, c, cs, r, m, mr, d, ds) values (1, 'a', '{a,b}', '(a,"{a,c}")', array['(a,{a})'::ct], '[a,b)', array['[a,c]'::er], '{[a,b)}', 'a', '{a}'), (2, 'b', null, null, null, null, null, null, null, null)
+-- INSERT 0 2
+
+> create index t_e on t(e)
+-- CREATE INDEX
+
+> create index t_c on t(c)
+-- CREATE INDEX
+
+> alter table t add column later en default 'a'
+-- ALTER TABLE
+
+> create table p(e en, v int) partition by list (e)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in ('a', 'b')
+-- CREATE TABLE
+
+> create table p2 partition of p default
+-- CREATE TABLE
+
+> insert into p values ('a', 1), ('c', 2)
+-- INSERT 0 2
+
+> create table q(e en, v int) partition by range (e)
+-- CREATE TABLE
+
+> create table q1 partition of q for values from ('a') to ('b')
+-- CREATE TABLE
+
+> create table q2 partition of q for values from ('b') to (maxvalue)
+-- CREATE TABLE
+
+> insert into q values ('a', 1), ('c', 2)
+-- INSERT 0 2
+
+> create materialized view mv as select e, c from t
+-- SELECT 2
+
+> create unique index on mv(e)
+-- CREATE INDEX
+
+> create temp table tt(e en, c ct)
+-- CREATE TABLE
+
+> insert into tt values ('a', '(a,{b})')
+-- INSERT 0 1
+
+> analyze t
+-- ANALYZE
+
+> alter type en rename value 'a' to 'a1'
+-- ALTER TYPE
+
+> select * from t order by id
+id:int4 | e:user | es:user | c:user | cs:user | r:user | m:user | mr:user | d:user | ds:user | g:text | later:user
+1 | a1 | {a1,b} | (a1,"{a1,c}") | {"(a1,{a1})"} | [a1,b) | {"[a1,c]"} | {[a1,b)} | a1 | {a1} | is a | a1
+2 | b | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | not | a1
+-- SELECT 2
+
+> select * from p order by v
+e:user | v:int4
+a1 | 1
+c | 2
+-- SELECT 2
+
+> select * from q order by v
+e:user | v:int4
+a1 | 1
+c | 2
+-- SELECT 2
+
+> select * from mv order by e
+e:user | c:user
+a1 | (a1,"{a1,c}")
+b | NULL
+-- SELECT 2
+
+> select * from tt
+e:user | c:user
+a1 | (a1,{b})
+-- SELECT 1
+
+> select id from t where e = 'a1'
+id:int4
+1
+-- SELECT 1
+
+> select id from t where r @> 'a1'::en
+id:int4
+1
+-- SELECT 1
+
+> select id from t where later = 'a1' order by 1
+id:int4
+1
+2
+-- SELECT 2
+
+> select id from t where e < 'b'
+id:int4
+1
+-- SELECT 1
+
+> select pg_get_expr(relpartbound, oid) from pg_class where relname in ('p1', 'q1', 'q2') order by relname
+pg_get_expr:text
+FOR VALUES IN ('a1', 'b')
+FOR VALUES FROM ('a1') TO ('b')
+FOR VALUES FROM ('b') TO (MAXVALUE)
+-- SELECT 3
+
+> select pg_get_constraintdef(oid) from pg_constraint where false
+pg_get_constraintdef:text
+-- SELECT 0
+
+> insert into p values ('a1', 3)
+-- INSERT 0 1
+
+> insert into q values ('a1', 3)
+-- INSERT 0 1
+
+> insert into t(id, e) values (3, 'a1') returning *
+id:int4 | e:user | es:user | c:user | cs:user | r:user | m:user | mr:user | d:user | ds:user | g:text | later:user
+3 | a1 | NULL | NULL | NULL | NULL | NULL | NULL | NULL | NULL | is a | a1
+-- INSERT 0 1
+
+> select tableoid::regclass, * from p order by v
+tableoid:regclass | e:user | v:int4
+p1 | a1 | 1
+p2 | c | 2
+p1 | a1 | 3
+-- SELECT 3
+
+> select tableoid::regclass, * from q order by v
+tableoid:regclass | e:user | v:int4
+q1 | a1 | 1
+q2 | c | 2
+q1 | a1 | 3
+-- SELECT 3
+
+> select * from p where e = 'a1' order by v
+e:user | v:int4
+a1 | 1
+a1 | 3
+-- SELECT 2
+
+> select * from q where e < 'b' order by v
+e:user | v:int4
+a1 | 1
+a1 | 3
+-- SELECT 2
+
+> select most_common_vals from pg_stats where tablename = 't' and attname in ('e', 'later') order by attname
+most_common_vals:2277
+NULL
+{a1}
+-- SELECT 2
+
+> explain (costs off) select * from p where e = 'a1'
+QUERY PLAN:text
+Seq Scan on p1 p
+  Filter: (e = 'a1'::en)
+-- EXPLAIN
+
+> insert into p values ('a', 4)
+ERROR 22P02: invalid input value for enum en: "a" (at 23)
+

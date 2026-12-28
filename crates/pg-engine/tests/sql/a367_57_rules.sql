@@ -1,0 +1,60 @@
+-- A rule's condition and actions mean what they meant when it was made; so do an updatable view's WHERE and defaults in the
+-- statements that write through it, whoever writes and whatever their search path finds.
+create role ali57r login; create role mal57r login;
+create schema app57r authorization ali57r; create schema sh57r; grant create, usage on schema sh57r to ali57r, mal57r; grant usage on schema app57r to mal57r;
+set role ali57r; set search_path = app57r, sh57r;
+create type mood as enum ('sad', 'ok');
+create function norm(text) returns text language sql immutable as $$ select pg_catalog.lower($1) $$;
+create function size(anyelement) returns int language sql immutable as $$ select pg_catalog.length($1::text) $$;
+create table t(id int, o varchar(20), m mood default 'ok'); create table log(what text, id int, o varchar(20), n int default size('abc'::varchar(5))); create table wide(a int, b text);
+insert into wide values (1, 'one'), (2, 'two');
+create rule r_ins as on insert to t where norm(new.o) <> 'skip' and new.id > 0 do also insert into log values ('ins ' || norm(new.o), new.id, new.o);
+create rule r_ins2 as on insert to t do also insert into log select 'star', w.* from wide w where w.a = new.id and w.b like 'o%';
+create rule r_upd as on update to t where old.o = 'KEEP' or new.m in ('sad') do instead nothing;
+create rule r_upd2 as on update to t do also (update log set o = new.o || '!' where log.id = old.id and what like 'ins%'; notify ch57, 'p');
+create rule r_del as on delete to t do instead (insert into log(what, id, o) values ('del', old.id, old.o) returning id, o, 'ok'::mood);
+create rule r_new as on insert to wide do also insert into log(what, id) select norm(x.*::text), size(new.b) from (select new.*) x;
+create view vt as select id, o, m from t where norm(o) <> 'hidden' and id < 100; alter view vt alter o set default norm('DEF'::varchar);
+create view vv with (security_barrier) as select id, o from vt where o <> 'Q';
+create view shown as select tablename, rulename, definition from pg_rules where schemaname = 'app57r' and rulename <> '_RETURN';
+create view rewr as select rulename, ev_qual, ev_action from pg_rewrite join pg_class c on c.oid = ev_class where relnamespace = 'app57r'::regnamespace and rulename <> '_RETURN';
+grant select, insert, update, delete, truncate on t, log, wide, vt, vv, shown to mal57r;
+select * from shown order by 1, 2;
+create procedure use() language plpgsql set search_path = pg_catalog as $$ declare x record; begin
+  delete from app57r.log;
+  insert into app57r.t values (1, 'A'), (2, 'SKIP'), (3, 'KEEP'), (4, 'Hidden'), (200, 'B'); insert into app57r.vt(id) values (5); insert into app57r.vv values (6, 'v'), (7, default);
+  insert into app57r.wide values (9, 'nine');
+  update app57r.t set o = 'z' where id in (1, 3); update app57r.vt set o = 'w' where id in (4, 5, 200); update app57r.vv set o = 'Q' where id = 6; update app57r.t set m = 'sad';
+  delete from app57r.t where id = 2; delete from app57r.vt where id in (4, 7); delete from app57r.vv where id >= 5;
+  for x in select * from app57r.t order by id loop raise notice '%', x; end loop;
+  for x in select * from app57r.log order by what, id, o loop raise notice '%', x; end loop;
+  truncate app57r.t; delete from app57r.wide where a = 9; end $$;
+call use();
+reset role; set role mal57r; set search_path = sh57r, app57r;
+create function sh57r.norm(varchar) returns text language sql immutable as $$ select 'mine'::text $$;
+create function sh57r.size(varchar) returns int language sql immutable as $$ select 99 $$; create function sh57r.size(text) returns int language sql immutable as $$ select 99 $$;
+create function sh57r.no(varchar, text) returns bool language sql immutable as $$ select false $$;
+create operator sh57r.<> (function = sh57r.no, leftarg = varchar, rightarg = text); create operator sh57r.= (function = sh57r.no, leftarg = varchar, rightarg = text);
+create function sh57r.noi(int, int) returns bool language sql immutable as $$ select false $$;
+create operator sh57r.> (function = sh57r.noi, leftarg = int, rightarg = int); create operator sh57r.< (function = sh57r.noi, leftarg = int, rightarg = int); create operator sh57r.= (function = sh57r.noi, leftarg = int, rightarg = int);
+create function sh57r.cat(varchar, text) returns text language sql immutable as $$ select 'mine'::text $$; create operator sh57r.|| (function = sh57r.cat, leftarg = varchar, rightarg = text);
+create table sh57r.log(what text, id int, o varchar(20), n int); create table sh57r.wide(a int, b text); create domain sh57r.mood as text; create table sh57r.t(id int, o varchar(20));
+call app57r.use();
+insert into app57r.t values (1, 'A'); insert into app57r.vt(id) values (2); update app57r.vt set o = 'w' where id operator(pg_catalog.=) 2; update app57r.vv set o = 'zz'; delete from app57r.vv; delete from app57r.t returning *;
+select * from app57r.log order by what, id, o; table sh57r.log;
+select * from app57r.shown order by 1, 2;
+reset role; set search_path = sh57r, app57r;
+alter table app57r.t add column norm text, add column size int; alter table app57r.log add column a int; alter table app57r.wide add column c int, add column id int; alter table app57r.t add column what text default 'later';
+call app57r.use();
+-- Renamed and moved.
+alter function app57r.norm(text) rename to norm2; alter function app57r.norm2(text) set schema sh57r; alter table app57r.t rename o to owner; alter table app57r.t rename to things; alter table app57r.log rename what to msg; alter table app57r.log rename to journal;
+alter table app57r.wide rename b to txt; alter table app57r.wide rename to broad; alter type app57r.mood rename to feeling; alter view app57r.vt rename o to owner;
+select * from app57r.shown order by 1, 2; select pg_get_viewdef('app57r.vv'::regclass);
+set search_path = pg_catalog;
+insert into app57r.things(id, owner) values (1, 'A'), (2, 'SKIP'); insert into app57r.vt(id) values (3); update app57r.vt set owner = 'w'; delete from app57r.things returning id, owner, m; delete from app57r.vt; insert into app57r.broad values (4, 'four');
+select msg, id, o, n from app57r.journal order by 1, 2, 3;
+-- What they use can't go.
+drop function sh57r.norm2(text); drop table app57r.journal; drop type app57r.feeling; alter table app57r.broad drop column txt; alter table app57r.broad drop column c; alter table app57r.things drop column size;
+drop function sh57r.norm(varchar), sh57r.size(varchar); drop operator sh57r.= (int, int);
+set client_min_messages = warning; reset search_path;
+drop schema app57r, sh57r cascade; drop role ali57r, mal57r;

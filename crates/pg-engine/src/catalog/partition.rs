@@ -296,8 +296,8 @@ impl PartStrategy {
 pub struct PartKeyCol {
     /// The column, or None for an expression.
     pub col: Option<usize>,
-    /// The expression (SQL over the table's columns).
-    pub expr: Option<String>,
+    /// The expression over the table's columns.
+    pub expr: Option<super::Def>,
     /// The key's type.
     pub ty: DataType,
     /// Explicit COLLATE.
@@ -765,17 +765,17 @@ pub fn bound_text(
 }
 
 /// A bound value as typed SQL (`'x'::text`), for partition constraint expressions.
-fn typed_literal(v: &Value, ty: &DataType) -> String {
+fn typed_literal(cat: &super::Catalog, v: &Value, ty: &DataType) -> String {
     if v.is_null() {
-        return format!("NULL::{}", ty.display());
+        return format!("NULL::{}", cat.format_type(ty, None, &[]));
     }
     let s = crate::types::text::format_value(v, ty, &crate::types::text::FormatCtx::default());
-    format!("'{}'::{}", s.replace('\'', "''"), ty.display())
+    format!("'{}'::{}", s.replace('\'', "''"), cat.format_type(ty, None, &[]))
 }
 
 /// Bound values as one typed array constant (`'{1,2}'::integer[]`), as array_out writes
 /// its elements.
-fn array_literal(vals: &[&Value], ty: &DataType) -> String {
+fn array_literal(cat: &super::Catalog, vals: &[&Value], ty: &DataType) -> String {
     let fmt = crate::types::text::FormatCtx::default();
     let items: Vec<String> = vals
         .iter()
@@ -795,7 +795,7 @@ fn array_literal(vals: &[&Value], ty: &DataType) -> String {
         })
         .collect();
     let text = format!("{{{}}}", items.join(","));
-    format!("'{}'::{}[]", text.replace('\'', "''"), ty.display())
+    format!("'{}'::{}[]", text.replace('\'', "''"), cat.format_type(ty, None, &[]))
 }
 
 /// The key of a partitioned table as SQL over its rows.
@@ -807,7 +807,7 @@ fn key_sql(t: &super::Table, key: &PartKey, leaf: Option<(&str, &str)>) -> Vec<S
             (Some(i), _) => super::quote_ident(&t.columns[i].name),
             // A whole-row key over the partition: its row as the parent's
             // (ConvertRowtypeExpr).
-            (_, Some(e)) if leaf.is_some() && (*e == me || *e == format!("{me}.*")) => {
+            (_, Some(e)) if leaf.is_some() && (e.sql == me || e.sql == format!("{me}.*")) => {
                 let (schema, name) = leaf.unwrap();
                 format!(
                     "({}.*)::{}.{me}",
@@ -815,7 +815,7 @@ fn key_sql(t: &super::Table, key: &PartKey, leaf: Option<(&str, &str)>) -> Vec<S
                     super::quote_ident(schema)
                 )
             }
-            (_, Some(e)) => format!("({e})"),
+            (_, Some(e)) => format!("({})", e.sql),
             _ => String::new(),
         })
         .collect()
@@ -838,6 +838,7 @@ fn key_null_test(k: &str, ty: &crate::types::DataType, not: bool) -> String {
 
 /// One level's partition constraint as a list of ANDed SQL items (get_qual_from_partbound).
 fn level_items(
+    cat: &super::Catalog,
     parent: &super::Table,
     key: &PartKey,
     bound: &PartBound,
@@ -851,21 +852,21 @@ fn level_items(
         let k = &ks[0];
         let cmp = match vals {
             [] => None,
-            [v] => Some(format!("({k} = {})", typed_literal(v, &types[0]))),
+            [v] => Some(format!("({k} = {})", typed_literal(cat, v, &types[0]))),
             // An array key can't be compared with = ANY: an OR of equalities.
             vs if types[0].is_array() => Some(format!(
                 "({})",
                 vs.iter()
-                    .map(|v| format!("({k} = {})", typed_literal(v, &types[0])))
+                    .map(|v| format!("({k} = {})", typed_literal(cat, v, &types[0])))
                     .collect::<Vec<_>>()
                     .join(" OR ")
             )),
             // (Folded by eval_const_expressions: an array constant.)
-            vs if folded => Some(format!("({k} = ANY ({}))", array_literal(vs, &types[0]))),
+            vs if folded => Some(format!("({k} = ANY ({}))", array_literal(cat, vs, &types[0]))),
             vs => Some(format!(
                 "({k} = ANY (ARRAY[{}]))",
                 vs.iter()
-                    .map(|v| typed_literal(v, &types[0]))
+                    .map(|v| typed_literal(cat, v, &types[0]))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -884,7 +885,7 @@ fn level_items(
         while i < n {
             match (&from[i], &to[i]) {
                 (RangeDatum::Value(a), RangeDatum::Value(b)) if a == b => {
-                    out.push(format!("({} = {})", ks[i], typed_literal(&a.0, &types[i])));
+                    out.push(format!("({} = {})", ks[i], typed_literal(cat, &a.0, &types[i])));
                     i += 1;
                 }
                 _ => break,
@@ -904,7 +905,7 @@ fn level_items(
                 let mut parts: Vec<String> = (i..j)
                     .map(|k| match &ds[k] {
                         RangeDatum::Value(w) => {
-                            format!("({} = {})", ks[k], typed_literal(&w.0, &types[k]))
+                            format!("({} = {})", ks[k], typed_literal(cat, &w.0, &types[k]))
                         }
                         _ => String::new(),
                     })
@@ -912,7 +913,7 @@ fn level_items(
                 parts.push(format!(
                     "({} {op} {})",
                     ks[j],
-                    typed_literal(&v.0, &types[j])
+                    typed_literal(cat, &v.0, &types[j])
                 ));
                 arms.push(if parts.len() == 1 {
                     parts.pop().unwrap()
@@ -1039,7 +1040,7 @@ fn constraint_sql_with(cat: &super::Catalog, oid: u32, folded: bool) -> Option<S
             .filter(|c| **c != cur)
             .filter_map(|c| cat.tables.get(c).and_then(|s| s.partbound.clone()))
             .collect();
-        levels.push(level_items(parent, key, bound, &siblings, leaf, folded));
+        levels.push(level_items(cat, parent, key, bound, &siblings, leaf, folded));
         cur = parent.oid;
     }
     let items: Vec<String> = levels.into_iter().rev().flatten().collect();
@@ -1047,4 +1048,19 @@ fn constraint_sql_with(cat: &super::Catalog, oid: u32, folded: bool) -> Option<S
         return None;
     }
     Some(items.join(" AND "))
+}
+
+/// What the names of the keys in partition `oid`'s constraint (`constraint_sql`) mean; an error when that
+/// can't be told of one.
+pub fn constraint_uses(cat: &super::Catalog, oid: u32) -> crate::Result<crate::sql::binder::decisions::Decisions> {
+    let mut uses = crate::sql::binder::decisions::Decisions::recording();
+    let mut cur = oid;
+    while let Some(parent) = cat.tables.get(&cur).filter(|t| t.partbound.is_some()).and_then(|t| cat.tables.get(t.inherits.first()?)) {
+        for d in parent.partkey.iter().flat_map(|k| &k.cols).filter_map(|k| k.expr.as_ref()) {
+            d.uses.usable()?;
+            uses.keep(&d.uses);
+        }
+        cur = parent.oid;
+    }
+    Ok(uses)
 }

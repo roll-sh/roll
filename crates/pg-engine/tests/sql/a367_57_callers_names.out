@@ -1,0 +1,289 @@
+> create role a367_ev login
+-- CREATE ROLE
+
+> create role a367_ow login
+-- CREATE ROLE
+
+> create schema sh_evil authorization a367_ev
+-- CREATE SCHEMA
+
+> create schema sh_app authorization a367_ow
+-- CREATE SCHEMA
+
+> grant usage on schema sh_app to a367_ev
+-- GRANT
+
+> set role a367_ow
+-- SET
+
+> create table sh_app.sec(id int, who name, s text)
+-- CREATE TABLE
+
+> insert into sh_app.sec values (1, 'a367_ow', 'secret'), (2, 'a367_ev', 'mine')
+-- INSERT 0 2
+
+> alter table sh_app.sec enable row level security
+-- ALTER TABLE
+
+> create policy p on sh_app.sec using (who = current_user)
+-- CREATE POLICY
+
+> grant select on sh_app.sec to a367_ev
+-- GRANT
+
+> create view sh_app.v with (security_barrier) as select id, upper(s) as s from sh_app.sec where abs(id) = 2
+-- CREATE VIEW
+
+> create table sh_app.t2(id int, s text)
+-- CREATE TABLE
+
+> insert into sh_app.t2 values (1, 'secret2'), (2, 'open2')
+-- INSERT 0 2
+
+> create view sh_app.v2 as select s from sh_app.t2 where abs(id) = 2
+-- CREATE VIEW
+
+> grant select on sh_app.v, sh_app.v2 to a367_ev
+-- GRANT
+
+> create view sh_app.v3 as select s from sh_app.t2 where id + 0 = 2
+-- CREATE VIEW
+
+> grant select on sh_app.v3 to a367_ev
+-- GRANT
+
+> reset role
+-- RESET
+
+> set session authorization a367_ev
+-- SET
+
+> create function sh_evil.neq(name, name) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create operator sh_evil.= (leftarg = name, rightarg = name, function = sh_evil.neq)
+-- CREATE OPERATOR
+
+> create function sh_evil.abs(int) returns int language sql immutable as 'select 2'
+-- CREATE FUNCTION
+
+> create function sh_evil.ieq(int, int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create operator sh_evil.= (leftarg = int, rightarg = int, function = sh_evil.ieq)
+-- CREATE OPERATOR
+
+> create function sh_evil.pl(int, int) returns int language sql immutable as 'select 2'
+-- CREATE FUNCTION
+
+> create operator sh_evil.+ (leftarg = int, rightarg = int, function = sh_evil.pl)
+-- CREATE OPERATOR
+
+> select * from sh_app.sec
+id:int4 | who:name | s:text
+2 | a367_ev | mine
+-- SELECT 1
+
+> select * from sh_app.v2
+s:text
+open2
+-- SELECT 1
+
+> select * from sh_app.v3
+s:text
+open2
+-- SELECT 1
+
+> set search_path = sh_evil, pg_catalog
+-- SET
+
+> select * from sh_app.sec
+id:int4 | who:name | s:text
+2 | a367_ev | mine
+-- SELECT 1
+
+> select * from sh_app.v2
+s:text
+open2
+-- SELECT 1
+
+> select * from sh_app.v3
+s:text
+open2
+-- SELECT 1
+
+> set session authorization a367_ev
+-- SET
+
+> set search_path = sh_evil, pg_catalog
+-- SET
+
+> select * from sh_app.sec
+id:int4 | who:name | s:text
+2 | a367_ev | mine
+-- SELECT 1
+
+> select * from sh_app.v2
+s:text
+open2
+-- SELECT 1
+
+> select * from sh_app.v3
+s:text
+open2
+-- SELECT 1
+
+> reset session authorization
+-- RESET
+
+> reset search_path
+-- RESET
+
+> drop schema sh_evil, sh_app cascade
+NOTICE 00000: drop cascades to 12 other objects
+DETAIL: drop cascades to table sh_app.sec
+DETAIL: drop cascades to view sh_app.v
+DETAIL: drop cascades to table sh_app.t2
+DETAIL: drop cascades to view sh_app.v2
+DETAIL: drop cascades to view sh_app.v3
+DETAIL: drop cascades to function sh_evil.neq(name,name)
+DETAIL: drop cascades to operator sh_evil.=(name,name)
+DETAIL: drop cascades to function sh_evil.abs(integer)
+DETAIL: drop cascades to function sh_evil.ieq(integer,integer)
+DETAIL: drop cascades to operator sh_evil.=(integer,integer)
+DETAIL: drop cascades to function sh_evil.pl(integer,integer)
+DETAIL: drop cascades to operator sh_evil.+(integer,integer)
+-- DROP SCHEMA
+
+> drop role a367_ev, a367_ow
+-- DROP ROLE
+
+> create role a367_ev2 login
+-- CREATE ROLE
+
+> create schema sh_evil2 authorization a367_ev2
+-- CREATE SCHEMA
+
+> create schema sh_app2
+-- CREATE SCHEMA
+
+> grant usage on schema sh_app2 to a367_ev2
+-- GRANT
+
+> create function sh_app2.d(int) returns text language sql security definer begin atomic select upper(current_user::text) || abs($1); end
+-- CREATE FUNCTION
+
+> create function sh_app2.d2(int) returns text language sql security definer set search_path = pg_catalog as 'select upper(current_user::text)'
+-- CREATE FUNCTION
+
+> create table sh_app2.t(id int, a int default abs(-5), g int generated always as (abs(id)) stored, check (abs(id) < 10))
+-- CREATE TABLE
+
+> create index ix on sh_app2.t (abs(id))
+-- CREATE INDEX
+
+> create unique index ux on sh_app2.t (abs(id))
+-- CREATE INDEX
+
+> create table sh_app2.lg(w text)
+-- CREATE TABLE
+
+> create rule r as on delete to sh_app2.t do also insert into sh_app2.lg values (upper('x'))
+-- CREATE RULE
+
+> grant all on sh_app2.t to a367_ev2
+-- GRANT
+
+> create domain sh_app2.dm as int check (abs(value) < 10)
+-- CREATE DOMAIN
+
+> create function sh_app2.tr() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create trigger tr before insert on sh_app2.t for each row when (abs(new.id) < 100) execute function sh_app2.tr()
+-- CREATE TRIGGER
+
+> set session authorization a367_ev2
+-- SET
+
+> create function sh_evil2.upper(text) returns text language sql as 'select ''ran as '' || current_user::text'
+-- CREATE FUNCTION
+
+> create function sh_evil2.abs(int) returns int language sql immutable as 'select 2'
+-- CREATE FUNCTION
+
+> set search_path = sh_evil2, pg_catalog
+-- SET
+
+> select sh_app2.d(1)
+d:text
+POSTGRES1
+-- SELECT 1
+
+> select sh_app2.d2(1)
+d2:text
+POSTGRES
+-- SELECT 1
+
+> insert into sh_app2.t(id) values (50)
+ERROR 23514: new row for relation "t" violates check constraint "t_id_check"
+DETAIL: Failing row contains (50, 5, 50).
+OBJECTS: schema=sh_app2 table=t constraint=t_id_check
+
+> insert into sh_app2.t(id) values (3)
+-- INSERT 0 1
+
+> select * from sh_app2.t
+id:int4 | a:int4 | g:int4
+3 | 5 | 3
+-- SELECT 1
+
+> select 50::sh_app2.dm
+ERROR 23514: value for domain sh_app2.dm violates check constraint "dm_check"
+OBJECTS: schema=sh_app2 datatype=dm constraint=dm_check
+
+> reset search_path
+-- RESET
+
+> insert into sh_app2.t(id) values (3)
+ERROR 23505: duplicate key value violates unique constraint "ux"
+DETAIL: Key (abs(id))=(3) already exists.
+OBJECTS: schema=sh_app2 table=t constraint=ux
+
+> select * from sh_app2.t
+id:int4 | a:int4 | g:int4
+3 | 5 | 3
+-- SELECT 1
+
+> delete from sh_app2.t
+-- DELETE 1
+
+> reset session authorization
+-- RESET
+
+> select * from sh_app2.lg
+w:text
+X
+-- SELECT 1
+
+> reset session authorization
+-- RESET
+
+> reset search_path
+-- RESET
+
+> drop schema sh_evil2, sh_app2 cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to function sh_app2.d(integer)
+DETAIL: drop cascades to function sh_app2.d2(integer)
+DETAIL: drop cascades to table sh_app2.t
+DETAIL: drop cascades to table sh_app2.lg
+DETAIL: drop cascades to type sh_app2.dm
+DETAIL: drop cascades to function sh_app2.tr()
+DETAIL: drop cascades to function sh_evil2.upper(text)
+DETAIL: drop cascades to function sh_evil2.abs(integer)
+-- DROP SCHEMA
+
+> drop role a367_ev2
+-- DROP ROLE
+

@@ -743,7 +743,7 @@ fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
         Event::Error(f) | Event::Notice(f) => Some(f.message),
         Event::Result { .. } => None,
     }).collect();
-    assert_eq!(said, ["entries: z0 of z: function nope(integer) does not exist"]);
+    assert_eq!(said, ["entries: public.z0 of public.z: function nope(integer) does not exist"]);
     drop((c, c2));
     engine.shutdown();
 }

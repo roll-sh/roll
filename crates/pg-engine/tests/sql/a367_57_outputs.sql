@@ -1,0 +1,32 @@
+-- Sub-selects in SQL-standard bodies, policies and views: their stars and NATURAL joins stay the columns there were, their outputs
+-- keep their names, through columns added and renamed.
+create table u1(a int); create table t(a int primary key, b text); create table u(a int, c text);
+create function n1() returns bool language sql begin atomic select exists (select * from u natural join t); end;
+create function n2() returns text language sql begin atomic select c from (select * from u) q where q.a = 1; end;
+create function n3() returns bool language sql begin atomic insert into t values (1, 'z') on conflict (a) do update set b = 'x' where exists (select * from u natural join t) returning true; end;
+create function n4() returns bool language sql begin atomic merge into t using u s on t.a = s.a and exists (select * from u natural join t) when matched then delete returning true; end;
+create function n5() returns bool language sql begin atomic merge into t using (select * from u) s on t.a = s.a when matched then delete returning true; end;
+create function n6() returns bool language sql begin atomic update t set b = (select c from (select * from u) q where q.a = t.a) where exists (select * from u natural join t) returning true; end;
+create table own(a int); create policy s on own using (a in (select * from u1));
+create table pt(a int); create policy p on pt using (exists (select * from u natural join t x) and a in (select u.a from u));
+create view w as select (select max(q.a) from (select u.a from u) q) m, array(select u.a from u) l, a from t where a in (select u.a from u);
+alter table u rename c to cc;
+select 'c done';
+alter table u add b text;
+alter table u rename a to aa;
+select 'u done';
+alter table t rename a to ta;
+select 't done';
+select proname, pg_get_function_sqlbody(oid) from pg_proc where proname ~ '^n[1-6]$' order by 1;
+select pg_get_expr(polqual, polrelid) from pg_policy;
+select pg_get_viewdef('w');
+alter table u1 add z int;
+insert into own values (1), (2); insert into u1 values (1, 5); create role a367_57_o; insert into pt values (1), (2); grant select on own, u1, u, t, pt to a367_57_o; alter table own enable row level security; alter table pt enable row level security;
+insert into u values (1, 'c', 'other'); insert into t values (1, 'x'), (2, 'y');
+set role a367_57_o;
+select * from own;
+select * from pt;
+select n1(), n2();
+reset role;
+select * from w;
+drop owned by a367_57_o; drop role a367_57_o;

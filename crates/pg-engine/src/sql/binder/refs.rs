@@ -60,14 +60,27 @@ pub struct RowRef {
     pub refname: String,
 }
 
+/// A reg* literal: the location of its A_Const, the catalog it names (pg_depend class), the object, and
+/// what it says there.
+#[derive(Clone, Debug)]
+pub struct LitRef {
+    pub loc: i32,
+    pub class: u32,
+    pub oid: u32,
+    pub value: String,
+}
+
 /// Everything recorded while binding one text.
 #[derive(Clone, Debug, Default)]
 pub struct RefLog {
+    /// Whether the recorded text is being bound: from the start when it is no definition yet, else within the
+    /// first definition entered.
+    pub inside: bool,
+    /// How many other definitions, function bodies ... are being bound within it, whose locations are in
+    /// their own texts.
+    pub away: usize,
     /// `view_stack` depth of the recorded text.
     pub depth: usize,
-    /// The SQL functions' bodies around the recorded text: its own, if it is one's. (A function's called in
-    /// it and inlined is another text: a star in that was taken for the one at its place in this.)
-    pub bodies: usize,
     pub rels: Vec<RelRef>,
     pub cols: Vec<ColRef>,
     pub rows: Vec<RowRef>,
@@ -77,14 +90,16 @@ pub struct RefLog {
     pub funcs: Vec<(i32, u32)>,
     /// Type names: (TypeName location, type oid).
     pub types: Vec<(i32, u32)>,
-    /// reg* literals: (A_Const location, the catalog it names (pg_depend class), oid).
-    pub literals: Vec<(i32, u32, u32)>,
+    /// reg* literals.
+    pub literals: Vec<LitRef>,
     /// User operators written without a schema: (A_Expr location, operator oid).
     pub opers: Vec<(i32, u32)>,
     /// User collations of COLLATE clauses: (CollateClause location, collation oid).
     pub colls: Vec<(i32, u32)>,
     /// Target columns of INSERT / UPDATE SET: (ResTarget location, relation, attnum).
     pub targets: Vec<(i32, u32, i16)>,
+    /// Columns that are conflict targets by name: (InferClause location, which of its elements, relation, attnum).
+    pub infers: Vec<(i32, usize, u32, i16)>,
     /// WITH query names (a relation renamed to one of them must stay qualified).
     pub ctes: Vec<String>,
     /// Select-list stars (ColumnRef location) and the references naming the columns they
@@ -92,6 +107,8 @@ pub struct RefLog {
     pub stars: Vec<(i32, Option<Vec<(Vec<String>, String)>>)>,
     /// Joins (`JoinRec`).
     pub joins: Vec<JoinRec>,
+    /// NATURAL joins (`ast::join_place`) and the columns they join on.
+    pub naturals: Vec<((i32, i32), Vec<String>)>,
 }
 
 /// A join, as recorded.
@@ -127,12 +144,27 @@ pub fn merged_src(join: usize, i: usize) -> i32 {
 
 
 impl Binder<'_, '_> {
+    /// Another text is bound from here (`Binder::with_mode`), or the recorded one: what `leave_text` undoes.
+    pub(crate) fn enter_text(&mut self) -> Option<bool> {
+        let log = self.refs.as_deref_mut()?;
+        let own = !std::mem::replace(&mut log.inside, true);
+        log.away += usize::from(!own);
+        Some(own)
+    }
+
+    pub(crate) fn leave_text(&mut self, own: Option<bool>) {
+        if let (Some(own), Some(log)) = (own, self.refs.as_deref_mut()) {
+            log.inside = !own;
+            log.away -= usize::from(!own);
+        }
+    }
+
     /// The log to record into, when binding the recorded text itself.
     pub(crate) fn ref_log(&mut self) -> Option<&mut RefLog> {
-        let (depth, bodies) = (self.view_stack.len(), self.bodies.len());
+        let depth = self.view_stack.len();
         let nested = !self.rls_stack.is_empty() || !self.rule_events.is_empty();
         match self.refs.as_deref_mut() {
-            Some(log) if log.depth == depth && log.bodies == bodies && !nested => Some(log),
+            Some(log) if log.inside && log.away == 0 && log.depth == depth && !nested => Some(log),
             _ => None,
         }
     }
