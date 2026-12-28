@@ -24,6 +24,9 @@ const IN_ALL: Duration = Duration::from_secs(300);
 /// A mail that nobody confirmed for so long isn't being sent any more: its node ended, or it failed.
 const SENDING_MS: i64 = 10 * 60_000;
 
+/// After so many mails that nobody confirmed the next is sent a day later, not an hour: they may all have arrived.
+const TRIES: i64 = 3;
+
 /// Sends a mail to an account: a person, or an org's owners and admins. An error: it's not sure that anybody got it, and it's tried again.
 pub type Notify = Box<dyn for<'a> Fn(&'a str, &'a Mail) -> Fut<'a, std::result::Result<(), String>> + Send + Sync>;
 
@@ -58,21 +61,28 @@ fn mail(product: &str, s: &Standing, page: &str) -> Mail {
 }
 
 impl Catalog {
+    pub(crate) fn add_notices(db: &code_sql::Db) -> Result<()> {
+        db.add_column("notices", "confirmed", "INTEGER NOT NULL DEFAULT 1")?;
+        db.add_column("notices", "tries", "INTEGER NOT NULL DEFAULT 0")?;
+        Ok(())
+    }
+
     /// Who is to be told: those past their bound that weren't told for [`AGAIN_MS`], and all those before them whose mail nobody
-    /// confirmed. (Written down first: who isn't reached now is told in an hour, also if nobody uses its databases until then.)
+    /// confirmed. Those who waited longest come first. (Written down before the first mail: who isn't reached now is told in an hour, also if nobody uses its databases until then.)
     fn to_tell(&self) -> Result<Vec<String>> {
         if !self.crowded()?.is_empty() {
             let sql = "INSERT INTO notices (account, sent_ms, confirmed) SELECT account, 0, 0 FROM crowded WHERE 1 = 1
-                       ON CONFLICT (account) DO UPDATE SET sent_ms = 0, confirmed = 0 WHERE notices.confirmed = 1 AND notices.sent_ms <= ?1";
+                       ON CONFLICT (account) DO UPDATE SET sent_ms = 0, confirmed = 0, tries = 0 WHERE notices.confirmed = 1 AND notices.sent_ms <= ?1";
             self.sql().execute(sql, params![now_ms() - AGAIN_MS])?;
         }
-        Ok(self.sql().query("SELECT account FROM notices WHERE confirmed = 0 ORDER BY account", params![], |r| r.get(0))?)
+        Ok(self.sql().query("SELECT account FROM notices WHERE confirmed = 0 ORDER BY sent_ms, account", params![], |r| r.get(0))?)
     }
 
     /// Whether `account` is told by whoever asks. Then nobody else tells it for a while.
     fn tells(&self, account: &str) -> Result<bool> {
         let now = now_ms();
-        Ok(self.sql().execute("UPDATE notices SET sent_ms = ?2 WHERE account = ?1 AND confirmed = 0 AND sent_ms <= ?3", params![account, now, now - SENDING_MS])? > 0)
+        let sql = "UPDATE notices SET sent_ms = ?2, tries = tries + 1 WHERE account = ?1 AND confirmed = 0 AND sent_ms <= CASE WHEN tries < ?3 THEN ?4 ELSE ?5 END";
+        Ok(self.sql().execute(sql, params![account, now, TRIES, now - SENDING_MS, now - DAY_MS])? > 0)
     }
 
     fn told(&self, account: &str) -> Result<()> {
@@ -114,7 +124,7 @@ impl Control {
             match timeout(ANSWER, notify(&account, &mail(self.product().name, &s, page))).await.unwrap_or_else(|_| Err("no answer".into())) {
                 Ok(()) => self.catalog.told(&account)?,
                 // (It may have gone out all the same. Rather two mails than none.)
-                Err(e) => tracing::warn!(account, error = e, "it isn't sure that an account was told that its databases are past their bound; trying again in an hour"),
+                Err(e) => tracing::warn!(account, error = e, "it isn't sure that an account was told that its databases are past their bound; trying again later"),
             }
         }
         Ok(())
