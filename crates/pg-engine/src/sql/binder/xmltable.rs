@@ -79,7 +79,9 @@ impl Binder<'_, '_> {
                                 c.location,
                             ));
                         }
-                        b.named_type(tn)?
+                        let (ty, domain) = b.named_type(tn)?;
+                        b.depend_on_type(&ty, domain);
+                        (ty, domain)
                     };
                     let path = match c.colexpr.as_deref() {
                         Some(pn) => {

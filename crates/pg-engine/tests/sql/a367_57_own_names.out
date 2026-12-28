@@ -1,0 +1,223 @@
+> create table t(id int)
+-- CREATE TABLE
+
+> alter table t add constraint q1 check (t.id is distinct from 77)
+-- ALTER TABLE
+
+> alter table t add constraint q2 check (t.id <> 78)
+-- ALTER TABLE
+
+> alter table t add constraint q3 check (public.t.id <> 78)
+-- ALTER TABLE
+
+> create table u(id int, check (u.id <> 78), check (public.u.id <> 78))
+-- CREATE TABLE
+
+> create function f(int, int) returns bool language sql as $$ select true $$
+-- CREATE FUNCTION
+
+> create type e as enum ('a')
+-- CREATE TYPE
+
+> create function f(e, e) returns bool language sql as $$ select true $$
+-- CREATE FUNCTION
+
+> alter type e rename to e2
+-- ALTER TYPE
+
+> create or replace function f(e2, e2) returns bool language sql as $$ select false $$
+-- CREATE FUNCTION
+
+> select f('a'::e2, 'a'::e2)
+f:bool
+f
+-- SELECT 1
+
+> drop function f(e2, e2)
+-- DROP FUNCTION
+
+> create table p(a int)
+-- CREATE TABLE
+
+> create table c() inherits (p)
+-- CREATE TABLE
+
+> alter table p add check (p.a > 0)
+ERROR 42P01: missing FROM-clause entry for table "p"
+
+> alter table p add check (a > 0)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid <> 0 order by 1, 2
+conrelid:regclass | conname:name | pg_get_constraintdef:text
+t | q1 | CHECK ((id IS DISTINCT FROM 77))
+t | q2 | CHECK ((id <> 78))
+t | q3 | CHECK ((id <> 78))
+u | u_id_check | CHECK ((id <> 78))
+u | u_id_check1 | CHECK ((id <> 78))
+p | p_a_check | CHECK ((a > 0))
+c | p_a_check | CHECK ((a > 0))
+-- SELECT 7
+
+> insert into c values (1)
+-- INSERT 0 1
+
+> drop table p cascade
+NOTICE 00000: drop cascades to table c
+-- DROP TABLE
+
+> drop table t, u
+-- DROP TABLE
+
+> drop function f(int, int)
+-- DROP FUNCTION
+
+> drop type e2
+-- DROP TYPE
+
+> create table t(id int, b int)
+-- CREATE TABLE
+
+> create policy p on t using (public.t.id > 1 and exists (select from pg_class where t.id <> 0 and public.t.b > 0))
+-- CREATE POLICY
+
+> select qual from pg_policies where tablename = 't'
+qual:text
+((id > 1) AND (EXISTS ( SELECT
+   FROM pg_class
+  WHERE ((t.id <> 0) AND (t.b > 0)))))
+-- SELECT 1
+
+> create index on t ((t.id + public.t.b)) where public.t.id > 0
+-- CREATE INDEX
+
+> select pg_get_indexdef('t_expr_idx'::regclass)
+pg_get_indexdef:text
+CREATE INDEX t_expr_idx ON public.t USING btree (((id + b))) WHERE (id > 0)
+-- SELECT 1
+
+> create table g(a int, b int generated always as (g.a + public.g.a) stored)
+-- CREATE TABLE
+
+> insert into g values (2)
+-- INSERT 0 1
+
+> table g
+a:int4 | b:int4
+2 | 4
+-- SELECT 1
+
+> update public.g set a = 3 where public.g.a = 2
+-- UPDATE 1
+
+> table g
+a:int4 | b:int4
+3 | 6
+-- SELECT 1
+
+> drop table t, g
+-- DROP TABLE
+
+> create type rt as (a int, b text)
+-- CREATE TYPE
+
+> create view rv as select (g, g::text)::rt as r from generate_series(1, 2) g
+-- CREATE VIEW
+
+> create table ck(x int, y text, check ((x, y)::rt <> (1, 'n')::rt or x > 5))
+-- CREATE TABLE
+
+> alter type rt alter attribute b type varchar(4) cascade
+-- ALTER TYPE
+
+> insert into ck values (9, 'a')
+ERROR 42804: ROW() column has type text instead of type character varying
+
+> insert into ck values (1, 'a')
+ERROR 42804: ROW() column has type text instead of type character varying
+
+> drop view rv
+-- DROP VIEW
+
+> alter type rt alter attribute b type text cascade
+-- ALTER TYPE
+
+> insert into ck values (9, 'a')
+-- INSERT 0 1
+
+> insert into ck values (1, 'n')
+ERROR 23514: new row for relation "ck" violates check constraint "ck_check"
+DETAIL: Failing row contains (1, n).
+OBJECTS: schema=public table=ck constraint=ck_check
+
+> drop table ck
+-- DROP TABLE
+
+> drop type rt
+-- DROP TYPE
+
+> create schema s
+-- CREATE SCHEMA
+
+> create schema t
+-- CREATE SCHEMA
+
+> create function s.f(int) returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> create function t.f(bigint) returns int language sql immutable as 'select 2'
+-- CREATE FUNCTION
+
+> create function s.g(int) returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> create function t.g(bigint) returns int language sql immutable as 'select 2'
+-- CREATE FUNCTION
+
+> create table a(i int, j int, check (s.f(i) < 5), check (s.g(j) < 5))
+-- CREATE TABLE
+
+> create index ai on a (s.f(i))
+-- CREATE INDEX
+
+> create statistics st on (s.f(i)) from a
+-- CREATE STATISTICS
+
+> set search_path = t, s, public
+-- SET
+
+> alter table a alter column i type bigint
+-- ALTER TABLE
+
+> reset search_path
+-- RESET
+
+> alter table a alter column j type bigint
+ERROR 42883: function s.g(bigint) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a'::regclass and contype = 'c' order by conname
+pg_get_constraintdef:text
+CHECK ((t.f(i) < 5))
+CHECK ((s.g(j) < 5))
+-- SELECT 2
+
+> select pg_get_indexdef('ai'::regclass)
+pg_get_indexdef:text
+CREATE INDEX ai ON public.a USING btree (t.f(i))
+-- SELECT 1
+
+> select pg_get_statisticsobjdef(oid) from pg_statistic_ext
+pg_get_statisticsobjdef:text
+CREATE STATISTICS public.st ON t.f(i) FROM a
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema s, t cascade
+-- DROP SCHEMA
+
+> drop table a
+-- DROP TABLE
+

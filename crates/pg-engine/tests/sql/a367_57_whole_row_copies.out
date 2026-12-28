@@ -1,0 +1,313 @@
+> create schema a57x
+-- CREATE SCHEMA
+
+> set search_path = a57x
+-- SET
+
+> create table t(id int, b text) partition by list (id)
+-- CREATE TABLE
+
+> create table t1 partition of t for values in (1)
+-- CREATE TABLE
+
+> create table t2(b text, gone int, id int)
+-- CREATE TABLE
+
+> alter table t2 drop column gone
+-- ALTER TABLE
+
+> create index i1 on t (id) where row(t.*) is not null
+-- CREATE INDEX
+
+> create index i2 on t ((row((t).*, 1) is null))
+-- CREATE INDEX
+
+> create index i3 on t (id) where (t.b || 'x') is not null
+-- CREATE INDEX
+
+> alter table t attach partition t2 for values in (2)
+-- ALTER TABLE
+
+> create table t3 partition of t for values in (3) partition by list (b)
+-- CREATE TABLE
+
+> create table t31 partition of t3 for values in ('x')
+-- CREATE TABLE
+
+> insert into t values (1, 'x'), (2, 'y'), (3, 'x')
+-- INSERT 0 3
+
+> update t set b = b || '!' where id < 3
+-- UPDATE 2
+
+> analyze t
+-- ANALYZE
+
+> select tableoid::regclass, * from t order by 2
+tableoid:regclass | id:int4 | b:text
+t1 | 1 | x!
+t2 | 2 | y!
+t31 | 3 | x
+-- SELECT 3
+
+> select tablename, indexdef from pg_indexes where schemaname = 'a57x' order by 1, indexname
+tablename:name | indexdef:text
+t | CREATE INDEX i1 ON ONLY a57x.t USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+t | CREATE INDEX i2 ON ONLY a57x.t USING btree (((ROW(id, b, 1) IS NULL)))
+t | CREATE INDEX i3 ON ONLY a57x.t USING btree (id) WHERE ((b || 'x'::text) IS NOT NULL)
+t1 | CREATE INDEX t1_expr_idx ON a57x.t1 USING btree (((ROW(id, b, 1) IS NULL)))
+t1 | CREATE INDEX t1_id_idx ON a57x.t1 USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+t1 | CREATE INDEX t1_id_idx1 ON a57x.t1 USING btree (id) WHERE ((b || 'x'::text) IS NOT NULL)
+t2 | CREATE INDEX t2_expr_idx ON a57x.t2 USING btree (((ROW(id, b, 1) IS NULL)))
+t2 | CREATE INDEX t2_id_idx ON a57x.t2 USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+t2 | CREATE INDEX t2_id_idx1 ON a57x.t2 USING btree (id) WHERE ((b || 'x'::text) IS NOT NULL)
+t3 | CREATE INDEX t3_expr_idx ON ONLY a57x.t3 USING btree (((ROW(id, b, 1) IS NULL)))
+t3 | CREATE INDEX t3_id_idx ON ONLY a57x.t3 USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+t3 | CREATE INDEX t3_id_idx1 ON ONLY a57x.t3 USING btree (id) WHERE ((b || 'x'::text) IS NOT NULL)
+t31 | CREATE INDEX t31_expr_idx ON a57x.t31 USING btree (((ROW(id, b, 1) IS NULL)))
+t31 | CREATE INDEX t31_id_idx ON a57x.t31 USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+t31 | CREATE INDEX t31_id_idx1 ON a57x.t31 USING btree (id) WHERE ((b || 'x'::text) IS NOT NULL)
+-- SELECT 15
+
+> alter table t rename b to bb
+-- ALTER TABLE
+
+> alter table t add column n int
+-- ALTER TABLE
+
+> insert into t values (1, 'z', null)
+-- INSERT 0 1
+
+> select tablename, indexdef from pg_indexes where schemaname = 'a57x' and tablename in ('t', 't2') order by 1, indexname
+tablename:name | indexdef:text
+t | CREATE INDEX i1 ON ONLY a57x.t USING btree (id) WHERE (ROW(id, bb) IS NOT NULL)
+t | CREATE INDEX i2 ON ONLY a57x.t USING btree (((ROW(id, bb, 1) IS NULL)))
+t | CREATE INDEX i3 ON ONLY a57x.t USING btree (id) WHERE ((bb || 'x'::text) IS NOT NULL)
+t2 | CREATE INDEX t2_expr_idx ON a57x.t2 USING btree (((ROW(id, bb, 1) IS NULL)))
+t2 | CREATE INDEX t2_id_idx ON a57x.t2 USING btree (id) WHERE (ROW(id, bb) IS NOT NULL)
+t2 | CREATE INDEX t2_id_idx1 ON a57x.t2 USING btree (id) WHERE ((bb || 'x'::text) IS NOT NULL)
+-- SELECT 6
+
+> create index w1 on t (id) where t is not null
+ERROR 0A000: cannot convert whole-row table reference
+DETAIL: Index "w1" contains a whole-row table reference.
+
+> create index w2 on t ((t.* is null))
+ERROR 0A000: cannot convert whole-row table reference
+DETAIL: Index "w2" contains a whole-row table reference.
+
+> create table p(id int) partition by list (id)
+-- CREATE TABLE
+
+> create index w3 on p (id) where p is not null
+-- CREATE INDEX
+
+> create table p1 partition of p for values in (1)
+ERROR 0A000: cannot convert whole-row table reference
+DETAIL: Index "w3" contains a whole-row table reference.
+
+> select count(*) from pg_inherits where inhparent = 'p'::regclass
+count:int8
+0
+-- SELECT 1
+
+> create table s(id int, b text, constraint k check (row(s.*) is not null))
+-- CREATE TABLE
+
+> create index si on s (id) where row(s.*) is not null
+-- CREATE INDEX
+
+> create statistics st on (row(s.*)::text), id from s
+-- CREATE STATISTICS
+
+> create statistics sw on (s is null), id from s
+ERROR 0A000: statistics creation on system columns is not supported
+
+> create table s1(z int, like s including all)
+-- CREATE TABLE
+
+> create table s2(z int) inherits (s)
+-- CREATE TABLE
+
+> insert into s1 values (1, 2, 'x')
+-- INSERT 0 1
+
+> insert into s2 values (1, 'x', 2)
+-- INSERT 0 1
+
+> insert into s1 values (1, null, null)
+ERROR 23514: new row for relation "s1" violates check constraint "k"
+DETAIL: Failing row contains (1, null, null).
+OBJECTS: schema=a57x table=s1 constraint=k
+
+> insert into s2 values (null, null, 2)
+ERROR 23514: new row for relation "s2" violates check constraint "k"
+DETAIL: Failing row contains (null, null, 2).
+OBJECTS: schema=a57x table=s2 constraint=k
+
+> analyze s1
+-- ANALYZE
+
+> select conrelid::regclass, pg_get_constraintdef(oid) from pg_constraint where conname = 'k' order by 1
+conrelid:regclass | pg_get_constraintdef:text
+s | CHECK ((ROW(id, b) IS NOT NULL))
+s1 | CHECK ((ROW(id, b) IS NOT NULL))
+s2 | CHECK ((ROW(id, b) IS NOT NULL))
+-- SELECT 3
+
+> select tablename, indexdef from pg_indexes where schemaname = 'a57x' and tablename like 's%' order by 1
+tablename:name | indexdef:text
+s | CREATE INDEX si ON a57x.s USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+s1 | CREATE INDEX s1_id_idx ON a57x.s1 USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+-- SELECT 2
+
+> select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxnamespace = 'a57x'::regnamespace order by stxname
+pg_get_statisticsobjdef:text
+CREATE STATISTICS a57x.s1_id_expr_stat ON id, (ROW(id, b)::text) FROM s1
+CREATE STATISTICS a57x.st ON id, (ROW(id, b)::text) FROM s
+-- SELECT 2
+
+> create index sw on s (id) where s is not null
+-- CREATE INDEX
+
+> create table s3(like s including indexes)
+ERROR 0A000: cannot convert whole-row table reference
+DETAIL: Index "sw" contains a whole-row table reference.
+
+> create table s4(like s excluding indexes)
+-- CREATE TABLE
+
+> drop table s cascade
+NOTICE 00000: drop cascades to table s2
+-- DROP TABLE
+
+> create type addr as (street text, city text)
+-- CREATE TYPE
+
+> create table address(id int, address addr, check (row((address.address).*) is not null))
+-- CREATE TABLE
+
+> create index a1 on address (id) where row((address.address).*, 1) is not null
+-- CREATE INDEX
+
+> create index a2 on address (id) where row((address).*, address.*) is not null
+-- CREATE INDEX
+
+> create index a3 on address (id) where row((a57x.address.address).*) is not null
+-- CREATE INDEX
+
+> create statistics sa on (row((address.address).*)::text), id from address
+-- CREATE STATISTICS
+
+> select indexdef from pg_indexes where schemaname = 'a57x' and tablename = 'address' order by indexname
+indexdef:text
+CREATE INDEX a1 ON a57x.address USING btree (id) WHERE (ROW((address).street, (address).city, 1) IS NOT NULL)
+CREATE INDEX a2 ON a57x.address USING btree (id) WHERE (ROW((address).street, (address).city, id, address) IS NOT NULL)
+CREATE INDEX a3 ON a57x.address USING btree (id) WHERE (ROW((address).street, (address).city) IS NOT NULL)
+-- SELECT 3
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'address'::regclass
+conname:name | pg_get_constraintdef:text
+address_address_check | CHECK ((ROW((address).street, (address).city) IS NOT NULL))
+-- SELECT 1
+
+> insert into address values (null, row('a', 'b'))
+-- INSERT 0 1
+
+> insert into address values (1, row('a', null))
+ERROR 23514: new row for relation "address" violates check constraint "address_address_check"
+DETAIL: Failing row contains (1, (a,)).
+OBJECTS: schema=a57x table=address constraint=address_address_check
+
+> create table address2(like address including all)
+-- CREATE TABLE
+
+> insert into address2 values (null, row('a', 'b'))
+-- INSERT 0 1
+
+> insert into address2 values (1, row('a', null))
+ERROR 23514: new row for relation "address2" violates check constraint "address_address_check"
+DETAIL: Failing row contains (1, (a,)).
+OBJECTS: schema=a57x table=address2 constraint=address_address_check
+
+> create table g(id int, a int, v oid) partition by list (id)
+-- CREATE TABLE
+
+> create table g1(a int, v oid, id int)
+-- CREATE TABLE
+
+> alter table g attach partition g1 for values in (1)
+-- ALTER TABLE
+
+> create table g2 partition of g for values in (2) partition by list (a)
+-- CREATE TABLE
+
+> create table g21 partition of g2 default
+-- CREATE TABLE
+
+> create function tg() returns trigger language plpgsql as $$ begin raise notice '% % on %', tg_name, tg_op, tg_table_name; return null; end $$
+-- CREATE FUNCTION
+
+> create trigger t_new after insert on g for each row when (new.tableoid = 'g1'::regclass) execute function tg()
+-- CREATE TRIGGER
+
+> create trigger t_not after insert on g for each row when (new.tableoid <> 'g'::regclass) execute function tg()
+-- CREATE TRIGGER
+
+> create trigger t_old after update on g for each row when (old.tableoid = new.tableoid and new.tableoid = 'g21'::regclass) execute function tg()
+-- CREATE TRIGGER
+
+> create trigger t_del after delete on g for each row when (old.tableoid::regclass::text = 'g1') execute function tg()
+-- CREATE TRIGGER
+
+> create trigger t_const after insert on g for each row when ('g'::regclass <> new.tableoid and 'g'::regclass::oid = 'g'::regclass) execute function tg()
+-- CREATE TRIGGER
+
+> insert into g values (1, 1)
+NOTICE 00000: t_const INSERT on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+NOTICE 00000: t_new INSERT on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+NOTICE 00000: t_not INSERT on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+-- INSERT 0 1
+
+> insert into g values (2, 2)
+NOTICE 00000: t_const INSERT on g21
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+NOTICE 00000: t_not INSERT on g21
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+-- INSERT 0 1
+
+> insert into g1(id, a) values (1, 5)
+NOTICE 00000: t_const INSERT on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+NOTICE 00000: t_new INSERT on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+NOTICE 00000: t_not INSERT on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+-- INSERT 0 1
+
+> update g set a = a + 1 where id = 2
+NOTICE 00000: t_old UPDATE on g21
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+-- UPDATE 1
+
+> delete from g where id = 1
+NOTICE 00000: t_del DELETE on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+NOTICE 00000: t_del DELETE on g1
+CONTEXT: PL/pgSQL function tg() line 1 at RAISE
+-- DELETE 2
+
+> select count(*) from pg_trigger where tgname = 't_new'
+count:int8
+4
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a57x cascade
+-- DROP SCHEMA
+

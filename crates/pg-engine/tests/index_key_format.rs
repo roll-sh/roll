@@ -768,11 +768,14 @@ fn an_index_the_format_doesnt_touch_outlives_a_failed_rebuild() {
     engine.without_index_upgrade_for_test("postgres", "ALTER FUNCTION norm_pl RESET ALL; ALTER FUNCTION live RESET ALL; ALTER FUNCTION fw RESET ALL; ALTER FUNCTION fq RESET ALL; ALTER FUNCTION fr RESET ALL; ALTER FUNCTION norm_sql RESET ALL; ALTER FUNCTION single RESET ALL").unwrap();
     let failed = engine.without_index_upgrade_for_test("postgres", "CREATE UNIQUE INDEX CONCURRENTLY xc_u ON xc (j)").unwrap_err();
     assert_eq!(failed.code, "23505");
+    // (An upgrade looks at them by their owner's path: the owner has another by then.)
+    engine.without_index_upgrade_for_test("postgres", "ALTER ROLE postgres SET search_path = pg_catalog").unwrap();
     engine.set_index_key_format_for_test("postgres", 4).unwrap();
     engine.shutdown();
     drop(engine);
     let engine = open(dir.path());
     let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    s.query("ALTER ROLE postgres RESET search_path; SET search_path = public").unwrap();
     let invalid = "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1";
     assert_eq!(rows(&mut s, invalid), ["c_array", "c_rec", "c_row", "c_value", "w1_u", "xc_u", "xe_fr_excl", "xo_u", "xp_u", "xq_u", "xw_u"].map(|n| format!("Text({n:?})")));
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
@@ -1018,11 +1021,11 @@ fn a_prepared_transaction_stops_only_its_databases_upgrade() {
         let mut s = engine.connect(2, "other", "postgres", "t").unwrap();
         check(&mut s);
     }
-    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 7);
     engine.drop_prepared_for_test("postgres").unwrap();
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     check(&mut s);
-    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 7);
     {
         let mut c = engine.connect(4, "clean", "postgres", "t").unwrap();
         assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(0)"]);
@@ -1094,8 +1097,9 @@ fn partitions_in_the_labels_text_order_are_found() {
     assert_eq!((warned("public.misplaced"), warned("public.crossed"), warned("public.fine")), (1, 1, 0), "{text}");
 }
 
-/// What an upgrade computes of a table's, it computes as the table's owner and by restricted names, as a REINDEX does:
-/// an index's expression and a partition key's. Neither runs as the superuser whose session the upgrade is.
+/// What an upgrade computes of a table's, it computes as the table's owner and by the owner's search_path: an index's
+/// expression and a partition key's. (By that path they were computed: a REINDEX, which has none, fails where a function finds
+/// its helpers by it.) Neither runs as the superuser whose session the upgrade is.
 #[test]
 fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     let log = logged();
@@ -1129,13 +1133,15 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
             )
             .unwrap();
         });
+        // (A statement of a session's that computes them does it by restricted names, as in PostgreSQL. `by_one` below
+        // tells which path the upgrade has.)
         let only = |who: &str| {
-            format!("IF current_user <> '{who}' OR current_setting('search_path') <> 'pg_catalog, pg_temp' THEN RAISE EXCEPTION 'owner function run by % with %', current_user, current_setting('search_path'); END IF;")
+            format!("IF current_user <> '{who}' OR current_setting('search_path') NOT IN ('\"$user\", public', 'pg_catalog, pg_temp') THEN RAISE EXCEPTION 'owner function run by % with %', current_user, current_setting('search_path'); END IF;")
         };
         s.query(&(f("one", &only("upg_one")) + &f("two", &only("upg_two")))).unwrap();
         // (An operator class's function: what it says to anybody else is wrong, and its table stays in the old order.)
         s.query("CREATE OR REPLACE FUNCTION by_one(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN \
-                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$; \
+                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = '\"$user\", public' THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$; \
                  CREATE OR REPLACE FUNCTION by_bad(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'broken comparison'; END $$").unwrap();
     }
     engine.downgrade_index_keys_for_test("postgres").unwrap();
