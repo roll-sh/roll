@@ -70,8 +70,10 @@ pub struct Settings<'a> {
     pub database: Option<&'a str>,
     pub only_full_group_by: bool,
     /// The statement's text and where in it spans begin to count: `BINARY a` and `CAST(a AS BINARY)` are
-    /// one tree. Empty when it was warned of before (a prepared statement, a view).
+    /// one tree. Empty where nothing is said of it any more: a view's, or a long INSERT's after its first rows.
     pub text: (&'a [u8], u32),
+    /// What is old in it was said before: when a statement was prepared, or the program was made that it's in.
+    pub said: bool,
     pub user_vars: &'a UserVars,
     /// What runs a prepared statement, by its name in messages.
     pub executes: &'static str,
@@ -344,7 +346,7 @@ struct Column {
 
 impl<'a> Binder<'a> {
     fn note(&mut self, at: ast::Span, code: u16, message: impl Into<Cow<'static, str>>) {
-        if !self.settings.text.0.is_empty() {
+        if !self.settings.said && !self.settings.text.0.is_empty() {
             self.notes.insert(at.start, (code, message.into()));
         }
     }

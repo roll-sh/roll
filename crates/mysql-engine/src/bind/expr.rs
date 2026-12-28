@@ -47,7 +47,7 @@ impl Binder<'_> {
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
         }
-        if !self.settings.text.0.is_empty() && let Some((code, message)) = crate::old::in_expression(e, self.settings.text) {
+        if !self.settings.said && !self.settings.text.0.is_empty() && let Some((code, message)) = crate::old::in_expression(e, self.settings.text) {
             self.note(e.span, code, message);
         }
         Ok(match &e.kind {
@@ -288,7 +288,10 @@ impl Binder<'_> {
             A::Match { columns, against, mode } => self.matching(columns, against, *mode)?,
             A::JsonValue(j) => self.json_value(j)?,
             A::Values(name) => {
-                self.notes.insert(e.span.start, (1287, crate::old::VALUES.into()));
+                // (Said each time it runs.)
+                if !self.settings.text.0.is_empty() {
+                    self.notes.insert(e.span.start, (1287, crate::old::VALUES.into()));
+                }
                 self.new_row(name)?
             }
             A::Default(Some(name)) => self.default_of(name)?,
