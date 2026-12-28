@@ -1005,7 +1005,9 @@ fn a_sessions_end_leaves_the_extension_its_temporary_objects_are_in() {
             }
             drop(b);
             let t0 = Instant::now();
-            while ask(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'tt'") != "0" {
+            // (A function too: with the session still dropping it, the next DROP EXTENSION was 40001. A session leaves its
+            // enum behind; the next round's drop takes it.)
+            while ask(&mut c, "SELECT (SELECT count(*) FROM pg_class WHERE relname = 'tt') + (SELECT count(*) FROM pg_proc WHERE proname = 'tt')") != "0" {
                 assert!(t0.elapsed() < Duration::from_secs(30), "{end}, {member}: still there");
                 std::thread::sleep(Duration::from_millis(10));
             }
