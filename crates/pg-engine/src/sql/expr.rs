@@ -1540,8 +1540,7 @@ fn eval_spread(
         items.len(),
     ));
     vals.extend(items);
-    asked(def, ctx)?;
-    (def.imp)(
+    def.run(
         &vals,
         &FnCtx {
             exec: ctx,
@@ -1646,8 +1645,7 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                             .any(|v| matches!(v, Value::Range(_) | Value::Multirange(_)))
                 })
                 .map(|c| crate::types::range::under(Some(c.clone())));
-            asked(def, ctx)?;
-            let v = (def.imp)(
+            let v = def.run(
                 vals,
                 &FnCtx {
                     exec: ctx,
@@ -2539,7 +2537,7 @@ pub fn dropped_column(attnum: i16, sibling: Expr, sibling_name: &str, ty: DataTy
         strict: false,
         closed: false,
         volatility: 'v',
-        imp: raise,
+        imp: crate::sql::func::Code::new(raise),
         min_args: 3,
         srf: None,
         out_cols: Vec::new(),
@@ -2594,7 +2592,7 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
         strict: false,
         closed: false,
         volatility: 'v',
-        imp: raise,
+        imp: crate::sql::func::Code::new(raise),
         min_args: 3,
         srf: None,
         out_cols: Vec::new(),

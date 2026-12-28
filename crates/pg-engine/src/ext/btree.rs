@@ -41,7 +41,7 @@ fn float_dist(a: f64, b: f64, r: f64) -> Result<f64> {
 /// A built-in binary operator applied to two values of `t`.
 fn builtin_op(op: &str, t: &DataType, a: &Value, b: &Value, c: &FnCtx) -> Result<Value> {
     let r = crate::sql::func::resolve_binop(op, t, t)?;
-    (r.def.imp)(&[a.clone(), b.clone()], c)
+    r.def.run(&[a.clone(), b.clone()], c)
 }
 
 /// `abs_interval`: a negative interval negated (interval_um).
@@ -49,7 +49,7 @@ fn abs_interval(v: Value, c: &FnCtx) -> Result<Value> {
     let zero = Value::Interval(Default::default());
     if builtin_op("<", &DataType::Interval(-1), &v, &zero, c)? == Value::Bool(true) {
         let r = crate::sql::func::resolve_prefix("-", &DataType::Interval(-1))?;
-        return (r.def.imp)(&[v], c);
+        return r.def.run(&[v], c);
     }
     Ok(v)
 }

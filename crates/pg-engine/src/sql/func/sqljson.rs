@@ -209,7 +209,7 @@ pub fn def(name: &str) -> Arc<FuncDef> {
                     strict: false,
                     closed: false,
                     volatility: 's',
-                    imp,
+                    imp: super::Code(imp),
                     min_args: 0,
                     srf: None,
                     out_cols: Vec::new(),
@@ -234,7 +234,7 @@ pub fn def(name: &str) -> Arc<FuncDef> {
                     Err(crate::error::internal("JSON_TABLE in a scalar context"))
                 });
                 let mut d = Arc::try_unwrap(d).unwrap_or_else(|_| unreachable!());
-                d.srf = Some(json_table);
+                d.srf = Some(super::RowsCode(json_table));
                 (n, Arc::new(d))
             },
         ])

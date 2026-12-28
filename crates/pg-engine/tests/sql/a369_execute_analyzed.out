@@ -1,0 +1,161 @@
+> create role a369n_u
+-- CREATE ROLE
+
+> create schema a369n_s
+-- CREATE SCHEMA
+
+> create schema a369n_o authorization a369n_u
+-- CREATE SCHEMA
+
+> grant usage on schema a369n_s to public
+-- GRANT
+
+> set search_path = a369n_s
+-- SET
+
+> create function f(int) returns int language plpgsql immutable as 'begin raise notice ''ran''; return $1; end'
+-- CREATE FUNCTION
+
+> create function q(int) returns int language sql immutable as 'select a369n_s.f($1)'
+-- CREATE FUNCTION
+
+> create function up(text) returns text language internal immutable strict as 'upper'
+-- CREATE FUNCTION
+
+> create function s(int) returns setof int language sql stable as 'select a369n_s.f($1)'
+-- CREATE FUNCTION
+
+> revoke execute on function f(int), q(int), up(text), s(int) from public
+-- REVOKE
+
+> set role a369n_u
+-- SET
+
+> prepare p as select 'x'::int from q(1) x
+ERROR 22P02: invalid input syntax for type integer: "x" (at 21)
+
+> prepare p as select nope from f(1) x
+ERROR 42703: column "nope" does not exist (at 21)
+
+> prepare p as select 1/0 from f(1) x
+-- PREPARE
+
+> do $$ begin execute 'execute p'; exception when others then raise notice 'failed'; end $$
+NOTICE 00000: failed
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> deallocate p
+-- DEALLOCATE
+
+> prepare p as select up('ab') from f(1) x
+-- PREPARE
+
+> do $$ begin execute 'execute p'; exception when others then raise notice 'failed'; end $$
+NOTICE 00000: failed
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> deallocate p
+-- DEALLOCATE
+
+> prepare p(int) as select 1/$1 from f(1) x
+-- PREPARE
+
+> execute p(1)
+ERROR 42501: permission denied for function f
+
+> deallocate p
+-- DEALLOCATE
+
+> create view a369n_o.v as select x from f(1) x
+-- CREATE VIEW
+
+> create view a369n_o.w as select (select 1 union all select 2) as a from q(2) x
+-- CREATE VIEW
+
+> create view a369n_o.y as select f(3) as a, 1 as b
+-- CREATE VIEW
+
+> select * from a369n_o.v
+ERROR 42501: permission denied for function f
+
+> select * from a369n_o.w
+ERROR 42501: permission denied for function q
+
+> select * from a369n_o.y
+ERROR 42501: permission denied for function f
+
+> create table a369n_o.t as select x from f(1) x with no data
+-- CREATE TABLE AS
+
+> create materialized view a369n_o.m as select x from q(1) x with no data
+-- CREATE MATERIALIZED VIEW
+
+> refresh materialized view a369n_o.m
+ERROR 42501: permission denied for function q
+
+> create materialized view a369n_o.n as select s(1) as a with no data
+-- CREATE MATERIALIZED VIEW
+
+> do $$ begin execute 'explain select 1/0 from f(1) x'; exception when others then raise notice 'failed'; end $$
+NOTICE 00000: failed
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cursor for select 1/0 from q(1) x; begin open c; exception when others then raise notice 'failed'; end $$
+NOTICE 00000: failed
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> reset role
+-- RESET
+
+> prepare p as select x from f(1) x
+-- PREPARE
+
+> execute p
+NOTICE 00000: ran
+CONTEXT: PL/pgSQL function f(integer) line 1 at RAISE
+x:int4
+1
+-- SELECT 1
+
+> execute p
+x:int4
+1
+-- SELECT 1
+
+> deallocate p
+-- DEALLOCATE
+
+> create view a369n_s.v as select x from f(1) x
+-- CREATE VIEW
+
+> select * from a369n_s.v
+NOTICE 00000: ran
+CONTEXT: PL/pgSQL function f(integer) line 1 at RAISE
+x:int4
+1
+-- SELECT 1
+
+> create materialized view a369n_s.m as select x from f(1) x with no data
+-- CREATE MATERIALIZED VIEW
+
+> refresh materialized view a369n_s.m
+NOTICE 00000: ran
+CONTEXT: PL/pgSQL function f(integer) line 1 at RAISE
+-- REFRESH MATERIALIZED VIEW
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369n_s, a369n_o cascade
+-- DROP SCHEMA
+
+> drop role a369n_u
+-- DROP ROLE
+

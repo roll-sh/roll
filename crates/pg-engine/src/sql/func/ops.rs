@@ -1434,7 +1434,7 @@ pub fn tz_bound(key: &T, v: &crate::sql::expr::Expr, upper: bool) -> Option<crat
             strict: true,
             closed: false,
             volatility: 's',
-            imp,
+            imp: super::Code(imp),
             min_args: 1,
             srf: None,
             out_cols: Vec::new(),

@@ -483,13 +483,24 @@ impl Binder<'_, '_> {
     /// Whether the call of `f` being bound is refused to who runs it: the current user, or the owner of the aggregate it
     /// is a function of. The body of such a function isn't read, as fmgr's callers don't before they have asked: its call
     /// is a `PlCall` in any language, which asks as it runs, and nothing evaluates it while the statement is planned.
-    /// (Of functions called by the engine, an operator class's or a type's, nobody's rights are asked.)
+    /// (Of functions called by the engine, an operator class's or a type's, nobody's rights are asked.) In a statement that is
+    /// only analyzed too, though nothing should run there: what evaluates a call has no other way to know that it may not.
     pub(crate) fn refused(&self, f: &crate::catalog::Function) -> Option<Error> {
         let user = self.agg_owner;
-        if self.unplanned || self.deparse || self.deps.is_some() || self.fmgr_call || user.is_none() && !self.perms.funcs.contains(&f.oid) {
+        if self.deparse || self.deps.is_some() || self.fmgr_call || user.is_none() && !self.perms.funcs.contains(&f.oid) {
             return None;
         }
         may_not_run(f.oid, user, self.ctx)
+    }
+
+    /// `d`, the engine's code for the user's function `f` (a C function's, or a built-in's under a name of the user's), asks
+    /// wherever it runs if `f` is refused (`FuncDef::closed`): before anything is made of it, as what holds it then is a call,
+    /// an operator of an IN, ANY or NULLIF, a FROM item, or a call inside of another expression.
+    pub(crate) fn close_refused(&self, f: &crate::catalog::Function, d: &mut crate::sql::func::FuncDef) {
+        if self.refused(f).is_some() {
+            d.oid = f.oid;
+            d.closed = true;
+        }
     }
 
     /// `f`, a refused function of the engine's being bound if `refused`: the call isn't folded.

@@ -105,7 +105,7 @@ fn nextval(name: &str, ctx: &ExecCtx) -> Result<i64> {
         args: &[],
         coll: None,
     };
-    let v = (def.imp)(&[Value::Text(name.into())], &fc)?;
+    let v = def.run(&[Value::Text(name.into())], &fc)?;
     Ok(v.as_i64().unwrap_or(0))
 }
 

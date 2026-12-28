@@ -627,7 +627,7 @@ fn identity_nextval(a: &[Value], c: &FnCtx) -> Result<Value> {
 /// `nextval(...)` as an identity column's default calls it (see `identity_nextval`).
 pub(crate) fn as_identity_nextval(def: &super::FuncDef) -> super::FuncDef {
     super::FuncDef {
-        imp: identity_nextval,
+        imp: super::Code(identity_nextval),
         ..def.clone()
     }
 }

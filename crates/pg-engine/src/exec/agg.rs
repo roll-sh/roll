@@ -176,7 +176,7 @@ impl Builder {
             strict: d.strict,
             closed: false,
             volatility: 'i',
-            imp: dummy,
+            imp: crate::sql::func::Code::new(dummy),
             min_args: d.min_args,
             srf: None,
             out_cols: Vec::new(),
@@ -3748,7 +3748,7 @@ impl AggNode {
         match e {
             Expr::Col(..) | Expr::Const(..) => true,
             Expr::Call(f, args, _) if matches!(args.as_slice(), [Expr::Const(Value::Text(unit), _), Expr::Col(_, T::Date)]
-                if crate::sql::func::datetime::extract_date_field(f.imp, unit).is_some()) => true,
+                if f.kernel().and_then(|k| crate::sql::func::datetime::extract_date_field(k, unit)).is_some()) => true,
             _ => Self::bounded_numeric(e, 3),
         }
     }
@@ -3761,7 +3761,7 @@ impl AggNode {
             Expr::Col(_, T::Numeric(m)) => *m >= 4,
             Expr::Const(v, _) => super::kernel::small_num(v).is_some_and(|(_, scale)| scale <= 1000),
             Expr::Cast(a, T::Int2 | T::Int4 | T::Int8, T::Numeric(m), _) if *m < 4 => matches!(&**a, Expr::Col(..) | Expr::Const(..)),
-            Expr::Call(f, args, T::Numeric(_)) if depth > 0 && crate::sql::func::ops::num_op(f.imp).is_some() => {
+            Expr::Call(f, args, T::Numeric(_)) if depth > 0 && f.kernel().and_then(crate::sql::func::ops::num_op).is_some() => {
                 args.iter().all(|arg| Self::bounded_numeric(arg, depth - 1))
             }
             _ => false,
@@ -5605,7 +5605,7 @@ fn key_equal_apart(e: &crate::sql::expr::Expr, proj: Option<&[crate::sql::expr::
     }
     if let crate::sql::expr::Expr::Call(def, args, _) = x
         && let [_, arg] = &args[..]
-        && crate::sql::func::datetime::extracts_whole(def.imp, &arg.ty())
+        && def.kernel().is_some_and(|k| crate::sql::func::datetime::extracts_whole(k, &arg.ty()))
     {
         return false;
     }

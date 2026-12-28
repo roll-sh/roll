@@ -50578,8 +50578,13 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
 - The body of a function the current user may not run (`Binder::refused`) isn't read (`bind_user_body`, which every way to a body goes through): its call is a
   `PlCall` in any language, and that asks as it runs (`PlCall::refused`, `FnShow::refused`), so that a kept plan runs for who may. Binding the body and only
   keeping it from running was not enough: an estimate, a literal in it, its record type ran what it calls. A C function, or a built-in under a name of the
-  user's, is `closed` then: it asks wherever it is evaluated (`Binder::engine_call`). Whoever binds an expression to run it by itself has to call
+  user's, is `closed` (`Binder::close_refused`, before anything is made of it) and asks
+  wherever it runs, held by a call or as the operator of an ANY, IN, NULLIF, IS DISTINCT FROM. The code of a function is private to sql/func (`Code`): `FuncDef::run` asks, then runs it,
+  `FuncDef::kernel` gives none for a closed one, so that something faster never takes its place. Don't make a third way to it. Whoever binds an expression to run it by itself has to call
   `check_perms` first: that is when 18.6 asks.
+- That holds in a statement that is only analyzed too (`unplanned`: a view's, PREPARE's, a table's without data, one of the extended protocol): `refused` answered no
+  there, because nothing runs in an analysis, and a constant FROM call did. A new place that evaluates while binding has to look at `unplanned`. `refused` still
+  answers no for text that is only shown, for dependencies, and for what the engine calls itself. Golden `a369_execute_analyzed`.
 - A domain's constraints carry what they call (`DomainCoerce::calls`) and ask before the first value, wherever one is made: PL/pgSQL's variables, JSON, input
   functions, a foreign key's action. An UPDATE looks at the
   domains of the columns it sets, of generated ones and of what a BEFORE trigger changed; an INSERT at a trigger's changes too (`a369_domain_stored`). ALTER COLUMN TYPE asks whoever alters, before a row is read.

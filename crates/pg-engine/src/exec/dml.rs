@@ -5531,7 +5531,7 @@ fn can_stage_generated(mut source: &crate::sql::plan::Plan) -> bool {
                 // a support function. Stick to pure operators and strings.
                 Expr::Call(f, ..) => f.volatility == 'i'
                     && f.coll.as_deref().is_none_or(|c| crate::catalog::partition::comparator_fn(c).is_none())
-                    && (crate::sql::func::ops::pure(f.imp).is_some() || matches!(f.name, "md5" | "repeat")),
+                    && (f.kernel().and_then(crate::sql::func::ops::pure).is_some() || matches!(f.name, "md5" | "repeat")),
                 _ => false,
             };
         });

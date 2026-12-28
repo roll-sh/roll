@@ -1941,7 +1941,7 @@ pub(crate) fn scalar_populate(def: &super::FuncDef) -> Option<super::FuncDef> {
         "jsonb_populate_record" => |a, c| populate_record_value(a, c, "jsonb_populate_record"),
         _ => return None,
     };
-    Some(super::FuncDef { imp, srf: None, ..def.clone() })
+    Some(super::FuncDef { imp: super::Code(imp), srf: None, ..def.clone() })
 }
 /// jsonb_populate_record_valid: whether jsonb_populate_record would succeed (its errors
 /// are soft ones).
