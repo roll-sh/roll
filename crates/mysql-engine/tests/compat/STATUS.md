@@ -10,13 +10,13 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 38 | 331 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 39 | 338 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 18 | 37 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 16 | 84 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 20 | 122 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 21 | 129 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -96,7 +96,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 18 | 335 | answer: affected rows, id or info | query/calculated_digits: `UPDATE o JOIN vt s ON o.id = s.id SET o.y = s.x, o.t = s.x, o.d = s.x` |
+| 0 | 19 | 417 | answer: affected rows, id or info | query/calculated_digits: `UPDATE o JOIN vt s ON o.id = s.id SET o.y = s.x, o.t = s.x, o.d = s.x` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
 | 0 | 13 | 124 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 12 | 223 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
@@ -157,7 +157,10 @@ In capitals: rows that are wrong.
 | 0 | 1 | 4 | column definitions: extra binary, extra not_null, no no_default_value, … | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT id, (SELECT MAX(q.g) FROM k q WHERE q.id = k.id) g, i / 3 x FROM k) s ORDER ` |
 | 0 | 1 | 4 | column definitions: extra binary, table | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT DISTINCT i id, 1 g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 1 | 4 | column definitions: extra not_null, extra zerofill | types/digits_into_texts: `EXECUTE q USING @v, @v` |
+| 0 | 1 | 4 | column definitions: extra part_key, extra pri_key, no num | query/calculated_digits_of_groups: `SELECT id, s, SUM(i / 3) * 3 FROM t GROUP BY id, s ORDER BY id, s` |
 | 0 | 1 | 4 | column definitions: length of var_string, no num | query/any_value: `SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n` |
+| 0 | 1 | 4 | no error where MySQL has 1055 | query/calculated_digits_of_groups: `INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, s WITH ROLLUP` |
+| 0 | 1 | 3 | 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column '…' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by | query/calculated_digits_of_groups: `INSERT INTO o SELECT x, x FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY id, s` |
 | 0 | 1 | 3 | 1292 22007 Truncated incorrect date value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END` |
 | 0 | 1 | 3 | 1525 HY000 Incorrect TIMESTAMP value: '…' | review/random_finds: `SELECT t.id FROM t WHERE t.ts <> @x ORDER BY t.id` |
 | 0 | 1 | 3 | answer: no warning 1265 | query/calculated_digits_by_plan: `INSERT INTO o VALUES (11, (SELECT MAX(t.x) FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1), (SELECT MAX(t.x` |
@@ -240,7 +243,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 26094 of 28865 answers right (1612 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 26803 of 29677 answers right (1616 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -443,6 +446,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/any_value | 17 | 17 | 8 |
 | query/calculated_digits | 2889 | 3064 | 268 |
 | query/calculated_digits_by_plan | 1431 | 1494 | 114 |
+| query/calculated_digits_of_groups | 709 | 812 | 4 |
 | query/calculated_digits_of_unions | 81 | 81 | 32 |
 | query/date_ranges_sent | 26 | 30 | 0 |
 | query/day_of_a_query | 35 | 91 | 0 |

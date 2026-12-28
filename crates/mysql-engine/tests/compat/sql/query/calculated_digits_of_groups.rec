@@ -1,0 +1,2928 @@
+>>> 9450ffeb s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT NOT NULL, u INT NOT NULL, z INT, s VARCHAR(10), i I
+  ok 0
+>>> 8fe29045 s1 INSERT INTO t VALUES (1, 1, 1, 11, 21, 'x', 1), (2, 1, 2, 12, NULL, 'y', 7), (3, 2, 1, 13, 23, 'x', 
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 476a3821 s1 CREATE TABLE p (x INT NOT NULL, y INT NOT NULL, s VARCHAR(10), i INT, PRIMARY KEY (x, y))
+  ok 0
+>>> 2a93d0a5 s1 INSERT INTO p VALUES (1, 1, 'x', 1), (1, 2, 'y', 7), (2, 1, 'x', 2)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f4aaaa86 s1 CREATE TABLE r (id INT PRIMARY KEY, tid INT, n INT, KEY (tid))
+  ok 0
+>>> 3f11b13f s1 INSERT INTO r VALUES (1, 1, 1), (2, 1, 7), (3, 2, 2), (4, 3, 1)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 72ba14c7 s1 CREATE TABLE o (y DOUBLE, d DECIMAL(20,9))
+  ok 0
+>>> 3843c174 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5df573b3 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> f6df2db8 s1 DELETE FROM o
+  ok 3
+>>> 7f1a0af9 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5cf57220 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> f7df2f4b s1 DELETE FROM o
+  ok 3
+>>> c7d813ff s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5ff576d9 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> f8df30de s1 DELETE FROM o
+  ok 3
+>>> f616892f s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id, a, b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5ef57546 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> f9df3271 s1 DELETE FROM o
+  ok 3
+>>> 05a7b8fc s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY u
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 61f579ff s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> fadf3404 s1 DELETE FROM o
+  ok 3
+>>> 98fe2d81 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY u, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 60f5786c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> fbdf3597 s1 DELETE FROM o
+  ok 3
+>>> 9be2d4f5 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY s, u
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 63f57d25 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> fcdf372a s1 DELETE FROM o
+  ok 3
+>>> fdf704c9 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY z
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 62f57b92 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> fddf38bd s1 DELETE FROM o
+  ok 3
+>>> 9d1bb102 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY z, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 65f5804b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> eedf2120 s1 DELETE FROM o
+  ok 3
+>>> 9916ed20 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY a
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 64f57eb8 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.666666666 | 0.666666666
+  2.333333333 | 2.666666666
+  rows 2
+>>> efdf22b3 s1 DELETE FROM o
+  ok 2
+>>> 0acb267a s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY a, b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 66628f30 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> af57bea1 s1 DELETE FROM o
+  ok 3
+>>> 12efe554 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY b, a
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 676290c3 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> ae57bd0e s1 DELETE FROM o
+  ok 3
+>>> 75cb3961 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY b
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 68629256 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 1.000000000
+  2.3333 | 2.333300000
+  rows 2
+>>> ad57bb7b s1 DELETE FROM o
+  ok 2
+>>> 1be5a415 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY a, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 696293e9 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> ac57b9e8 s1 DELETE FROM o
+  ok 3
+>>> 52506ff7 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY a, b, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6a62957c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b357c4ed s1 DELETE FROM o
+  ok 3
+>>> 28791f06 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6b62970f s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 1.000000000
+  2.3333 | 2.333300000
+  rows 2
+>>> b257c35a s1 DELETE FROM o
+  ok 2
+>>> edd6d7c9 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY a, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6c6298a2 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b157c1c7 s1 DELETE FROM o
+  ok 3
+>>> 7bac6c7b s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6d629a35 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b057c034 s1 DELETE FROM o
+  ok 3
+>>> 7a8edca1 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY i, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6e629bc8 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> a757b209 s1 DELETE FROM o
+  ok 3
+>>> 278dea67 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id, i / 3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6f629d5b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> a657b076 s1 DELETE FROM o
+  ok 3
+>>> 03bb0e1d s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY i / 3, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f86a30cb s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b55a06aa s1 DELETE FROM o
+  ok 3
+>>> 6d782045 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id, s, a, b, u
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f76a2f38 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b65a083d s1 DELETE FROM o
+  ok 3
+>>> 35e66df5 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id + 0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fa6a33f1 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b35a0384 s1 DELETE FROM o
+  ok 3
+>>> 79451cde s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t GROUP BY id + 0, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f96a325e s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b45a0517 s1 DELETE FROM o
+  ok 3
+>>> fe068cb7 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY x
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fc6a3717 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.666666666 | 0.666666666
+  2.333333333 | 2.666666666
+  rows 2
+>>> b15a005e s1 DELETE FROM o
+  ok 2
+>>> 7e81a3ec s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY y
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fb6a3584 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 1.000000000
+  2.3333 | 2.333300000
+  rows 2
+>>> b25a01f1 s1 DELETE FROM o
+  ok 2
+>>> 44b4d526 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY x, y
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fe6a3a3d s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> af59fd38 s1 DELETE FROM o
+  ok 3
+>>> ee143748 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY y, x
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fd6a38aa s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> b059fecb s1 DELETE FROM o
+  ok 3
+>>> ef64bc33 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY x, y, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f06a2433 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> ad59fa12 s1 DELETE FROM o
+  ok 3
+>>> 8201b3e5 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY s, x, y
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ef6a22a0 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> ae59fba5 s1 DELETE FROM o
+  ok 3
+>>> 38f71c0b s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY s, y, x
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f267e8c2 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 9b5c1c53 s1 DELETE FROM o
+  ok 3
+>>> 5ebbd588 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY x, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f367ea55 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 9a5c1ac0 s1 DELETE FROM o
+  ok 3
+>>> 52f44ef1 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM p GROUP BY y, s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f067e59c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 1.000000000
+  2.3333 | 2.333300000
+  rows 2
+>>> 9d5c1f79 s1 DELETE FROM o
+  ok 2
+>>> f655f04c s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f167e72f s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.666666666
+  rows 3
+>>> 9c5c1de6 s1 DELETE FROM o
+  ok 3
+>>> 3a337df7 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.id, t.s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ee67e276 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.666600000
+  rows 3
+>>> 9f5c229f s1 DELETE FROM o
+  ok 3
+>>> 5aa70741 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.s, t.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ef67e409 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.666600000
+  rows 3
+>>> 9e5c210c s1 DELETE FROM o
+  ok 3
+>>> eb74b822 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY r.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ec67df50 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> a15c25c5 s1 DELETE FROM o
+  ok 4
+>>> 05cdc4d1 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ed67e0e3 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> a05c2432 s1 DELETE FROM o
+  ok 4
+>>> 4f356ffd s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.id, r.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fa67f55a s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> a35c28eb s1 DELETE FROM o
+  ok 4
+>>> 8de97744 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY r.tid
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fb67f6ed s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.666600000
+  rows 3
+>>> a25c2758 s1 DELETE FROM o
+  ok 3
+>>> 835911de s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 046ec0dd s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 0.666700000
+  2.3333 | 2.999900000
+  rows 2
+>>> 215f2ddc s1 DELETE FROM o
+  ok 2
+>>> 4b0498a0 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY r.id, r.n
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 036ebf4a s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 225f2f6f s1 DELETE FROM o
+  ok 4
+>>> 78bdb222 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.id, r.n
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 026ebdb7 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 235f3102 s1 DELETE FROM o
+  ok 4
+>>> c09941ef s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t JOIN r ON r.tid = t.id GROUP BY t.u, t.s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 016ebc24 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.666600000
+  rows 3
+>>> 245f3295 s1 DELETE FROM o
+  ok 3
+>>> ca27ce7d s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t LEFT JOIN r ON r.tid = t.id GROUP BY t.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 006eba91 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.666666666
+  rows 3
+>>> 1d5f2790 s1 DELETE FROM o
+  ok 3
+>>> c8d2dda0 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t LEFT JOIN r ON r.tid = t.id GROUP BY t.id, t.s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ff6eb8fe s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.666600000
+  rows 3
+>>> 1e5f2923 s1 DELETE FROM o
+  ok 3
+>>> 0ad88223 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t LEFT JOIN r ON r.tid = t.id GROUP BY r.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fe6eb76b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 1f5f2ab6 s1 DELETE FROM o
+  ok 4
+>>> 2d4bcfa9 s1 INSERT INTO o SELECT MAX(n / 3), SUM(n / 3) FROM t LEFT JOIN r ON r.tid = t.id GROUP BY t.s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd6eb5d8 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 0.666700000
+  2.3333 | 2.999900000
+  rows 2
+>>> 205f2c49 s1 DELETE FROM o
+  ok 2
+>>> 17118964 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t WHERE a = 1 GROUP BY id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fc6eb445 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  2.3333 | 2.333300000
+  rows 2
+>>> 295f3a74 s1 DELETE FROM o
+  ok 2
+>>> 0e6bef30 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t WHERE a = 1 GROUP BY a
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fb6eb2b2 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  2.333333333 | 2.666666666
+  rows 1
+>>> 2a5f3c07 s1 DELETE FROM o
+  ok 1
+>>> 6a81a131 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t WHERE a = 1 GROUP BY b
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fe6c78d4 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  2.333333333 | 2.333333333
+  rows 2
+>>> 276175e5 s1 DELETE FROM o
+  ok 2
+>>> ba1409aa s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t WHERE a = 1 GROUP BY a, b
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ff6c7a67 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  2.333333333 | 2.333333333
+  rows 2
+>>> 26617452 s1 DELETE FROM o
+  ok 2
+>>> bd91dda9 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t WHERE a = 1 GROUP BY id, s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 006c7bfa s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  2.3333 | 2.333300000
+  rows 2
+>>> 256172bf s1 DELETE FROM o
+  ok 2
+>>> baa4ef36 s1 INSERT INTO o SELECT MAX(i / 3), SUM(i / 3) FROM t WHERE a = 1 GROUP BY s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 016c7d8d s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  2.3333 | 2.333300000
+  rows 2
+>>> 2461712c s1 DELETE FROM o
+  ok 2
+>>> fe3c14df s1 SELECT id, s, SUM(i / 3) * 3 FROM t GROUP BY id, s ORDER BY id, s
+# id long(11) charset 63 not_null no_default_value from test.t
+# s var_string(40) charset 255 num from test.t
+# SUM(i / 3) * 3 newdecimal(39,4) charset 63 binary
+  = id | s | SUM(i / 3) * 3
+  1 | x | 0.9999
+  2 | y | 6.9999
+  3 | x | 2.0001
+  rows 3
+>>> c1aa8c1c s1 INSERT INTO o SELECT SUM(i / 3), SUM(i) / 7 FROM t GROUP BY id, s ORDER BY id, s LIMIT 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fa6c7288 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.142857142
+  2.3333 | 1.000000000
+  rows 2
+>>> 23616f99 s1 DELETE FROM o
+  ok 2
+>>> 27889ced s1 SELECT s, id, SUM(i / 3) * 3 FROM t GROUP BY s, id ORDER BY s, id
+# s var_string(40) charset 255 num from test.t
+# id long(11) charset 63 not_null no_default_value from test.t
+# SUM(i / 3) * 3 newdecimal(39,4) charset 63 binary
+  = s | id | SUM(i / 3) * 3
+  x | 1 | 0.9999
+  x | 3 | 2.0001
+  y | 2 | 6.9999
+  rows 3
+>>> afc8a414 s1 INSERT INTO o SELECT SUM(i / 3), SUM(i) / 7 FROM t GROUP BY s, id ORDER BY s, id LIMIT 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fb6c741b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.142857142
+  0.6667 | 0.285714285
+  rows 2
+>>> 22616e06 s1 DELETE FROM o
+  ok 2
+>>> 1736d3a9 s1 SELECT x, y, s, SUM(i / 3) * 3 FROM p GROUP BY x, y, s ORDER BY x, y, s
+# x long(11) charset 63 not_null no_default_value from test.p
+# y long(11) charset 63 not_null no_default_value from test.p
+# s var_string(40) charset 255 num from test.p
+# SUM(i / 3) * 3 newdecimal(39,4) charset 63 binary
+  = x | y | s | SUM(i / 3) * 3
+  1 | 1 | x | 0.9999
+  1 | 2 | y | 6.9999
+  2 | 1 | x | 2.0001
+  rows 3
+>>> 87dac560 s1 INSERT INTO o SELECT SUM(i / 3), SUM(i) / 7 FROM p GROUP BY x, y, s ORDER BY x, y, s LIMIT 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fc6c75ae s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.142857142
+  2.3333 | 1.000000000
+  rows 2
+>>> 21616c73 s1 DELETE FROM o
+  ok 2
+>>> 69bfb428 s1 SELECT t.id, t.s, SUM(n / 3) * 3 FROM t JOIN r ON r.tid = t.id GROUP BY t.id, t.s ORDER BY t.id, t.s
+# id long(11) charset 63 not_null no_default_value from test.t
+# s var_string(40) charset 255 num from test.t
+# SUM(n / 3) * 3 newdecimal(39,4) charset 63 binary
+  = id | s | SUM(n / 3) * 3
+  1 | x | 7.9998
+  2 | y | 2.0001
+  3 | x | 0.9999
+  rows 3
+>>> bdeb1d54 s1 INSERT INTO o SELECT SUM(n / 3), SUM(n) / 7 FROM t JOIN r ON r.tid = t.id GROUP BY t.id, t.s ORDER B
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd6c7741 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.6667 | 0.285714285
+  2.6666 | 1.142857142
+  rows 2
+>>> 20616ae0 s1 DELETE FROM o
+  ok 2
+>>> 014a9c87 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f66c6c3c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2f61827d s1 DELETE FROM o
+  ok 3
+>>> 20c9b3d8 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f76c6dcf s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2e6180ea s1 DELETE FROM o
+  ok 3
+>>> 7c92a0ba s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7073e80f s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2d63bdee s1 DELETE FROM o
+  ok 3
+>>> dc56029d s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY u
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6f73e67c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2e63bf81 s1 DELETE FROM o
+  ok 3
+>>> 7587aea6 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY u, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7273eb35 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2b63bac8 s1 DELETE FROM o
+  ok 3
+>>> c8ec7f66 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY s, u
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7173e9a2 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2c63bc5b s1 DELETE FROM o
+  ok 3
+>>> 4bfe492c s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY a, b, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6c73e1c3 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 3163c43a s1 DELETE FROM o
+  ok 3
+>>> 57c56410 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, a, b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6b73e030 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 3263c5cd s1 DELETE FROM o
+  ok 3
+>>> 143d30ce s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id + 0, s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6e73e4e9 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2f63c114 s1 DELETE FROM o
+  ok 3
+>>> f7905500 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY i, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6d73e356 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 3063c2a7 s1 DELETE FROM o
+  ok 3
+>>> 0d87b702 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, i / 3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7873f4a7 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2563b156 s1 DELETE FROM o
+  ok 3
+>>> 1e496618 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY z, s, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7773f314 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2663b2e9 s1 DELETE FROM o
+  ok 3
+>>> 8244ceaf s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY z, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6a71a006 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 336605f7 s1 DELETE FROM o
+  ok 3
+>>> 286b13b2 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY i, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6b71a199 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 32660464 s1 DELETE FROM o
+  ok 3
+>>> c65c0479 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 68719ce0 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 3566091d s1 DELETE FROM o
+  ok 3
+>>> 94579a8d s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY x, y
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 69719e73 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 3466078a s1 DELETE FROM o
+  ok 3
+>>> 593f8513 s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY y, x
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6e71a652 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2f65ffab s1 DELETE FROM o
+  ok 3
+>>> c2c7ca16 s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY x, y, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6f71a7e5 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2e65fe18 s1 DELETE FROM o
+  ok 3
+>>> c185664e s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY s, y, x
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6c71a32c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 316602d1 s1 DELETE FROM o
+  ok 3
+>>> 650dc01e s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY x, s, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6d71a4bf s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 3066013e s1 DELETE FROM o
+  ok 3
+>>> 8c5a0fd6 s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY i, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7271ac9e s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2b65f95f s1 DELETE FROM o
+  ok 3
+>>> 305e5455 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 7371ae31 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 2a65f7cc s1 DELETE FROM o
+  ok 4
+>>> 1b2637e8 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fc7941a1 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 19410c30 s1 DELETE FROM o
+  ok 4
+>>> 0cc5e6da s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY t.s, r.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fb79400e s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 1a410dc3 s1 DELETE FROM o
+  ok 4
+>>> 882590ee s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY t.id, r.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fa793e7b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 1b410f56 s1 DELETE FROM o
+  ok 4
+>>> e1757df6 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.id
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f9793ce8 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 1c4110e9 s1 DELETE FROM o
+  ok 4
+>>> c5a27cbf s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY t.id, r.n
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 007947ed s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 1d41127c s1 DELETE FROM o
+  ok 4
+>>> d8003b49 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.n, t.s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ff79465a s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 1e41140f s1 DELETE FROM o
+  ok 3
+>>> 44100471 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, r.n
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fe7944c7 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 4
+>>> 1f4115a2 s1 DELETE FROM o
+  ok 4
+>>> 22da7dab s1 INSERT INTO o SELECT i / 3, i / 3 FROM t WHERE a = 1 GROUP BY id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd794334 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  2.333333333 | 2.333333333
+  rows 2
+>>> 20411735 s1 DELETE FROM o
+  ok 2
+>>> 03b7cd0c s1 INSERT INTO o SELECT i / 3, i / 3 FROM t WHERE a = 1 GROUP BY id, s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f4793509 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  2.333333333 | 2.333333333
+  rows 2
+>>> 214118c8 s1 DELETE FROM o
+  ok 2
+>>> 6633589e s1 INSERT INTO o SELECT i / 3, i / 3 FROM t WHERE a = 1 GROUP BY s, id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f3793376 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  2.333333333 | 2.333333333
+  rows 2
+>>> 22411a5b s1 DELETE FROM o
+  ok 2
+>>> f350ee56 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t WHERE a = 1 GROUP BY i, s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 76763018 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  2.3333 | 2.333300000
+  rows 2
+>>> 1f435439 s1 DELETE FROM o
+  ok 2
+>>> dca35e3e s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, s HAVING i / 3 > 0.3333
+  error 1054 42S22 Unknown column 'i' in 'having clause'
+>>> 777631ab s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> 1e4352a6 s1 DELETE FROM o
+  ok 0
+>>> e35d19b1 s1 INSERT INTO o SELECT i / 3 x, COUNT(*) FROM t GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7876333e s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 1d435113 s1 DELETE FROM o
+  ok 3
+>>> f2e89c97 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, s ORDER BY id, s LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 797634d1 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  rows 1
+>>> 1c434f80 s1 DELETE FROM o
+  ok 1
+>>> 4bfe8759 s1 INSERT INTO o SELECT x, x * 3 FROM (SELECT i / 3 x FROM t GROUP BY id, s) v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7a763664 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.999900000
+  0.6667 | 2.000100000
+  2.3333 | 6.999900000
+  rows 3
+>>> 23435a85 s1 DELETE FROM o
+  ok 3
+>>> 5aa0cfd0 s1 INSERT INTO o SELECT DISTINCT i / 3, i / 3 FROM t GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7b7637f7 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 224358f2 s1 DELETE FROM o
+  ok 3
+>>> 41a7391e s1 INSERT INTO o SELECT i / 3, SUM(1) FROM t GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7c76398a s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 2143575f s1 DELETE FROM o
+  ok 3
+>>> 8516549e s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY id, s WITH ROLLUP
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.i' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 7d763b1d s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> 204355cc s1 DELETE FROM o
+  ok 0
+>>> d0ec0ebc s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY s, id HAVING i / 3 > 0.3333
+  error 1054 42S22 Unknown column 'i' in 'having clause'
+>>> 6e762380 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> 274360d1 s1 DELETE FROM o
+  ok 0
+>>> 07a710f7 s1 INSERT INTO o SELECT i / 3 x, COUNT(*) FROM t GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6f762513 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 26435f3e s1 DELETE FROM o
+  ok 3
+>>> 91337eaf s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY s, id ORDER BY s, id LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2d271d00 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  rows 1
+>>> 9820fe43 s1 DELETE FROM o
+  ok 1
+>>> edc34193 s1 INSERT INTO o SELECT x, x * 3 FROM (SELECT i / 3 x FROM t GROUP BY s, id) v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2e271e93 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.999900000
+  0.6667 | 2.000100000
+  2.3333 | 6.999900000
+  rows 3
+>>> 9720fcb0 s1 DELETE FROM o
+  ok 3
+>>> fbd1ecf2 s1 INSERT INTO o SELECT DISTINCT i / 3, i / 3 FROM t GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2f272026 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 9a210169 s1 DELETE FROM o
+  ok 3
+>>> b864b5c8 s1 INSERT INTO o SELECT i / 3, SUM(1) FROM t GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 302721b9 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 9920ffd6 s1 DELETE FROM o
+  ok 3
+>>> 248e8bc4 s1 INSERT INTO o SELECT i / 3, i / 3 FROM t GROUP BY s, id WITH ROLLUP
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.i' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 3127234c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> 9c21048f s1 DELETE FROM o
+  ok 0
+>>> bb7e5218 s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY x, y, s HAVING i / 3 > 0.3333
+  error 1054 42S22 Unknown column 'i' in 'having clause'
+>>> 322724df s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> 9b2102fc s1 DELETE FROM o
+  ok 0
+>>> fead96cb s1 INSERT INTO o SELECT i / 3 x, COUNT(*) FROM p GROUP BY x, y, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 1
+  warning 1052 Column 'x' in group statement is ambiguous
+>>> 33272672 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 9e2107b5 s1 DELETE FROM o
+  ok 3
+>>> 49c0ac63 s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY x, y, s ORDER BY x, y, s LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 34272805 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  rows 1
+>>> 9d210622 s1 DELETE FROM o
+  ok 1
+>>> 4cf34577 s1 INSERT INTO o SELECT x, x * 3 FROM (SELECT i / 3 x FROM p GROUP BY x, y, s) v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 1
+  warning 1052 Column 'x' in group statement is ambiguous
+>>> 35272998 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.999900000
+  0.6667 | 2.000100000
+  2.3333 | 6.999900000
+  rows 3
+>>> a0210adb s1 DELETE FROM o
+  ok 3
+>>> 0ef170ee s1 INSERT INTO o SELECT DISTINCT i / 3, i / 3 FROM p GROUP BY x, y, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 36272b2b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 9f210948 s1 DELETE FROM o
+  ok 3
+>>> 6eb6fcac s1 INSERT INTO o SELECT i / 3, SUM(1) FROM p GROUP BY x, y, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b32a2e89 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> b21ee89a s1 DELETE FROM o
+  ok 3
+>>> 4c02d690 s1 INSERT INTO o SELECT i / 3, i / 3 FROM p GROUP BY x, y, s WITH ROLLUP
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.p.i' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> b22a2cf6 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> b31eea2d s1 DELETE FROM o
+  ok 0
+>>> caa70bd5 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s HAVING n / 3 > 0.
+  error 1054 42S22 Unknown column 'n' in 'having clause'
+>>> b12a2b63 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> b01ee574 s1 DELETE FROM o
+  ok 0
+>>> 038b19fa s1 INSERT INTO o SELECT n / 3 x, COUNT(*) FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> b02a29d0 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 4
+>>> b11ee707 s1 DELETE FROM o
+  ok 4
+>>> 365bc335 s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s ORDER BY r.id, t.
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b72a34d5 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  rows 1
+>>> ae1ee24e s1 DELETE FROM o
+  ok 1
+>>> 229a160a s1 INSERT INTO o SELECT x, x * 3 FROM (SELECT n / 3 x FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> b62a3342 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.999900000
+  0.3333 | 0.999900000
+  0.6667 | 2.000100000
+  2.3333 | 6.999900000
+  rows 4
+>>> af1ee3e1 s1 DELETE FROM o
+  ok 4
+>>> 4bae0580 s1 INSERT INTO o SELECT DISTINCT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b52a31af s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> ac1edf28 s1 DELETE FROM o
+  ok 3
+>>> 43487567 s1 INSERT INTO o SELECT n / 3, SUM(1) FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> b42a301c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 4
+>>> ad1ee0bb s1 DELETE FROM o
+  ok 4
+>>> e91a658e s1 INSERT INTO o SELECT n / 3, n / 3 FROM t JOIN r ON r.tid = t.id GROUP BY r.id, t.s WITH ROLLUP
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.r.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> bb2a3b21 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  rows 0
+>>> aa1edc02 s1 DELETE FROM o
+  ok 0
+>>> d17bd5b8 s1 CREATE VIEW v AS SELECT id, s, a, b, i, i / 3 x FROM t
+  ok 0
+>>> 9751ef9e s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ba2a398e s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> ab1edd95 s1 DELETE FROM o
+  ok 3
+>>> de2547a8 s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY a, b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b92c7692 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2c1bd711 s1 DELETE FROM o
+  ok 3
+>>> f4f7adf2 s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY b, a
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ba2c7825 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2b1bd57e s1 DELETE FROM o
+  ok 3
+>>> 3007ce0b s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b72c736c s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2a1bd3eb s1 DELETE FROM o
+  ok 3
+>>> 90a12874 s1 INSERT INTO o SELECT x, x FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b82c74ff s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 291bd258 s1 DELETE FROM o
+  ok 3
+>>> 3d94e7a6 s1 INSERT INTO o SELECT x, x FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b52c7046 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 301bdd5d s1 DELETE FROM o
+  ok 3
+>>> 4e14fe68 s1 INSERT INTO o SELECT x, COUNT(*) FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b62c71d9 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 2f1bdbca s1 DELETE FROM o
+  ok 3
+>>> 9a187538 s1 INSERT INTO o SELECT DISTINCT x, id * 0 + x FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b32c6d20 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2e1bda37 s1 DELETE FROM o
+  ok 3
+>>> 918c79d1 s1 INSERT INTO o SELECT DISTINCT x, id FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b42c6eb3 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  2.3333 | 2.000000000
+  0.6667 | 3.000000000
+  rows 3
+>>> 2d1bd8a4 s1 DELETE FROM o
+  ok 3
+>>> c3f7c5c6 s1 INSERT INTO o SELECT DISTINCT x, x FROM (SELECT id, s, a, b, i, i / 3 x FROM t) v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c12c832a s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 241bca79 s1 DELETE FROM o
+  ok 3
+>>> 30419f86 s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM v GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c22c84bd s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 231bc8e6 s1 DELETE FROM o
+  ok 3
+>>> 4d7d18b0 s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM v GROUP BY a, b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bf2ebe9b s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 26198f08 s1 DELETE FROM o
+  ok 3
+>>> bef5499a s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM v GROUP BY b, a
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> be2ebd08 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2719909b s1 DELETE FROM o
+  ok 3
+>>> 6fb02e93 s1 INSERT INTO o SELECT MAX(x), SUM(x) FROM v GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c12ec1c1 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2819922e s1 DELETE FROM o
+  ok 3
+>>> fdb3c958 s1 INSERT INTO o SELECT x, x FROM v GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c02ec02e s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 291993c1 s1 DELETE FROM o
+  ok 3
+>>> 597cb63a s1 INSERT INTO o SELECT x, x FROM v GROUP BY s, id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c32ec4e7 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.333333333 | 0.333333333
+  0.666666666 | 0.666666666
+  2.333333333 | 2.333333333
+  rows 3
+>>> 2a199554 s1 DELETE FROM o
+  ok 3
+>>> c17aca34 s1 INSERT INTO o SELECT x, COUNT(*) FROM v GROUP BY id, s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c22ec354 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  0.6667 | 1.000000000
+  2.3333 | 1.000000000
+  rows 3
+>>> 2b1996e7 s1 DELETE FROM o
+  ok 3
+>>> de4e8fb8 s1 INSERT INTO o SELECT DISTINCT x, id * 0 + x FROM v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c52ec80d s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 2c19987a s1 DELETE FROM o
+  ok 3
+>>> 9404906d s1 INSERT INTO o SELECT DISTINCT x, id FROM v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c42ec67a s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 1.000000000
+  2.3333 | 2.000000000
+  0.6667 | 3.000000000
+  rows 3
+>>> 2d199a0d s1 DELETE FROM o
+  ok 3
+>>> fa719bca s1 INSERT INTO o SELECT DISTINCT x, x FROM v
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b72eb203 s1 SELECT * FROM o ORDER BY d, y
+# y double(22,31) charset 63 from test.o
+# d newdecimal(22,9) charset 63 from test.o
+  = y | d
+  0.3333 | 0.333300000
+  0.6667 | 0.666700000
+  2.3333 | 2.333300000
+  rows 3
+>>> 1e198270 s1 DELETE FROM o
+  ok 3
+>>> a1fb817c s1 DROP VIEW v
+  ok 0
+>>> cb65ec5d s1 CREATE TABLE q (id INT AUTO_INCREMENT PRIMARY KEY, n DECIMAL(10,2), v VARCHAR(60), y DOUBLE)
+  ok 0
+>>> e6547ce3 s1 SET @a = 1
+  ok 0
+>>> dc393106 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b31df312 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 0b53707d s1 EXECUTE p USING @a, @a
+  ok 3 id 4 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9fbba209 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> cb44c7f2 s1 DELETE FROM q
+  ok 6
+>>> dd393299 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5a1253a2 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 0a536eea s1 EXECUTE p USING @a, @a
+  ok 2 id 7 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9ebba076 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 2
+>>> cc44c985 s1 DELETE FROM q
+  ok 5
+>>> da392de0 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5f6d775d s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q UNION ALL SELECT C
+  ok 0 Statement prepared
+>>> 3c001c15 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 10 Records: 6  Duplicates: 0  Warnings: 0
+>>> 9dbb9ee3 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> c944c4cc s1 DELETE FROM q
+  ok 9
+>>> db392f73 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> de07ae02 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 09536d57 s1 EXECUTE p USING @a, @a
+  ok 3 id 17 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9cbb9d50 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.000000000000000000000000000000 | 2
+  3.500000000000000000000000000000 | 3.5
+  rows 3
+>>> ca44c65f s1 DELETE FROM q
+  ok 6
+>>> e0393752 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2280aed2 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 08536bc4 s1 EXECUTE p USING @a, @a
+  ok 3 id 20 Records: 3  Duplicates: 0  Warnings: 0
+>>> a3bba855 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.000000000000000000000000000000 | 2
+  3.500000000000000000000000000000 | 3.5
+  rows 3
+>>> c744c1a6 s1 DELETE FROM q
+  ok 6
+>>> e13938e5 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b0b69eb1 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q UNION ALL SELECT n + ?, n + ? FROM q
+  ok 0 Statement prepared
+>>> 3b001a82 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 23 Records: 6  Duplicates: 0  Warnings: 0
+>>> a2bba6c2 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  2.000000000000000000000000000000 | 2
+  2.000000000000000000000000000000 | 2
+  3.500000000000000000000000000000 | 3.5
+  3.500000000000000000000000000000 | 3.5
+  rows 6
+>>> c844c339 s1 DELETE FROM q
+  ok 9
+>>> de39342c s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2bc09006 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 07536a31 s1 EXECUTE p USING @a, @a
+  ok 3 id 30 Records: 3  Duplicates: 0  Warnings: 0
+>>> a1bba52f s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> c544be80 s1 DELETE FROM q
+  ok 6
+>>> df3935bf s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a50d13d6 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0653689e s1 EXECUTE p USING @a, @a
+  ok 2 id 33 Records: 2  Duplicates: 0  Warnings: 0
+>>> a0bba39c s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 2
+>>> c644c013 s1 DELETE FROM q
+  ok 5
+>>> e4393d9e s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6a3bf645 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 3a0018ef s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 36 Records: 6  Duplicates: 0  Warnings: 0
+>>> a7bbaea1 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 6
+>>> d344d48a s1 DELETE FROM q
+  ok 9
+>>> 16e9ecb1 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 19ceee9c s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0553670b s1 EXECUTE p USING @a, @a
+  ok 1 id 43 Records: 1  Duplicates: 0  Warnings: 0
+>>> a6bbad0e s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333 | 0.333333333
+  rows 1
+>>> d444d61d s1 DELETE FROM q
+  ok 2
+>>> 15e9eb1e s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 6333d02c s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 04536578 s1 EXECUTE p USING @a, @a
+  ok 1 id 44 Records: 1  Duplicates: 0  Warnings: 0
+>>> 275d4e32 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333 | 0.333333333
+  rows 1
+>>> 454987ef s1 DELETE FROM q
+  ok 2
+>>> 14e9e98b s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 5fed730d s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q UNION ALL SELECT ? / 3, ? / 3 FROM q
+  ok 0 Statement prepared
+>>> 3900175c s1 EXECUTE p USING @a, @a, @a, @a
+  ok 2 id 45 Records: 2  Duplicates: 0  Warnings: 0
+>>> 285d4fc5 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.3333 | 0.3333
+  0.3333 | 0.3333
+  rows 2
+>>> 4449865c s1 DELETE FROM q
+  ok 3
+>>> e5393f31 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 08d5b06e s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 035363e5 s1 EXECUTE p USING @a, @a
+  ok 3 id 48 Records: 3  Duplicates: 0  Warnings: 0
+>>> 255d4b0c s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 47498b15 s1 DELETE FROM q
+  ok 6
+>>> ea0ac00b s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5c64863e s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 02536252 s1 EXECUTE p USING @a, @a
+  ok 3 id 51 Records: 3  Duplicates: 0  Warnings: 0
+>>> 265d4c9f s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 46498982 s1 DELETE FROM q
+  ok 6
+>>> e90abe78 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 78806e6d s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 380015c9 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 54 Records: 6  Duplicates: 0  Warnings: 0
+>>> 235d47e6 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 414981a3 s1 DELETE FROM q
+  ok 9
+>>> bb2a7ab1 s1 SET @a = '1'
+  ok 0
+>>> ec0ac331 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b41df4a5 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1b57812e s1 EXECUTE p USING @a, @a
+  ok 3 id 61 Records: 3  Duplicates: 0  Warnings: 0
+>>> 245d4979 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 40498010 s1 DELETE FROM q
+  ok 6
+>>> eb0ac19e s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5b125535 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1c5782c1 s1 EXECUTE p USING @a, @a
+  ok 2 id 64 Records: 2  Duplicates: 0  Warnings: 0
+>>> 215d44c0 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 2
+>>> 434984c9 s1 DELETE FROM q
+  ok 5
+>>> ee0ac657 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5e6d75ca s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q UNION ALL SELECT C
+  ok 0 Statement prepared
+>>> 37001436 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 67 Records: 6  Duplicates: 0  Warnings: 0
+>>> 225d4653 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 42498336 s1 DELETE FROM q
+  ok 9
+>>> ed0ac4c4 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> df07af95 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 19577e08 s1 EXECUTE p USING @a, @a
+  ok 3 id 74 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2f5d5aca s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.000000000000000000000000000000 | 2
+  3.500000000000000000000000000000 | 3.5
+  rows 3
+>>> 4d499487 s1 DELETE FROM q
+  ok 6
+>>> f00ac97d s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2380b065 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 1a577f9b s1 EXECUTE p USING @a, @a
+  ok 3 id 77 Records: 3  Duplicates: 0  Warnings: 0
+>>> 305d5c5d s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.000000000000000000000000000000 | 2
+  3.500000000000000000000000000000 | 3.5
+  rows 3
+>>> 4c4992f4 s1 DELETE FROM q
+  ok 6
+>>> ef0ac7ea s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> afb69d1e s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q UNION ALL SELECT n + ?, n + ? FROM q
+  ok 0 Statement prepared
+>>> 360012a3 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 80 Records: 6  Duplicates: 0  Warnings: 0
+>>> 215b0629 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  2.000000000000000000000000000000 | 2
+  2.000000000000000000000000000000 | 2
+  3.500000000000000000000000000000 | 3.5
+  3.500000000000000000000000000000 | 3.5
+  rows 6
+>>> d34218b4 s1 DELETE FROM q
+  ok 9
+>>> e20ab373 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2cc09199 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 1f57877a s1 EXECUTE p USING @a, @a
+  ok 3 id 87 Records: 3  Duplicates: 0  Warnings: 0
+>>> 205b0496 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> d4421a47 s1 DELETE FROM q
+  ok 6
+>>> e10ab1e0 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a60d1569 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 2057890d s1 EXECUTE p USING @a, @a
+  ok 2 id 90 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1f5b0303 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 2
+>>> d5421bda s1 DELETE FROM q
+  ok 5
+>>> 58031e70 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 693bf4b2 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 35001110 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 93 Records: 6  Duplicates: 0  Warnings: 0
+>>> 1e5b0170 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 6
+>>> d6421d6d s1 DELETE FROM q
+  ok 9
+>>> 13e9e7f8 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 1acef02f s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 1d578454 s1 EXECUTE p USING @a, @a
+  ok 1 id 100 Records: 1  Duplicates: 0  Warnings: 0
+>>> 255b0c75 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333 | 0.333333333
+  rows 1
+>>> cf421268 s1 DELETE FROM q
+  ok 2
+>>> 1ae9f2fd s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 6433d1bf s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 1e5785e7 s1 EXECUTE p USING @a, @a
+  ok 1 id 101 Records: 1  Duplicates: 0  Warnings: 0
+>>> 245b0ae2 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333 | 0.333333333
+  rows 1
+>>> d04213fb s1 DELETE FROM q
+  ok 2
+>>> 19e9f16a s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 5eed717a s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q UNION ALL SELECT ? / 3, ? / 3 FROM q
+  ok 0 Statement prepared
+>>> 440028ad s1 EXECUTE p USING @a, @a, @a, @a
+  ok 2 id 102 Records: 2  Duplicates: 0  Warnings: 0
+>>> 235b094f s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.3333 | 0.3333
+  0.3333 | 0.3333
+  rows 2
+>>> d142158e s1 DELETE FROM q
+  ok 3
+>>> 59032003 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 09d5b201 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 13577496 s1 EXECUTE p USING @a, @a
+  ok 3 id 105 Records: 3  Duplicates: 0  Warnings: 0
+>>> 225b07bc s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> d2421721 s1 DELETE FROM q
+  ok 6
+>>> 5a032196 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5d6487d1 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 14577629 s1 EXECUTE p USING @a, @a
+  ok 3 id 108 Records: 3  Duplicates: 0  Warnings: 0
+>>> 295b12c1 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> cb420c1c s1 DELETE FROM q
+  ok 6
+>>> 5b032329 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 77806cda s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 4300271a s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 111 Records: 6  Duplicates: 0  Warnings: 0
+>>> 285b112e s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> cc420daf s1 DELETE FROM q
+  ok 9
+>>> fcb5a02e s1 SET @a = 1.5
+  ok 0
+>>> 5c0324bc s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b11defec s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 15553925 s1 EXECUTE p USING @a, @a
+  ok 3 id 118 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1b58be20 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.500000000000000000000000000000 | 1.5
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> d94460bd s1 DELETE FROM q
+  ok 6
+>>> 5d03264f s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5812507c s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 14553792 s1 EXECUTE p USING @a, @a
+  ok 3 id 121 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1c58bfb3 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.500000000000000000000000000000 | 1.5
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> d8445f2a s1 DELETE FROM q
+  ok 6
+>>> 5e0327e2 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5d6d7437 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q UNION ALL SELECT C
+  ok 0 Statement prepared
+>>> 932a0636 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 124 Records: 6  Duplicates: 0  Warnings: 0
+>>> 1d58c146 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  1.500000000000000000000000000000 | 1.5
+  1.500000000000000000000000000000 | 1.5
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> d7445d97 s1 DELETE FROM q
+  ok 9
+>>> 5f032975 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dc07aadc s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 135535ff s1 EXECUTE p USING @a, @a
+  ok 3 id 131 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1e58c2d9 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.500000000000000000000000000000 | 2.5
+  4.000000000000000000000000000000 | 4
+  rows 3
+>>> d6445c04 s1 DELETE FROM q
+  ok 6
+>>> 60032b08 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2080abac s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 1255346c s1 EXECUTE p USING @a, @a
+  ok 3 id 134 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1f58c46c s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.500000000000000000000000000000 | 2.5
+  4.000000000000000000000000000000 | 4
+  rows 3
+>>> d5445a71 s1 DELETE FROM q
+  ok 6
+>>> 61032c9b s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> aeb69b8b s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q UNION ALL SELECT n + ?, n + ? FROM q
+  ok 0 Statement prepared
+>>> 942a07c9 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 137 Records: 6  Duplicates: 0  Warnings: 0
+>>> 2058c5ff s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  4.000000000000000000000000000000 | 4
+  4.000000000000000000000000000000 | 4
+  rows 6
+>>> d44458de s1 DELETE FROM q
+  ok 9
+>>> 5e056679 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 29c08ce0 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 115532d9 s1 EXECUTE p USING @a, @a
+  ok 3 id 144 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2158c792 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.500000000000000000000000000000 | 0.5
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> d344574b s1 DELETE FROM q
+  ok 6
+>>> 5d0564e6 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a30d10b0 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 10553146 s1 EXECUTE p USING @a, @a
+  ok 3 id 147 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2258c925 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.500000000000000000000000000000 | 0.5
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> d24455b8 s1 DELETE FROM q
+  ok 6
+>>> 5c056353 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 683bf31f s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 912a0310 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 150 Records: 6  Duplicates: 0  Warnings: 0
+>>> 2358cab8 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.500000000000000000000000000000 | 0.5
+  0.500000000000000000000000000000 | 0.5
+  0.833333333000000000000000000000 | 0.833333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 6
+>>> d1445425 s1 DELETE FROM q
+  ok 9
+>>> 18e9efd7 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 1bcef1c2 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0f552fb3 s1 EXECUTE p USING @a, @a
+  ok 1 id 157 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2458cc4b s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.500000000 | 0.5
+  rows 1
+>>> d0445292 s1 DELETE FROM q
+  ok 2
+>>> 17e9ee44 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 6533d352 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0e552e20 s1 EXECUTE p USING @a, @a
+  ok 1 id 158 Records: 1  Duplicates: 0  Warnings: 0
+>>> 256a16ff s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.500000000 | 0.5
+  rows 1
+>>> 473cbf22 s1 DELETE FROM q
+  ok 2
+>>> 0ee9e019 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 5ded6fe7 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q UNION ALL SELECT ? / 3, ? / 3 FROM q
+  ok 0 Statement prepared
+>>> 922a04a3 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 2 id 159 Records: 2  Duplicates: 0  Warnings: 0
+>>> 246a156c s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.500000000000000000000000000000 | 0.5
+  0.500000000000000000000000000000 | 0.5
+  rows 2
+>>> 483cc0b5 s1 DELETE FROM q
+  ok 3
+>>> 5b0561c0 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 06d5ad48 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1d5545bd s1 EXECUTE p USING @a, @a
+  ok 3 id 162 Records: 3  Duplicates: 0  Warnings: 0
+>>> 276a1a25 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.500000000000000000000000000000 | 1.5
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 453cbbfc s1 DELETE FROM q
+  ok 6
+>>> 62056cc5 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5a648318 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1c55442a s1 EXECUTE p USING @a, @a
+  ok 3 id 165 Records: 3  Duplicates: 0  Warnings: 0
+>>> 266a1892 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.500000000000000000000000000000 | 1.5
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 463cbd8f s1 DELETE FROM q
+  ok 6
+>>> 61056b32 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 76806b47 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 972a0c82 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 168 Records: 6  Duplicates: 0  Warnings: 0
+>>> 216a10b3 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  1.500000000000000000000000000000 | 1.5
+  1.500000000000000000000000000000 | 1.5
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 433cb8d6 s1 DELETE FROM q
+  ok 9
+>>> 876d9738 s1 SET @a = 0
+  ok 0
+>>> 6005699f s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b21df17f s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 0f52f11c s1 EXECUTE p USING @a, @a
+  ok 3 id 175 Records: 3  Duplicates: 0  Warnings: 0
+>>> 206a0f20 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.000000000000000000000000000000 | 0
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 443cba69 s1 DELETE FROM q
+  ok 6
+>>> 5f05680c s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5912520f s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1052f2af s1 EXECUTE p USING @a, @a
+  ok 3 id 178 Records: 3  Duplicates: 0  Warnings: 0
+>>> 236a13d9 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.000000000000000000000000000000 | 0
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 413cb5b0 s1 DELETE FROM q
+  ok 6
+>>> 66057311 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5c6d72a4 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q UNION ALL SELECT C
+  ok 0 Statement prepared
+>>> 982a0e15 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 181 Records: 6  Duplicates: 0  Warnings: 0
+>>> 226a1246 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.000000000000000000000000000000 | 0
+  0.000000000000000000000000000000 | 0
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 423cb743 s1 DELETE FROM q
+  ok 9
+>>> 6505717e s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dd07ac6f s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 1152f442 s1 EXECUTE p USING @a, @a
+  ok 3 id 188 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2d6a2397 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 4f3ccbba s1 DELETE FROM q
+  ok 6
+>>> 5c122f46 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2180ad3f s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 1252f5d5 s1 EXECUTE p USING @a, @a
+  ok 3 id 191 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2c6a2204 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 503ccd4d s1 DELETE FROM q
+  ok 6
+>>> 5d1230d9 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> adb699f8 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q UNION ALL SELECT n + ?, n + ? FROM q
+  ok 0 Statement prepared
+>>> 952a095c s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 194 Records: 6  Duplicates: 0  Warnings: 0
+>>> 1f67cef6 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 4d3f072b s1 DELETE FROM q
+  ok 9
+>>> 5a122c20 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2ac08e73 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0b52ead0 s1 EXECUTE p USING @a, @a
+  ok 3 id 201 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2067d089 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.000000000000000000000000000000 | 0
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> 4c3f0598 s1 DELETE FROM q
+  ok 6
+>>> 5b122db3 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a40d1243 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0c52ec63 s1 EXECUTE p USING @a, @a
+  ok 3 id 204 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1d67cbd0 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.000000000000000000000000000000 | 0
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> 4f3f0a51 s1 DELETE FROM q
+  ok 6
+>>> 60123592 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 673bf18c s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 962a0aef s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 207 Records: 6  Duplicates: 0  Warnings: 0
+>>> 1e67cd63 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.000000000000000000000000000000 | 0
+  0.000000000000000000000000000000 | 0
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 6
+>>> 4e3f08be s1 DELETE FROM q
+  ok 9
+>>> 0de9de86 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 1ccef355 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0d52edf6 s1 EXECUTE p USING @a, @a
+  ok 1 id 214 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2367d542 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0 | 0
+  rows 1
+>>> 513f0d77 s1 DELETE FROM q
+  ok 2
+>>> ad3d396a s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 6633d4e5 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 0e52ef89 s1 EXECUTE p USING @a, @a
+  ok 1 id 215 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2467d6d5 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0 | 0
+  rows 1
+>>> 503f0be4 s1 DELETE FROM q
+  ok 2
+>>> ae3d3afd s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 5ced6e54 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q UNION ALL SELECT ? / 3, ? / 3 FROM q
+  ok 0 Statement prepared
+>>> 9b2a12ce s1 EXECUTE p USING @a, @a, @a, @a
+  ok 2 id 216 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2167d21c s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  0.0000 | 0
+  0.0000 | 0
+  rows 2
+>>> 533f109d s1 DELETE FROM q
+  ok 3
+>>> 61123725 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 07d5aedb s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1752fdb4 s1 EXECUTE p USING @a, @a
+  ok 3 id 219 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2267d3af s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  0.000000000000000000000000000000 | 0
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 523f0f0a s1 DELETE FROM q
+  ok 6
+>>> 5e12326c s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5b6484ab s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 1852ff47 s1 EXECUTE p USING @a, @a
+  ok 3 id 222 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2767db8e s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  0.000000000000000000000000000000 | 0
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 453efa93 s1 DELETE FROM q
+  ok 6
+>>> 5f1233ff s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 758069b4 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 9c2a1461 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 225 Records: 6  Duplicates: 0  Warnings: 0
+>>> 2867dd21 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  0.000000000000000000000000000000 | 0
+  0.000000000000000000000000000000 | 0
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 443ef900 s1 DELETE FROM q
+  ok 9
+>>> ff0448dd s1 SET @a = NULL
+  ok 0
+>>> 64123bde s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> af1decc6 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 894fdf93 s1 EXECUTE p USING @a, @a
+  ok 3 id 232 Records: 3  Duplicates: 0  Warnings: 0
+>>> b964efcd s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 3b382f10 s1 DELETE FROM q
+  ok 6
+>>> 65123d71 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 56124d56 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT COALESCE(n, ?), COALESCE(n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 884fde00 s1 EXECUTE p USING @a, @a
+  ok 3 id 235 Records: 3  Duplicates: 0  Warnings: 0
+>>> b864ee3a s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 3c3830a3 s1 DELETE FROM q
+  ok 6
+>>> 6214774f s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5b6d7111 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT COALESCE(n, ?), COALESCE(n, ?) FROM q UNION ALL SELECT C
+  ok 0 Statement prepared
+>>> 2d27270d s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 238 Records: 6  Duplicates: 0  Warnings: 0
+>>> b764eca7 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  1.000000000000000000000000000000 | 1
+  1.000000000000000000000000000000 | 1
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 3d383236 s1 DELETE FROM q
+  ok 9
+>>> 611475bc s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> da07a7b6 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 8b4fe2b9 s1 EXECUTE p USING @a, @a
+  ok 3 id 245 Records: 3  Duplicates: 0  Warnings: 0
+>>> b664eb14 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  \N | \N
+  rows 3
+>>> 3e3833c9 s1 DELETE FROM q
+  ok 6
+>>> 64147a75 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1e80a886 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT n + ?, n + ? FROM q'
+  ok 0 Statement prepared
+>>> 8a4fe126 s1 EXECUTE p USING @a, @a
+  ok 1 id 248 Records: 1  Duplicates: 0  Warnings: 0
+>>> b564e981 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  rows 1
+>>> 3f38355c s1 DELETE FROM q
+  ok 4
+>>> 631478e2 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b4b6a4fd s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT n + ?, n + ? FROM q UNION ALL SELECT n + ?, n + ? FROM q
+  ok 0 Statement prepared
+>>> 2c27257a s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 249 Records: 6  Duplicates: 0  Warnings: 0
+>>> b464e7ee s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  \N | \N
+  \N | \N
+  \N | \N
+  \N | \N
+  rows 6
+>>> 403836ef s1 DELETE FROM q
+  ok 9
+>>> 5e147103 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2fc09652 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 8d4fe5df s1 EXECUTE p USING @a, @a
+  ok 3 id 256 Records: 3  Duplicates: 0  Warnings: 0
+>>> b364e65b s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> 41383882 s1 DELETE FROM q
+  ok 6
+>>> 5d146f70 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a90d1a22 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q'
+  ok 0 Statement prepared
+>>> 8c4fe44c s1 EXECUTE p USING @a, @a
+  ok 3 id 259 Records: 3  Duplicates: 0  Warnings: 0
+>>> b264e4c8 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 3
+>>> 42383a15 s1 DELETE FROM q
+  ok 6
+>>> 60147429 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 663beff9 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IFNULL(n, ?) / 3, IFNULL(n, ?) / 3 FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 2b2723e7 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 262 Records: 6  Duplicates: 0  Warnings: 0
+>>> b164e335 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  0.333333333000000000000000000000 | 0.333333333
+  0.333333333000000000000000000000 | 0.333333333
+  0.833333333000000000000000000000 | 0.833333333
+  0.833333333000000000000000000000 | 0.833333333
+  rows 6
+>>> 43383ba8 s1 DELETE FROM q
+  ok 9
+>>> ab3d3644 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 15cee850 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 8f4fe905 s1 EXECUTE p USING @a, @a
+  ok 1 id 269 Records: 1  Duplicates: 0  Warnings: 0
+>>> b064e1a2 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  rows 1
+>>> 44383d3b s1 DELETE FROM q
+  ok 2
+>>> ac3d37d7 s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 5f33c9e0 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT ? / 3, ? / 3 FROM q'
+  ok 0 Statement prepared
+>>> 8e4fe772 s1 EXECUTE p USING @a, @a
+  ok 1 id 270 Records: 1  Duplicates: 0  Warnings: 0
+>>> b362a7c4 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  rows 1
+>>> 413a7719 s1 DELETE FROM q
+  ok 2
+>>> a93d331e s1 INSERT INTO q (id, n) VALUES (1, 1)
+  ok 1 id 1
+>>> 5bed6cc1 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT ? / 3, ? / 3 FROM q UNION ALL SELECT ? / 3, ? / 3 FROM q
+  ok 0 Statement prepared
+>>> 2a272254 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 2 id 271 Records: 2  Duplicates: 0  Warnings: 0
+>>> b462a957 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  rows 2
+>>> 403a7586 s1 DELETE FROM q
+  ok 3
+>>> 5f147296 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0cd5b6ba s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 914fec2b s1 EXECUTE p USING @a, @a
+  ok 3 id 274 Records: 3  Duplicates: 0  Warnings: 0
+>>> b562aaea s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  2.500000000000000000000000000000 | 2.5
+  rows 3
+>>> 3f3a73f3 s1 DELETE FROM q
+  ok 6
+>>> 6a1483e7 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 60648c8a s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT DISTINCT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q'
+  ok 0 Statement prepared
+>>> 904fea98 s1 EXECUTE p USING @a, @a
+  ok 2 id 277 Records: 2  Duplicates: 0  Warnings: 0
+>>> b662ac7d s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  2.500000000000000000000000000000 | 2.5
+  rows 2
+>>> 3e3a7260 s1 DELETE FROM q
+  ok 5
+>>> 69148254 s1 INSERT INTO q (id, n) VALUES (1, 1), (2, NULL), (3, 2.5)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 74806821 s1 PREPARE p FROM 'INSERT INTO q (v, y) SELECT IF(id > 1, n, ?), IF(id > 1, n, ?) FROM q UNION ALL SELE
+  ok 0 Statement prepared
+>>> 292720c1 s1 EXECUTE p USING @a, @a, @a, @a
+  ok 6 id 280 Records: 6  Duplicates: 0  Warnings: 0
+>>> af62a178 s1 SELECT v, y FROM q WHERE id > 3 OR n IS NULL AND id > 2 ORDER BY v, y
+# v var_string(240) charset 255 from test.q
+# y double(22,31) charset 63 from test.q
+  = v | y
+  \N | \N
+  \N | \N
+  \N | \N
+  \N | \N
+  2.500000000000000000000000000000 | 2.5
+  2.500000000000000000000000000000 | 2.5
+  rows 6
+>>> 453a7d65 s1 DELETE FROM q
+  ok 9
+>>> de35669f s1 DROP TABLE t, p, r, o, q
+  ok 0
