@@ -28,6 +28,8 @@ impl std::error::Error for Gone {}
 
 /// Sent once this much has collected.
 const SEND_AT: usize = 32 << 10;
+/// So much is kept of rows that may not go yet ([`Results::keeps`]).
+const KEEP_AT_MOST: usize = 1 << 20;
 
 /// A file that a statement reads from its client.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,14 +61,17 @@ pub struct Results<'c> {
     seq: u8,
     /// Where the last row begins in what waits to be sent, and its first packet's number: the [`Output::end`] before it.
     last: (usize, u8),
+    /// Up to here what waits to be sent is certain. The rows after it may come from a commit that is never stored: then
+    /// the statement fails with 1053, and they don't go.
+    certain: (usize, u8),
     /// Why no more rows are taken, when that isn't the client's doing.
     failed: Option<SqlError>,
 }
 
 impl<'c> Results<'c> {
     pub(crate) fn new(out: &'c mut Output, input: &'c Mutex<Input>, listener: &'c Notify, capabilities: u32, max_packet: usize) -> Results<'c> {
-        let seq = out.packets.seq;
-        Results { out, input, listener, capabilities, binary: false, max_packet, rows: false, cursor: None, file: File::No, seq, last: (0, seq), failed: None }
+        let (seq, certain) = (out.packets.seq, out.end());
+        Results { out, input, listener, capabilities, binary: false, max_packet, rows: false, cursor: None, file: File::No, seq, last: (0, seq), certain, failed: None }
     }
 
     pub(crate) fn binary_rows(mut self, cursor: Option<Stash>) -> Self {
@@ -95,6 +100,7 @@ impl<'c> Results<'c> {
             self.out.packets.packet(|o| response::eof(o, 0, status));
         }
         self.last = self.out.end();
+        self.certain = self.last;
     }
 
     /// One row, which `fill` writes; nothing of it stays if that fails.
@@ -121,6 +127,12 @@ impl<'c> Results<'c> {
         self.cursor.is_none() && self.out.packets.out.len() >= SEND_AT
     }
 
+    /// Whether rows that aren't certain yet are kept here for now: a commit they come from takes a while to be stored, and
+    /// on a busy database there is always another. So whoever reads much waits once for many rows, not for each few.
+    pub fn keeps(&mut self) -> bool {
+        self.out.packets.out.len() < KEEP_AT_MOST && self.out.count().is_ok()
+    }
+
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
     pub async fn room(&mut self) -> Result<(), Gone> {
         if let Some(stash) = &mut self.cursor {
@@ -136,7 +148,9 @@ impl<'c> Results<'c> {
             self.failed = Some(no_memory(full));
             return Err(Gone);
         }
-        self.out.flush().await
+        self.out.flush().await?;
+        self.certain = self.out.end();
+        Ok(())
     }
 
     /// A result ends.
@@ -149,6 +163,7 @@ impl<'c> Results<'c> {
             self.out.packets.packet(|o| done.end_of_rows(o, capabilities));
         }
         self.last = self.out.end();
+        self.certain = self.last;
     }
 
     /// `LOAD DATA LOCAL`: ask the client for the file `name`, which [`Results::file_chunk`] reads.
@@ -227,7 +242,12 @@ impl<'c> Results<'c> {
                 Ok(()) => return Some(stash),
                 Err(e) => (e, true),
             },
-            (Err(e), None) => (e, false),
+            (Err(e), None) => {
+                if e.code == 1053 {
+                    self.out.cut(self.certain);
+                }
+                (e, false)
+            }
             (Err(e), Some(mut stash)) => (stash.failed.take().unwrap_or(e), true),
         };
         if unsent {
