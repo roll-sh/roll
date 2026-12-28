@@ -164,8 +164,7 @@ function pg(p: PgProject): ResourceView {
     holds: { branches: branches.map((b) => ({ name: b.name, from: b.parent_id ? Math.max(0, branches.findIndex((o) => o.id === b.parent_id)) : null })) },
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
-    // The page opens the project in its address, as roll MCP's links do.
-    href: `/dashboard/databases?project=${encodeURIComponent(p.id)}`,
+    href: openHref(`postgres:${p.id}`),
     facts: [
       ["region", p.region],
       ["compute", ep ? `${ep.min_cu} – ${ep.max_cu} CU` : "—"],

@@ -1,7 +1,7 @@
 import { Plus } from "lucide-react";
 import { useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 import { activeClient, DEMO_OWNER, type AgentsClient } from "@/lib/agents-client";
-import { rolling } from "@/lib/agents-graph";
+import { rolling } from "@/lib/agents-rolling";
 import { agentsSurface, hideAgents, isNewAgentKey, showAgents } from "@/lib/agents-surface";
 import { useAgentNotifications } from "@/lib/agents-notify";
 import type { AgentsServices } from "@/lib/agents-services";

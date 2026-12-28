@@ -10,7 +10,6 @@ type Inventory = ReadonlyMap<string, ResourceView>;
 
 /** The page with every one of a kind, until its resources open pages of their own: its line goes with that page. */
 export const KIND_HOME: Partial<Record<ResourceKind, string>> = {
-  postgres: "/dashboard/databases",
   repo: "/dashboard/code",
 };
 
