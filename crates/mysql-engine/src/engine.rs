@@ -82,6 +82,10 @@ impl Engine {
 
     /// The same. `claim`: whoever had it may still have it open ([`Store::open_claiming`]).
     pub async fn open_claiming(options: Options, claim: bool) -> Result<Arc<Engine>> {
+        // What a statement takes while it is bound is bounded by what the allocator counted: without that by nothing.
+        if !thread_heap::counts() {
+            return Err(mysql_types::Error::new(1105, "Unknown error: roll mysql needs the program's allocator to be a thread_heap::Counting"));
+        }
         let db = options.store.open_claiming(&options.tenant, claim).await.map_err(|e| crate::error::unopened(&options.tenant, e))?;
         if let Some(room) = options.room.clone() {
             db.counts_in(move || room.hold());

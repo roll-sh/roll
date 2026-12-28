@@ -5,10 +5,15 @@
 //! thread's first allocation to its last, and nothing in it allocates.
 //!
 //! Two use it. A script of roll search keeps its account in it (`search_painless::guard`): it sets the number to what the
-//! script may still take, and afterwards to what it was, less what the script still holds. Everybody else only looks how
-//! much it moved ([`Measure`]). So nobody finds it changed by another, one after the other or a script in the middle of a
-//! measure. A measure in the middle of a script would be wrong, as the script's room is set anew now and then: that fails
-//! an assertion in debug builds.
+//! script may still take, and puts it back afterwards. Everybody else only looks how much it moved ([`Measure`]). One after
+//! the other on a thread, neither notices the other.
+//!
+//! One within the other they don't mix, so a measure must not span a script's execution, nor begin in one:
+//! - An execution puts the number back as it was, though its instance may keep something: that is told to the script's host
+//!   and to nobody else, and a measure around it would answer too little. (Only a `MemoryScope` that is just dropped leaves
+//!   what it still holds in the number.)
+//! - In the middle of a script the number is set anew now and then. A measure that begins there fails an assertion in debug
+//!   builds.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
@@ -18,7 +23,8 @@ use std::marker::PhantomData;
 pub const IDLE_ROOM: i64 = i64::MAX / 4;
 
 thread_local! {
-    /// [`Counting`] subtracts every allocation on this thread and adds every free back.
+    /// [`Counting`] subtracts every allocation on this thread and adds every free back. Only `search_painless::guard` may set
+    /// it, which puts it back; everybody else uses [`Measure`].
     pub static ROOM: Cell<i64> = const { Cell::new(IDLE_ROOM) };
 }
 
@@ -34,7 +40,7 @@ pub fn kept(_by_a_script: bool) {
 }
 
 /// What this thread holds of what it allocated since this began: for a piece of work that hands nothing out and is handed
-/// nothing. What another thread frees of it stays counted.
+/// nothing, and runs no script of roll search. What another thread frees of it stays counted.
 ///
 /// It is this thread's, and can't be taken along to another one by an `.await`:
 ///

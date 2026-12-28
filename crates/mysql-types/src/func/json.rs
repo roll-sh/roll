@@ -440,8 +440,16 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    /// `at` is the path of `j`, `inside` whether it is where to look.
+    /// `at` is the path of `j`, `inside` whether it is where to look. (A level takes 2 KB unoptimised, and nobody knows what is
+    /// left where a function is called.)
     fn walk(&mut self, j: &Json, at: &mut String, inside: bool) -> Result<()> {
+        if matches!(j, Json::Array(_) | Json::Object(_)) {
+            return stacker::maybe_grow(64 << 10, 512 << 10, || self.walk_here(j, at, inside));
+        }
+        self.walk_here(j, at, inside)
+    }
+
+    fn walk_here(&mut self, j: &Json, at: &mut String, inside: bool) -> Result<()> {
         self.work.step(4)?;
         let inside = inside || self.under.contains(&std::ptr::from_ref(j));
         let len = at.len();

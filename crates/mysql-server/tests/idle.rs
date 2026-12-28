@@ -26,7 +26,7 @@ unsafe impl GlobalAlloc for Counting {
 }
 
 #[global_allocator]
-static COUNTING: Counting = Counting;
+static COUNTING: thread_heap::Counting<Counting> = thread_heap::Counting(Counting);
 
 /// Both ends of every connection are in this process.
 fn open_files(n: u64) -> bool {

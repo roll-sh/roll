@@ -85,8 +85,9 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left; if it has sent more ahead than the sockets take, it isn't noticed either when it does leave, until
-  that is read, because its end waits behind it (a reset is noticed). One that closes only its sending half is: MySQL would still send it the answer.
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
+  is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
   as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
@@ -388,7 +389,7 @@ one budget holds everything that clients make the node keep in memory:
 | What | Counted |
 | --- | --- |
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
-| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
+| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
@@ -417,14 +418,29 @@ counts for both, down to 32 MB, which any database has.
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
 - A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
-  sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
-  budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
-  database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
-  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. What the store keeps of its changes and locks is in that place too. One that can't begin again (it has
-  sent rows, given a variable a value, taken a named lock, called a stored function, or fires triggers) waits a
-  third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+  sent nothing and changed nothing that shows, it goes back to its text and gives back all it holds, the parsed text too:
+  who waits with a part keeps from the others what they wait for. It waits in the budget's queue for a larger place, and is
+  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, then for
+  all there is beside what sessions and transactions keep. It waits up to 30 s each time, or 2 s in a transaction that has
+  locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
+  locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
+  procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
+  stored function, or fires triggers) waits a third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+  **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
+  all answered, in 7 s, but of eight with 185,000 (about 89 MB each) two were, and the rest got 1041 after 30 to 60 s. What
+  waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never be free: that is
+  the likely reason, and not proven.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
+- **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
+  numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
+  102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
+  sets 315 aside; a pair of numbers takes about 1,100 in the plan and an operator with a constant about 700. The rows of
+  an `INSERT` aren't bound by this: they are read some at a time.
+- What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
+  goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
+  37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
+  turns, for a database half as many at once as there are processors and for a node as many: so often that can be there.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
@@ -447,6 +463,11 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   and ORDER BY, a common table). `crates/mysql-engine/tests/doubling.rs` goes through every way to nest and says which
   grow; `nothing_doubles_with_each_level` holds some of them in the gate. What still grows is what the text asks for: every
   row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
+- Should another form of a text double all the same, it ends within its limits: whatever a statement builds while it is
+  bound and planned is measured by the allocator (`thread-heap`) and counts against its memory (1041), and every step
+  into a tree asks for its time and for KILL (`bounds.rs`). No statement works at that for more than five minutes, waits
+  not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
+  `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
   thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
