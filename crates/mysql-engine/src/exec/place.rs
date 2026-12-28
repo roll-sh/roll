@@ -1,10 +1,11 @@
 //! A statement's place in the memory that its database's statements share.
 //!
 //! It takes memory as it goes. When there is none left and it could begin again, having sent nothing and done nothing
-//! that shows, it does: it goes back to where it began, gives back all it holds, waits in the budget's queue for a
-//! larger place that is kept for it, and runs in that ([`crate::session::Session`], `start_over`). So nobody waits for
-//! memory while they hold some, and whoever fits by themselves is served however many come at once. One that can't
-//! begin again waits a while where it is, off the worker threads.
+//! that shows, it does: it goes back to its text, gives back all it holds, its tree too, waits in the budget's queue for
+//! a larger place that is kept for it, and is parsed and runs in that ([`crate::session::Anew`]). So nobody waits for
+//! memory while they hold some, and whoever fits by themselves is served however many come at once. What has no text of
+//! its own (SET, DO, a procedure's statements) goes back to where it began and keeps its tree. One that can't begin again
+//! waits a while where it is, off the worker threads.
 
 use super::turns::{self, Placed, Turns};
 use crate::api::Killer;
