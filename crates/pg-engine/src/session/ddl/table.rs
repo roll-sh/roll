@@ -6541,6 +6541,7 @@ impl Ddl<'_, '_> {
                         }
                         self.rewrite_later(t.oid, 4);
                     }
+                    self.lock_retyped_keys(&old, idx)?;
                     let nt = Arc::new(t.clone());
                     let rules = crate::sql::binder::table_rules(&nt, self.ctx)?;
                     let g = rules.generated[idx].clone().unwrap();
@@ -6558,38 +6559,17 @@ impl Ddl<'_, '_> {
                         self.check_not_null(&t, idx)?;
                     }
                     // The constraints on the column are rebuilt, so checked again
-                    // (RememberAllDependentForRebuilding).
+                    // (RememberAllDependentForRebuilding). (The keys on it at the statement's end: `check_retyped_keys`.)
+                    self.retyped(&old, &[idx]);
                     for c in t.constraints.clone() {
-                        if !c.validated || !c.enforced {
-                            continue;
-                        }
-                        match &c.kind {
-                            ConstraintKind::Check { expr, .. } => {
-                                let e = self.bind_check(&t, expr)?;
-                                if e.columns().contains(&idx) {
-                                    self.validate_check(&t, &c.name, &e)?;
-                                }
+                        if let ConstraintKind::Check { expr, .. } = &c.kind
+                            && c.validated
+                            && c.enforced
+                        {
+                            let e = self.bind_check(&t, expr)?;
+                            if e.columns().contains(&idx) {
+                                self.validate_check(&t, &c.name, &e)?;
                             }
-                            ConstraintKind::ForeignKey {
-                                columns,
-                                ref_table,
-                                ref_columns,
-                                match_full,
-                                ..
-                            } if columns.contains(&idx) => {
-                                if let Some(parent) = self.cat.tables.get(ref_table).cloned() {
-                                    self.validate_fk(
-                                        &t,
-                                        &parent,
-                                        columns,
-                                        ref_columns,
-                                        &c.name,
-                                        *match_full,
-                                        c.is_period(),
-                                    )?;
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
