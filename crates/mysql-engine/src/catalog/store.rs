@@ -83,9 +83,7 @@ impl Catalog {
             Arc::make_mut(t).stats = Some(Arc::new(stats));
             self.counts.lock().unwrap().insert(t.id, (Instant::now(), 0));
         }
-        let r = Arc::new(r);
-        self.kept.put_relation(schema, name, &r, bytes, || self.changes.load(Ordering::Acquire) == changes);
-        Ok(Some(r))
+        Ok(Some(self.kept.put_relation(schema, name, Arc::new(r), bytes, || self.changes.load(Ordering::Acquire) == changes)))
     }
 
     /// The same relation, its rows counted anew when that was a while ago: a plan for a table of ten
@@ -227,9 +225,7 @@ impl Catalog {
     async fn read_routine(&self, n: &Name) -> Result<Option<Arc<Routine>>> {
         let changes = self.changes.load(Ordering::Acquire);
         let Some((r, bytes)) = self.read_sized::<Routine>(&keys::program(n)).await? else { return Ok(None) };
-        let r = Arc::new(r);
-        self.kept.put_routine(n, &r, bytes, || self.changes.load(Ordering::Acquire) == changes);
-        Ok(Some(r))
+        Ok(Some(self.kept.put_routine(n, Arc::new(r), bytes, || self.changes.load(Ordering::Acquire) == changes)))
     }
 
     pub async fn event(&self, n: &Name) -> Result<Option<Event>> {

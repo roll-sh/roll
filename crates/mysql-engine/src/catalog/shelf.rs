@@ -121,13 +121,19 @@ impl Shelf {
         Some(r.it.clone())
     }
 
-    /// Keep it, if `current` still holds then: it was read, and may have been changed since.
-    pub fn put_routine(&self, n: &Name, r: &Arc<Routine>, bytes: usize, current: impl Fn() -> bool) {
+    /// Keep it, if `current` still holds then: it was read, and may have been changed since. The one to use: of those who read
+    /// it at one time whoever was first has it for everybody, with what it's compiled to.
+    pub fn put_routine(&self, n: &Name, r: Arc<Routine>, bytes: usize, current: impl Fn() -> bool) -> Arc<Routine> {
         let new = self.shelve(r.clone(), bytes);
         let mut routines = self.routines.lock().unwrap();
-        let old = if current() { routines.insert(n.clone(), new) } else { Some(new) };
+        let current = current();
+        let first = routines.get(n).filter(|_| current).map(|first| first.it.clone());
+        if current && first.is_none() {
+            routines.insert(n.clone(), new);
+            return r;
+        }
         drop(routines);
-        drop(old);
+        first.unwrap_or(r)
     }
 
     pub fn forget_routines(&self, names: &[Name]) {
@@ -145,12 +151,17 @@ impl Shelf {
     }
 
     /// [`Shelf::put_routine`]
-    pub fn put_relation(&self, schema: &str, name: &str, r: &Arc<Relation>, bytes: usize, current: impl Fn() -> bool) {
+    pub fn put_relation(&self, schema: &str, name: &str, r: Arc<Relation>, bytes: usize, current: impl Fn() -> bool) -> Arc<Relation> {
         let new = self.shelve(r.clone(), bytes);
         let mut relations = self.relations.lock().unwrap();
-        let old = if current() { relations.entry(schema.into()).or_default().insert(name.into(), new) } else { Some(new) };
+        let current = current();
+        let first = relations.get(schema).and_then(|s| s.get(name)).filter(|_| current).map(|first| first.it.clone());
+        if current && first.is_none() {
+            relations.entry(schema.into()).or_default().insert(name.into(), new);
+            return r;
+        }
         drop(relations);
-        drop(old);
+        first.unwrap_or(r)
     }
 
     /// Put a relation in another's place, if that is still the one known. (It takes as much: only its statistics are

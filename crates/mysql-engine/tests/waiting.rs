@@ -303,11 +303,12 @@ async fn one_that_needs_nearly_all_isnt_left_waiting_for_nobody() {
     assert_eq!(holds.await.unwrap(), "2\n");
 }
 
-/// Twenty small statements whose trigger needs much more than they do, in a sixth of the memory: what is kept for one beside
+/// Twenty small statements whose trigger needs much more than they do, in a fifth of the memory (they hold 13 MB, the trigger
+/// one, and each needs 3 more to bind it): what is kept for one beside
 /// what it has taken is for the others when it waits, or all of it would be kept and nobody get on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn twenty_that_fire_a_large_trigger_are_all_answered() {
-    let n = Node::with(16 << 20).await;
+    let n = Node::with(20 << 20).await;
     let mut s = n.session(Some("test")).await;
     for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(10_000))] {
         assert_eq!(run(&mut s, &sql).await, "");
