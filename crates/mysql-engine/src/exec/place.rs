@@ -107,9 +107,20 @@ impl Waits<'_> {
         true
     }
 
-    /// Whether it is its turn to try once more: nobody else does, and of those who came before nobody lacks as little as is
-    /// `free`. It has the turn until it asks again, as it was refused once more, or is dropped. Meanwhile it doesn't wait.
-    pub fn is_its_turn(&mut self, place: &Place, lacks: usize, free: usize) -> bool {
+    /// It found no room (once more), though what it lacked may have been there: then it goes to the end of the line, or nobody
+    /// behind it would ever try. It has the turn no longer.
+    pub fn was_refused(&mut self, though_it_fits: bool) {
+        let mut all = self.0.0.lock().unwrap();
+        let Some(me) = self.2 else { return };
+        all.turn.take_if(|t| t.0 == me);
+        if though_it_fits && let Some(at) = all.line.iter().position(|w| w.0 == me) && let Some(it) = all.line.remove(at) {
+            all.line.push_back(it);
+        }
+    }
+
+    /// Whether it is its turn to try once more: nobody else does, and of those who came before there is room for nobody
+    /// (`fits`, by what one lacks). It has the turn until it [`Waits::was_refused`] or is dropped, and doesn't wait meanwhile.
+    pub fn is_its_turn(&mut self, place: &Place, lacks: usize, fits: impl Fn(usize) -> bool) -> bool {
         let mut all = self.0.0.lock().unwrap();
         let me = *self.2.get_or_insert_with(|| {
             all.came += 1;
@@ -121,8 +132,8 @@ impl Waits<'_> {
         all.turn.take_if(|t| t.0 == me);
         let its = std::ptr::from_ref(place).addr();
         let mine = match all.turn {
-            Some((_, whose)) => whose == its && lacks <= free,
-            None => all.line.iter().find(|w| w.1 <= free).is_some_and(|w| w.0 == me),
+            Some((_, whose)) => whose == its && fits(lacks),
+            None => all.line.iter().find(|w| fits(w.1)).is_some_and(|w| w.0 == me),
         };
         if mine {
             all.turn.get_or_insert((me, its));
@@ -322,21 +333,29 @@ mod tests {
         let (stuck, places) = (Stuck::default(), [(); 4].map(|()| Place::default()));
         let [mut a, mut b, mut c, mut again] = [(); 4].map(|()| stuck.nobody());
         // Nobody has room for what they lack: they stand in the line.
-        assert!(!a.is_its_turn(&places[0], 50, 10) && !b.is_its_turn(&places[1], 30, 10) && !c.is_its_turn(&places[2], 30, 10));
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 10) && !b.is_its_turn(&places[1], 30, |n| n <= 10) && !c.is_its_turn(&places[2], 30, |n| n <= 10));
         // The first lacks more than there is, and holds up nobody who would fit. The one who came later waits.
-        assert!(!c.is_its_turn(&places[2], 30, 40));
-        assert!(b.is_its_turn(&places[1], 30, 40));
+        assert!(!c.is_its_turn(&places[2], 30, |n| n <= 40));
+        assert!(b.is_its_turn(&places[1], 30, |n| n <= 40));
         // While that one tries nobody else does, but its own statement, which may wait in the middle of it.
-        assert!(!a.is_its_turn(&places[0], 50, 90) && !c.is_its_turn(&places[2], 30, 90));
-        assert!(again.is_its_turn(&places[1], 5, 90));
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90) && !c.is_its_turn(&places[2], 30, |n| n <= 90));
+        assert!(again.is_its_turn(&places[1], 5, |n| n <= 90));
         drop(again);
         // It was refused once more, as it lacks more than it knew, and asks again: whoever came first is next.
-        assert!(!b.is_its_turn(&places[1], 60, 90));
-        assert!(a.is_its_turn(&places[0], 50, 90));
+        b.was_refused(false);
+        assert!(!b.is_its_turn(&places[1], 60, |n| n <= 90));
+        assert!(a.is_its_turn(&places[0], 50, |n| n <= 90));
+        // That one is refused though there seems to be room for it: the others try before it does again.
+        a.was_refused(true);
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90));
+        assert!(b.is_its_turn(&places[1], 60, |n| n <= 90));
+        b.was_refused(true);
+        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90) && c.is_its_turn(&places[2], 30, |n| n <= 90));
+        c.was_refused(false);
         // Who is through, refused or killed leaves the line, whether it had the turn or not.
         drop(a);
         drop(b);
-        assert!(c.is_its_turn(&places[2], 30, 40));
+        assert!(c.is_its_turn(&places[2], 30, |n| n <= 40));
         drop(c);
         let all = stuck.0.lock().unwrap();
         assert!(all.line.is_empty() && all.turn.is_none() && all.holds == 0);

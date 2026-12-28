@@ -213,6 +213,12 @@ impl Budget {
     }
 
     fn add(&self, h: &mut Held, who: &Who, n: usize) -> Result<(), Full> {
+        self.allows(h, who, n)?;
+        h.count(who, n);
+        Ok(())
+    }
+
+    fn allows(&self, h: &Held, who: &Who, n: usize) -> Result<(), Full> {
         let (owner, database) = h.of(who);
         let sum = |held: usize| held.checked_add(n);
         let (its, owners) = self.bounds(who);
@@ -223,7 +229,6 @@ impl Budget {
         if sum(h.node).is_none_or(|n| n > self.part(owner)) {
             return Err(Full::Node);
         }
-        h.count(who, n);
         Ok(())
     }
 
@@ -338,6 +343,12 @@ impl Hold {
     /// to nothing.)
     pub fn goes_past(&self, n: usize) -> bool {
         n > self.budget.small && self.budget.held.lock().waiting.iter().any(|w| !w.to.is_closed() && (w.who.database == self.who.database || w.who.owner == self.who.owner))
+    }
+
+    /// Whether [`Hold::grow`] by so much would be allowed now. (What is [`Hold::left`] is no promise: more of the node is open to
+    /// who asks for little.)
+    pub fn fits(&self, n: usize) -> bool {
+        self.budget.allows(&self.budget.held.lock(), &self.who, n).is_ok()
     }
 
     /// [`Budget::left`] of whose this is.
@@ -573,5 +584,22 @@ mod tests {
         assert!(first.goes_past(90) && !first.goes_past(1) && !b.nothing(&other).goes_past(90));
         drop(first);
         assert_eq!(waits.await.unwrap(), Ok(60));
+    }
+
+    /// Somebody who holds little may fill more of the node than with what they ask for: `fits` says what `grow` will.
+    #[test]
+    fn what_is_left_is_no_promise_and_what_fits_is() {
+        let b = Budget::new(Share { node: 1 << 30, owner: 256 << 20, database: 256 << 20 });
+        let mut others = Vec::new();
+        for owner in ["b", "c", "d"] {
+            let mut h = b.nothing(&Who::new(owner, owner));
+            h.must_grow(205 << 20);
+            others.push(h);
+        }
+        let mut mine = b.nothing(&Who::new("a", "a"));
+        let n = 100 << 20;
+        assert!(mine.left() >= n && !mine.fits(n) && mine.grow(n) == Err(Full::Node), "{}", mine.left() >> 20);
+        others.pop();
+        assert!(mine.fits(n) && mine.grow(n).is_ok());
     }
 }
