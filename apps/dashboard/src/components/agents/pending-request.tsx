@@ -50,8 +50,8 @@ export function PendingRequest({
   return (
     <div className="min-w-0 space-y-2">
       <button onClick={onOpen} title="Open the conversation" className="group/open flex max-w-full min-w-0 items-center gap-1.5 text-[11.5px] text-subtle hover:text-fg">
-        <span data-mark className="size-1.5 shrink-0 rounded-full bg-accent" aria-hidden />
-        <span data-line className="truncate">
+        <span className="size-1.5 shrink-0 rounded-full bg-accent" aria-hidden />
+        <span className="truncate">
           {thread?.title ?? "Waiting for you"}
         </span>
         {extra}
@@ -110,10 +110,10 @@ function PlanPreview({ text, lines: keep }: { text: string; lines: number }) {
   const long = lines.length > keep || body.length > keep * 80;
   const shown = long && !open ? `${lines.slice(0, keep).join("\n").trimEnd()}\n\n…` : body;
   return (
-    <section data-box aria-label={title ? `Plan: ${title}` : "The plan"} className="rounded-lg border border-line bg-panel-2/60 px-3 py-2">
+    <section aria-label={title ? `Plan: ${title}` : "The plan"} className="rounded-lg border border-line bg-panel-2/60 px-3 py-2">
       <p className="mb-1 flex min-w-0 items-center gap-1.5 text-[12px] font-medium">
         <ListChecks className="size-3.5 shrink-0 text-muted" strokeWidth={1.75} />
-        <span data-line className="truncate">
+        <span className="truncate">
           {title ?? "The plan"}
         </span>
       </p>

@@ -773,10 +773,41 @@ impl VHost {
         Ok(DeclareOk { queue: q, name, messages: 0, consumers: 0 })
     }
 
+    /// What kind of queue `meta` declares.
+    pub(crate) fn kind_of(&self, meta: &QueueMeta) -> Result<QueueType> {
+        declared_type(&meta.arguments, &meta.name, &self.name, self.default_queue_type())
+    }
+
+    /// `new` takes the place of the queue `old`, if that still has it, after `first`: whoever looks
+    /// the name up meanwhile waits. Whether it did.
+    pub(crate) fn replace_queue(&self, old: &Weak<crate::queue::QueueHandle>, new: &QueueRef, first: impl FnOnce()) -> bool {
+        let mut queues = self.queues.write();
+        let there = queues.get(&new.meta.name).is_some_and(|q| std::ptr::eq(Arc::as_ptr(q), old.as_ptr()));
+        if there {
+            first();
+            queues.insert(new.meta.name.clone(), new.clone());
+        }
+        there
+    }
+
+    /// `name` was started, and is gone: a cluster lets go of it too.
+    pub(crate) fn forget_placed(&self, name: &str) {
+        if self.queue(name).is_none()
+            && let Some(p) = self.broker().placement()
+        {
+            p.forget(&self.name, name);
+        }
+    }
+
+    /// The queue is gone, by its own doing.
+    pub(crate) fn removed(&self, name: &str) {
+        self.host().queue_removed(name);
+    }
+
     /// Start a queue actor (new, or recovered from the metadata store).
     pub(crate) async fn start_queue(&self, meta: QueueMeta, generation: &str) -> Result<QueueRef> {
         let (name, vh) = (meta.name.clone(), self.name.clone());
-        let kind = declared_type(&meta.arguments, &name, &vh, self.default_queue_type())?;
+        let kind = self.kind_of(&meta)?;
         if kind != QueueType::Classic {
             let bad = if !meta.durable {
                 Some("non-durable")
@@ -1199,7 +1230,11 @@ impl VHost {
         let msg = without_bcc(Arc::new(msg));
         let mut routed = 0;
         for name in names {
-            let Some(q) = self.queue(&name) else { continue };
+            let Some(q) = self.queue(&name) else {
+                // Gone since it was routed: a share of the ticket let go says no.
+                drop(confirm.as_ref().map(|c| c.share()));
+                continue;
+            };
             self.letters_first(&q, until).await;
             let ticket = confirm.as_ref().map(|c| c.share());
             if q.publish(msg.clone(), ticket).await.is_ok() {

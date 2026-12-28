@@ -1,23 +1,26 @@
 import { useCallback, useEffect, useState } from "react";
-import { codeApi, type ActionsOnRoll } from "@/lib/code-api";
+import { codeApi, type ActionsOnRoll, type Repo } from "@/lib/code-api";
 import { formatBytes } from "@/lib/roll-api";
+import { Link } from "@/components/link";
 import { Connecting, CopyButton, LoadError, Panel, Switch, useCopy } from "../ui";
 import { Problem } from "./connect-host";
 
 /**
  * GitHub Actions on roll's machines (docs/code/ci-actions.md): one switch per connected GitHub
- * organisation, the one line a workflow changes, and what runs now at what price. Only someone who
- * manages the owner sees this, and only where roll has machines for it.
+ * organisation, the repositories whose CI page moves their jobs, and what runs now at what price. Only
+ * someone who manages the owner sees this, and only where roll has machines for it.
  */
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const REFRESH_MS = 10_000;
 
 const LINE = "runs-on: roll";
+/** Repositories named here. */
+const SHOWN = 8;
 const price = (nanos: number) => `$${(nanos / 1e9).toFixed(4)}`;
 
 /** `onAvailable`: whether there's anything to show here, once it's known (a menu that links to it). */
-export function GithubActions({ owner, onAvailable }: { owner: string; onAvailable?: (yes: boolean) => void }) {
+export function GithubActions({ owner, repos = [], onAvailable }: { owner: string; repos?: Repo[]; onAvailable?: (yes: boolean) => void }) {
   const [state, setState] = useState<ActionsOnRoll | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
@@ -57,13 +60,26 @@ export function GithubActions({ owner, onAvailable }: { owner: string; onAvailab
   };
 
   if (state && !state.available) return null;
+  // GitHub runs public repositories' jobs for free.
+  const movable = repos.filter((r) => r.source === "github" && r.visibility === "private");
   const on = state?.organisations.some((o) => o.on) ?? false;
   return (
     <section id="github-actions" className="scroll-mt-24">
       <Panel title="GitHub Actions on roll">
         <div className="border-b border-line px-5 py-3 text-[12.5px] leading-relaxed text-muted">
-          <p>Keep your workflows and change one line. The job then runs on a fresh machine at roll, and its caches stay with it.</p>
-          <p className="mt-2 flex items-center gap-2">
+          <p>Pick a repository: roll finds its jobs and opens the pull request that runs them here, on a fresh machine each.</p>
+          {movable.length > 0 && (
+            <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+              {movable.slice(0, SHOWN).map((r) => (
+                <Link key={r.id} href={`/${r.full_name}/ci`} className="text-accent hover:underline">
+                  {r.name}
+                </Link>
+              ))}
+              {movable.length > SHOWN && <span className="text-subtle">and {(movable.length - SHOWN).toLocaleString("en-US")} more, each on its CI page</span>}
+            </p>
+          )}
+          <p className="mt-3 flex flex-wrap items-center gap-2">
+            <span>Or write the line yourself:</span>
             <code className="rounded-md border border-line-2 bg-panel-2 px-2 py-1 font-mono text-[12px] text-fg">{LINE}</code>
             <CopyButton id="runs-on" text={LINE} copied={copied} onCopy={copy} label="Copy the line" />
           </p>

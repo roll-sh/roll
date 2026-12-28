@@ -101,6 +101,10 @@ export const AgentsCanvas = memo(forwardRef<
     graph: Graph;
     /** Where the view (and an uncontrolled order) is remembered on this device. */
     storageKey: string;
+    /** Its cards come and go (what runs now): framed afresh each time, not where it was left. */
+    fleeting?: boolean;
+    /** Arranged by project: the machines stand left of the projects that run on them, a line to each (`links`, `runs`). */
+    hosted?: boolean;
     /** The order to show; without it the canvas keeps its own. */
     order?: Order;
     onOrder?: (order: Order) => void;
@@ -153,7 +157,7 @@ export const AgentsCanvas = memo(forwardRef<
     /** More of the canvas's own controls, first in its toolbar (+ Add). */
     tools?: ReactNode;
   }
->(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, nameOf, onLaunch, keepClear, zoomBar, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
+>(function AgentsCanvas({ graph, storageKey, fleeting = false, hosted = false, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, nameOf, onLaunch, keepClear, zoomBar, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
   // A card shown inside another stands for that one.
   const selected = selectedKey && (host?.get(selectedKey) ?? selectedKey);
   const reduced = useReducedMotion();
@@ -195,12 +199,10 @@ export const AgentsCanvas = memo(forwardRef<
       reducedMotion: reduced,
       onView: (v: View) => {
         const c = container.current;
-        // Too small to read, a card's text is a bar its own length and its details go (`[data-greek]`):
-        // the card keeps its size, so nothing moves.
+        // Smaller, cards go flat and their frames and tones firmer (globals.css), so they still
+        // tell each other apart; what's on them stays as it is.
         if (c && v.k < GREEK !== c.hasAttribute("data-greek")) c.toggleAttribute("data-greek", v.k < GREEK);
-        // A step before: details (meta lines, chips) go while titles still read (`[data-brief]`).
         if (c && v.k < BRIEF !== c.hasAttribute("data-brief")) c.toggleAttribute("data-brief", v.k < BRIEF);
-        // Further still, the identity edges thicken again (they stay 2 screen px).
         if (c && v.k < FAR !== c.hasAttribute("data-far")) c.toggleAttribute("data-far", v.k < FAR);
         minimap.current?.view(v);
         // The zoom's readout: new text repaints the page, so while it changes, at most every
@@ -253,15 +255,21 @@ export const AgentsCanvas = memo(forwardRef<
   const machineCount = useMemo(() => graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine").length, [graph]);
   const fleet = machineCount > FLEET || (wasFleet.current && machineCount >= FLEET_STAYS);
   useEffect(() => void (wasFleet.current = fleet), [fleet]);
+  // By project, the machines with one here stand beside them; in a fleet the others are tiles after them.
+  const hosts = useMemo(() => {
+    if (!hosted) return [];
+    const used = new Set(allLinks.filter((l) => l.kind === "runs").map((l) => l.to));
+    return graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine" && (!fleet || used.has(k)));
+  }, [hosted, allLinks, graph, fleet]);
   // Its machines with a few projects at most are tiles, everything on them stacked in one narrow
   // column: as a tree each took a row three cards wide. One that shares a project with another
   // keeps its tree, which the line between them needs.
   const tiles = useMemo((): ReadonlySet<string> => {
-    if (!fleet) return NO_FLEET.tiled;
+    if (!fleet && !hosted) return NO_FLEET.tiled;
     const shared = new Set(sharedProjectEdges(graph).flatMap((e) => [e.from, graph.nodes.get(e.to)?.parent ?? ""]));
     const few = (k: string) => graph.nodes.get(k)!.children.filter((c) => graph.nodes.get(c)?.kind === "project").length <= TILE_PROJECTS;
     return new Set(graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine" && !shared.has(k) && few(k)));
-  }, [graph, fleet]);
+  }, [graph, fleet, hosted]);
   const rootOf = useCallback(
     (key: string) => {
       let k = key;
@@ -270,9 +278,9 @@ export const AgentsCanvas = memo(forwardRef<
     },
     [graph],
   );
-  const inTiles = useMemo((): Fleet => (fleet ? { on: true, tiled: new Set([...graph.nodes.keys()].filter((k) => tiles.has(rootOf(k)))) } : NO_FLEET), [fleet, graph, tiles, rootOf]);
+  const inTiles = useMemo((): Fleet => (fleet || hosted ? { on: true, tiled: new Set([...graph.nodes.keys()].filter((k) => tiles.has(rootOf(k)))) } : NO_FLEET), [fleet, hosted, graph, tiles, rootOf]);
   // How a fleet was framed is its own: a view kept from when it was one column shows nothing now.
-  const viewKey = fleet ? `${storageKey}:fleet` : storageKey;
+  const viewKey = `${storageKey}${hosted ? ":wired" : ""}${fleet ? ":fleet" : ""}`;
   // What each node's children are to the layout: a machine's projects and a drilled project's
   // status sections are lanes, a project's or a section's threads the items of a grid.
   const level = useCallback(
@@ -296,8 +304,18 @@ export const AgentsCanvas = memo(forwardRef<
   const [pointed, setPointed] = useState<string | null>(null);
   const links = useMemo(() => {
     if (screen.w < 640) return NO_LINKS;
-    return fleet ? allLinks.filter((l) => l.from === pointed) : allLinks;
-  }, [allLinks, fleet, pointed, screen.w]);
+    return fleet ? allLinks.filter((l) => l.from === pointed || l.kind === "runs" || hosts.includes(l.from)) : allLinks;
+  }, [allLinks, fleet, hosts, pointed, screen.w]);
+  /** The lines of a card: a project's machines and what they reach models through, and the other way round. */
+  const linesOf = useCallback(
+    (key: string): ReadonlySet<string> => {
+      const root = rootOf(key);
+      const machines = graph.nodes.get(root)?.kind === "machine" ? [root] : allLinks.flatMap((l) => (l.from === root ? l.to : l.to === root ? l.from : []));
+      const at = new Set(machines);
+      return new Set(allLinks.filter((l) => l.from === root || l.to === root || (l.kind === "runs" ? at.has(l.to) && graph.nodes.get(root)?.kind !== "project" : at.has(l.from) && graph.nodes.get(root)?.kind !== "access")).map((l) => l.key));
+    },
+    [allLinks, graph, rootOf],
+  );
   // Fit pressed again when the first didn't show everything: laid out and framed for all of it.
   const [overview, setOverview] = useState(false);
   const nameRef = useRef(nameOf);
@@ -358,7 +376,7 @@ export const AgentsCanvas = memo(forwardRef<
     // (`placeAccess`): not in the tree, but in what's planned for.
     const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
     const shared = sharedProjectEdges(graph);
-    const shape: CanvasShape = { shared, fleet, tile: (k) => tiles.has(k), direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, access: { cards: access, near: (card) => (fleet ? [] : allLinks.filter((l) => l.to === card).map((l) => l.from)), under: screen.w < 640 } };
+    const shape: CanvasShape = { shared, fleet, ...(hosts.length && { hosts: { cards: hosts, near: (m: string) => allLinks.filter((l) => l.kind === "runs" && l.to === m).map((l) => l.from) } }), tile: (k) => tiles.has(k), direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, access: { cards: access, near: (card) => (fleet && !hosted ? [] : allLinks.filter((l) => l.to === card).map((l) => l.from)), under: screen.w < 640 } };
     // Planning lays the canvas out many ways (~100 ms at 1000 threads): only again when something it
     // reads changed (the tree, a card's size, what matters, the room), not for every streamed record.
     const tree = access.length ? { roots: arranged.roots.filter((k) => !access.includes(k)), nodes: arranged.nodes } : arranged;
@@ -370,7 +388,7 @@ export const AgentsCanvas = memo(forwardRef<
         parts.push(`${k} ${s.w}x${s.h}${important(k) ? "!" : ""}>${n.children.join(",")}`);
       }
       const sig = parts.join("|");
-      const asked = [direction, density ?? "", screen.w, overview, fleet, access.length > 0, shared.length > 0, fitKey ?? "", tidied].join("|");
+      const asked = [direction, density ?? "", screen.w, overview, fleet, hosted, access.length > 0, shared.length > 0, fitKey ?? "", tidied].join("|");
       const was = planned.current;
       const room = { ...roomFor(screen.w, screen.h), overview };
       const same = was?.asked === asked;
@@ -392,7 +410,7 @@ export const AgentsCanvas = memo(forwardRef<
     const laid = layoutCanvas(tree, size, { ...shape, seat }, wraps);
     rooms.current = held;
     return { ...laid, size, wraps, shape };
-  }, [graph, sizeOf, sizes, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering, allLinks, fleet, tiles, inTiles, order, swap, fitKey, tidied, released]);
+  }, [graph, sizeOf, sizes, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering, allLinks, fleet, hosted, hosts, tiles, inTiles, order, swap, fitKey, tidied, released]);
   // What's held goes once nothing has claimed it for a while.
   useEffect(() => {
     const due = dueAt(rooms.current.values(), fleet ? (seated.current?.seats ?? null) : null);
@@ -431,7 +449,7 @@ export const AgentsCanvas = memo(forwardRef<
       const a = positions.get(l.from);
       const b = positions.get(l.to);
       if (!a || !b || !l.label) continue;
-      const c = linkCurve(a, shownSize(l.from), b, shownSize(l.to));
+      const c = linkCurve(a, shownSize(l.from), b, shownSize(l.to), l.kind);
       const x = c[3].x + ACCESS_GAP / 2;
       // The point of the curve at that x (it only runs right to left: machine to access card).
       let lo = 0;
@@ -626,7 +644,7 @@ export const AgentsCanvas = memo(forwardRef<
       if (sizes.size === 0 || !e?.viewport.w || !e.viewport.h) return;
       fitted.current = true;
       // Back where it was left on this device, if that still shows some of the canvas.
-      const saved = loadView(viewKey);
+      const saved = fleeting ? null : loadView(viewKey);
       const r = bounds(positions, shownSize);
       const animate = easeIn.current;
       easeIn.current = false;
@@ -639,7 +657,7 @@ export const AgentsCanvas = memo(forwardRef<
     if (!following.current) return;
     const t = setTimeout(() => {
       if (!following.current) return;
-      const force = performance.now() - refit.current < 1000 || !planned.current?.settled;
+      const force = fleeting || performance.now() - refit.current < 1000 || !planned.current?.settled;
       if (force || !framedStill.current()) frameRef.current(true);
       else if (selected && positions.has(selected)) reveal(selected);
     }, 250);
@@ -671,7 +689,7 @@ export const AgentsCanvas = memo(forwardRef<
     viewChanged.current = (v) => {
       if (following.current || !fitted.current) return;
       clearTimeout(t);
-      t = setTimeout(() => saveView(viewKey, v), 400);
+      t = setTimeout(() => !fleeting && saveView(viewKey, v), 400);
     };
     return () => {
       clearTimeout(t);
@@ -816,10 +834,12 @@ export const AgentsCanvas = memo(forwardRef<
       if (parent !== ROOTS) return { parent, list: [...(arranged.nodes.get(parent)?.children ?? [])], others: [] };
       const reading = fleet && seated.current ? readingOrder(seated.current.seats, seated.current.gap) : [];
       const tile = new Set(reading);
+      // A machine beside its projects goes where they go.
+      if (hosts.includes(key)) return { parent, list: [key], others: arranged.roots.filter((k) => k !== key) };
       const rest = arranged.roots.filter((k) => !tile.has(k));
       return tile.has(key) ? { parent, list: reading, others: rest } : { parent, list: rest, others: reading };
     },
-    [graph, arranged, fleet, shown],
+    [graph, arranged, fleet, hosts, shown],
   );
   /** A tile and the one whose seat it takes trade places; the order that reads as that is the view's. */
   const trade = useCallback(
@@ -902,6 +922,7 @@ export const AgentsCanvas = memo(forwardRef<
     const rects = new Map(list.map((k) => [k, { ...(positions.get(k) ?? { x: 0, y: 0 }), ...shownSize(k) }]));
     drag.current = { key, id: ev.pointerId, start: toWorld(e.view, ev.clientX - r.left, ev.clientY - r.top), from, moved: false, el: card!, parent, list, others, rects, across: across(parent) };
   };
+  const litOf = useRef<string | undefined>(undefined);
   const onPointerMove = (ev: React.PointerEvent) => {
     const w = wire.current;
     if (w && w.id === ev.pointerId) {
@@ -913,8 +934,12 @@ export const AgentsCanvas = memo(forwardRef<
       setWireGhost({ from: w.from, to: { x: ev.clientX - r.left, y: ev.clientY - r.top }, over: card?.dataset.key ?? null, name: card?.querySelector("[data-title]")?.textContent ?? null });
       return;
     }
-    const over = fleet && ev.pointerType !== "touch" && !drag.current ? (ev.target as HTMLElement).closest?.<HTMLElement>("[data-card]")?.dataset.key : undefined;
-    if (over) setPointed(over);
+    const over = ev.pointerType !== "touch" && !drag.current ? (ev.target as HTMLElement).closest?.<HTMLElement>("[data-card]")?.dataset.key : undefined;
+    if (litOf.current !== over) {
+      litOf.current = over;
+      engine.current?.setLitLinks(over ? linesOf(over) : NO_KEYS);
+    }
+    if (over && fleet) setPointed(over);
     else if (pointed?.startsWith("a:")) setPointed(null);
     // A line under the pointer shows its Disconnect (nothing while dragging, or over a card).
     if (!drag.current && !launch.current && onDisconnect && ev.pointerType !== "touch") {
@@ -1266,7 +1291,7 @@ export const AgentsCanvas = memo(forwardRef<
   useLayoutEffect(() => {
     const root = world.current;
     if (!root) return;
-    const lit = fleet && pointed && graph.nodes.get(pointed)?.kind === "access" ? new Set([pointed, ...allLinks.filter((l) => l.to === pointed).map((l) => l.from)]) : null;
+    const lit = fleet && pointed && graph.nodes.get(pointed)?.kind === "access" ? new Set([pointed, ...allLinks.filter((l) => l.to === pointed).flatMap((l) => [l.from, ...allLinks.filter((r) => r.kind === "runs" && r.to === l.from).map((r) => r.from)])]) : null;
     for (const slot of root.querySelectorAll<HTMLElement>("[data-card]")) slot.toggleAttribute("data-aside", !!lit && !lit.has(rootOf(slot.dataset.key!)));
   }, [fleet, pointed, allLinks, graph, rootOf, staged.length]);
 
@@ -1279,6 +1304,8 @@ export const AgentsCanvas = memo(forwardRef<
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
       onPointerLeave={() => {
+        litOf.current = undefined;
+        engine.current?.setLitLinks(NO_KEYS);
         if (!hoverRef.current?.asking) setPointed(null);
         if (hoverRef.current && !hoverRef.current.asking) setHover(null);
       }}
@@ -1304,13 +1331,13 @@ export const AgentsCanvas = memo(forwardRef<
         {/* A card that leaves the graph fades and shrinks where it was before it unmounts (it was gone in a frame).
             The engine places cards, not motion's layout: with `presenceAffectsLayout` (the default) every
             render gave every card a new presence context, so each streamed record rendered all of them. */}
-        {/* What each connection carries, in the gap before the access column: gone far out with the cards' details. */}
+        {/* What each connection carries, in the gap before the access column. */}
         {labels.map((l) => (
           <span
             key={l.key}
             aria-hidden
             data-link-label
-            className={`pointer-events-none absolute top-0 left-0 rounded-md border bg-canvas px-1.5 font-mono text-[11px] leading-[18px] whitespace-nowrap [[data-brief]_&]:hidden ${l.state === "failed" ? "border-danger/40 text-danger" : l.state === "on" ? "border-line-2 text-muted" : "border-accent/30 text-accent"} ${l.state === "pending" || l.state === "leaving" ? "shimmer" : ""}`}
+            className={`pointer-events-none absolute top-0 left-0 rounded-md border bg-canvas px-1.5 font-mono text-[11px] leading-[18px] whitespace-nowrap ${l.state === "failed" ? "border-danger/40 text-danger" : l.state === "on" ? "border-line-2 text-muted" : "border-accent/30 text-accent"} ${l.state === "pending" || l.state === "leaving" ? "shimmer" : ""}`}
             style={{ transform: `translate(${l.x}px, ${l.y}px) translate(-50%, -50%)` }}
           >
             {l.text}
@@ -1409,6 +1436,7 @@ export const AgentsCanvas = memo(forwardRef<
 
 /** How wide a fleet's tile is. */
 const TILE = 272;
+const NO_KEYS: ReadonlySet<string> = new Set();
 /** A machine with more projects than this keeps its tree in a fleet: stacked, it'd be a column of its own. */
 const TILE_PROJECTS = 3;
 
@@ -1551,11 +1579,9 @@ const NO_LINKS: readonly CanvasLink[] = [];
 const LABEL_ROW = 22;
 /** How near a line the pointer has to be to pick it (screen px). */
 const LINE_REACH = 8;
-/** Below this a card's details hide (`[data-brief]`), its titles stay. */
+/** Zooms where a card's frame, tone and identity edge get a step firmer (`[data-brief]`, `[data-greek]`, `[data-far]`). */
 const BRIEF = 0.55;
-/** Below this a card's text is a bar (`[data-greek]`). */
 const GREEK = 0.4;
-/** Below this the identity edges thicken again (`[data-far]`). */
 const FAR = 0.3;
 const ZERO: Size = { w: 0, h: 0 };
 /** A status group's header row in the cards' layout (StatusHeader). */

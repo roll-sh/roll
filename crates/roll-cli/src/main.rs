@@ -12,6 +12,7 @@ mod automation;
 mod code;
 mod connect;
 mod sandbox;
+mod skill;
 mod gateway;
 mod stream;
 mod tasks;
@@ -212,6 +213,10 @@ enum Cmd {
     /// roll's MCP server: client config, approvals waiting for you, the gateway's upstreams.
     #[command(subcommand)]
     Mcp(access::Mcp),
+    /// Teach the agents on this computer to use roll from the terminal: its commands, and when to
+    /// use a sandbox (`roll skill install`).
+    #[command(subcommand)]
+    Skill(skill::Skill),
     /// Sign this CLI in to roll through your browser: you choose what it may do, and commands
     /// use it when no token is set (`roll logout` ends it).
     Login(login::Login),
@@ -663,7 +668,8 @@ impl Api {
         let res = tokio::select! {
             r = &mut res => r,
             _ = tokio::time::sleep(std::time::Duration::from_secs(5)), if may_ask => {
-                eprintln!("roll: still waiting on {} (a request your token's rules ask a person about is held up to a minute, then roll says where to approve it)…", self.base);
+                let sleeper = if path.contains("/sandboxes/") { "a sandbox that sleeps wakes first; " } else { "" };
+                eprintln!("roll: still waiting on {} ({sleeper}a request your token's rules ask a person about is held up to a minute, then roll says where to approve it)…", self.base);
                 res.await
             }
         };
@@ -954,7 +960,11 @@ async fn run() -> anyhow::Result<()> {
     };
     let token_flag = matches.value_source("token") == Some(ValueSource::CommandLine);
     let api_named = matches.value_source("api") != Some(ValueSource::DefaultValue);
-    let cli = Cli::from_arg_matches(&matches)?;
+    let cli = match Cli::from_arg_matches(&matches)? {
+        // It asks roll nothing.
+        Cli { cmd: Cmd::Skill(cmd), .. } => return skill::run(cmd),
+        cli => cli,
+    };
     // A scoped token, when set, is what everything uses: the narrower credential wins.
     let admin = cli.roll_token.clone().filter(|t| !t.trim().is_empty()).or(cli.admin_token.clone().filter(|t| !t.trim().is_empty()));
     let base = match &cli.cmd {
@@ -1069,6 +1079,7 @@ async fn run() -> anyhow::Result<()> {
         Cmd::Access(cmd) => return members::access(&api, cli.json, cmd).await,
         Cmd::Token(cmd) => return access::token(&api, cli.json, cmd, &credential).await,
         Cmd::Mcp(cmd) => return access::mcp(&api, cli.json, cmd).await,
+        Cmd::Skill(cmd) => return skill::run(cmd),
         Cmd::Login(l) => return login::login(&api.base, cli.json, l).await,
         Cmd::Logout => return login::logout(&api.base, cli.json).await,
         Cmd::Nosql(cmd) => {

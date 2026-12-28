@@ -107,6 +107,8 @@ POST /v1/code/owners/{owner}/ci/runners                                         
 DELETE /v1/code/owners/{owner}/ci/runners/{runner}                              a person's: revoking a machine that runs the owner's code
 GET /v1/code/owners/{owner}/ci/actions                                          no tool yet: whether its GitHub organisations' jobs run on roll's machines
 PUT /v1/code/owners/{owner}/ci/actions                                          a person's: moves an organisation's jobs onto machines the owner pays for
+GET /v1/code/repos/{owner}/{repo}/ci/actions                                    no tool yet: which of its GitHub Actions jobs can run on roll, and what that still needs
+POST /v1/code/repos/{owner}/{repo}/ci/actions                                   a person's: moves its jobs onto machines the owner pays for
 GET /v1/code/owners/{owner}/github                                              no tool yet: an owner's GitHub connection, shown in its settings (bots use list_github_repos)
 GET /v1/code/owners/{owner}/github/repos                                        no tool yet: the import picker for people (bots use list_github_repos)
 POST /v1/code/owners/{owner}/github/connect                                     a person's: binding GitHub is OAuth in a browser, as an admin of the GitHub account

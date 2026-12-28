@@ -8,6 +8,7 @@ use super::super::store::{self as machines, MachineRow};
 use super::super::tunnel::{self, Local, OpenError};
 use crate::agents::api::{manageable, used};
 use crate::{Caller, Code, Error, Result};
+use agent_proto::tunnel::UNKNOWN_TARGET;
 use agent_proto::{RunAsk, RunRead, SandboxRun, SandboxRunStatus, TunnelTarget, run_id, run_limits as limits};
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, Request, State};
@@ -39,7 +40,7 @@ async fn ask(code: &Arc<Code>, m: &MachineRow, method: Method, path: &str, body:
 
 /// Up, for someone who uses it.
 async fn awake(code: &Arc<Code>, m: &MachineRow) -> Result<()> {
-    code.wake_for_stream(m).await.map_err(Error::Unavailable)?;
+    code.wake_for_request(m).await.map_err(|why| Error::Unavailable(format!("{why}. Try again in a moment.")))?;
     code.agents.reconnected(&m.id, &m.owner_id).await;
     used(code, m).await;
     Ok(())
@@ -51,8 +52,8 @@ async fn asked(code: &Arc<Code>, m: &MachineRow, method: Method, path: &str, bod
     let stream = tunnel::open_local(code, &to, m).await.map_err(|e| match e {
         OpenError::Busy(_) => Error::Unavailable("This sandbox is answering as many requests as it takes. Try again in a moment.".into()),
         // An older daemon doesn't know the target.
-        OpenError::Unavailable(why) if why.starts_with("this stream's target") => {
-            Error::Conflict("This sandbox runs a version of roll from before commands could be run on it from outside. Update it, then try again: its files stay.".into())
+        OpenError::Unavailable(why) if why == UNKNOWN_TARGET => {
+            Error::Conflict("This sandbox runs a version of roll from before commands could be run on it from outside. Update it (roll sandbox update, or the agents_update_sandbox tool), then try again: its files stay, what runs on it ends.".into())
         }
         OpenError::Unavailable(why) => Error::Unavailable(why),
     })?;

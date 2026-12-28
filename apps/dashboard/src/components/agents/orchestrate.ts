@@ -7,12 +7,15 @@
  */
 
 import { roleMachine } from "@/lib/machine-roles";
-import { useCallback, useMemo } from "react";
+import type { AgentsData } from "@/lib/agents-store";
+import { sayFrom, type Here } from "@/lib/here";
+import { useCallback, useMemo, useRef } from "react";
 import type { ModelOptions, ThreadDefaults } from "@/lib/agents-api";
 import { CommandError, commandId, reachable } from "@/lib/agents-api";
 import type { ModelChoice } from "./model-picker";
 import { choiceOn, defaultProject, lastProject, newThreadSettings, placedProjects, usableIn, useStartThread, type Target, type ThreadCreate } from "./new-thread";
 import { useAgents, usePrefs } from "./use-agents";
+import { projectWords } from "./where";
 
 export type GoalKind = "orchestrate" | "agent";
 
@@ -73,21 +76,38 @@ export function useGoalTargets(): { target: Target | undefined; targets: Target[
   }, [data.machines, data.projects, data.threads]);
 }
 
+/** What an orchestrator is told of the project its goal is for: where it runs, its repository, and who's already at work in it. */
+const aboutProject = (data: AgentsData, { project }: Target): Here => ({ name: project.name, href: `/dashboard/agents/project/${project.id}`, what: projectWords(data, project.id) });
+
+/** As the daemon names a thread from its prompt (`title_from`). */
+function goalTitle(goal: string): string {
+  const text = [...goal.trim().replace(/\s+/g, " ")];
+  return text.length <= 50 ? text.join("") : `${text.slice(0, 50).join("")}...`;
+}
+
 /**
  * Start a goal there and open its conversation beside the canvas; rejects with what went wrong.
  * `id` is the command's idempotency key: sending the same draft again after a timeout never starts
  * it twice.
  */
 export function useLaunchGoal() {
+  const { client } = useAgents();
   const start = useStartThread();
   const owner = usePrefs().defaults;
+  // What was sent for a command stays with its id: sent again, it's the same command.
+  const sent = useRef<{ id: string; prompt: string } | null>(null);
   return useCallback(
-    async (kind: GoalKind, goal: string, target: Target, choice?: ModelChoice, id?: string) => {
+    async (kind: GoalKind, goal: string, target: Target, choice?: ModelChoice, id = commandId()) => {
       const command = goalCommand(kind, goal, target, choice, owner);
       if ("error" in command) throw new Error(command.error);
+      if (kind === "orchestrate") {
+        if (sent.current?.id !== id) sent.current = { id, prompt: sayFrom(command.prompt!, aboutProject(client.data, target)) };
+        // Its title is the goal's, as the daemon would name it, without the line about the project.
+        Object.assign(command, { prompt: sent.current.prompt, title: goalTitle(goal) });
+      }
       return start(target.machine, command, id);
     },
-    [start, owner],
+    [client, start, owner],
   );
 }
 

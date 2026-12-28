@@ -49,7 +49,7 @@ function useElsewhere(data: AgentsData, target: string): SettingsElsewhere[] {
   return useMemo(() => {
     const pages: SettingsElsewhere[] = [
       // Its machine rows only point at the machines' own pages, which are listed themselves.
-      { target: "owner", title: "Agents settings", items: ownerSettingItems(machines, services).filter((i) => !i.id.startsWith("machine.")) },
+      { target: "owner", title: "Workspaces settings", items: ownerSettingItems(machines, services).filter((i) => !i.id.startsWith("machine.")) },
       ...machines.map((m) => ({ target: `m:${m.id}`, title: m.name, items: machineSettingItems(m.info?.settings ?? null, !!m.sandbox) })),
     ];
     return pages.filter((p) => p.target !== target);

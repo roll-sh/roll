@@ -42,7 +42,7 @@ fn offered(tools: &[String]) -> Vec<Skill> {
         "How to set up a repository's CI (GitHub Actions, GitLab CI) to deploy, migrate or read through roll with CI's own identity, nothing stored in CI. Use when the user wants CI to use roll.".into(),
         include_str!("skills/set-up-ci.md"),
     ));
-    if tools.iter().any(|t| t == "agents_run_sandbox_command") {
+    if crate::prompts::offered_to("use_sandboxes", tools) {
         out.push(skill(
             "use-sandboxes".into(),
             "Run builds, tests and anything heavy or untrusted on a roll sandbox instead of the user's computer, once or for a whole task, and leave none behind. Use before a long build, a big test run or a large install, and whenever you make a sandbox.".into(),
@@ -50,6 +50,10 @@ fn offered(tools: &[String]) -> Vec<Skill> {
         ));
     }
     for crate::prompts::Workflow { name, title, description, text, args, tools: needs } in crate::prompts::workflows(tools) {
+        // Its file above says more, the CLI's way too.
+        if name == "use_sandboxes" {
+            continue;
+        }
         let mut body = format!("# {title}\n\n{text}\n");
         if !args.is_empty() {
             body.push_str("\n## What to ask the user for\n\n");
@@ -109,9 +113,9 @@ mod tests {
     fn every_skill_follows_the_agent_skills_rules() {
         let mut all: Vec<String> = crate::tools::all().iter().map(|t| t.definition()["name"].as_str().unwrap().to_string()).collect();
         assert!(!offered(&all).iter().any(|s| s.name == "use-sandboxes"), "only with its tools");
-        all.push("agents_run_sandbox_command".into());
+        all.extend(crate::prompts::FRONTED.iter().map(|n| n.to_string()));
         let skills = offered(&all);
-        assert!(skills.iter().any(|s| s.name == "use-sandboxes"));
+        assert_eq!(skills.iter().filter(|s| s.name == "use-sandboxes").count(), 1);
         assert!(skills.len() > 3);
         for s in &skills {
             // A name is lowercase letters, digits and hyphens, at most 64, and the URI's last segment.

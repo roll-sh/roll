@@ -78,6 +78,12 @@ pub(crate) fn member_candidates(cat: &Catalog) -> BTreeSet<(u32, u32)> {
     out
 }
 
+/// Whether member `m` still exists, `live` being `member_candidates(cat)`. (A relation's row type is one only by
+/// ALTER EXTENSION ... ADD TYPE: a script's relations are members without theirs.)
+fn member_exists(cat: &Catalog, live: &BTreeSet<(u32, u32)>, m: &(u32, u32)) -> bool {
+    live.contains(m) || m.0 == TYPE && cat.rel_rowtype(m.1).is_some()
+}
+
 /// Forget members (and configuration tables) that no longer exist.
 pub(crate) fn prune_members(cat: &mut Catalog) {
     if cat.extension_info.is_empty() {
@@ -85,11 +91,13 @@ pub(crate) fn prune_members(cat: &mut Catalog) {
     }
     let live = member_candidates(cat);
     let exts: BTreeSet<u32> = cat.extensions.iter().map(|e| e.0).collect();
-    cat.extension_info.retain(|o, _| exts.contains(o));
-    for info in cat.extension_info.values_mut() {
-        info.members.retain(|m| live.contains(m));
+    let mut infos = std::mem::take(&mut cat.extension_info);
+    infos.retain(|o, _| exts.contains(o));
+    for info in infos.values_mut() {
+        info.members.retain(|m| member_exists(cat, &live, m));
         info.config.retain(|(t, _)| live.contains(&(REL, *t)));
     }
+    cat.extension_info = infos;
 }
 
 /// The extension `(class, oid)` is a member of.
@@ -534,7 +542,7 @@ impl Ddl<'_, '_> {
                     info.members.push(*m);
                 }
             }
-            info.members.retain(|m| after.contains(m));
+            info.members.retain(|m| member_exists(&from, &after, m));
             self.ctx.txn.borrow_mut().set_catalog_from(cat, &from)?;
         }
         Ok(())
@@ -663,13 +671,30 @@ impl Ddl<'_, '_> {
         }
         let cat = Arc::new(self.cat.clone());
         let desc = describe(&cat, self.search_path(), (class, oid, 0)).unwrap_or_default();
-        let current = owning_extension(&self.cat, (class, oid));
-        // (A base type's array type goes with it, `ExecAlterExtensionContentsRecurse`.)
+        let mut current = owning_extension(&self.cat, (class, oid));
+        // (A base type's array type goes with it, `ExecAlterExtensionContentsRecurse`, and a row type's.)
         let mut objects = vec![(class, oid)];
+        let row = if class == TYPE { self.cat.rowtype_rel(oid) } else { None };
+        if let Some((rel, false)) = row {
+            objects.extend(self.cat.tables.get(&rel).map(|t| (TYPE, t.array_type())));
+            objects.extend(self.cat.views.get(&rel).map(|v| (TYPE, v.array_type())));
+        }
         if class == TYPE && let Some(b) = self.cat.base_types.get(&oid).filter(|b| b.ty.array_oid != 0) {
             objects.push((TYPE, b.ty.array_oid));
         }
         if s.action > 0 {
+            // (A relation that is a member has its row type with it there. The other way round, the type is in the way.)
+            if let Some((rel, _)) = row {
+                current = current.or_else(|| owning_extension(&self.cat, (REL, rel)));
+            }
+            let mut desc = desc;
+            if class == REL && current.is_none() {
+                let row = self.cat.tables.get(&oid).map(|t| t.rowtype).or_else(|| self.cat.views.get(&oid).map(|v| v.rowtype));
+                if let Some(row) = row.map(|t| (TYPE, t)) && let Some(e) = owning_extension(&self.cat, row) {
+                    current = Some(e);
+                    desc = describe(&cat, self.search_path(), (TYPE, row.1, 0)).unwrap_or_default();
+                }
+            }
             if let Some(cur) = current {
                 let cur_name = self.cat.extensions.iter().find(|e| e.0 == cur).map(|e| e.1.clone()).unwrap_or_default();
                 return Err(Error::new(
@@ -679,13 +704,13 @@ impl Ddl<'_, '_> {
             }
             if class == NAMESPACE && self.cat.extensions.iter().any(|e| e.0 == ext_oid && e.2 == oid) {
                 return Err(Error::new(
-                    code::INVALID_PARAMETER_VALUE,
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     format!("cannot add schema \"{}\" to extension \"{ext_name}\" because the schema contains the extension", self.cat.schema_name(oid)),
                 ));
             }
             // (`prune_members` would take it out again, without a word.)
-            if !member_candidates(&self.cat).contains(&(class, oid)) {
-                return Err(unsupported("a built-in object, a table's row type or an array type"));
+            if !matches!(row, Some((_, false))) && !member_candidates(&self.cat).contains(&(class, oid)) {
+                return Err(unsupported("a built-in object or an array type"));
             }
             let members = &mut self.cat.extension_info.entry(ext_oid).or_default().members;
             objects.retain(|o| !members.contains(o));
@@ -762,7 +787,14 @@ impl Ddl<'_, '_> {
                     return Err(unsupported());
                 };
                 let (class, oid) = if kind == O::ObjectOperator {
-                    (OPERATOR, self.operator_object(owa, false)?.ok_or_else(unsupported)?.oid)
+                    match self.operator_object(owa, false) {
+                        Ok(o) => (OPERATOR, o.ok_or_else(unsupported)?.oid),
+                        Err(e) => {
+                            let owner = self.builtin_operator_owner(owa).ok_or(e)?;
+                            self.require_owner(owner, "operator", &names(&owa.objname).join("."))?;
+                            return Err(crate::error::unsupported("ALTER EXTENSION ADD / DROP of a built-in operator"));
+                        }
+                    }
                 } else {
                     (PROC, self.routine_address(owa, kind)?)
                 };
