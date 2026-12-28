@@ -528,7 +528,9 @@ have, and its clients on two others).
 
 Whoever asks again after a short pause goes before others by what they were kept from, and no more: at most three of the longest
 pieces that somebody waited for lately, each counted as 150 ms at most. Who uses less than their share saves nothing up. The price
-is that beside pieces of a second somebody with short ones has less than their share.
+is paid beside pieces near a second, which only large sorts have: there a customer with short pieces on one connection has about
+0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
+free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
 
 **Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
 customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
