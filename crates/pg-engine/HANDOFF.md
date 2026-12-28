@@ -51057,3 +51057,7 @@ bound over (`names_over`) too; COPY's lookup does the same. An owner's operation
 
 EXECUTE of a prepared statement whose result column's collation was changed since goes `cached plan must not change result type`, as equalRowTypes has it (`ResultRow`). Golden a371_result_collation. **Open**: `SELECT * FROM f()` and
 `(c).*` say so too after a column of the row type is added, where 18.6 answers with the columns there were: its query tree isn't analyzed again for a function's row type. That goes with a kept statement keeping what its names meant.
+
+### Small errors (a371-69)
+
+Found by the farm's area types: pg_lsn + and - NaN are 0A000, overlay of a bit string whose place and length pass an integer fails, a nested array or object among json_to_tsvector's flags is `unexpected end of flag array`. Golden a371_small_errors.
