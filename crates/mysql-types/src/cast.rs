@@ -851,6 +851,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             let n = match v {
                 Value::Int(n) => *n as i128,
                 Value::UInt(n) => *n as i128,
+                // (Also one that would be 0 once it's rounded. A double is.)
+                Value::Decimal(d) if to.unsigned && d.is_negative() => {
+                    range(env)?;
+                    0
+                }
                 Value::Bytes(b) => {
                     let a = ascii(b, from);
                     let s = a.trim_ascii_start();
@@ -900,6 +905,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
                 _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
+                _ if is_negative(v) => (-1, false),
                 _ => (rounded(v, from, env)?, false),
             };
             match year_of(n, text) {
@@ -913,9 +919,9 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
         }
         Kind::Bit => {
             let n = match v {
-                Value::Decimal(d) if whole(d) < 0 => {
+                Value::Decimal(d) if d.is_negative() || whole(d) > u64::MAX as i128 => {
                     range(env)?;
-                    Some(0)
+                    Some(if d.is_negative() { 0 } else { to.int_range().1 })
                 }
                 Value::Bytes(b) => {
                     let sig = b.iter().skip_while(|x| **x == 0).count();
@@ -1004,7 +1010,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 _ => to_decimal(v, from, env)?,
             };
             let r = d.round(to.scale).unwrap_or(d);
-            if to.unsigned && r.is_negative() || !r.fits(to.length, to.scale) {
+            if to.unsigned && d.is_negative() || !r.fits(to.length, to.scale) {
                 range(env)?;
                 return Ok(Value::Decimal(clamp_decimal(&r, to)));
             }
@@ -1214,11 +1220,19 @@ fn rounded(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
     }
 }
 
-/// A number without its fraction: what ENUM and SET take of it.
+fn is_negative(v: &Value) -> bool {
+    match v {
+        Value::Real(r) => *r < 0.0,
+        Value::Decimal(d) => d.is_negative(),
+        _ => false,
+    }
+}
+
+/// A number without its fraction, and past BIGINT's ends the end: what ENUM and SET take of it.
 fn cut_to_whole(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
     match v {
-        Value::Real(r) => Ok(r.trunc() as i128),
-        Value::Decimal(d) => Ok(whole(&d.truncate(0).unwrap_or(*d))),
+        Value::Real(r) => Ok(*r as i64 as i128),
+        Value::Decimal(d) => Ok(whole(&d.truncate(0).unwrap_or(*d)).clamp(i64::MIN as i128, i64::MAX as i128)),
         _ => to_i128(v, from, env),
     }
 }
