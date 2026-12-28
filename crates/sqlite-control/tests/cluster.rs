@@ -119,7 +119,7 @@ async fn a_stream_doesnt_outlive_its_databases_lease() {
 async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
     let (shared, store) = (Shared::new("sqlite_lost"), MemoryStore::new());
     let (a, cluster) = join(&shared, &store, "node-a").await;
-    let (_b, other) = join(&shared, &store, "node-b").await;
+    let (b, other) = join(&shared, &store, "node-b").await;
     let id = loop {
         let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d", "token": false })).await;
         let id = d["id"].as_str().unwrap().to_string();
@@ -128,14 +128,19 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
         }
     };
     let key = format!("sqlite:db:{id}");
-    let until = async |what: &dyn Fn() -> bool| {
+    let until = async |step: &str, what: &dyn Fn() -> bool| {
         tokio::time::timeout(Duration::from_secs(15), async {
             while !what() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .unwrap()
+        .unwrap_or_else(|_| panic!("{step}: a has it {}, b has it {} and it's open there {}", cluster.owns(&key), other.owns(&key), b.sqlite.engine.is_open(&id)))
+    };
+    // (On a busy machine b takes for itself what a, which seems dead, had open, and keeps it: then a gets it only when b lets go.)
+    let back = || {
+        other.release_if_idle(&key, Duration::ZERO, || true);
+        cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)
     };
     // What each request does while it runs.
     for (what, lost) in [("nothing", false), ("loses it", true), ("has it back", true)] {
@@ -144,13 +149,13 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
             assert!(cluster.owns(&key));
             if lost {
                 cluster.fault_db(true);
-                until(&|| !cluster.owns(&key)).await;
+                until("lost", &|| !cluster.owns(&key)).await;
             }
             if what == "has it back" {
-                until(&|| other.acquire(&key).unwrap().is_some()).await;
+                until("b takes it", &|| other.acquire(&key).unwrap().is_some()).await;
                 cluster.fault_db(false);
-                until(&|| other.release_if_idle(&key, Duration::ZERO, || true)).await;
-                until(&|| cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)).await;
+                until("b gives it back", &|| other.release_if_idle(&key, Duration::ZERO, || true)).await;
+                until(&format!("back after {what}"), &back).await;
             }
             StatusCode::OK.into_response()
         })
@@ -164,7 +169,7 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
         } else {
             assert_eq!(status, StatusCode::OK, "{what}");
         }
-        until(&|| cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)).await;
+        until(&format!("back after {what}"), &back).await;
     }
 }
 

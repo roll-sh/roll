@@ -422,7 +422,7 @@ impl Front {
             },
             () = async {
                 t.leaving.cancelled().await;
-                talk.rests(cfg.idle_grace, cfg.spread).await
+                talk.rests(cfg.idle_grace, cfg.spread, link).await
             } => {}
             () = t.over.cancelled() => {}
         }
@@ -516,17 +516,20 @@ impl Talk {
         }
     }
 
-    /// Returns when nobody waits for an answer and the client has been silent for `silent` (it may be in
-    /// a transaction), and then some time of `spread`, so that not all come back at once.
-    async fn rests(&self, silent: Duration, spread: Duration) {
+    /// Returns when nobody waits for an answer, the client has all that was sent to it (one that reads slowly is in the middle of
+    /// its answer), and nothing was said for `silent` (it may be in a transaction), and then some time of `spread`, so that not
+    /// all come back at once. An owner that pauses for longer than that in the middle of an answer can't be told from one that
+    /// is done: what passes isn't read.
+    async fn rests(&self, silent: Duration, spread: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
+            let waits = waits || client.heard() == Heard::Waiting;
             if waits || since.elapsed() < silent {
                 tokio::time::sleep(if waits { Duration::from_millis(50) } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
-            if self.last.lock().1 == since {
+            if self.last.lock().1 == since && client.heard() != Heard::Waiting {
                 return;
             }
         }
@@ -613,6 +616,19 @@ mod tests {
         assert!(!tokio::join!(take(&mut to, true), gone).0.is_ok_and(|taken| taken), "it runs here, and where it's given next");
         let (mut from, mut to) = tokio::io::duplex(64);
         assert!(!take(&mut to, false).await.unwrap() && wanted(&mut from).await.is_err());
+    }
+
+    /// A node that stops lets a client read its answer to the end, however slowly: the owner has long sent the last of it.
+    #[tokio::test]
+    async fn who_still_reads_an_answer_doesnt_rest() {
+        let has = Arc::new(Mutex::new(Heard::Waiting));
+        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }));
+        let silent = Duration::from_millis(50);
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "it asked, and hasn't been answered");
+        talk.says(false);
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "the answer is on its way");
+        *has.lock() = Heard::All;
+        tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, &link)).await.expect("it has all of it");
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an

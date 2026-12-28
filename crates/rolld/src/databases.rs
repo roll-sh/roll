@@ -113,6 +113,16 @@ fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
     })
 }
 
+/// Who hears of what an account's databases do: the person, or the org's owners and admins who can sign in.
+fn people_of(ws: &Workspace, account: &str) -> Result<Vec<String>, String> {
+    use roll_workspace::{Actor, orgs::OrgRole};
+    if !account.starts_with(roll_auth::roles::ORG_PREFIX) {
+        return Ok(vec![account.to_string()]);
+    }
+    let members = ws.org_members(&Actor::operator(), account).map_err(|e| e.to_string())?;
+    Ok(members.into_iter().filter(|m| m.role != OrgRole::Member && !m.inactive).map(|m| m.user).collect())
+}
+
 fn usage(i: tenant_control::Item) -> roll_billing::Usage {
     roll_billing::Usage {
         key: i.key,
@@ -309,6 +319,46 @@ impl Databases {
                     Err(e) => return Err(e.to_string()),
                 };
                 Ok(Some(Allowance { account, plan, limits, capped }))
+            }));
+        }
+    }
+
+    /// Who pays is mailed before their databases can't be written any more: a person, or an org's owners and admins. Without a
+    /// mailer nobody is, and their pages say it.
+    pub fn mailed_by(&self, workspace: &Arc<Workspace>, accounts: &Arc<roll_accounts::Accounts>, web_url: &str) {
+        if !accounts.mail_available() {
+            return;
+        }
+        for (_, control) in self.controls() {
+            let (ws, accounts) = (workspace.clone(), accounts.clone());
+            let page = format!("{}/dashboard/{}", web_url.trim_end_matches('/'), control.product().name);
+            control.notifies(page, Box::new(move |account, mail| {
+                let (ws, accounts, account) = (ws.clone(), accounts.clone(), account.to_string());
+                Box::pin(async move {
+                    let people = tokio::task::spawn_blocking(move || people_of(&ws, &account)).await.map_err(|e| e.to_string())??;
+                    if people.is_empty() {
+                        return Err("it has nobody to mail".to_string());
+                    }
+                    let mut said = Err("none of its people was mailed".to_string());
+                    // (Housekeeping waits 30 s for all of them, and would then not know who was mailed.)
+                    let last = tokio::time::Instant::now() + Duration::from_secs(15);
+                    for (n, user) in people.iter().enumerate() {
+                        if tokio::time::Instant::now() >= last {
+                            tracing::warn!(left_out = ?people[n..], "mail goes out too slowly for all of an account's people");
+                            break;
+                        }
+                        match tokio::time::timeout(Duration::from_secs(10), accounts.mail_user(user, &mail.subject, &mail.text)).await {
+                            Ok(Ok(())) => said = Ok(()),
+                            Ok(Err(e)) => tracing::warn!(user, error = %e, "one of an account's people wasn't mailed"),
+                            // (The others wouldn't have one either. Who was mailed before counts.)
+                            Err(_) => {
+                                tracing::warn!(user, "one of an account's people wasn't mailed, nor those after them: no answer");
+                                break;
+                            }
+                        }
+                    }
+                    said
+                })
             }));
         }
     }

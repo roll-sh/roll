@@ -22,10 +22,16 @@ use tenant_log::Log;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
+#[path = "../../../tenant-log/tests/common/outage.rs"]
+pub mod outage;
+
 /// What the nodes of a cluster share: the catalog and object storage.
 pub struct Shared {
     dir: tempfile::TempDir,
     db: code_sql::Db,
+    pub log: tenant_log::LogConfig,
+    /// The way to object storage of [`Shared::node`]s.
+    pub storage: Arc<outage::Asked>,
 }
 
 pub struct Node {
@@ -39,7 +45,7 @@ impl Shared {
     pub fn new(name: &str) -> Shared {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("mysql.db")), name).unwrap();
-        Shared { dir, db }
+        Shared { dir, db, log: Default::default(), storage: Arc::default() }
     }
 
     /// One whose databases write their memory out soon.
@@ -50,13 +56,13 @@ impl Shared {
 
     pub async fn node(&self, name: &str, cluster: Option<Arc<Cluster>>) -> Node {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
-        self.node_on(name, cluster, objects, StoreOptions::default(), Config::default().grace).await
+        self.node_on(name, cluster, outage::Outage::over(&objects, &self.storage), StoreOptions::default(), Config::default().grace).await
     }
 
     /// On object storage of the caller's.
     pub async fn node_on(&self, name: &str, cluster: Option<Arc<Cluster>>, objects: pg_storage::Objects, options: StoreOptions, grace: Duration) -> Node {
         let catalog = Catalog::open(self.db.clone(), PRODUCT).unwrap();
-        let log = Log::start(name, objects, Default::default()).await.unwrap();
+        let log = Log::start(name, objects, self.log.clone()).await.unwrap();
         let store = Store::new(log.clone(), options).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
