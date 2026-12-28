@@ -117,12 +117,11 @@ async fn nobody_reads_for_free() {
     // Its client leaves. (The database is kept awake, so that the statement has begun by then.)
     let awake = node.a.open().await.unwrap().connect().await.unwrap();
     let worked = || node.a.worked.load(Relaxed);
-    let before = worked();
+    let (before, work) = (read(), worked());
     assert!(tokio::time::timeout(Duration::from_millis(2500), post(at, "/query", "full", endless)).await.is_err());
-    // (Nobody says how many rows it had read: its working time counts.)
-    let gone = async { while worked() - before < 100_000 { tokio::time::sleep(Duration::from_millis(10)).await } };
+    let gone = async { while read() - before < 1000 || worked() - work < 100_000 { tokio::time::sleep(Duration::from_millis(10)).await } };
     let counted = tokio::time::timeout(Duration::from_secs(5), gone).await;
-    assert!(counted.is_ok(), "a statement whose client left was counted as {} us of work", worked() - before);
+    assert!(counted.is_ok(), "a statement whose client left was counted as {} rows and {} us of work", read() - before, worked() - work);
     drop(awake);
     for format in ["sqlite", "sql"] {
         let before = read();

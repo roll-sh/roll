@@ -244,7 +244,8 @@ async fn a_worker_cannot_write_its_own_bill() {
     assert!(billed.load(Relaxed) < 20_000_000_000, "{}", billed.load(Relaxed));
 }
 
-/// What a statement works for counts, however few rows it reads, also when it's stopped or its client leaves. What it waits for doesn't.
+/// What a statement works for counts, however few rows it reads, also when it's stopped or its client leaves, who is counted for the
+/// rows too. What it waits for doesn't.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn working_time_is_counted_and_waiting_is_not() {
@@ -285,7 +286,7 @@ async fn working_time_is_counted_and_waiting_is_not() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (worked, rows) = since();
     println!("one whose client left: worked {worked} ms, {rows} rows");
-    assert!(worked >= 100 && rows == 0, "{worked} ms, {rows} rows");
+    assert!(worked >= 100 && rows > 1000, "{worked} ms, {rows} rows");
 
     let (mut writes, mut waits) = (db.connect().await.unwrap(), db.connect().await.unwrap());
     run(&mut writes, "BEGIN IMMEDIATE").await.unwrap();

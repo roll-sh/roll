@@ -355,7 +355,8 @@ and no such limit by address, for any product's HTTP.
 A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
 the answer may take, that commits for a read-only request, or that doesn't stop. What it says a request cost is
 billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. Its working time it isn't asked: rolld has it
-from the kernel, by the clock of the worker's process, whose number the nursery says (that one never runs a tenant's SQL). It can make no thread,
+from the kernel, by the clock of the worker's process, whose number the nursery says (that one never runs a tenant's SQL). Where a system
+doesn't have that clock, the time that statements took counts instead, and the log says so once. It can make no thread,
 process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
 An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
 256 MiB, its schema beyond).
@@ -730,8 +731,8 @@ two products only once there are prices.
   merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
   aren't in it.
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
-  minute. And rows of a request whose client left before its end are counted nowhere, only its working time: without a price
-  for that, whoever reads a hundred million rows and leaves just before the answer pays nothing.
+  minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is
+  all there is.
 - **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
   million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
   block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in
