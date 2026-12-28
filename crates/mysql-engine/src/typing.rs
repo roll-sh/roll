@@ -331,12 +331,21 @@ impl Typing<'_> {
                 return Err(Error::new(1292, format!("Truncated incorrect INTEGER value: '{}'", bad.unwrap_or_default())));
             }
         }
+        let upto = if below_it { Compare::Lt } else { Compare::Le };
+        if !x.is_light() {
+            let nullable = x.nullable || low.nullable || high.nullable;
+            let mut both = vec![(Compare::Ge, low, By(above)), (upto, high, By(below))];
+            if last_first {
+                both.reverse();
+            }
+            return Ok(truth(ExprKind::Holds(Box::new(x), both), nullable));
+        }
         let one = |op, x: Expr, e: Expr, by| {
             let nullable = x.nullable || e.nullable;
             truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
         let nullable = x.nullable || low.nullable || high.nullable;
-        let mut both = vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)];
+        let mut both = vec![one(Compare::Ge, x.clone(), low, above), one(upto, x, high, below)];
         if last_first {
             both.reverse();
         }
@@ -622,16 +631,35 @@ impl Typing<'_> {
         e
     }
 
+    /// One among rows that doesn't fit ends a change, whichever column or row would have decided before it.
+    pub fn refused<'e>(mut all: impl Iterator<Item = &'e Expr>) -> Option<Expr> {
+        all.find(|e| matches!(e.kind, ExprKind::Refused(_))).map(|e| truth(e.kind.clone(), false))
+    }
+
     /// `(a, b) op (c, d)`; `listed` when it is one row of an IN's list.
     pub fn compare_rows(self, op: Compare, mut pairs: Vec<(Expr, Expr)>, listed: bool) -> Result<Expr> {
         if !listed {
             pairs.iter_mut().for_each(|(a, b)| self.years(a, b));
+        }
+        if let Some(e) = Self::refused(pairs.iter().flat_map(|(a, b)| [a, b])) {
+            return Ok(e);
         }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
         let pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
             .collect::<Result<_>>()?;
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
+    }
+
+    /// `(a, b) IN ((c, d), …)`.
+    pub fn in_rows(self, left: Vec<Expr>, rows: Vec<Vec<(Option<Expr>, Expr)>>) -> Result<Expr> {
+        let nullable = left.iter().any(|e| e.nullable) || rows.iter().flatten().any(|(_, e)| e.nullable);
+        let pair = |a: &Expr, (own, right): (Option<Expr>, Expr)| {
+            let by = self.by(own.as_ref().unwrap_or(a), &right, Compare::Eq.sql())?;
+            Ok(crate::plan::RowPair { left: own, right, by })
+        };
+        let rows = rows.into_iter().map(|r| left.iter().zip(r).map(|(a, b)| pair(a, b)).collect()).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::InRows(left, rows), nullable))
     }
 
     pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
@@ -758,8 +786,11 @@ impl Typing<'_> {
         if let ExprKind::Const(v) = &e.kind && !matches!(e.ty.kind, Kind::Time | Kind::Timestamp) {
             let mut env = self.env.clone();
             env.warnings.clear();
+            // (The text of a document that is too long is NULL, with a warning, when it's evaluated.)
+            let most = env.max_allowed_packet;
+            let short = |made: &Value| !matches!((v, made), (Value::Json(_), Value::Bytes(b)) if b.len() > most);
             match cast::cast(v, &e.ty, &ty, &mut env) {
-                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
+                Ok(v) if env.warnings.count == 0 && short(&v) => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
                 Err(e) if e.is_interrupt() => return Err(e),
                 _ => {}
             }

@@ -266,6 +266,7 @@ impl Evaluation {
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
     fn give_way(&self) -> Result<()> {
+        self.killer.listen()?;
         if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
             self.killer.place().long();
             tokio::task::block_in_place(|| {

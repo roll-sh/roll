@@ -70,7 +70,7 @@ impl World {
             let options = StoreOptions { memtable_bytes: 32 << 10, ..Default::default() };
             let node = w.shared.node_on(&node_name, Some(cluster.clone()), objects, options, GRACE).await;
             let handlers = Handlers::default();
-            handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+            handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
             let internal = mysql_control::api::router(node.mysql.clone())
                 .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
                 .merge(router(Signer::new(SECRET).unwrap(), handlers));

@@ -215,6 +215,48 @@ impl Scope<'_> {
                 }
                 truth(if null { None } else { Some(false) })
             }
+            ExprKind::Holds(a, list) => {
+                let x = self.eval(a, row)?;
+                if x.is_null() {
+                    return Ok(Value::Null);
+                }
+                let mut null = false;
+                for (op, b, by) in list {
+                    let y = self.eval(b, row)?;
+                    match self.compare(*op, &x, &y, by)? {
+                        Some(true) => {}
+                        Some(false) => return Ok(truth(Some(false))),
+                        None => null = true,
+                    }
+                }
+                truth(if null { None } else { Some(true) })
+            }
+            ExprKind::InRows(left, rows) => {
+                let left = left.iter().map(|a| self.eval(a, row)).collect::<Out<Vec<_>>>()?;
+                let mut null = false;
+                for one in rows {
+                    // One pair that differs decides, whatever is NULL.
+                    let mut found = Some(true);
+                    for (x, p) in left.iter().zip(one) {
+                        let own = p.left.as_ref().map(|e| self.eval(e, row)).transpose()?;
+                        let y = self.eval(&p.right, row)?;
+                        match self.compare(Compare::Eq, own.as_ref().unwrap_or(x), &y, &p.by)? {
+                            Some(true) => {}
+                            Some(false) => {
+                                found = Some(false);
+                                break;
+                            }
+                            None => found = None,
+                        }
+                    }
+                    match found {
+                        Some(true) => return Ok(truth(Some(true))),
+                        Some(false) => {}
+                        None => null = true,
+                    }
+                }
+                truth(if null { None } else { Some(false) })
+            }
             ExprKind::Case { whens, otherwise } => {
                 for (when, then) in whens {
                     if self.truth(when, row)? == Some(true) {
@@ -410,7 +452,21 @@ impl Scope<'_> {
         if v.is_null() || e.ty == *ty {
             return Ok(v);
         }
-        Ok(mysql_types::cast::cast(&v, &e.ty, ty, self.env)?)
+        let made = mysql_types::cast::cast(&v, &e.ty, ty, self.env)?;
+        // A document may be long, but the text of one that a function made may not: a text in a document in a text …
+        // doubles with each.
+        let made_by = match &e.kind {
+            ExprKind::Call { function, .. } => Some(function.0.name()),
+            // (Of which function isn't known any more.)
+            ExprKind::Const(_) => Some("cast_as_char"),
+            _ => None,
+        };
+        if let (Value::Json(_), Value::Bytes(b), Some(name)) = (&v, &made, made_by) && b.len() > self.env.max_allowed_packet {
+            let max = self.env.max_allowed_packet;
+            self.env.warn(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"));
+            return Ok(Value::Null);
+        }
+        Ok(made)
     }
 
     /// What CASE chose, as its type. A number keeps the digits it has beyond those it shows: a quotient's.
