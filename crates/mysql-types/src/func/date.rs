@@ -50,7 +50,11 @@ pub(super) static DEFS: &[Def] = &[
     def("last_day", 1, 1, date_type, last_day),
     def("to_days", 1, 1, small_int::<8>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.day_number())),
     def("to_seconds", 1, 1, small_int::<21>, |c, a, e| part(c, a, e, Zeros::Refused, |d, _| d.linear() / MICROS)),
-    def("from_days", 1, 1, date_type, |c, a, e| { let n = int(c, a, 0, e)?; Ok(Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO))) }),
+    def("from_days", 1, 1, date_type, |c, a, e| match int(c, a, 0, e)? {
+        // (Of the days after 9999 only these are too many. Others are no days.)
+        3_652_425..=3_652_499 => overflowed(e, "from_days"),
+        n => Ok(Value::DateTime(date_of_day(n).unwrap_or(DateTime::ZERO))),
+    }),
     def("datediff", 2, 2, small_int::<9>, datediff),
     def("timediff", 2, 2, |c, _| { c.ty = Type::temporal(Kind::Time, fsp(c, 0).max(fsp(c, 1))); Ok(()) }, timediff),
     def("time_to_sec", 1, 1, small_int::<10>, |c, a, e| Ok(cast::to_time(&a[0], c.arg(0), e)?.map_or(Value::Null, |t| Value::Int(t.0 / MICROS)))),
@@ -199,12 +203,16 @@ fn datediff(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     })
 }
 
-/// A result past 838 hours is the end, with a warning.
-fn clamp_time(t: i64, env: &mut Env) -> Value {
+/// A result past 838 hours is the end, with a warning; a strict change ends with it.
+fn clamp_time(t: i64, env: &mut Env) -> Result<Value> {
+    past_the_end(t, env, || Time(t).text(if t % MICROS == 0 { 0 } else { 6 }))
+}
+
+fn past_the_end(t: i64, env: &mut Env, shown: impl FnOnce() -> String) -> Result<Value> {
     if t.abs() > MAX_TIME {
-        env.warn(1292, format!("Truncated incorrect time value: '{}'", Time(t).text(if t % MICROS == 0 { 0 } else { 6 })));
+        env.strict(1292, format!("Truncated incorrect time value: '{}'", shown()))?;
     }
-    Value::Time(Time(t.clamp(-MAX_TIME, MAX_TIME)))
+    Ok(Value::Time(Time(t.clamp(-MAX_TIME, MAX_TIME))))
 }
 
 /// Whether a value is a date and time: a text or number decides by what it says. A DATE isn't.
@@ -230,10 +238,10 @@ fn timediff(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     if full[0] || day[0] || day[1] {
         let (Some(x), Some(y)) = (day_of(c, a, 0, env, Zeros::Refused)?, day_of(c, a, 1, env, Zeros::Refused)?) else { return Ok(Value::Null) };
-        return Ok(clamp_time(x.linear() - y.linear(), env));
+        return clamp_time(x.linear() - y.linear(), env);
     }
     let (Some(x), Some(y)) = (cast::to_time(&a[0], c.arg(0), env)?, cast::to_time(&a[1], c.arg(1), env)?) else { return Ok(Value::Null) };
-    Ok(clamp_time(x.0 - y.0, env))
+    clamp_time(x.0 - y.0, env)
 }
 
 /// A number of seconds in microseconds.
@@ -245,11 +253,11 @@ fn seconds(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<i64> {
 
 fn sec_to_time(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = seconds(c, a, 0, env)?;
-    if s.abs() > MAX_TIME {
-        let shown = cast::shown(&cast::to_text(&a[0], c.arg(0), env), c.arg(0));
-        env.warn(1292, format!("Truncated incorrect time value: '{shown}'"));
-    }
-    Ok(Value::Time(Time(s.clamp(-MAX_TIME, MAX_TIME))))
+    let shown = match &a[0] {
+        Value::Real(_) => cast::to_decimal(&a[0], c.arg(0), env)?.to_string(),
+        v => cast::shown(&cast::to_text(v, c.arg(0), env), c.arg(0)),
+    };
+    past_the_end(s, env, || shown)
 }
 
 fn makedate(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -271,7 +279,9 @@ fn maketime(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Null);
     }
     let t = h.unsigned_abs().min(1 << 30) as i64 * 3600 * MICROS + m * 60 * MICROS + s;
-    Ok(clamp_time(if h < 0 { -t } else { t }, env))
+    // (All of its hours are shown.)
+    let rest = Time(m * 60 * MICROS + s).text(c.ty.scale);
+    past_the_end(if h < 0 { -t } else { t }, env, || format!("{}{:02}{}", if h < 0 { "-" } else { "" }, h.unsigned_abs(), &rest[2..]))
 }
 
 /// Months since year 0 of `YYMM` or `YYYYMM`.
@@ -679,7 +689,7 @@ fn timestamp(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Null);
     }
     let Some(t) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
-    Ok(DateTime::from_linear(d.linear() + t.0).map_or(Value::Null, Value::DateTime))
+    DateTime::from_linear(d.linear() + t.0).map_or_else(|| overflowed(env, "add_time"), |d| Ok(Value::DateTime(d)))
 }
 
 fn addtime_type(c: &mut Call, env: &Env) -> Result<()> {
@@ -700,11 +710,14 @@ fn addtime(c: &Call, a: &[Value], env: &mut Env, sign: i64) -> Result<Value> {
     let Some(by) = cast::to_time(&a[1], c.arg(1), env)? else { return Ok(Value::Null) };
     if c.arg(0).has_date() || dated(&a[0], c.arg(0)) {
         let Some(d) = day_of(c, a, 0, env, Zeros::Refused)? else { return Ok(Value::Null) };
-        let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else { return overflowed(env, "datetime") };
+        let Some(r) = DateTime::from_linear(d.linear() + by.0 * sign) else {
+            // (Before the first day it is just nothing.)
+            return if by.0 * sign < 0 { Ok(Value::Null) } else { overflowed(env, "add_time") };
+        };
         return Ok(if c.ty.is_string() { made(c, &r.text(if r.micros == 0 { 0 } else { 6 })) } else { Value::DateTime(r) });
     }
     let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
-    let r = clamp_time(t.0 + by.0 * sign, env);
+    let r = clamp_time(t.0 + by.0 * sign, env)?;
     Ok(match r {
         Value::Time(t) if c.ty.is_string() => made(c, &t.text(if t.0 % MICROS == 0 { 0 } else { 6 })),
         r => r,
@@ -896,7 +909,7 @@ fn str_to_date(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             Kind::Time => "time",
             _ => "datetime",
         };
-        env.warn(1292, format!("Truncated incorrect {what} value: '{s}'"));
+        env.strict(1292, format!("Truncated incorrect {what} value: '{s}'"))?;
     }
     Ok(match c.ty.kind {
         Kind::Date => Value::DateTime(d),

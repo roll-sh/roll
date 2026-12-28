@@ -484,7 +484,9 @@ impl Cursor {
                                 its.iter_mut().zip(&a.args).for_each(|(v, e)| stored(v, &e.ty));
                             }
                             for o in &a.order {
-                                its.push(block.value(cx, &o.expr, &r).await?);
+                                let mut v = block.value(cx, &o.expr, &r).await?;
+                                stored(&mut v, &o.expr.ty);
+                                its.push(v);
                             }
                             args.push(its);
                         }
@@ -519,8 +521,11 @@ impl Cursor {
                     cx.killer.check()?;
                     for r in batch {
                         let mut key = Vec::with_capacity(by.len());
+                        // (Two quotients that show the same are the same to a sort, and the next key decides.)
                         for o in by {
-                            key.push(block.value(cx, &o.expr, &r).await?);
+                            let mut v = block.value(cx, &o.expr, &r).await?;
+                            stored(&mut v, &o.expr.ty);
+                            key.push(v);
                         }
                         sorter.push(key, r, by).await?;
                     }

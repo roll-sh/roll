@@ -9,19 +9,21 @@
 //!   there compares all digits.
 //! - the rows of a DISTINCT, of a UNION (whose column is a DECIMAL), of windows, and of INSERT … SELECT out of the table itself
 //!   ([`Query::goes_into_columns`]).
-//! - the groups of GROUP BY where no index has their order ([`in_order`]).
+//! - the groups of GROUP BY where no index has their order ([`in_order`]); but without an aggregate, of a whole key of the only
+//!   table and whatever else, each row is a group and stands in none.
+//! - what rows are sorted by, and what window functions take: where these are written down (`exec`).
 //!
 //! For `a IN (SELECT …)` and EXISTS its plan decides: the same statement compares all digits where the tables are small and the
 //! shown ones where they are large or have an index. Here it is always as it is there with large ones ([`Subquery::shown`]).
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 
-use crate::plan::{Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
+use crate::plan::{Aggregate, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
 use crate::planner::{self, From, Item, Tree};
 use mysql_types::agg::Kinds;
 use mysql_types::types::NOT_FIXED;
 use mysql_types::{Kind, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -52,18 +54,30 @@ pub fn stays_apart(list: &[Expr]) -> bool {
     list.iter().any(|e| e.any(&mut |e| matches!(e.kind, ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. } | ExprKind::AssignUserVar(..))))
 }
 
-/// The rows are read in the order of their groups: an index of a table begins with what they are grouped by.
+/// The tables that are joined, from the left. (Among `items` are those too whose own tables were taken in for them.)
+fn joined(f: &From) -> Vec<&Item> {
+    fn of<'f>(f: &'f From, t: &Tree, out: &mut Vec<&'f Item>) {
+        match t {
+            Tree::Item(i) => out.extend(f.items.get(*i)),
+            Tree::Join { left, right, .. } => crate::walk::deeper(|| {
+                of(f, left, out);
+                of(f, right, out);
+            }),
+        }
+    }
+    let mut out = Vec::new();
+    f.tree.iter().for_each(|t| of(f, t, &mut out));
+    out
+}
+
+/// The rows are read in the order of their groups: an index of the first table begins with what they are grouped by, named in
+/// that order. (MySQL's plan may lead with another table, or read an index that WHERE asks for.)
 pub fn in_order(f: &From, keys: &[Expr]) -> bool {
-    let slots: Option<BTreeSet<usize>> = keys.iter().map(|k| if let ExprKind::Slot(n) = k.kind { Some(n) } else { None }).collect();
-    let Some(slots) = slots else { return false };
-    f.items.iter().any(|i| {
-        let Item::Table { table, first_slot, hints, .. } = i else { return false };
-        (0..table.indexes.len()).filter(|n| planner::usable(table, *n, hints)).any(|n| {
-            let parts = table.parts(&table.indexes[n]);
-            let first = parts.iter().take(slots.len()).filter(|p| p.prefix.is_none());
-            let first: BTreeSet<usize> = first.filter_map(|p| Some(first_slot + table.columns.iter().position(|c| c.id == p.column)?)).collect();
-            first == slots
-        })
+    let Some(Item::Table { table, first_slot, hints, .. }) = joined(f).first() else { return false };
+    let is = |id: u32, k: &Expr| table.columns.iter().position(|c| c.id == id).is_some_and(|at| k.kind == ExprKind::Slot(first_slot + at));
+    (0..table.indexes.len()).filter(|n| planner::usable(table, *n, hints)).any(|n| {
+        let parts = table.parts(&table.indexes[n]);
+        parts.len() >= keys.len() && parts.iter().zip(keys).all(|(p, k)| p.prefix.is_none() && is(p.column, k))
     })
 }
 
@@ -73,7 +87,7 @@ pub fn never_twice(f: &From, list: &[Expr], groups: Option<usize>) -> bool {
     if let Some(keys) = groups {
         return (0..keys).all(|n| list.iter().any(|e| e.kind == ExprKind::Slot(n)));
     }
-    let [Item::Table { table, first_slot, .. }] = &f.items[..] else { return false };
+    let [Item::Table { table, first_slot, .. }] = joined(f)[..] else { return false };
     let named = |id| table.columns.iter().position(|c| c.id == id && !c.nullable).is_some_and(|at| list.iter().any(|e| e.kind == ExprKind::Slot(first_slot + at)));
     table.indexes.iter().any(|i| i.is_unique() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
 }
@@ -191,13 +205,14 @@ fn through(n: &Node, on: &Expr) -> Option<Node> {
     Some(Node { op, ..n.clone() })
 }
 
-/// In a table of groups stands what is calculated of the groups' keys alone, as it shows; what has an aggregate in it is
+/// In a table of groups stands what is calculated of the groups' columns alone, as it shows; what has an aggregate in it is
 /// calculated after that. HAVING reads the first there too.
-pub fn of_groups(list: &mut [Expr], having: &mut [Expr], keys: usize) {
+pub fn of_groups(list: &mut [Expr], having: &mut [Expr], keys: usize, aggregates: &[Aggregate]) {
+    let is_aggregate = |s: usize| s.checked_sub(keys).is_some_and(|n| aggregates.get(n).is_none_or(|a| a.func.is_some()));
     let mut kept = BTreeMap::new();
     for (n, e) in list.iter_mut().enumerate() {
         let its = e.slots();
-        if its.is_empty() || its.iter().any(|s| *s >= keys) || stays_apart(std::slice::from_ref(e)) {
+        if its.is_empty() || its.iter().any(|s| is_aggregate(*s)) || stays_apart(std::slice::from_ref(e)) {
             continue;
         }
         let all = e.clone();
@@ -266,7 +281,7 @@ fn averages(n: &Node) -> Vec<usize> {
     match &n.op {
         Op::Filter { input, .. } => averages(input),
         Op::Aggregate { keys, aggregates, rollup: false, shown: true, .. } => {
-            let is_average = |a: &crate::plan::Aggregate| a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::Avg));
+            let is_average = |a: &Aggregate| a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::Avg));
             aggregates.iter().enumerate().filter(|(_, a)| is_average(a)).map(|(n, _)| keys.len() + n).collect()
         }
         _ => vec![],
