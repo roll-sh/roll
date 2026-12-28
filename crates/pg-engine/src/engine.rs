@@ -359,8 +359,8 @@ enum Claim<'a> {
 /// registered with its snapshot; "serializable commit <pid>": one's commit visible, SSI not
 /// told yet; "index models <table>": a modelled table's rows read for the models of
 /// indexes it lacks, `sizing::ensure`; "claim <database>", "opened <database>", "publish <database>",
-/// "prepared shared <database>": an opening about to be claimed (under `open`), done but not told, about to
-/// be told (under `SharedLocks`' lock), and its prepared transactions' locks on shared objects about to be held
+/// "published <database>", "prepared shared <database>": an opening about to be claimed (under `open`), done but not
+/// told, about to be told (under `SharedLocks`' lock), told, and its prepared transactions' locks on shared objects about to be held
 /// in the others (under `TwoPhase`'s list)), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
 
@@ -985,12 +985,12 @@ impl Engine {
                     }
                     // A fenced store must be replayed, even with idle closing
                     // disabled. Don't displace a session still winding down.
-                    if Arc::strong_count(db) != 1 || db.sessions.load(Ordering::Acquire) != 0 {
-                        return Err(Error::crash_shutdown());
-                    }
                     drop(open);
                     self.close_idle(Duration::MAX);
                     open = self.open.lock();
+                    if open.dbs.get(&entry.oid).is_some_and(|db| db.store.fenced()) {
+                        return Err(Error::crash_shutdown());
+                    }
                     continue;
                 }
                 if !open.closing.contains(&entry.oid) && !open.opening.contains_key(&entry.oid) {
@@ -1046,8 +1046,10 @@ impl Engine {
             hold_at(|| format!("publish {}", entry.name));
             self.open.lock().dbs.insert(entry.oid, db.clone());
         });
+        hold_at(|| format!("published {}", entry.name));
         if self.twophase.in_database(entry.oid) > 0 {
             self.twophase.hold_shared(&db, &self.shared_objects);
+            self.twophase.settled(entry.oid);
         }
         Ok(db)
     }
@@ -1865,18 +1867,30 @@ impl Engine {
 
     /// Close databases nobody has used for `idle`.
     pub fn close_idle(&self, idle: Duration) {
+        // What a failed sync closed goes with its prepared transactions, which only a login can finish: they hold it
+        // until it is open again with those its store has (`TwoPhase::recovered`), and so may who waits for one. (How many
+        // they are is asked once its sessions are gone, as they stay so many then; not under `open`, which is taken
+        // under their list's lock.)
+        let failed: Vec<u64> = {
+            let open = self.open.lock();
+            open.dbs.values().filter(|db| db.store.fenced() && db.sessions.load(Ordering::Acquire) == 0).map(|db| db.instance).collect()
+        };
+        let prepared: Vec<(u64, usize)> = failed.into_iter().map(|i| (i, self.twophase.holding(i))).collect();
         let closing: Vec<(Arc<Database>, Closing<'_>)> = {
             let mut open = self.open.lock();
             let ids: Vec<u32> = open
                 .dbs
                 .iter()
                 .filter(|(_, db)| {
-                    // Held by nothing but this map: no session, nor a login, a catalog sync
-                    // or another database's statement working with it (each holds it; a
-                    // new hold needs this lock).
-                    Arc::strong_count(db) == 1
+                    let failed = prepared.iter().find(|p| p.0 == db.instance);
+                    let waiters = db.waited_from.lock();
+                    let known = failed.map_or(0, |p| p.1 + *waiters);
+                    // Held by nothing but this map (and those): no session, nor a login, a
+                    // catalog sync or another database's statement working with it (each
+                    // holds it; a new hold needs this lock).
+                    Arc::strong_count(db) == 1 + known
                         && db.sessions.load(Ordering::Acquire) == 0
-                        && (db.store.fenced() || db.idle_for() >= idle)
+                        && (failed.is_some() || db.idle_for() >= idle)
                 })
                 .map(|(id, _)| *id)
                 .collect();
