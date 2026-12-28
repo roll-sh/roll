@@ -15,7 +15,7 @@ import { homeOf, projectOf, stepOf } from "@/lib/repo-in-project";
 const RepoInProject = onDemand(() => import("@/components/resource/repo/frame").then((m) => m.RepoInProject));
 
 /**
- * Every repo page, for everyone: the roll.sh frame (no dashboard sidebar), whose header names the
+ * Every repo page, for everyone: the public frame (for someone signed in, a sheet over their dashboard), whose header names the
  * repo and holds its tabs, live numbers and actions, and the repo keys. The repo is looked up before any page under it loads,
  * as the viewer: anonymously on the server, and with their session in a signed-in browser, so a
  * private repo they can read is here and stays a 404 for everyone else. A renamed repo is a 308.

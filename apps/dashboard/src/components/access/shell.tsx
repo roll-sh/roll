@@ -14,9 +14,6 @@ export type AccessTab = "overview" | "site" | "approvals" | "audit" | "policy" |
 /** What each page beside the list is, after "Connections /". */
 const PAGES: Partial<Record<AccessTab, string>> = { new: "New key", site: "Connect a website", approvals: "What you allowed", audit: "Everything they did", policy: "Rules for your team" };
 
-/** The pages that are lists: they have the whole width of the screen. The others are forms, on the usual column. */
-const WHOLE_WIDTH = new Set<AccessTab>(["overview", "audit", "approvals"]);
-
 /** The pages with no title of their own: a phone shows where they are in place of the logo. */
 const UNTITLED = new Set<AccessTab>(["audit", "approvals", "policy"]);
 
@@ -38,7 +35,7 @@ export function AccessShell({ tab, at, children }: { tab: AccessTab; at?: string
   );
   const actions = here ? undefined : <ConnectAgent prominent footer={false} />;
   return (
-    <AppShell crumb={crumb} actions={actions} full={WHOLE_WIDTH.has(tab)} crumbOnPhone={UNTITLED.has(tab)}>
+    <AppShell crumb={crumb} actions={actions} crumbOnPhone={UNTITLED.has(tab)}>
       <div className="access wrap-break-word">{children}</div>
     </AppShell>
   );

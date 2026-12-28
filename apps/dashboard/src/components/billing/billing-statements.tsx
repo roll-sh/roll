@@ -1,7 +1,8 @@
 import { ChevronRight, Download } from "lucide-react";
 import { useState } from "react";
 import { formatUsd, type Statement } from "@/lib/billing-api";
-import { csvName, monthName, nanos, productLabel, quantity, statementCsv } from "@/lib/billing-view";
+import { csvName, monthName, nanos, quantity, statementCsv } from "@/lib/billing-view";
+import { productSaid } from "@/lib/home-money";
 import { Collapse } from "../agents/animated-height";
 import { btn } from "../ui";
 import { Card, Resource } from "./billing-month";
@@ -31,13 +32,13 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
   return (
     <Card id="statements" title="Statements" aside={statements?.length ? "past months" : undefined}>
       {statements === null ? (
-        <div className="px-4 pb-4">
+        <div>
           <Connecting shape="lines" rows={2} label="Reading past months…" />
         </div>
       ) : failed > 0 && statements.length === 0 ? (
-        <LoadFailed what="Past months" error={`${failed} of the last months couldn't be read.`} onRetry={onRetry} className="mx-4 mb-4" />
+        <LoadFailed what="Past months" error={`${failed} of the last months couldn't be read.`} onRetry={onRetry} />
       ) : statements.length === 0 ? (
-        <p className="px-4 pb-4 text-[12.5px] text-subtle">No past months yet. A month&apos;s statement is settled an hour after it ends.</p>
+        <p className="text-[13px] text-muted">No past months yet. A month&apos;s statement is settled an hour after it ends.</p>
       ) : (
         <ul className="border-t border-line">
           {statements.map((s) => {
@@ -48,7 +49,7 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
                   type="button"
                   aria-expanded={shown}
                   onClick={() => setOpen(shown ? null : s.period)}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-fg/[0.03]"
+                  className="flex w-full items-center gap-3 rounded-lg py-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
                 >
                   <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 motion-reduce:transition-none ${shown ? "rotate-90" : ""}`} strokeWidth={1.5} />
                   <span className="min-w-0 flex-1">
@@ -59,7 +60,7 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
                     </span>
                   </span>
                   <span className="text-right">
-                    <span className="block font-mono text-[13px] font-medium tabular-nums">{formatUsd(s.total_due_usd)}</span>
+                    <span className="block text-[13.5px] font-medium tabular-nums">{formatUsd(s.total_due_usd)}</span>
                     <span className="block text-[12px] text-subtle">due</span>
                   </span>
                 </button>
@@ -72,7 +73,7 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
         </ul>
       )}
       {failed > 0 && !!statements?.length && (
-        <p role="alert" className="flex items-center gap-3 border-t border-line px-4 py-2.5 text-[12.5px] text-muted">
+        <p role="alert" className="flex items-center gap-3 border-t border-line py-2.5 text-[12.5px] text-muted">
           {failed === 1 ? "One month" : `${failed} months`} couldn&apos;t be read.
           <button type="button" onClick={onRetry} className="text-accent hover:underline">
             Try again
@@ -87,27 +88,30 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
 export function StatementDetail({ s, names = new Map() }: { s: Statement; names?: Map<string, string> }) {
   const applied = nanos(s.included_applied_usd);
   return (
-    <div className="px-4 pb-4" data-statement={s.period}>
+    <div className="pb-5 pl-[26px] max-sm:pl-0" data-statement={s.period}>
       <div className="overflow-hidden rounded-lg border border-line">
         <div className="scroll-fade-x overflow-x-auto">
-          <table className="w-full min-w-[520px] text-[12px]">
+          <table className="w-full text-[12px] sm:min-w-[520px]">
             <thead>
               <tr className="border-b border-line text-left text-[12px] text-subtle">
-                <th className="px-3 py-2 font-medium">Product</th>
+                <th className="px-3 py-2 font-medium max-sm:hidden">Product</th>
                 <th className="px-3 py-2 font-medium">Resource</th>
-                <th className="px-3 py-2 text-right font-medium">Quantity</th>
+                <th className="px-3 py-2 text-right font-medium max-sm:hidden">Quantity</th>
                 <th className="px-3 py-2 text-right font-medium">Amount</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {s.lines.map((l, i) => (
                 <tr key={`${l.resource}-${i}`}>
-                  <td className="px-3 py-1.5 text-muted">{productLabel(l.product)}</td>
+                  <td className="px-3 py-1.5 text-muted max-sm:hidden">{productSaid(l.product)}</td>
                   <td className="px-3 py-1.5">
-                    <Resource id={l.resource} name={names.get(l.resource)} />
-                    <span className="block text-[12px] text-subtle">{l.description}</span>
+                    <Resource line={l} names={names} />
+                    {l.product !== "ci" && <span className="block text-[12px] text-subtle">{l.description}</span>}
+                    <span className="block text-[12px] text-subtle sm:hidden">
+                      {productSaid(l.product)}, {quantity(l)}
+                    </span>
                   </td>
-                  <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap text-muted tabular-nums">{quantity(l)}</td>
+                  <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap text-muted max-sm:hidden tabular-nums">{quantity(l)}</td>
                   <td className="px-3 py-1.5 text-right font-mono tabular-nums" title={`$${l.amount_usd}`}>
                     {formatUsd(l.amount_usd)}
                   </td>
@@ -149,7 +153,6 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
 }
 
 function Total({ label, amount, hint, strong = false }: { label: string; amount: string; hint?: string; strong?: boolean }) {
-  const neg = amount.startsWith("-");
   return (
     <div className="flex items-baseline justify-between gap-3">
       <dt className={strong ? "font-medium" : "text-muted"}>
@@ -157,7 +160,7 @@ function Total({ label, amount, hint, strong = false }: { label: string; amount:
         {hint && <span className="ml-1.5 text-[12px] text-subtle">{hint}</span>}
       </dt>
       <dd className={`font-mono tabular-nums ${strong ? "text-[14px] font-semibold" : ""}`} title={`$${amount}`} data-total={label}>
-        {neg ? `−${formatUsd(amount.slice(1))}` : formatUsd(amount)}
+        {formatUsd(amount)}
       </dd>
     </div>
   );

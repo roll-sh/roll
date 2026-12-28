@@ -8,7 +8,7 @@ import { orgsState } from "@/lib/org-scope";
 import { BillingPage, leave } from "./billing-page";
 
 const { billing, orgs, sandboxes } = vi.hoisted(() => ({
-  billing: { plans: vi.fn(), summary: vi.fn(), statement: vi.fn(), setCap: vi.fn(), checkout: vi.fn(), portal: vi.fn() },
+  billing: { plans: vi.fn(), summary: vi.fn(), days: vi.fn(), statement: vi.fn(), setCap: vi.fn(), checkout: vi.fn(), portal: vi.fn() },
   orgs: { get: vi.fn(), list: vi.fn() },
   // The owner's sandboxes name its machines on the bill; one it no longer has stays its id.
   sandboxes: { list: vi.fn(async () => ({ sandboxes: [{ machine: "mch_web", name: "web-sandbox" }] })) },
@@ -122,6 +122,7 @@ describe("an org's billing page", () => {
   beforeEach(() => {
     [...Object.values(billing), ...Object.values(orgs)].forEach((f) => f.mockReset());
     billing.plans.mockResolvedValue(plans);
+    billing.days.mockResolvedValue({ account: "org_1", start: 20_786, usd: Array(30).fill("0.000000000") });
     orgs.list.mockResolvedValue([org("admin")]);
     billing.statement.mockImplementation(async (_o: unknown, p: string) => (p === "2026-11" ? november : empty(p)));
   });
@@ -226,6 +227,23 @@ describe("an org's billing page", () => {
     expect(total("Plan (team)")).toHaveTextContent("$100.00");
     expect(total("Total due")).toHaveAttribute("title", "$127.330000000");
     expect(total("Total due")).toHaveTextContent("$127.33");
+  });
+
+  // Nobody reads ids: a bill has a repository's and a machine's, and this month says them by name.
+  it("says where this month's money went by name", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team"));
+    const line = (product: string, resource: string, description: string, amount_usd: string) => ({ product, resource, description, quantity: 1, unit: "hours", amount_usd, free_usd: "0.000000000" });
+    billing.statement.mockImplementation(async (_o: unknown, p: string) => ({
+      ...empty(p),
+      lines: p === "2026-12" ? [line("machines", "mch_web", "shared-1x, 512 MB", "8.400000000"), line("machines", "mch_gone", "vm-2x, 4 GB", "1.100000000"), line("ci", "repo_7", "checks of rollhq/shop", "3.000000000"), line("ci", "", "free CI minutes", "-2.500000000")] : [],
+    }));
+    show();
+    const went = (await screen.findByRole("heading", { name: "Where it went" })).closest("section")!;
+    expect(went).toHaveTextContent(/web-sandboxshared-1x, 512 MB\$8\.40/);
+    expect(went).toHaveTextContent("1 that isn't in your list$1.10");
+    expect(went).toHaveTextContent("CI$0.50rollhq/shop$3.00Free minutes−$2.50");
+    expect(went).not.toHaveTextContent(/mch_|repo_/);
   });
 
   it("says a statement it couldn't read, never an empty month, and reads it again", async () => {
