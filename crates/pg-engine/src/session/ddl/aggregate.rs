@@ -244,9 +244,7 @@ impl Ddl<'_, '_> {
                 ));
             }
         }
-        if let Some(f) = self.cat.functions.get(&c.oid) {
-            self.require_execute(f.oid, &f.name)?;
-        }
+        self.require_execute(c.oid, parts.last().map_or("", |n| n))?;
         Ok((c.oid, ret, c.strict))
     }
 

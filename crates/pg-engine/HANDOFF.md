@@ -50695,6 +50695,9 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   none, as 18.6. Golden `a369_operator_functions`.
 - A function registered in `sql/func` that 18.6's pg_proc doesn't have is found as pg_catalog's, before an extension's of the same name: don't add any. (`gen_random_bytes` is one, and stays until stored
   defaults that name it have somewhere to go: taken out, each use of one is an internal error.)
+- A function registered in `sql/func` that 18.6's pg_proc doesn't have is found as pg_catalog's, before an extension's of the same name: don't add any (`gen_random_bytes` was one).
+- DDL that names a function asks for it by `Ddl::require_execute`, a built-in one too (CREATE OPERATOR, AGGREGATE, CONVERSION, a range's `subtype_diff`, estimators). CREATE CAST asks for
+  none, as 18.6. Golden `a369_operator_functions`.
 - Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
   (`bind_call` binds without planning), and a prepared statement somebody else ran first
   doesn't keep a function's value for who may not run it.

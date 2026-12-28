@@ -531,6 +531,7 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
+        self.require_execute(p.oid, &fparts.join("."))?;
         // The function checks the encodings it was called for (CHECK_ENCODING_CONVERSION_ARGS).
         if let Some(b) = self
             .cat

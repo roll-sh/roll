@@ -70,7 +70,7 @@ fn shown(name: &str, left: Option<&DataType>, right: &DataType) -> String {
 
 impl Ddl<'_, '_> {
     /// A function by name and exact argument types: a user function, else a built-in.
-    /// Returns its oid and result type.
+    /// Returns its oid and result type. The current user must be able to call either: the operator calls it for everybody.
     fn operator_function(&self, parts: &[String], args: &[DataType]) -> Result<(u32, DataType)> {
         let name = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = match parts {
@@ -87,7 +87,7 @@ impl Ddl<'_, '_> {
                     && same(&f.args.iter().map(|a| a.1.clone()).collect::<Vec<_>>())
             })
         }) {
-            self.require_execute(f.oid, &f.name)?;
+            self.require_execute(f.oid, &parts.join("."))?;
             return Ok((f.oid, f.ret.clone()));
         }
         let builtin = parts.len() == 1 || parts.len() == 2 && parts[0] == "pg_catalog";
@@ -117,6 +117,7 @@ impl Ddl<'_, '_> {
                 crate::sql::func::Ret::PolyArray => DataType::AnyArray,
                 crate::sql::func::Ret::Arg(i) => d.args.get(*i).cloned().unwrap_or(DataType::Any),
             };
+            self.require_execute(d.oid, &parts.join("."))?;
             return Ok((d.oid, ret));
         }
         let types: Vec<String> = args.iter().map(|t| t.display()).collect();
@@ -138,10 +139,15 @@ impl Ddl<'_, '_> {
             && crate::catalog::ESTIMATORS
                 .iter()
                 .any(|(_, n)| *n == name && n.ends_with("joinsel") == join)
+            || self.cat.user_estimator(&name, join).is_some()
         {
-            return Ok(name);
-        }
-        if self.cat.user_estimator(&name, join).is_some() {
+            // (ValidateRestrictionEstimator, ValidateJoinEstimator: the planner runs it.)
+            let oid = self.cat.estimator_oid(&name, join);
+            if oid >= crate::catalog::FIRST_USER_OID && !self.is_superuser() {
+                let what = if join { "join" } else { "restriction" };
+                return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("must be superuser to specify a non-built-in {what} estimator function")));
+            }
+            self.require_execute(oid, &parts.join("."))?;
             return Ok(name);
         }
         let sig = if join {
