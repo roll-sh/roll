@@ -50442,3 +50442,9 @@ So does whatever the server drops with CASCADE by itself: a temporary table's ro
 (a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+
+## A column equated under two collations (agent 371, cand/a371-57, 2026-12-28)
+
+**Wrong rows**: `FROM a, b, c WHERE a.z = b.x AND c.x = b.x`, `a.z` under a nondeterministic collation, joined c by `a.z = c.x`. `ec_const_order` (binder/optimize.rs) put a join clause between each side's first member of its class, and built its classes by the
+members' types alone: `b.x` was one member of one class. Its members are now an expression and the collation its clause compares under. `oj_class_clauses` (a WHERE's equalities above a left join) leaves such clauses as written. Golden a371_collated_class_members;
+random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
