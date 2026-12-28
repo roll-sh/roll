@@ -184,7 +184,7 @@ impl Shared {
             // History begins: someone has to see to its end if the tenant sleeps on.
             if !keys.is_empty() || held.m.bases.is_empty() && !m.bases.is_empty() {
                 let noted = self.log.note(Note { tenant: self.id.to_string(), ms: now_ms(), keys, search: false });
-                noted.await.map_err(|_| anyhow::anyhow!("the log of {} is lost", self.log.name()))?;
+                noted.await.map_err(|_| crate::passing(format!("the log of {} is lost", self.log.name())))?;
             }
             loop {
                 if !self.log.has(&self.id, self.handle) {

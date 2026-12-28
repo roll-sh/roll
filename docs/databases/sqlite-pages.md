@@ -7,7 +7,7 @@
 - **Tell a client only what is durable.** `Writer::commit` lets the next writer in at once, so a writer may read a commit that isn't in object storage yet. Before an answer goes out, wait for `Db::durable` of the version it was read or written at. A snapshot from `Db::snapshot` is always of a durable version.
 - **Before closing a database nobody uses, wait for `Db::settled`.** Requests go on being served meanwhile. After a large import it lets the merges finish; without it the next wake-up reads an index for each of many layers. A node that goes down calls `Db::close_soon` instead.
 - **When `Db::lost` resolves, or an operation answers `Fenced` or a failed write, drop the `Db`** and open the database again. The same after a `close` that failed: the log has everything acknowledged.
-  A state (a flush, a merge, the layers of a large transaction) that couldn't be stored ends the open database too, whatever the error was: it may be stored and only the answer lost, and then what it let go of may be deleted at any moment (`tests/back.rs`). See "When storage is away".
+  A state (a flush, a merge, the layers of a large transaction) that couldn't be stored ends the open database too, whatever the error was: it may be stored and only the answer lost, and then what it let go of may be deleted at any moment (`tests/back.rs`). A state that waits for its turn meanwhile isn't stored any more. See "When storage is away".
 - **Don't hold a snapshot for a day.** What it reads is kept for the log's quarantine (24 hours) after a merge replaced it, not longer.
 - A restore is a branch at a moment that takes the old database's place in the catalog.
 - The disk cache's directory belongs to one process.
@@ -68,6 +68,21 @@ How many commits share an upload of the log is up to the node's traffic, so the 
 - **Only databases with a state on its way are given up.** Another one on the same node was read all the time.
 - **Nothing is opened again by itself.** An open that fails costs one or two requests, one open at a time for a database, and is made only for a request of a client: 951 GETs for 951 refused requests, as many as before.
 - **The price: what memory could still serve fails sooner.** While nothing can be read, a database that was given up can't be opened, so its reads fail until storage is back. If only the manifest can't be written, a node of its own opens it again and its readers noticed nothing (570 of 570 answered). In a cluster the open that follows claims the database, which writes the manifest, so there reads wait for that too.
+
+## A large rewrite is kept twice in the history
+
+To be settled before there are prices. A large commit writes layers of its own; the state before it names them, so that whoever replays the commit finds them, and that state stays in the history. Right after the commit they are merged into parts, a second copy, which the history keeps with the next large commit. Measured in 2026-12, with a day of history (databases of 10 MB, the second one of 40; a model of storage):
+
+| what is written | stored | of that named only ahead of a commit |
+| --- | --- | --- |
+| all of it, 8 times | 180 MB | 90 MB |
+| a fifth of it, 10 times | 360 MB | 80 MB |
+| 6 imports added to it | 290 MB | 60 MB |
+
+- **They can go once the history has a state of exactly that commit.** Without them every version and moment could still be restored there. After the last large commit there is no such state yet, and restores do need them.
+- **The rule for that** (rv-log's review): `tenant-log` decides it, by frame. A state that covers a frame exactly, and that is stored while the frame is the last of its piece, becomes a base: then every base below lets go of what is listed for that frame. A layer that a later state still names leaves them too, it just doesn't count as gone yet. `refs` and `sizes` lose the same entries, `only` just the bytes nobody has any more. `Manifest::at` leaves out what is listed for frames after the moment. The list may only hold what the state itself doesn't need, which `sqlite-store` has to assert, as the log can't see it. An older node drops the list when it writes, and then the layers just stay: a rollback is safe. It needs a random test that restores to every version and moment, one in `tenant-log`'s model, and a mutant for each part.
+- **Taking a commit's layers as parts, without a copy, doesn't work as they are.** Parts divide the pages among them. SQLite hands its pages over in no such order: of a database rewritten whole (9,782 pages), the four layers have pages 1 to 9782 (26 % of them), 2051 to 8194 (66 %), 3 to 4096 (50 %) and 5 to 2049 (50 %). An import, a VACUUM and small rows look the same. Together they have each page once, so they could stay as they are, over no parts at all; but then merges have to be planned without parts, and a scan reads from all of them.
+- Folding before the commit is named would touch no history, but the client would wait for it.
 
 ## Limits
 

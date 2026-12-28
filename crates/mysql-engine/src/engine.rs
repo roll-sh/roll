@@ -82,7 +82,7 @@ impl Engine {
 
     /// The same. `claim`: whoever had it may still have it open ([`Store::open_claiming`]).
     pub async fn open_claiming(options: Options, claim: bool) -> Result<Arc<Engine>> {
-        let db = options.store.open_claiming(&options.tenant, claim).await.map_err(from_store)?;
+        let db = options.store.open_claiming(&options.tenant, claim).await.map_err(|e| crate::error::unopened(&options.tenant, e))?;
         if let Some(room) = options.room.clone() {
             db.counts_in(move || room.hold());
         }
