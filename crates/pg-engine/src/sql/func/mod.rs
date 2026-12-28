@@ -998,10 +998,11 @@ fn resolve_poly(params: &[DataType], inputs: &[DataType]) -> Option<(Vec<DataTyp
                     Some(_) => return None,
                 }
             }
-            DataType::AnyCompatible => compat.push(i.clone()),
+            // (select_common_type: a type, of no length. The result has none, and a literal beside a varchar(2)[] isn't cut to it.)
+            DataType::AnyCompatible => compat.push(i.without_typmod()),
             DataType::AnyCompatibleNonArray if poly_elem(i).is_some() => return None,
-            DataType::AnyCompatibleNonArray => compat.push(i.clone()),
-            DataType::AnyCompatibleArray => compat.push(poly_elem(i)?),
+            DataType::AnyCompatibleNonArray => compat.push(i.without_typmod()),
+            DataType::AnyCompatibleArray => compat.push(poly_elem(i)?.without_typmod()),
             _ => {}
         }
     }
