@@ -13,6 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const SECRET: &str = "mysql outage test secret";
 
 async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Arc<Node>, Arc<Cluster>) {

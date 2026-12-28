@@ -10,6 +10,7 @@ use mysql_types::Coercibility;
 use mysql_types::agg::Kinds;
 use mysql_types::compare::mix;
 use mysql_types::{Kind, Value};
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Its names are the same in any case.
@@ -278,7 +279,11 @@ impl Binder<'_> {
         if items.len() > MOST_COLUMNS {
             return Err(Error::new(1117, "Too many columns").into());
         }
-        self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone())).collect();
+        // What the items are called and what they were, for whoever may ask: a long list isn't kept for nobody.
+        let once_more = !s.group_by.is_empty() || s.having.is_some() || !order.is_empty();
+        if once_more {
+            self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone().into_owned())).collect();
+        }
 
         self.block().window_names = s.windows.clone();
         let groups = grouped || !s.group_by.is_empty()
@@ -288,7 +293,7 @@ impl Binder<'_> {
         for g in &s.group_by {
             let e = match position(g, items.len(), "group statement")? {
                 Some(n) if self.groups(&items[n].ast) => return Err(cant_group(&items[n].name).into()),
-                Some(n) => items[n].ast.clone(),
+                Some(n) => items[n].ast.clone().into_owned(),
                 None => self.group_name(g, &items)?,
             };
             let key = self.during("group statement", Phase::Input, |b| b.expr(&e))?;
@@ -297,7 +302,7 @@ impl Binder<'_> {
             if n == keys.len() {
                 keys.push(key);
             }
-            if !walk::is_plain(&e) {
+            if !walk::is_plain(&e) && !crate::bounds::doubles() {
                 self.block().item_keys.push(((e.span.start, e.span.end), n));
             }
         }
@@ -307,7 +312,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"))?;
-            if !walk::is_plain(&i.ast) && !window::has_window(&e) {
+            if once_more && !walk::is_plain(&i.ast) && !window::has_window(&e) && !crate::bounds::doubles() {
                 self.block().made.push((n, phase, e.clone()));
             }
             exprs.push(e);
@@ -486,7 +491,7 @@ impl Binder<'_> {
     }
 
     /// The select list with `*` written out.
-    pub(super) fn items(&mut self, items: &[SelectItem], star: &[(usize, usize)]) -> Bound<Vec<ListItem>> {
+    pub(super) fn items<'a>(&mut self, items: &'a [SelectItem], star: &[(usize, usize)]) -> Bound<Vec<ListItem<'a>>> {
         let mut out = Vec::with_capacity(items.len());
         for i in items {
             let from = out.len();
@@ -502,11 +507,11 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    fn item_of(&mut self, i: &SelectItem, star: &[(usize, usize)], out: &mut Vec<ListItem>) -> Bound<()> {
+    fn item_of<'a>(&mut self, i: &'a SelectItem, star: &[(usize, usize)], out: &mut Vec<ListItem<'a>>) -> Bound<()> {
         {
             let (schema, table) = match i {
                 SelectItem::Expr { expr, name, alias } => {
-                    out.push(ListItem { name: name.clone(), ast: expr.clone(), aliased: alias.is_some() });
+                    out.push(ListItem { name: name.clone(), ast: Cow::Borrowed(expr), aliased: alias.is_some() });
                     return Ok(());
                 }
                 SelectItem::Wildcard { schema, table, .. } => (schema, table),
@@ -543,14 +548,14 @@ impl Binder<'_> {
     }
 
     /// GROUP BY's names are the tables' columns, and then the select list's.
-    fn group_name(&mut self, e: &ast::Expr, items: &[ListItem]) -> Bound<ast::Expr> {
+    fn group_name(&mut self, e: &ast::Expr, items: &[ListItem<'_>]) -> Bound<ast::Expr> {
         if let ast::ExprKind::Column(name) = &e.kind
             && name.table.is_none() && find(self.blocks.last().unwrap(), name, "group statement")?.is_none()
             && let Some(i) = items.iter().find(|i| same_name(&i.name, &name.name.name)) {
             if self.groups(&i.ast) {
                 return Err(cant_group(&i.name).into());
             }
-            return Ok(i.ast.clone());
+            return Ok(i.ast.clone().into_owned());
         }
         Ok(e.clone())
     }
@@ -703,7 +708,11 @@ impl Binder<'_> {
                         let b = self.block();
                         let name = |&(t, c): &(usize, usize)| b.tables[t].columns[c].name.clone();
                         let right: Vec<String> = right_star.iter().map(name).collect();
-                        left_star.iter().map(name).filter(|n| right.iter().any(|r| same_name(n, r))).collect()
+                        // (Each name goes through all of the other side's, here and below: tables may be wide.)
+                        left_star.iter().map(name).filter(|n| {
+                            crate::bounds::step();
+                            right.iter().any(|r| same_name(n, r))
+                        }).collect()
                     }
                     Some(JoinOn::On(e)) => {
                         let hidden = self.hide(0..start);
@@ -715,7 +724,10 @@ impl Binder<'_> {
                     None => vec![],
                 };
                 if j.natural || matches!(j.on, Some(JoinOn::Using(_))) {
-                    let pairs = shared.iter().map(|name| Ok((self.named_in(&left_star, name)?, self.named_in(&right_star, name)?))).collect::<Bound<Vec<_>>>()?;
+                    let pairs = shared.iter().map(|name| {
+                        crate::bounds::step();
+                        Ok((self.named_in(&left_star, name)?, self.named_in(&right_star, name)?))
+                    }).collect::<Bound<Vec<_>>>()?;
                     if let Some(r) = &mut self.resolved {
                         r.joins.insert(Resolved::key(j.right.span), pairs);
                     }
@@ -724,6 +736,7 @@ impl Binder<'_> {
                 let mut star = Vec::new();
                 let (mut l, mut r) = (left_star, right_star);
                 for name in &shared {
+                    crate::bounds::step();
                     let (a, b) = (self.shared(&mut l, name)?, self.shared(&mut r, name)?);
                     for (t, c) in [a, b] {
                         self.may_read(&self.blocks.last().unwrap().tables[t], c)?;
@@ -1014,19 +1027,19 @@ impl Binder<'_> {
 /// What a query answers has as many columns as a table can, at most.
 const MOST_COLUMNS: usize = 4096;
 
-pub(super) struct ListItem {
+pub(super) struct ListItem<'a> {
     name: String,
-    pub ast: ast::Expr,
+    pub ast: Cow<'a, ast::Expr>,
     aliased: bool,
 }
 
 impl Table {
     /// A column as if it had been written with its table's name.
-    fn item(&self, c: usize) -> ListItem {
+    fn item(&self, c: usize) -> ListItem<'static> {
         let ident = |n: &str| Ident { name: n.into(), span: Default::default() };
         let name = self.columns[c].name.clone();
         let column = ast::ColumnName { schema: self.schema.as_deref().map(ident), table: Some(ident(&self.alias)), name: ident(&name) };
-        ListItem { name, ast: ast::Expr { kind: ast::ExprKind::Column(column), span: Default::default() }, aliased: false }
+        ListItem { name, ast: Cow::Owned(ast::Expr { kind: ast::ExprKind::Column(column), span: Default::default() }), aliased: false }
     }
 }
 

@@ -43,13 +43,18 @@ impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
     pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: Bytes, params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
         deep(async move {
+            // (One that asks about the last statement's warnings is small.)
+            self.anew.can = std::mem::take(&mut self.anew.has_text) && self.programs.nested.is_none() && !asks_about_the_last(&s.kind);
+            let counts = (self.counts_before, self.counts_now);
             if !asks_about_the_last(&s.kind) {
                 self.warnings = self.fresh_warnings();
                 self.counts_before = std::mem::take(&mut self.counts_now);
             }
             let found = self.found_rows;
             self.text = (text.clone(), s.span.start);
-            self.count_statement(&s.kind);
+            if !self.anew.can || self.anew.tries == 0 {
+                self.count_statement(&s.kind);
+            }
             let grown = self.grown.mark();
             let out = match self.check_lost(&s.kind) {
                 Ok(()) => deep(self.dispatch(s, &text, params, more, sink)).await,
@@ -58,6 +63,11 @@ impl Session {
             self.grown.back(grown);
             self.text = Default::default();
             self.transaction.in_use = None;
+            // It isn't over: it begins once more, as if it had never begun.
+            if self.anew.wanted.is_some() {
+                (self.counts_before, self.counts_now) = counts;
+                return out;
+            }
             if keeps_found_rows(&s.kind) {
                 self.found_rows = found;
             }
@@ -420,7 +430,9 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
-                match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                // (Whatever becomes of the text: see `bounds`.)
+                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
+                match bound {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
@@ -516,7 +528,9 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
-        let (mut rows, columns) = self.small_query_as(&q, params, Relations::new(), usize::MAX, self.programs.nested.as_ref().is_none_or(|n| n.locks)).await?;
+        let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
+        // (A program's step may be where this is asked, and a function's call in it the next one.)
+        let (mut rows, columns) = deep(self.small_query_as(&q, params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
@@ -532,9 +546,15 @@ impl Session {
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
     pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+        let _bound = self.grown.until_dropped();
         let mut env = self.env();
-        // The query says what is wrong with one that can't be bound.
-        let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
+        let e = match self.bind(&env, params, Mode::Use, What::Alone(e)).await {
+            Ok(Meant::Alone(Some(e))) => e,
+            // It would only take as long once more.
+            Err(e) if matches!(e.code, 1041 | 1053 | 1317 | 1927 | 3024) => return Err(e),
+            // The query says what is wrong with one that can't be bound.
+            _ => return Ok(None),
+        };
         let waits = |e: &crate::plan::Expr| matches!(e.kind, ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..));
         if e.any(&mut { waits }) {
             return Ok(None);
@@ -597,6 +617,7 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
+        let _bound = self.grown.until_dropped();
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
@@ -670,8 +691,8 @@ impl Session {
 
     pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
-        let limit = self.time_limit(q);
-        let (mut tries, counted) = (0, self.tally.used());
+        let limit = self.anew.limit.take().or_else(|| self.time_limit(q));
+        let (mut tries, counted) = (self.anew.tries, self.tally.used());
         let out = loop {
             self.takes_place();
             let out = self.select_with(q, params, &mut env, &mut *sink).await;
@@ -679,6 +700,10 @@ impl Session {
             env = self.env();
             tries += 1;
             self.tally.back_to(counted);
+            if self.anew.can && let Err(e) = out {
+                self.anew.limit = limit;
+                return Err(self.back_to_text(e, wanted, tries).await);
+            }
             if let Err(e) = self.start_over(&out, wanted, tries).await {
                 break Err(e);
             }
@@ -718,21 +743,45 @@ impl Session {
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
+        if let Err(why) = out {
+            self.undone_all(why).await?;
+        }
+        self.place_for(wanted, tries).await
+    }
+
+    /// The same for a statement whose text is at hand: whoever has that goes on ([`crate::session::Anew`]), when nothing is
+    /// there of the statement any more, its tree neither. `why` is for nobody then; an error of undoing is one.
+    async fn back_to_text(&mut self, why: Error, wanted: usize, tries: u32) -> Error {
+        if let Err(e) = self.undone_all(&why).await {
+            self.leaves_place();
+            return e;
+        }
+        (self.anew.wanted, self.anew.tries) = (Some(wanted), tries);
+        why
+    }
+
+    /// Nothing of the statement is there any more, but for its tree.
+    async fn undone_all(&mut self, why: &Error) -> Result<()> {
         // What SET TRANSACTION said of the next transaction holds for this one until it is through.
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
-        self.statement_ended(out).await?;
+        self.statement_ended(&Err::<(), _>(why.clone())).await?;
         self.warnings = self.fresh_warnings();
         self.killer.place().end();
-        // The memory first: whoever has a turn runs, and waits for nobody. (The statement's tree stays.)
+        if let (Some(next), None) = (next, &self.transaction.tx) {
+            self.transaction.next = next;
+        }
+        Ok(())
+    }
+
+    /// Wait for a place for `wanted` in all, and for a turn if it needs one.
+    pub(crate) async fn place_for(&mut self, wanted: usize, tries: u32) -> Result<()> {
+        // The memory first: whoever has a turn runs, and waits for nobody.
         if wanted > 0 {
             self.larger_place(wanted.saturating_sub(self.killer.place().has()).max(1), tries).await?;
         }
         let place = self.killer.place();
         if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
-        }
-        if let (Some(next), None) = (next, &self.transaction.tx) {
-            self.transaction.next = next;
         }
         Ok(())
     }
@@ -782,6 +831,7 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
+        let _bound = self.grown.until_dropped();
         let plan = self.bind(env, params, Mode::Use, What::Query(q)).await?.query();
         let (skip, limit) = plan.counts.unwrap_or((0, u64::MAX));
         let mut window = Window { skip, limit, count_all: plan.counts.is_some() };
@@ -814,6 +864,7 @@ impl Session {
         self.described.clear();
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
+        let _planned = self.grown.planned(tree.plan());
         // PREPARE has a text of its own around this.
         let around = std::mem::take(&mut self.text);
         let mut copy = Kept::of(&self.engine, &self.killer);
@@ -827,6 +878,7 @@ impl Session {
         }
         let out = owning(parsed.height, self.described(parsed)).await;
         self.text = around;
+        self.has_room_enough();
         out
     }
 
@@ -886,7 +938,7 @@ impl Session {
             },
             _ => None,
         };
-        let (mut tries, counted) = (0, self.tally.used());
+        let (mut tries, counted) = (self.anew.tries, self.tally.used());
         let out = loop {
             self.takes_place();
             let out = match listed {
@@ -898,6 +950,9 @@ impl Session {
             env.writing = true;
             tries += 1;
             self.tally.back_to(counted);
+            if self.anew.can && let Err(e) = out {
+                return Err(self.back_to_text(e, wanted, tries).await);
+            }
             if let Err(e) = self.start_over(&out, wanted, tries).await {
                 break Err(e);
             }
@@ -943,6 +998,8 @@ impl Session {
             S::Delete(d) => !d.ignore,
             _ => true,
         };
+        // (A long INSERT and a file come in many pieces.)
+        let _bound = self.grown.until_dropped();
         let meant = self.bind(env, params, Mode::Write, what).await?;
         let tables = match &meant {
             Meant::Insert(i) => vec![i.table.clone()],
@@ -1054,6 +1111,7 @@ impl Session {
 
     /// Whether an INSERT and its rows are right, for the error.
     pub(crate) async fn bind_insert(&mut self, env: &Env, params: &Params, i: &ast::Insert) -> Result<()> {
+        let _bound = self.grown.until_dropped();
         self.bind(env, params, Mode::Write, What::Insert(i)).await.map(drop)
     }
 
@@ -1068,6 +1126,7 @@ impl Session {
 
     /// A view's columns, and what its names are.
     pub(crate) async fn bind_view(&mut self, env: &Env, params: &Params, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
+        let _bound = self.grown.until_dropped();
         match self.bind(env, params, Mode::Use, What::View(q, naming)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
             _ => unreachable!("a view was bound"),
@@ -1076,6 +1135,7 @@ impl Session {
 
     /// Whether rows can be changed through a view.
     pub(crate) async fn bind_updatable(&mut self, env: &Env, v: &crate::catalog::View) -> Result<bool> {
+        let _bound = self.grown.until_dropped();
         match self.bind(env, &[], Mode::Use, What::Updatable(v)).await? {
             Meant::Updatable(is) => Ok(is),
             _ => unreachable!("a view was bound"),
