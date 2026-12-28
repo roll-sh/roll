@@ -153,7 +153,9 @@ async fn the_client_is_asked_whatever_the_session_went_through() {
     let addr = start(Duration::from_millis(200), None).await;
     let mut looks = Client::connect(addr, "app.my-1").await;
     let mut late = vec![];
-    for before in ["nothing", "reset", "change of user", "sleep"] {
+    let calls = long_calls(300);
+    let join = "SELECT COUNT(*) FROM d.s a JOIN d.s b JOIN d.s c JOIN d.s d WHERE a.n + b.n + c.n + d.n = -1";
+    for (before, sql) in [("nothing", &calls[..]), ("nothing, and a join", join), ("reset", &calls), ("change of user", &calls), ("sleep", &calls)] {
         for ahead in [0, TAKEN] {
             let mut c = Client::connect(addr, "app.my-1").await;
             match before {
@@ -172,7 +174,7 @@ async fn the_client_is_asked_whatever_the_session_went_through() {
             }
             c.query("BEGIN").await.unwrap();
             c.query("SELECT v FROM d.t WHERE id = 1 FOR UPDATE").await.unwrap();
-            c.command(&[b"\x03", long_calls(300).as_bytes()].concat()).await;
+            c.command(&[b"\x03", sql.as_bytes()].concat()).await;
             if ahead > 0 {
                 c.command(&[b"\x03SELECT '", &vec![b'x'; ahead][..], b"'"].concat()).await;
             }
