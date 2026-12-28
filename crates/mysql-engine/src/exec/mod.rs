@@ -285,7 +285,7 @@ impl Block {
                 Stop::Needs(wanted) => for (n, want) in wanted {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
-                    let answer = answer(cx, &query, want).await;
+                    let answer = answer(cx, &query, self.subqueries[n].shown, want).await;
                     cx.outer.pop();
                     self.answers[n] = Some(answer?);
                 },
@@ -428,15 +428,16 @@ impl Cursor {
                 };
                 ready(rows, Some(charge))
             }
-            Op::Derived { slots, query, lateral } => {
-                let key = Arc::as_ptr(query) as usize;
+            Op::Derived { slots, query, lateral, shown } => {
+                // (A query isn't small, so there is no other at the next address.)
+                let key = Arc::as_ptr(query) as usize + *shown as usize;
                 let known = if *lateral { None } else { cx.results.get(&key).or_else(|| block.derived.get(&key)).cloned() };
                 let rows = match known {
                     Some(rows) => rows,
                     None => {
                         // Inside, this row is the next one out.
                         cx.outer.push(self.base.clone());
-                        let rows = if query.is_merged() { cx.joined(query).await } else { cx.all(query).await };
+                        let rows = if *shown { cx.all(query).await } else { cx.joined(query).await };
                         cx.outer.pop();
                         let rows = rows?;
                         // The plan holds the query, so the address stays its own while the statement runs.
@@ -466,16 +467,22 @@ impl Cursor {
                 let (left, right) = (*self.input(left), *self.input(right));
                 Ok(State::Hash(Box::new(Hash::new(left, right, keys, cx, block).await?)))
             }
-            Op::Aggregate { input, keys, aggregates, rollup, .. } => {
+            Op::Aggregate { input, keys, aggregates, rollup, shown } => {
                 let mut groups = Grouping::new(keys, aggregates, *rollup, &cx.budget);
                 let mut input = self.input(input);
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
                     for r in rows {
-                        let key = block.values(cx, keys, &r).await?;
+                        let mut key = block.values(cx, keys, &r).await?;
+                        if *shown {
+                            key.iter_mut().zip(keys).for_each(|(v, k)| stored(v, &k.ty));
+                        }
                         let mut args = Vec::with_capacity(aggregates.len());
                         for a in aggregates {
                             let mut its = block.values(cx, &a.args, &r).await?;
+                            if *shown {
+                                its.iter_mut().zip(&a.args).for_each(|(v, e)| stored(v, &e.ty));
+                            }
                             for o in &a.order {
                                 its.push(block.value(cx, &o.expr, &r).await?);
                             }
@@ -706,10 +713,14 @@ fn ready(rows: Vec<Row>, charge: Option<Charge>) -> Result<State> {
 }
 
 /// Run a subquery for as much as the expression wants to know of it.
-async fn answer(cx: &mut Cx<'_>, q: &Query, want: Want) -> Result<Answer> {
+async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<Answer> {
+    let as_kept = |r: &mut Row| if shown {
+        r.iter_mut().zip(&q.columns).for_each(|(v, c)| stored(v, &c.ty));
+    };
     let (by, ty) = match want {
         Want::Rows(most) => {
-            let (rows, charge) = cx.first(q, most).await?;
+            let (mut rows, charge) = cx.first(q, most).await?;
+            rows.iter_mut().for_each(as_kept);
             return Ok(Answer::Rows(rows.into(), charge));
         }
         Want::Set(by) => (by, q.columns[0].ty.clone()),
@@ -717,13 +728,17 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, want: Want) -> Result<Answer> {
     let (mut keys, mut null, mut charge) = (HashSet::new(), false, cx.charge());
     let mut run = Run::new(q);
     while let Some(rows) = run.next(cx).await? {
-        for r in rows {
+        for mut r in rows {
+            as_kept(&mut r);
             if r[0].is_null() {
                 null = true;
                 continue;
             }
             let mut key = Vec::new();
-            key_part(&r[0], &ty, &by, cx.env, &mut key)?;
+            match by.0.by == As::Decimal && !shown {
+                true => exact_part(&r[0], &mut key),
+                false => key_part(&r[0], &ty, &by, cx.env, &mut key)?,
+            }
             if !keys.contains(&key) {
                 charge.add(key.len() + 48)?;
                 keys.insert(key);
@@ -778,6 +793,16 @@ pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>)
         _ => one_key(v, ty, out)?,
     }
     Ok(())
+}
+
+/// The same for two numbers that are equal only with all their digits, of which their types may show fewer.
+pub fn exact_part(v: &Value, out: &mut Vec<u8>) {
+    let Value::Decimal(d) = v else { return out.push(0) };
+    let text = d.to_string();
+    let digits = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    out.push(1);
+    out.extend_from_slice(digits.as_bytes());
+    out.push(0);
 }
 
 /// Bytes that are equal when two values of the type are: for groups and duplicates, NULL among them.
@@ -838,18 +863,13 @@ pub fn row_key(row: &[Value], types: &[Type]) -> Result<Vec<u8>> {
 /// DISTINCT's key: it stands on the projection that says what the columns are.
 fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
     let Op::Distinct { input, .. } = &n.op else { unreachable!("DISTINCT's node") };
-    let Op::Project { exprs, .. } = &input.op else { unreachable!("DISTINCT stands on a projection") };
+    // (Between them is what a query around this one asks of its rows: `digits::move_in`.)
+    let made = if let Op::Filter { input, .. } = &input.op { input } else { input };
+    let Op::Project { exprs, .. } = &made.op else { unreachable!("DISTINCT stands on a projection") };
     let mut out = Vec::new();
     row.iter_mut().zip(exprs).try_for_each(|(v, e)| {
-        // (A quotient keeps the digits that aren't looked at: it may go into a column.)
-        let more = matches!(v, Value::Decimal(d) if d.scale() > e.ty.scale);
-        let mut shown = v.clone();
-        stored(&mut shown, &e.ty);
-        one_key(&shown, &e.ty, &mut out)?;
-        if !more {
-            *v = shown;
-        }
-        Ok::<_, Error>(())
+        stored(v, &e.ty);
+        one_key(v, &e.ty, &mut out)
     })?;
     Ok(out)
 }

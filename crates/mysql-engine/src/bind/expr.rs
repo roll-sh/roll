@@ -235,7 +235,10 @@ impl Binder<'_> {
                 self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
-                let (n, _) = self.subquery(q)?;
+                self.exists = matches!(self.changes, None | Some(Privileges::INSERT));
+                let found = self.subquery(q);
+                self.exists = false;
+                let (n, _) = found?;
                 let asked = &mut self.block().subqueries[n].query;
                 if let Some(root) = asked.root.any_row(asked.columns.len()) {
                     *asked = Arc::new(Query { root, plain: None, ..Query::clone(asked) });
@@ -729,6 +732,10 @@ impl Binder<'_> {
         // (A table of its own is made of one.)
         let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         let (query, columns) = self.subquery(query)?;
+        // `= ANY` and `<> ALL`, as MySQL has it for large tables: see `digits`.
+        let keeps = op == Compare::Eq && !all && !is_union && self.keeps_found && !(not && self.changes == Some(Privileges::DELETE));
+        let its = &mut self.block().subqueries[query];
+        its.shown = keeps && its.once;
         let mut types = columns.iter().map(|c| &c.ty);
         let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
@@ -754,7 +761,10 @@ impl Binder<'_> {
     /// Bind a query inside this block's expression: its place, and what it answers.
     fn subquery(&mut self, q: &ast::Query) -> Bound<(usize, Vec<plan::Output>)> {
         let before = self.varying;
-        let (query, reads) = self.nested(q)?;
+        self.asked += 1;
+        let made = self.nested(q);
+        self.asked -= 1;
+        let (query, reads) = made?;
         let columns = query.columns.clone();
         let me = self.blocks.len() - 1;
         let once = !reads.contains(&me) && self.varying == before;
@@ -762,7 +772,7 @@ impl Binder<'_> {
         let varying = self.varying != before;
         let b = self.block();
         b.reads.extend(reads.into_iter().filter(|r| *r < me));
-        b.subqueries.push(Subquery { query: Arc::new(query), once, free, varying });
+        b.subqueries.push(Subquery { query: Arc::new(query), once, free, varying, shown: false });
         Ok((b.subqueries.len() - 1, columns))
     }
 

@@ -282,7 +282,12 @@ impl Scope<'_> {
                 }
                 return self.or_null(otherwise, &e.ty, row);
             }
-            ExprKind::Cast(a) => return self.eval_as(a, &e.ty, row),
+            // (To its own type: with the digits that shows, `digits::as_shown`.)
+            ExprKind::Cast(a) => {
+                let mut v = self.eval_as(a, &e.ty, row)?;
+                super::stored(&mut v, &e.ty);
+                return Ok(v);
+            }
             ExprKind::Call { function, args } => {
                 let mut values = Vec::with_capacity(args.len());
                 let mut chosen = Chosen::All;
@@ -402,7 +407,10 @@ impl Scope<'_> {
                     return Ok(Value::Null);
                 }
                 let mut key = Vec::new();
-                key_part(&v, &a.ty, by, self.env, &mut key)?;
+                match by.0.by == mysql_types::compare::As::Decimal && !self.subqueries[*query].shown {
+                    true => super::exact_part(&v, &mut key),
+                    false => key_part(&v, &a.ty, by, self.env, &mut key)?,
+                }
                 truth(if set.keys.contains(&key) { Some(true) } else if set.null { None } else { Some(false) })
             }
             // Of a text beside numbers the same, but one that is no number is an error: where only the rows of its key are
