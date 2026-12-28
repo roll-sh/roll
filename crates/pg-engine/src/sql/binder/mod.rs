@@ -3639,13 +3639,14 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 None
             }
-            Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar => {
+            // (One of a type without collation brings none.)
+            Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar && s.ty.collatable() => {
                 if let Some(c) = self.sub_colls.get(&s.id) {
                     return Ok(c.clone());
                 }
                 // (Its output's, noted when it isn't the type's own; the values passed into it
                 // say nothing of it. A function's call is its arguments'.)
-                if s.func.is_none() && s.call.is_none() && s.ty.collatable() {
+                if s.func.is_none() && s.call.is_none() {
                     return Ok(Coll::Implicit(s.ty.default_collation().unwrap_or_default().to_string()));
                 }
                 None
