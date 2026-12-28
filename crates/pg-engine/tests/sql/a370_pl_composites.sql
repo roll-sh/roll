@@ -1,0 +1,31 @@
+-- A composite variable that was never assigned is NULL, not a row of NULLs; CALL gives a composite back into its variable; a domain is named by the search
+-- path of the moment its check fails.
+create type cp as (x int, y date);
+do $$ declare c cp; begin raise notice '% % %', c::text, c is null, c; end $$;
+do $$ declare c cp; begin raise notice '%', row_to_json(c); raise notice '%', c is not distinct from null; end $$;
+create function u() returns cp language plpgsql as $$ declare c cp; begin return c; end $$; select u(), u() is null, u()::text, (u()).x;
+do $$ declare c cp; begin c.x := 1; raise notice '%', c; c := null; raise notice '% %', c, c::text; c.x := null; raise notice '% %', c, c::text; end $$;
+do $$ declare c cp; begin begin c.x := 99; exception when others then raise notice '%', sqlerrm; end; raise notice '% %', c, c::text; end $$;
+do $$ declare c cp; t text; begin select c::text into t; raise notice '%', t; t := coalesce(c::text,'none'); raise notice '%', t; end $$;
+do $$ declare c cp; begin select null::cp into c; raise notice '% %', c, c::text; select null,null into c; raise notice '% %', c, c::text; end $$;
+create function v(c cp) returns text language plpgsql as $$ begin return c::text; end $$; select v(null), v(row(null,null)), v('(,)');
+create table ct(c cp, r int); insert into ct values(null,1),('(,)',2); do $$ declare c cp; r ct; begin for c in select ct.c from ct order by ct.r loop raise notice '% %', c, c::text; end loop; for r in select * from ct order by ct.r loop raise notice '% %', r, r.c::text; end loop; end $$;
+do $$ declare r ct; begin raise notice '% % %', r, r::text, r.c::text; insert into ct select r.*; r.r := 3; raise notice '% %', r, r.c; end $$; select * from ct;
+create table e0(x int, y date); create function o1(out c cp) language plpgsql as $$ begin end $$; select o1(), o1() is null, o1()::text;
+create function o2(out c cp, out n int) language plpgsql as $$ begin n := 1; end $$; select o2(), (o2()).c is null, (o2()).c::text; select * from o2();
+create function o3(inout c cp) language plpgsql as $$ begin c.x := 5; end $$; select o3(null);
+do $$ declare c cp; begin c.x := 1; select * into c from e0 where false; raise notice '% %', c, c::text; select x, y into c from e0; raise notice '% %', c, coalesce(c::text,'none'); end $$;
+create function o4() returns setof cp language plpgsql as $$ declare c cp; begin return next c; c.x := 1; return next c; c := null; return next c; end $$; select * from o4(); select o4();
+do $$ declare c cp; d cp; begin d := c; raise notice '% %', d, d is null; raise notice '%', c = d; raise notice '%', array[c]; raise notice '%', row(c); perform v(c); raise notice '%', v(c); c.y := '2020-01-01'; raise notice '% %', c, d; end $$;
+create or replace function v2(c cp) returns bool language sql as $$ select c is null and c is not distinct from null $$; do $$ declare c cp; begin raise notice '%', v2(c); if c is null then raise notice 'null'; end if; raise notice '%', num_nulls(c); raise notice '%', to_json(c); raise notice '%', pg_typeof(c); end $$;
+do $$ declare c cp not null := null; begin end $$;
+do $$ declare c cp not null := (1,null); begin raise notice '%', c; c := null; end $$;
+create table ic(c cp, t text); do $$ declare c cp; begin insert into ic values (c, 'a'); insert into ic values (c, c::text); insert into e0 select (c).*; execute 'insert into ic values ($1, $2::text)' using c, c; end $$; select c, c is null, t, c::text from ic; select * from e0;
+create procedure pc(inout c cp) language plpgsql as $$ begin raise notice '%', c; end $$; do $$ declare c cp; begin call pc(c); raise notice '%', c; end $$; call pc(null);
+do $$ declare c cp[]; d cp; begin c[2] := d; raise notice '% %', c, c[2]::text; d := c[1]; raise notice '%', d; end $$;
+do $$ declare c cp; r record; begin r := c; raise notice '%', r; select c into r; raise notice '%', r; select c.* into r; raise notice '%', r; r := row(c); raise notice '%', r; end $$;
+create function tr() returns trigger language plpgsql as $$ declare c e0; begin raise notice '% %', c, old; c := new; raise notice '%', c; return c; end $$; create trigger t before insert on e0 for each row execute function tr(); insert into e0 values(1,null); insert into e0 values (null,null); select * from e0;
+do $$ declare c cp; r record; begin call pc(c); raise notice '%', c is null; end $$; create procedure pd(inout c cp, inout n int) language plpgsql as $$ begin c.x := coalesce(c.x, 0) + n; n := n + 1; end $$; do $$ declare c cp; m int := 3; begin call pd(c, m); raise notice '% %', c, m; call pd(c, m); raise notice '% %', c, m; end $$;
+do $$ declare t text; c cp; begin c.x := 4; t := c; raise notice '%', t; end $$;
+create schema a370_n; create domain a370_n.small as int check (value < 5); create domain a370_n.nn as int not null; create type cn as (x a370_n.small, y int); do $$ declare c cn; begin c.x := 9; end $$; do $$ declare c cn; begin set local search_path = a370_n, public; c.x := 9; end $$; do $$ declare c a370_n.small; begin perform set_config('search_path', 'a370_n, public', true); c := 9; end $$; do $$ declare c a370_n.nn := 1; begin set local search_path = a370_n, public; begin c := null; exception when others then raise notice '%', sqlerrm; end; set local search_path = public; c := null; end $$; prepare dn as select $1::a370_n.small; execute dn(7); set search_path = a370_n, public; execute dn(7); reset search_path; execute dn(7);
+deallocate dn; drop schema a370_n cascade; drop table e0, ct, ic; drop type cp, cn cascade;
