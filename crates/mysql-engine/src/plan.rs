@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub const NODE: usize = 2 * size_of::<Expr>();
 
 /// A bound expression: every name is a slot, every node has its type.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Type,
@@ -39,6 +39,13 @@ pub struct Expr {
 impl Clone for Expr {
     fn clone(&self) -> Expr {
         deeper(|| Expr { kind: self.kind.clone(), ty: self.ty.clone(), nullable: self.nullable, strength: self.strength })
+    }
+}
+
+/// By hand for the same reason.
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        self.nullable == other.nullable && self.strength == other.strength && deeper(|| self.kind == other.kind && self.ty == other.ty)
     }
 }
 

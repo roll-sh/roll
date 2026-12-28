@@ -552,6 +552,9 @@ impl Binder<'_> {
             bound.push(its.next().expect("the left side"));
             columns.push(its);
         }
+        if crate::bounds::doubles() {
+            return Ok(None);
+        }
         let light = left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light);
         let mut made = Vec::with_capacity(rows.len());
         for r in rows {

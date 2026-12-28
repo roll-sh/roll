@@ -420,7 +420,9 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
-                match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                // (Whatever becomes of the text: see `bounds`.)
+                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.statement_most(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
+                match bound {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
@@ -516,7 +518,9 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
-        let (mut rows, columns) = self.small_query_as(&q, params, Relations::new(), usize::MAX, self.programs.nested.as_ref().is_none_or(|n| n.locks)).await?;
+        let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
+        // (A program's step may be where this is asked, and a function's call in it the next one.)
+        let (mut rows, columns) = deep(self.small_query_as(&q, params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }

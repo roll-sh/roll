@@ -6260,6 +6260,7 @@ dependencies = [
  "tempfile",
  "tenant-control",
  "tenant-log",
+ "thread-heap",
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-util",
@@ -6293,6 +6294,7 @@ dependencies = [
  "stacker",
  "tempfile",
  "tenant-log",
+ "thread-heap",
  "tokio",
  "tracing",
 ]
@@ -6347,6 +6349,7 @@ dependencies = [
  "socket2 0.6.5",
  "tempfile",
  "tenant-log",
+ "thread-heap",
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-util",

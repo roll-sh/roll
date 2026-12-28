@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 budget = { path = "../budget" }
+thread-heap.workspace = true
 kv-store = { path = "../kv-store" }
 mysql-parser = { path = "../mysql-parser" }
 mysql-types = { path = "../mysql-types" }

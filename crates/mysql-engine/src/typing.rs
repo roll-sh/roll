@@ -293,7 +293,7 @@ impl Typing<'_> {
         let c = self.common(&[&x, &low, &high], "between")?;
         let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
         let upto = if below_it { Compare::Lt } else { Compare::Le };
-        if !x.is_light() {
+        if !x.is_light() && !crate::bounds::doubles() {
             let nullable = x.nullable || low.nullable || high.nullable;
             return Ok(truth(ExprKind::Holds(Box::new(x), vec![(Compare::Ge, low, By(above)), (upto, high, By(below))]), nullable));
         }

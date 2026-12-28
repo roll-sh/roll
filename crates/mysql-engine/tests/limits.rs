@@ -29,7 +29,7 @@ unsafe impl GlobalAlloc for Counting {
 }
 
 #[global_allocator]
-static COUNTING: Counting = Counting;
+static COUNTING: thread_heap::Counting<Counting> = thread_heap::Counting(Counting);
 
 /// After KILL: a second, in a release build.
 const SOON: Duration = Duration::from_secs(5);

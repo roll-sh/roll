@@ -431,6 +431,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   and ORDER BY, a common table). `crates/mysql-engine/tests/doubling.rs` goes through every way to nest and says which
   grow; `nothing_doubles_with_each_level` holds some of them in the gate. What still grows is what the text asks for: every
   row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
+- Should another form of a text double all the same, it ends within its limits: whatever a statement builds while it is
+  bound and planned is measured by the allocator (`thread-heap`) and counts against its memory (1041), and every step
+  into a tree asks for its time and for KILL (`bounds.rs`). `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
   thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100

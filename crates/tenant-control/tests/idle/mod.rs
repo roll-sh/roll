@@ -13,7 +13,8 @@ pub fn live() -> i64 {
     LIVE.load(Relaxed)
 }
 
-struct Counting;
+/// For the test's `#[global_allocator]`.
+pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -28,9 +29,6 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
 }
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 /// Where what is held was allocated.
 pub mod who {
