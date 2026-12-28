@@ -60,7 +60,8 @@ impl Lately {
     /// Milliseconds from `at` to `now`. None if another thread, which looked at the clock a moment later, was here first.
     fn since(now: Instant, at: u32) -> u32 {
         let since = Self::ms(now).wrapping_sub(at);
-        if since > u32::MAX / 2 { 0 } else { since }
+        // (A moment later, and not half of what fits: what is weeks old isn't new.)
+        if since > u32::MAX - 60_000 { 0 } else { since }
     }
 
     fn get(&self, now: Instant) -> f32 {
@@ -257,16 +258,22 @@ impl Cores {
     fn over(self: &Arc<Self>, who: &Who) {
         let (now, mut state) = (Instant::now(), self.state.lock());
         let Some(o) = state.owners.get_mut(&who.owner) else { return };
+        let mut stays = false;
         if let Some(d) = o.databases.get_mut(&who.database) {
             d.users -= 1;
+            stays = d.users == 0;
             if d.is_nothing(now) {
                 o.databases.remove(&who.database);
+                stays = false;
             }
         }
-        let used = o.databases.values().any(|d| d.users > 0);
         if o.is_nothing(now) {
             state.owners.remove(&who.owner);
-        } else if !used && !std::mem::replace(&mut state.sweeping, true) && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        } else if (stays || o.databases.is_empty())
+            && !state.sweeping
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            state.sweeping = true;
             let me = self.clone();
             runtime.spawn(async move {
                 loop {
@@ -279,6 +286,13 @@ impl Cores {
                 }
             });
         }
+    }
+}
+
+/// Many were there, and few are left.
+fn shrink<T>(map: &mut HashMap<Arc<str>, T>) {
+    if map.capacity() > 64 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
     }
 }
 
@@ -319,12 +333,11 @@ impl State {
     fn sweep(&mut self, now: Instant) -> bool {
         self.owners.retain(|_, o| {
             o.databases.retain(|_, d| !d.is_nothing(now));
+            shrink(&mut o.databases);
             !o.is_nothing(now)
         });
-        if self.owners.capacity() > 64 && self.owners.len() < self.owners.capacity() / 8 {
-            self.owners.shrink_to(self.owners.len() * 2);
-        }
-        self.owners.values().all(|o| o.databases.values().any(|d| d.users > 0))
+        shrink(&mut self.owners);
+        self.owners.values().all(|o| !o.databases.is_empty() && o.databases.values().all(|d| d.users > 0))
     }
 }
 
@@ -759,7 +772,7 @@ mod tests {
         assert!((195_000.0..=200_000.0).contains(&had.get(now)), "{}", had.get(now));
         let cores = Cores::new(1);
         cores.changed.store(Lately::ms(now + Duration::from_millis(3)), Relaxed);
-        assert!(!cores.alone(now) && cores.alone(now + Duration::from_secs(20)));
+        assert!(!cores.alone(now) && cores.alone(now + Duration::from_secs(20)) && cores.alone(now + Duration::from_secs(40 * 86_400)));
     }
 
     /// First by owner, then by database, however many statements either has, and however short they are.
@@ -870,11 +883,19 @@ mod tests {
         let cores = Cores::new(1);
         drop(cores.runs(&who("a", "a1")));
         assert!(cores.is_empty());
+        // Beside a database that is used, too.
+        let stays = cores.runs(&who("a", "a2"));
         let runs = cores.runs(&who("a", "a1"));
         Timed::new(&runs, None, std::pin::pin!(async { compute(20) })).await;
         drop(runs);
-        assert!(!cores.is_empty(), "who connects anew for each statement isn't new each time");
+        let kept = || cores.state.lock().owners["a"].databases.len();
+        assert_eq!(kept(), 2, "who connects anew for each statement isn't new each time");
         let began = Instant::now();
+        while kept() > 1 {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(stays);
         while !cores.is_empty() {
             assert!(began.elapsed() < Duration::from_secs(20));
             tokio::time::sleep(Duration::from_millis(100)).await;
