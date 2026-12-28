@@ -387,7 +387,8 @@ impl Session {
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
         let mut assigns = false;
-        let began = std::time::Instant::now();
+        let engine = self.engine.clone();
+        let mut waits: Option<(std::time::Instant, crate::exec::place::Waits<'_>)> = None;
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -477,11 +478,15 @@ impl Session {
             // is bound once more: that shows nowhere.
             if let Some(e) = no_room {
                 let place = self.killer.place();
-                let most = self.engine.room.as_ref().map_or(0, |r| r.hold().of_database().0);
-                if !place.waits_where_it_is(most) || began.elapsed() > place.patience() / 3 {
+                self.grown.again(grown);
+                let (Some(lacks), Some(room)) = (place.lacks(), &engine.room) else { return Err(e) };
+                if waits.is_none() {
+                    let (most, held) = room.hold().of_database();
+                    waits = engine.stuck.wait(place, lacks, most.saturating_sub(held), &engine.held).map(|w| (std::time::Instant::now(), w));
+                }
+                if waits.as_ref().is_none_or(|(began, _)| began.elapsed() > place.patience() / 3) {
                     return Err(e);
                 }
-                self.grown.again(grown);
                 self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(20)))).await?;
                 continue;
             }

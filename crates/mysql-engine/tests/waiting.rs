@@ -180,7 +180,7 @@ async fn one_that_begins_again_is_one_statement() {
 async fn what_a_trigger_does_waits_for_room() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
-    let list = list(40_000);
+    let list = list(60_000);
     for sql in [
         "CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(),
         format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({list})"),
@@ -200,7 +200,30 @@ async fn what_a_trigger_does_waits_for_room() {
         let began = Instant::now();
         assert_eq!(run(&mut s, sql).await, answer, "{sql} after {:?}", began.elapsed());
         println!("{:.1?}: {sql}", began.elapsed());
+        assert!(began.elapsed() > Duration::from_millis(500), "it had room at once: {:?}", began.elapsed());
         assert_eq!(holds.await.unwrap(), "1\n");
+    }
+    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+}
+
+/// Such statements keep what they have while they wait. If all that hold the memory waited, none would get on before their
+/// time is over, and then maybe none at all: the one that would be the last is refused at once, and the others go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    // 38 MB for the statement and 28 MB more for its trigger: one fits, and two only without their triggers.
+    for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.2)", list(85_000))] {
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    let own = list(80_000);
+    for connections in [2, 2, 2, 6] {
+        let (said, took) = n.at_once(connections, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10)).await;
+        let answered = said.iter().filter(|s| s.is_empty()).count();
+        println!("{answered} of {connections} that fire triggers, after {took:.1?}");
+        assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")), "{said:?}");
+        assert!(answered > 0 && took < Duration::from_secs(9), "{answered} of {connections} after {took:?}");
+        assert_eq!(run(&mut s, "SELECT COUNT(*), SUM(s) FROM fires; DELETE FROM fires").await, format!("{}\tDecimal({})\n", 2 * answered, 2 * answered));
     }
     assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
 }
