@@ -1,0 +1,35 @@
+-- a statement that would change a table's rows or definition while a postponed check of one of its rows waits is refused (CheckTableNotInUse)
+create extension btree_gist;
+create table d(id int, x text, v int, constraint k exclude using btree (x with =) deferrable initially deferred); create index d_v on d(v); insert into d values (1, 'a', 1);
+begin; insert into d values (2, 'a', 2); alter table d add z float default random(); rollback;
+begin; insert into d values (2, 'a', 2); alter table d alter x type varchar; rollback;
+begin; insert into d values (2, 'a', 2); alter table d alter id type bigint; rollback;
+begin; insert into d values (2, 'a', 2); alter table d drop constraint k; rollback;
+begin; insert into d values (2, 'a', 2); truncate d; rollback;
+begin; insert into d values (2, 'a', 2); drop table d; rollback;
+begin; insert into d values (2, 'a', 2); cluster d using d_v; rollback;
+begin; insert into d values (2, 'a', 2); create index on d(id); rollback;
+begin; insert into d values (2, 'a', 2); alter table d rename x to y; commit;
+begin; insert into d values (2, 'b', 2); alter table d add z float default random(); commit;
+begin; insert into d values (3, 'a', 3); set constraints all immediate; rollback;
+begin; savepoint s; insert into d values (3, 'a', 3); rollback to s; alter table d add w float default random(); commit;
+begin; insert into d values (3, 'a', 3); delete from d where id = 3; alter table d add u int; rollback;
+select count(*) from d;
+create table u(id int primary key deferrable initially deferred, x text unique deferrable initially deferred); insert into u values (1, 'a');
+begin; insert into u values (1, 'b'); alter table u add z int; rollback; begin; insert into u values (2, 'a'); alter table u alter x type varchar; rollback; begin; insert into u values (2, 'a'); drop table u; rollback; begin; insert into u values (2, 'b'); alter table u add z int; commit;
+create table g(x text, r int4range, constraint gk unique (x, r without overlaps) deferrable initially deferred); insert into g values ('a', '[1,5)'); begin; insert into g values ('a', '[2,6)'); alter table g add z float default random(); rollback;
+create table p(k int, x text) partition by list (k); create table p1 partition of p for values in (1); alter table p1 add constraint pk exclude using gist (x with =) deferrable initially deferred; insert into p values (1, 'a');
+begin; insert into p values (1, 'a'); alter table p add z float default random(); rollback; begin; insert into p values (1, 'a'); truncate p; rollback; begin; insert into p values (1, 'a'); drop table p; rollback; begin; insert into p values (1, 'a'); alter table p detach partition p1; rollback;
+create table f(id int references u deferrable initially deferred); begin; insert into f values (9); drop table f; rollback; begin; insert into f values (9); truncate f; rollback; begin; insert into f values (9); alter table u add w int; rollback;
+drop table d, f, u, g, p; drop extension btree_gist;
+create schema ds; create table ds.a(id int primary key deferrable initially deferred); insert into ds.a values (1); create table ds.par(k int, x int) partition by list (k); create table ds.p1 partition of ds.par default; alter table ds.p1 add unique (x) deferrable initially deferred; insert into ds.par values (1, 1);
+begin; insert into ds.a values (1); drop schema ds cascade; rollback; begin; insert into ds.par values (1, 1); alter table ds.par add z int; rollback; begin; insert into ds.par values (1, 1); alter table ds.par alter x type bigint; rollback; begin; insert into ds.par values (1, 1); alter table ds.par rename x to y; rollback; begin; insert into ds.par values (1, 1); drop table ds.par; rollback; begin; insert into ds.par values (1, 1); alter table ds.par disable trigger all; rollback;
+drop schema ds cascade;
+create table r(id int primary key deferrable initially deferred); create view rv as select * from r; insert into r values (1); begin; insert into r values (1); drop table r; rollback; begin; insert into r values (1); drop table r cascade; rollback; drop table r cascade;
+-- what is altered on the parent only, while the child's check waits, isn't refused (CheckAlterTableIsSafe is asked of the children the change reaches)
+create table w(id int not null, x int, y int) partition by list (y); create table w1 partition of w default; alter table w1 add constraint wk unique (x) deferrable initially deferred; insert into w values (1, 1, 1);
+begin; insert into w values (2, 1, 1); alter table w add unique (y, id); rollback; begin; insert into w values (2, 1, 1); alter table w alter id add generated always as identity; rollback; begin; insert into w values (2, 1, 1); alter table w alter y set not null; rollback; begin; insert into w values (2, 1, 1); alter table w alter id set not null; rollback; begin; insert into w values (2, 1, 1); alter table w alter id drop not null; rollback; begin; insert into w values (2, 1, 1); alter table w add check (id > 0); rollback; begin; insert into w values (2, 1, 1); alter table w add primary key (id, y); rollback; begin; insert into w values (2, 1, 1); alter table w drop constraint nosuch; rollback;
+create table v(id int not null, x int); create table v1() inherits (v); create table v2() inherits (v1); alter table v2 add constraint vk unique (x) deferrable initially deferred; insert into v2 values (1, 1); create table vr(id int primary key); insert into vr values (1), (2);
+begin; insert into v2 values (2, 1); alter table v add unique (id); rollback; begin; insert into v2 values (2, 1); alter table v add check (id > 0) no inherit; rollback; begin; insert into v2 values (2, 1); alter table v add check (id > 0); rollback; begin; insert into v2 values (2, 1); alter table v add foreign key (id) references vr; rollback; begin; insert into v2 values (2, 1); alter table v drop constraint nosuch; rollback; begin; insert into v2 values (2, 1); alter table v drop column nosuch; rollback; begin; insert into v2 values (2, 1); alter table v add x int; rollback; begin; insert into v2 values (2, 1); alter table v add z int; rollback; begin; insert into v2 values (2, 1); alter table v drop column x; rollback; begin; insert into v2 values (2, 1); alter table v alter x set not null; rollback; begin; insert into v2 values (2, 1); alter table v alter id set not null; rollback; begin; insert into v2 values (2, 1); alter table v alter x drop not null; rollback; begin; insert into v2 values (2, 1); alter table v set (fillfactor = 50); rollback; begin; insert into v2 values (2, 1); alter table v enable row level security; rollback;
+alter table v1 add q int; begin; insert into v2 values (2, 1, 1); alter table v add q int; rollback;
+drop table w, v, v1, v2, vr;

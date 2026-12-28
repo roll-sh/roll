@@ -6572,6 +6572,12 @@ impl Ddl<'_, '_> {
                 }
             },
         }
+        // (heap_drop_with_catalog's CheckTableNotInUse of each table that goes, a partition with its parent.)
+        for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
+            if let Some(table) = cat.tables.get(&t.obj.1) {
+                self.not_in_use(table.oid, "DROP TABLE", &table.name)?;
+            }
+        }
         let whole = Deleted {
             whole: targets
                 .iter()

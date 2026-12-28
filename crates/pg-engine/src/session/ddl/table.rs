@@ -9435,11 +9435,93 @@ pub(super) fn alter_cmd_lock(cmd: &pb::AlterTableCmd) -> i32 {
 }
 
 impl Ddl<'_, '_> {
+    /// The tables below `t` that a form of ALTER TABLE on it asks CheckAlterTableIsSafe of: all of them, only as far down as
+    /// the change goes on (a child that keeps its column or constraint stops it), or none (a key, a NO INHERIT constraint,
+    /// identity, triggers).
+    fn descendants_checked(&self, t: &Table, c: &pb::AlterTableCmd) -> Vec<u32> {
+        use pb::AlterTableType as A;
+        let column = |t: &Table, name: &str| t.columns.iter().position(|k| k.name == name && !k.dropped);
+        let not_null = |t: &Table, name: &str| {
+            let at = column(t, name)?;
+            t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::NotNull { column } if column == at)).cloned()
+        };
+        // Level by level, below the tables `goes_on` says the change reaches further from.
+        let walk = |goes_on: &dyn Fn(&Table) -> bool| {
+            let (mut out, mut from) = (Vec::new(), vec![t.oid]);
+            while let Some(p) = from.pop() {
+                for &k in self.cat.children(p) {
+                    if !out.contains(&k) {
+                        out.push(k);
+                        if self.cat.tables.get(&k).is_some_and(|k| goes_on(k)) {
+                            from.push(k);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let all = || self.cat.inheritors(t.oid).split_off(1);
+        let gains_not_null = |col: &str| match not_null(t, col) {
+            None if column(t, col).is_some() => walk(&|k| not_null(k, col).is_none()),
+            _ => Vec::new(),
+        };
+        let inherited_only = |k: &Constraint| k.inhcount == 1 && !k.islocal;
+        let loses_not_null = |col: &str| match not_null(t, col) {
+            Some(k) if !k.no_inherit => walk(&|k| not_null(k, col).is_some_and(|k| inherited_only(&k))),
+            _ => Vec::new(),
+        };
+        match A::try_from(c.subtype).unwrap_or(A::Undefined) {
+            A::AtAddColumn => match c.def.as_deref().and_then(inner) {
+                Some(NodeEnum::ColumnDef(d)) if column(t, &d.colname).is_none() => walk(&|k| column(k, &d.colname).is_none()),
+                _ => Vec::new(),
+            },
+            A::AtDropColumn => match column(t, &c.name) {
+                Some(_) => walk(&|k| column(k, &c.name).is_some_and(|i| k.columns[i].inhcount == 1 && !k.columns[i].islocal)),
+                None => Vec::new(),
+            },
+            // (ATExecSetNotNull looks for the constraint first, set_attnotnull asks: a child that has one isn't asked.)
+            A::AtSetNotNull => {
+                let mut out = gains_not_null(&c.name);
+                out.retain(|k| self.cat.tables.get(k).is_some_and(|k| not_null(k, &c.name).is_none()));
+                out
+            }
+            A::AtDropNotNull => loses_not_null(&c.name),
+            A::AtAlterColumnType if column(t, &c.name).is_none() => Vec::new(),
+            A::AtColumnDefault | A::AtSetExpression | A::AtDropExpression | A::AtSetStatistics | A::AtSetStorage | A::AtAlterColumnType => all(),
+            A::AtAddConstraint => {
+                let Some(NodeEnum::Constraint(k)) = c.def.as_deref().and_then(inner) else { return Vec::new() };
+                match pb::ConstrType::try_from(k.contype) {
+                    Ok(pb::ConstrType::ConstrCheck) if !k.is_no_inherit => {
+                        walk(&|t: &Table| k.conname.is_empty() || !t.constraints.iter().any(|x| x.name == k.conname))
+                    }
+                    Ok(pb::ConstrType::ConstrNotnull) if !k.is_no_inherit => names(&k.keys).first().map_or(Vec::new(), |c| gains_not_null(c)),
+                    // (A primary key makes its columns NOT NULL first.)
+                    Ok(pb::ConstrType::ConstrPrimary) => names(&k.keys).iter().flat_map(|c| gains_not_null(c)).collect(),
+                    Ok(pb::ConstrType::ConstrForeign) if t.partkey.is_some() => all(),
+                    _ => Vec::new(),
+                }
+            }
+            // (ATCheckPartitionsNotInUse looks at every partition before it looks for the constraint.)
+            A::AtDropConstraint if t.partkey.is_some() => all(),
+            A::AtDropConstraint => match t.constraints.iter().find(|k| k.name == c.name) {
+                Some(Constraint { kind: ConstraintKind::Check { no_inherit: false, .. }, .. }) => {
+                    walk(&|t| t.constraints.iter().any(|k| k.name == c.name && inherited_only(k)))
+                }
+                Some(Constraint { kind: ConstraintKind::NotNull { column }, .. }) => loses_not_null(&t.columns[*column].name),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     /// CheckTableNotInUse: not while this session's queries use the table, nor with
-    /// trigger events on it still pending (deferred).
+    /// trigger events on it still pending (deferred). A deferred unique or exclusion
+    /// constraint's recheck of a row is one (unique_key_recheck): what the statement does to
+    /// the rows would leave it nothing to look at.
     pub(super) fn not_in_use(&self, oid: u32, stmt: &str, name: &str) -> Result<()> {
         self.ctx.sess.check_not_in_use(oid, stmt, name)?;
-        if self.ctx.txn.borrow().deferred_triggers.iter().any(|d| d.table == oid) {
+        let txn = self.ctx.txn.borrow();
+        if txn.deferred_triggers.iter().any(|d| d.table == oid) || txn.deferred.iter().any(|d| d.table == oid && d.recheck.is_some()) {
             return Err(Error::new(
                 code::OBJECT_IN_USE,
                 format!("cannot {stmt} \"{name}\" because it has pending trigger events"),
@@ -9521,6 +9603,11 @@ impl Ddl<'_, '_> {
                         code::FEATURE_NOT_SUPPORTED,
                         "cannot alter temporary tables of other sessions",
                     ));
+                }
+                for oid in self.descendants_checked(t, c) {
+                    if let Some(child) = self.cat.tables.get(&oid) {
+                        self.not_in_use(oid, "ALTER TABLE", &child.name)?;
+                    }
                 }
             }
             match A::try_from(c.subtype).unwrap_or(A::Undefined) {
