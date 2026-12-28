@@ -17,6 +17,9 @@ use tenant_control::{Allowance, For, Limits, Payer};
 
 sqlite_worker::test_worker!();
 
+#[global_allocator]
+static ALLOCATOR: idle::Counting = idle::Counting;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn databases_nobody_uses_cost_nothing() {
     if sqlite_worker::is_worker() {

@@ -15,12 +15,12 @@ const H2 = "text-[14.5px] font-semibold tracking-[-0.02em]";
 const QUIET = "inline-flex min-h-6 items-center text-[12.5px] text-muted outline-none transition-colors duration-150 hover:text-fg focus-visible:text-fg focus-visible:underline";
 const said = (e: unknown) => (e instanceof Error && e.message ? e.message : "That didn't work. Try again.");
 
-/** A month of landings as a line; each day answers the pointer with its count. */
+/** A month of landings as a line, where its card has room; each day answers the pointer with its count. */
 function DailySpark({ values }: { values: number[] }) {
   const width = 108;
   const step = width / (values.length - 1);
   return (
-    <span className="relative ml-auto shrink-0 text-fg max-sm:hidden">
+    <span className="relative ml-auto hidden shrink-0 text-fg @[350px]:block">
       <Sparkline values={values} width={width} height={24} />
       {values.map((v, i) => {
         const back = values.length - 1 - i;
@@ -42,7 +42,7 @@ function Pin({ repo: r, owner }: { repo: Repo; owner: string }) {
   const month = daily.reduce((s, n) => s + n, 0);
   const lang = mainLanguage(r);
   return (
-    <li className="flex min-h-[132px] min-w-0 flex-col rounded-xl border border-line bg-panel px-5 pt-[18px] pb-4 transition-colors duration-150 hover:border-line-2">
+    <li className="@container flex min-h-[132px] min-w-0 flex-col rounded-xl border border-line bg-panel px-5 pt-[18px] pb-4 transition-colors duration-150 hover:border-line-2">
       <p className="flex min-w-0 items-center gap-2.5">
         <BookMarked className="size-[15px] shrink-0 text-subtle" strokeWidth={1.5} />
         <RepoLink full={r.full_name} block className="text-[15px] leading-6 font-semibold tracking-[-0.02em]">

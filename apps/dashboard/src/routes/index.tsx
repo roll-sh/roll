@@ -38,8 +38,7 @@ function Home() {
         <StageHero />
         <Products />
         <CrewSides />
-        {/* Not on roll.sh until runs-on: roll is open to everyone and its 17 minutes are measured live. */}
-        {import.meta.env.DEV && <CiPrice />}
+        <CiPrice />
         <PreviewChat />
         <SandboxPrice />
         <Start />

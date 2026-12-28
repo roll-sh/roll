@@ -749,7 +749,15 @@ impl Parser<'_> {
         Ok(v)
     }
 
+    /// (A level takes 3 KB unoptimised, and nobody knows what is left where a function reads a document.)
     fn value(&mut self, depth: usize) -> Result<Json> {
+        if depth > 1 && matches!(self.peek(), Some(b'[' | b'{')) {
+            return stacker::maybe_grow(64 << 10, 512 << 10, || self.value_here(depth));
+        }
+        self.value_here(depth)
+    }
+
+    fn value_here(&mut self, depth: usize) -> Result<Json> {
         if depth > MAX_DEPTH && matches!(self.peek(), Some(b'[' | b'{')) {
             return Err(too_deep());
         }

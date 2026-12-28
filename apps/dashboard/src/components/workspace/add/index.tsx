@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { costSaid } from "@/lib/app-cost";
+import { CI_RAN, type CiRan } from "@/lib/ci-ran";
+import { useKnown } from "@/lib/known";
+import { callQuiet } from "@/lib/roll-api";
 import { appsApi, type Service } from "@/lib/apps-api";
 import { mainEnvironment } from "@/lib/apps-services";
 import { useOnFree } from "@/lib/billing-summary";
@@ -50,7 +53,7 @@ export type Lands = {
   askSecret?: () => void;
   /** Says it at a card. What it answers takes it away again, if it's still there. */
   note: (note: Note) => void | (() => void);
-  sheet: (sheet: { app?: ServicePreset } | { repo: true } | { server: UpstreamStart }, at: Spot) => void;
+  sheet: (sheet: { app?: ServicePreset } | { repo: true } | { ci: true } | { server: UpstreamStart }, at: Spot) => void;
 };
 
 /** What went wrong. A refusal says who could do it, not which role can't. */
@@ -128,6 +131,8 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
   const takes: Takes = apps ? "app" : repositories ? "card" : undefined;
   // An MCP server is no kind to make like the rest: it's offered wherever its product is on.
   const agents = !ws.off?.has("mcp_upstream") && !ws.refused?.has("mcp_upstream") && makes("mcp_upstream");
+  /** Its machines are there, and whoever arranges the canvas may put a repository's card on it. */
+  const ci = useKnown<CiRan>(CI_RAN, { read: () => callQuiet<CiRan>(CI_RAN) }).value?.available && may.arranges;
   /** The names a new one can't have: an app's are the project's own, a store's are everybody's. */
   const taken = (kind: ResourceKind) => new Set(kind === "service" ? services.map((s) => s.name) : [...[...ws.inventory.values()].filter((v) => v.kind === kind).map((v) => v.name), ...(ws.staged[project.id] ?? []).filter((s) => s.kind === kind).map((s) => s.name)]);
   const choices = useChoices((kind) => ws.kinds.has(kind) && makes(kind));
@@ -168,6 +173,8 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
     const repoName = (i: Item) => (i.does.type === "deploy" && i.does.code.from === "repo" ? i.does.code.repo : "");
     return {
       tiles: TILES.filter((t) => {
+        // For an app and its repository too: it tests them.
+        if (t === "ci") return !!ci && (!kindOf || kindOf === "service" || kindOf === "repo");
         if (kindOf === "repo") return false;
         if (kindOf === "service") return t !== "secrets" && t !== "function" && ws.kinds.has(t) && may.joins(t) && !!LINKABLE[t];
         if (t === "function") return apps;
@@ -186,7 +193,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
       versions: choices.postgres?.of.map((o) => o.value),
       here: !from || kindOf === "repo" ? [] : kindOf === "service" ? byFit([...views.filter((v) => v.kind !== "service" && LINKABLE[v.kind] && !linked.has(resourceKey(v)) && may.lends(resourceKey(v))), ...coming.filter((s) => LINKABLE[s.kind] && !s.link && may.joins(s.kind)).map((s): ResourceView => ({ kind: s.kind, ref: s.id, name: s.name, sub: "", state: "starting", stateLabel: "Creating", meta: "", stats: [], facts: [] }))]) : views.filter((v) => v.kind === "service" && may.on(resourceKey(v), "write") && !services.find((s) => s.id === v.ref)?.links?.some((l) => `${l.kind}:${l.ref}` === adding.from)),
     };
-  }, [repos, github, brought, services, project.resources, ws.projects, ws.inventory, ws.kinds, agents, views, from?.kind, from?.ref, adding.from, apps, repositories, takes, lands.secret, lands.askSecret, may, choices.postgres, coming]);
+  }, [repos, github, brought, services, project.resources, ws.projects, ws.inventory, ws.kinds, agents, views, from?.kind, from?.ref, adding.from, apps, repositories, takes, lands.secret, lands.askSecret, may, choices.postgres, coming, ci]);
 
   /** A link or an image, as it's typed. A repository roll has already, or GitHub lets it have, is that one. */
   const link = useMemo((): Item | null => {
@@ -372,7 +379,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
         return from?.kind === "service" ? lands.join(adding.from!, does.key, access) : lands.join(does.key, adding.from!, access);
       }
       case "sheet":
-        return lands.sheet(does.sheet === "repo" ? { repo: true } : { app: { way: "starter" } }, spot());
+        return lands.sheet(does.sheet === "repo" ? { repo: true } : does.sheet === "ci" ? { ci: true } : { app: { way: "starter" } }, spot());
       case "server": {
         const { server, url } = does;
         // A vendor that takes no app of roll's own wants one registered there first; an address says nothing about how to sign in.

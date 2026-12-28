@@ -10,3 +10,4 @@ export const MakePopup = onDemand(() => import("./make-popup").then((m) => m.Mak
 export const NewServiceSheet = onDemand(() => import("../apps/new-service").then((m) => m.NewServiceSheet));
 export const NewRepoSheet = onDemand(() => import("./new-repo").then((m) => m.NewRepoSheet));
 export const NewMcpServerSheet = onDemand(() => import("./new-mcp-server").then((m) => m.NewMcpServerSheet));
+export const CiSheet = onDemand(() => import("../ci/ci-setup").then((m) => m.CiSetup));

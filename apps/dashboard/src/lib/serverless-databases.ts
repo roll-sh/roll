@@ -18,9 +18,9 @@ type DbOf = { sqlite: SqliteDb; mysql: MysqlDb };
 export const serverlessPath = (kind: ServerlessKind, id?: string) => `/v1/${kind}/databases${id === undefined ? "" : `/${encodeURIComponent(id)}`}`;
 
 export const serverlessApi = {
-  /** A page of them, newest first. `deleted`: those that can still be brought back instead. */
-  page: <K extends ServerlessKind>(kind: K, { q, project, deleted, after, limit = 200 }: { q?: string; project?: string; deleted?: boolean; after?: string; limit?: number } = {}) => {
-    const asked = new URLSearchParams({ limit: String(limit), ...(q && { q }), ...(project && { project }), ...(deleted && { deleted: "true" }), ...(after && { after }) });
+  /** A page of them, newest first. */
+  page: <K extends ServerlessKind>(kind: K, { project, after }: { project?: string; after?: string } = {}) => {
+    const asked = new URLSearchParams({ limit: "200", ...(project && { project }), ...(after && { after }) });
     return callPage<DbOf[K][]>(`${serverlessPath(kind)}?${asked}`);
   },
   /** Every one this person sees, or those of one project. */

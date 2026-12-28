@@ -69,7 +69,7 @@ export function YourPreviews({ waiting = false }: { waiting?: boolean }) {
   // Filtered only once there are enough to need it, as a project's tab does.
   const shown = list && list.length >= FILTER_FROM ? list.filter((p) => matches(p, text, show)) : list;
   return (
-    <AppShell crumb="Your previews" full>
+    <AppShell crumb="Your previews">
       <h1 className="text-[26px] leading-[1.15] font-semibold tracking-[-0.045em]">Your previews</h1>
       <p className="mt-1.5 text-[13.5px] text-muted">{view.about}</p>
       <nav className="mt-6 flex gap-0.5 border-b border-line-2" aria-label="Which previews">

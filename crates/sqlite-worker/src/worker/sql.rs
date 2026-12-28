@@ -263,6 +263,10 @@ impl Sql {
         if b.read_only && !readonly {
             return Err(refuse(ffi::SQLITE_READONLY, "attempt to write a readonly database"));
         }
+        // (It was to stop before it was here. SQLite forgets that when a statement begins.)
+        if self.connection().running.stopped() {
+            return Err(self.error(ffi::SQLITE_INTERRUPT));
+        }
         let before = unsafe { sys::total_changes64(self.db) };
         let mut rows = vec![];
         let pulled = self.pull(p, s, b, readonly, &mut rows);

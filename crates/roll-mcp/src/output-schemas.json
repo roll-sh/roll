@@ -7206,6 +7206,12 @@
         "number",
         "null"
        ]
+      },
+      "work_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
       }
      },
      "type": [
@@ -7293,6 +7299,12 @@
     ]
    },
    "wakes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "work_ms": {
     "type": [
      "number",
      "null"
@@ -20670,6 +20682,12 @@
         "number",
         "null"
        ]
+      },
+      "work_ms": {
+       "type": [
+        "number",
+        "null"
+       ]
       }
      },
      "type": [
@@ -20757,6 +20775,12 @@
     ]
    },
    "wakes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "work_ms": {
     "type": [
      "number",
      "null"

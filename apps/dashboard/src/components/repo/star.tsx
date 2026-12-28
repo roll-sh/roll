@@ -33,7 +33,7 @@ export function StarButton({ repo }: { repo: Repo }) {
     <>
       <StarMark on={star.on} />
       {/* In a narrow repo bar (a teammate panel beside the page) the mark and the count say it. */}
-      <span className="@max-[60rem]/bar:sr-only">{star.on ? "Starred" : "Star"}</span>
+      <span className="@max-[72rem]/bar:sr-only">{star.on ? "Starred" : "Star"}</span>
     </>
   );
   const split = star.count > 0;

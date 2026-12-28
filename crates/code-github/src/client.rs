@@ -1115,6 +1115,9 @@ impl GitHub {
         let raw = self.execute(Who::Installation(installation), Method::POST, &url, Some(&body)).await?;
         let mut v: Value = decode(&raw.body)?;
         if let Some(errors) = v.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+            if errors.iter().any(|e| e["type"] == "RATE_LIMITED") {
+                return Err(Error::RateLimited { reset: unix_now() + 60 });
+            }
             let message = errors.iter().filter_map(|e| e.get("message").and_then(Value::as_str)).collect::<Vec<_>>().join("; ");
             return Err(Error::Status { status: 422, message: format!("graphql: {message}") });
         }

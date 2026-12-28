@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, keyOf, rolling, sharedProjectEdges, SHOWN_THREADS } from "./agents-graph";
+import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, keyOf, sharedProjectEdges, SHOWN_THREADS } from "./agents-graph";
+import { rolling } from "./agents-rolling";
 import { arrange, bounds, dropIndex, fitPlan, fitView, fitZoom, layoutCanvas, mergeOrder, moveTo, nextCard, NO_WRAPS, planWraps, roomFor, ROOTS, withOrder, workFirst, zoomAt, type Level, type Point, type Rect, type Room, type Size, type Wraps } from "./agents-layout";
 import { applyDisplay, applyView, focusOn } from "./agents-views";
 import { applyEvents, emptyData, follow, stranded } from "./agents-store";

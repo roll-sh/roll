@@ -104,7 +104,7 @@ project (and puts a loose one in a project); a repository's own pages lead back 
 their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
 files at the default branch's head and the README, with what it is and its latest landings beside
 them; an empty one says how to push the first commit. Cloning and connecting an agent are buttons
-in its header. roll code's pages take the content panel's whole width (`AppShell`'s `full`), so a file
+in its header. roll code's pages take the content panel's whole width, as every page in `AppShell` does, so a file
 list, a README or a diff has the room; past 2000 px the README sits beside the files.
 A repository's Settings tab is a menu of sections with one section's sheets beside it
 (`components/code/repo-settings.tsx`; the open one is in the hash, `#settings/landing`). A change's
@@ -204,10 +204,12 @@ off the rest.
   `service` (a roll apps service, docs/apps/README.md; roll apps places a new service on its
   project's canvas itself) or `mcp_upstream` (an upstream MCP server roll's gateway fronts,
   docs/mcp.md "In a project"; registered in a project, it's at home there and placed on its
-  canvas by the gateway, and the project's members reach it by role), `sqlite` or `mysql`.
+  canvas by the gateway, and the project's members reach it by role), `ci` (the GitHub Actions jobs of a
+  repository on GitHub that run on roll, docs/code/ci-actions.md: a way to them that owns nothing, so taking it off
+  changes no workflow), `sqlite` or `mysql`.
 - **Ref**: the product's own id, 1–200 characters. It is a Postgres project id, a Redis database
   id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name, a
-  Tasks server's id (`tsk_…`, or its name when it was made at `/_roll/tenants`), `owner/name` for a repo, a service id (`svc_…`), or an upstream MCP server's id
+  Tasks server's id (`tsk_…`, or its name when it was made at `/_roll/tenants`), `owner/name` for a repo (for `ci`, its name on GitHub), a service id (`svc_…`), or an upstream MCP server's id
   (`mcpu_…`, never its name), or a SQLite (`sq-…`) or MySQL (`my-…`) database's id. In a path it is
   one percent-encoded segment (`acme%2Fsite`).
 
@@ -620,7 +622,7 @@ and `Resource.provisioning` in every project read). Each product tells it where 
 | --- | --- | --- | --- |
 | `repo` (an import from GitHub or another host) | the repo is made with an import (`Code::on_provisioning`, rolld hands it on) | the import's `done` | the import's `error`, its words |
 | `service` (roll apps) | its first production deploy starts with nothing live | a deployment goes live in production | that first deploy failed or was canceled with nothing live (roll's words, never the build's output) |
-| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream`, `sqlite`, `mysql` | — | made in the create's own request: placed means ready | the create's own error |
+| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream`, `ci`, `sqlite`, `mysql` | — | made in the create's own request: placed means ready | the create's own error |
 
 roll apps says `ready` from the one place production's active deployment changes, right after
 `Store::switch_active` succeeds. A tell that's lost (a crash after the product's commit, before the

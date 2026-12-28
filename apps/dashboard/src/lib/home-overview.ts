@@ -10,14 +10,13 @@ type Inventory = ReadonlyMap<string, ResourceView>;
 
 /** The page with every one of a kind, until its resources open pages of their own: its line goes with that page. */
 export const KIND_HOME: Partial<Record<ResourceKind, string>> = {
-  postgres: "/dashboard/databases",
   repo: "/dashboard/code",
 };
 
 /** The order Home lists kinds in: what runs your code, then data, then messaging, then source, then the MCP servers agents reach. */
-export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "sqlite", "mysql", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo", "mcp_upstream"];
+export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "sqlite", "mysql", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo", "mcp_upstream", "ci"];
 
-/** How many resources are up, asleep (scaled to zero) and failing. A repository is there and runs nothing: it's in the total alone, until something is wrong with it. */
+/** How many resources are up, asleep (scaled to zero) and failing. A repository is there and runs nothing, and neither does its CI between jobs: it's in the total alone, until something is wrong with it. */
 export interface Tally {
   total: number;
   running: number;
@@ -40,7 +39,7 @@ export function tally(views: Iterable<ResourceView>): Tally {
   for (const v of views) {
     t.total++;
     const is = BUCKET[v.state];
-    if (v.kind !== "repo" || is === "failing") t[is]++;
+    if ((v.kind !== "repo" && v.kind !== "ci") || is === "failing") t[is]++;
   }
   return t;
 }
@@ -49,7 +48,8 @@ export function tally(views: Iterable<ResourceView>): Tally {
 export function fleet(inventory: Inventory, kinds: ReadonlySet<ResourceKind>): { kind: ResourceKind; tally: Tally }[] {
   const by = new Map<ResourceKind, ResourceView[]>();
   for (const v of inventory.values()) by.set(v.kind, [...(by.get(v.kind) ?? []), v]);
-  return KIND_ORDER.filter((k) => kinds.has(k) || by.has(k)).map((kind) => ({ kind, tally: tally(by.get(kind) ?? []) }));
+  // CI has a part of Home of its own.
+  return KIND_ORDER.filter((k) => k !== "ci" && (kinds.has(k) || by.has(k))).map((kind) => ({ kind, tally: tally(by.get(kind) ?? []) }));
 }
 
 /** A project's resources as its product has them now (one the product no longer has is left out). */

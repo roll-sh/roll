@@ -257,6 +257,8 @@ export const billingApi = {
  */
 export function formatUsd(amount: Usd | null | undefined): string {
   if (amount == null) return "—";
+  // A credit, as a month's free CI minutes.
+  if (amount.startsWith("-")) return `−${formatUsd(amount.slice(1))}`;
   const [whole = "0", frac = ""] = amount.split(".");
   const nanos = BigInt(whole) * 1_000_000_000n + BigInt(frac.padEnd(9, "0").slice(0, 9) || "0");
   const cents = (nanos + 5_000_000n) / 10_000_000n;

@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub const NODE: usize = 2 * size_of::<Expr>();
 
 /// A bound expression: every name is a slot, every node has its type.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Type,
@@ -39,6 +39,13 @@ pub struct Expr {
 impl Clone for Expr {
     fn clone(&self) -> Expr {
         deeper(|| Expr { kind: self.kind.clone(), ty: self.ty.clone(), nullable: self.nullable, strength: self.strength })
+    }
+}
+
+/// By hand for the same reason.
+impl PartialEq for Expr {
+    fn eq(&self, other: &Expr) -> bool {
+        self.nullable == other.nullable && self.strength == other.strength && deeper(|| self.kind == other.kind && self.ty == other.ty)
     }
 }
 
@@ -136,7 +143,8 @@ pub enum ExprKind {
     UserVar(String),
     AssignUserVar(String, Box<Expr>),
     And(Vec<Expr>),
-    Or(Vec<Expr>),
+    /// (There once for all copies of the condition, as [`ExprKind::In`]'s list is: it may be long too.)
+    Or(Arc<Vec<Expr>>),
     Not(Box<Expr>),
     IsNull(Box<Expr>),
     IsTrue(Box<Expr>),
@@ -144,8 +152,9 @@ pub enum ExprKind {
     Compare(Compare, Box<Expr>, Box<Expr>, By),
     /// Pairs compared from the left, as `(a, b) < (c, d)` is.
     CompareRows(Compare, Vec<(Expr, Expr, By)>),
-    /// Many constants are looked up at once: [`Values`].
-    In(Box<Expr>, Vec<(Expr, By)>, Option<Arc<Values>>),
+    /// Many constants are looked up at once: [`Values`]. (The planner copies conditions, and a list may be most of a
+    /// statement: it is there once.)
+    In(Box<Expr>, Arc<Vec<(Expr, By)>>, Option<Arc<Values>>),
     /// All of them hold for the one value: BETWEEN, where that isn't a small thing ([`Expr::is_light`]).
     Holds(Box<Expr>, Vec<(Compare, Expr, By)>),
     /// `(a, b) IN ((c, d), …)`: a and b are evaluated once. But a constant is one of its own beside each row, by the type
@@ -701,7 +710,8 @@ impl Expr {
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) | Refused(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => vec![e],
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter().collect(),
+            And(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter().collect(),
+            Or(l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
@@ -727,11 +737,14 @@ impl Expr {
         match &mut self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) | Refused(_) => {}
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Match(e, _) => e.change(f),
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            And(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            Or(l) => Arc::make_mut(l).iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),
-            In(e, l, _) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
+            // (Nothing changes in constants, and `Values` has them as they are.)
+            In(e, _, Some(_)) => e.change(f),
+            In(e, l, None) => std::iter::once(&mut **e).chain(Arc::make_mut(l).iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
             Holds(e, l) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(_, e, _)| e)).for_each(|e| e.change(f)),
             InRows(l, rows) => l.iter_mut().chain(rows.iter_mut().flatten().flat_map(|p| p.left.iter_mut().chain([&mut p.right]))).for_each(|e| e.change(f)),
             Case { whens, otherwise } => whens.iter_mut().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref_mut()).for_each(|e| e.change(f)),
