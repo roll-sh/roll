@@ -950,15 +950,17 @@ async fn listen(input: &Mutex<Input>, stop: &Notify, interrupt: &Interrupt, link
         }
     };
     drop(input);
-    while more_waits {
-        tokio::select! {
-            biased;
-            _ = stop.notified() => break,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-        if link.has_closed() {
-            interrupt();
-            break;
+    if more_waits {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.notified() => break,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            if link.has_closed() {
+                interrupt();
+                break;
+            }
         }
     }
     std::future::pending().await
