@@ -390,6 +390,8 @@ pub(crate) struct Ddl<'c, 'a> {
     /// Tables the ALTER TABLE rewrites into a new heap, which happens at its end
     /// (ATRewriteTables).
     pub rewrites: Vec<u32>,
+    /// The columns that an ALTER COLUMN TYPE with a rewrite gave other values, by table: `check_retyped_keys`.
+    pub retyped: Vec<(u32, Vec<usize>)>,
     /// Why each table in `rewrites` is rewritten (AT_REWRITE_* bits, for table_rewrite
     /// event triggers).
     pub rewrite_why: Vec<(u32, i32)>,
@@ -458,6 +460,7 @@ macro_rules! moved {
             seq_oids: std::mem::take(&mut $from.seq_oids),
             only: std::mem::take(&mut $from.only),
             rewrites: std::mem::take(&mut $from.rewrites),
+            retyped: std::mem::take(&mut $from.retyped),
             rewrite_why: std::mem::take(&mut $from.rewrite_why),
             laid_out: std::mem::take(&mut $from.laid_out),
             laid_out_rows: std::mem::take(&mut $from.laid_out_rows),
@@ -491,6 +494,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             seq_oids: Default::default(),
             only: false,
             rewrites: Vec::new(),
+            retyped: Vec::new(),
             rewrite_why: Vec::new(),
             laid_out: Vec::new(),
             laid_out_rows: Vec::new(),
