@@ -327,3 +327,7 @@ async fn r2_random_writes_with_triggers() {
 async fn r3_random_writes_with_a_self_reference() {
     seeds("self reference", false, true).await;
 }
+
+/// As in rolld: an engine opens only where the allocator counts.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

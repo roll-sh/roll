@@ -130,3 +130,7 @@ async fn h1_a_client_hangs_up() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// As in rolld: an engine opens only where the allocator counts.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
