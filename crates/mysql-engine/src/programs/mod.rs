@@ -256,9 +256,11 @@ impl Session {
                 // A statement that this is a part of doesn't wait here, holding what it has: it gives everything back, waits
                 // for a place for all of it, and begins again. (Binding one compiles a function when tables are locked.)
                 Err(e) if e.code == 1041 && tries <= 3 && !self.killer.place().is_taken() && self.waits_for_room(&mut tree, tries).await? => {}
-                // One that can't begin again, as it fires triggers, waits a while where it is, as for its rows.
+                // One that can't begin again, as it fires triggers, waits a while where it is, as for its rows, but without what
+                // this try had.
                 Err(e) if e.code == 1041 && self.killer.place().is_taken() && !self.killer.place().can_begin_again() && began.elapsed() < self.killer.place().patience() / 3 => {
                     tries -= 1;
+                    tree.give_up();
                     self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(20)))).await?;
                 }
                 out => break out?,
