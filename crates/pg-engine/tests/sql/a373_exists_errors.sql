@@ -86,3 +86,8 @@ EXPLAIN (COSTS OFF) SELECT u.id, u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FR
 RESET enable_hashagg;
 SELECT u.id, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.k = u.t::int AND c.o % 7 = 1 AND u.id / u.w = c.o)) FROM ku u GROUP BY 1 ORDER BY 1;
 SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.k = u.t::int AND c.o % 7 = 1 AND u.id / u.w = c.o)) FROM ku u GROUP BY 1 ORDER BY 1;
+-- And their cost counts in the grouping's: it sorts, so that another row raises first.
+EXPLAIN (COSTS OFF) SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.o = 10 / u.v AND c.k = u.t::int AND c.s <> 'a')) FROM ku u GROUP BY 1;
+SELECT u.v, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ki c WHERE c.o = 10 / u.v AND c.k = u.t::int AND c.s <> 'a')) FROM (SELECT * FROM ku ORDER BY id DESC OFFSET 0) u GROUP BY 1 ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT u.v, sum((SELECT count(*) FROM kf c WHERE c.id < u.id)) FROM ku u GROUP BY 1;
+EXPLAIN (COSTS OFF) SELECT u.v, count(*) FROM ku u GROUP BY 1;

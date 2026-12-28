@@ -16425,6 +16425,15 @@ impl Builder<'_, '_> {
         };
         let ngroups = self.group_num_groups(&kept, &c.node.cols, in_rows);
         let (trans, fin) = crate::sql::paths::parallel::agg_clause_costs(aggs, crate::sql::paths::parallel::AggSplit::Simple);
+        // (What the sub-selects in the arguments and FILTERs cost for each input row, get_agg_clause_costs' transCost.)
+        let read: Vec<Expr> = aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter)).filter(|e| e.has_query()).cloned().collect();
+        let (subs, trans) = match read.is_empty() {
+            true => (0.0, trans),
+            false => {
+                let (startup, per) = subplan_costs(&read, &|d| self.own_row(d), self.ctx);
+                (startup, trans + per)
+            }
+        };
         let group_ops = costs::CPU_OPERATOR_COST * kept.len() as f64;
         match n.strategy {
             // create_groupingsets_path: each rollup's groups (estimate_num_groups per set, an
@@ -16475,12 +16484,12 @@ impl Builder<'_, '_> {
             Some("Plain") => {
                 // (cost_agg's AGG_PLAIN: the final functions are startup cost too.)
                 n.rows = 1.0;
-                n.startup_cost = c.node.total_cost + in_rows * trans + fin;
+                n.startup_cost = c.node.total_cost + subs + in_rows * trans + fin;
                 n.total_cost = n.startup_cost + costs::CPU_TUPLE_COST;
             }
             Some("Hashed") if sets.is_none() => {
                 n.rows = ngroups;
-                n.startup_cost = c.node.total_cost + in_rows * (trans + group_ops);
+                n.startup_cost = c.node.total_cost + subs + in_rows * (trans + group_ops);
                 n.total_cost = n.startup_cost + ngroups * (fin + costs::CPU_TUPLE_COST);
                 // (Spilling to disk when the groups don't fit in hash_mem.)
                 // (hash_agg_entry_size: per transition state, as aggregates share them.)
@@ -16500,6 +16509,7 @@ impl Builder<'_, '_> {
                 n.rows = ngroups;
                 n.startup_cost = c.node.startup_cost;
                 n.total_cost = c.node.total_cost
+                    + subs
                     + in_rows * (trans + group_ops)
                     + ngroups * (fin + costs::CPU_TUPLE_COST);
             }
@@ -16741,6 +16751,7 @@ impl Builder<'_, '_> {
                 } else {
                     ga.title = "GroupAggregate".into();
                     ga.total_cost = input.total_cost
+                        + subs
                         + in_rows * (trans + group_ops)
                         + ngroups * (fin + costs::CPU_TUPLE_COST);
                 }
