@@ -50496,3 +50496,10 @@ Golden `plpgsql_unset_variables`.
 - Not as 18.6: a constant's stable conversion (`v.b := ARRAY[1, 2]`) is done as the assignment is planned, so its error has a CONTEXT line more; the conversions kept from the first run are the next candidate's.
 - cand/a365-47 and -54 change `eval_as` and `Compiled::Query` too: whoever lands second type-checks on the first.
 Golden `plpgsql_assign_parts`.
+
+## What two names are in PL/pgSQL (agent 374, cand/a374-11, 2026-12-28)
+
+`v.i` took the variable `i` of the block (or function) `v` before the field `i` of a record variable `v` declared inside it, without an error, and a scalar `r` hid an outer record's `r.i`. `Interp::signature` gives the binder what plpgsql_ns_lookup finds: a label that a
+composite variable hides has no `fn_quals`, a composite variable that a scalar hides is in `fn_records`. Assignments had it since a374-10 (`Interp::resolve`): change both together. A `record` declared with a
+value (`r record := f()`) takes its shape; it was "not assigned yet". Golden `plpgsql_names`.
+- Open: with two nested blocks of one label, `label.v.i` looks only at the inner block's `v` (42809 when that has no fields); 18.6 goes on to the outer one's. Assigning a scalar to a record that has a shape names the anonymous type in its error (0A000), 18.6 the record's own (22P02).
