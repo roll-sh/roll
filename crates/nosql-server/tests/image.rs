@@ -101,6 +101,23 @@ fn tcp_open(ip: &str, port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&format!("{ip}:{port}").parse().unwrap(), Duration::from_millis(500)).is_ok()
 }
 
+/// From the container's last start to the `Startup complete` line of that start, by its own clock.
+fn startup_ms(c: &Container) -> i64 {
+    let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s.split_whitespace().next().unwrap()).unwrap();
+    let started = ts(&docker::docker_ok(&["inspect", "-f", "{{.State.StartedAt}}", &c.name]));
+    let end = Instant::now() + Duration::from_secs(10);
+    let ms = loop {
+        let logs = c.logs();
+        if let Some(l) = logs.lines().rfind(|l| l.contains("Startup complete")).filter(|l| ts(l) > started) {
+            break (ts(l) - started).num_milliseconds();
+        }
+        assert!(Instant::now() < end, "Startup complete logged:\n{logs}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    eprintln!("container start to `Startup complete`: {ms} ms");
+    ms
+}
+
 /// Defaults: ScyllaDB dialect, the reference's identity (empty cluster name, datacenter1/rack1,
 /// 256 tokens, the container's address, one shard on 19042), every port, the log lines,
 /// a healthy health check, a non-root user, `cqlsh` inside, and start-up time.
@@ -113,15 +130,11 @@ fn defaults_ports_logs_and_startup() {
     let ready = c.wait_cql(Duration::from_secs(30));
     let ip = c.ip();
     eprintln!("roll/nosql accepted CQL {:?} after `docker run` returned ({:?} in all)", ready, t0.elapsed());
-    // From the container's start to its "Startup complete" line, by the container's clock.
-    let started = docker::docker(&["inspect", "-f", "{{.State.StartedAt}}", &c.name]);
-    let started = String::from_utf8_lossy(&started.stdout).trim().to_string();
+    // The first start makes every product's database, roll secrets' in hundreds of small steps that
+    // each wait for the disk: 1.0 to 1.6 s on a busy machine. Every later one is the second below.
+    let startup = startup_ms(&c);
+    assert!(startup < 3000, "the first start took {startup} ms");
     let logs = c.logs();
-    let ready_line = logs.lines().find(|l| l.contains("Startup complete")).expect("Startup complete logged");
-    let ts = |s: &str| chrono::DateTime::parse_from_rfc3339(s.split_whitespace().next().unwrap()).unwrap();
-    let startup = ts(ready_line) - ts(&started);
-    eprintln!("container start to `Startup complete`: {} ms", startup.num_milliseconds());
-    assert!(startup.num_milliseconds() < 1000, "startup took {startup}");
     for line in [
         "Starting listening for CQL clients on 0.0.0.0:9042 (unencrypted, non-shard-aware)",
         "Starting listening for CQL clients on 0.0.0.0:19042 (unencrypted, shard-aware)",
@@ -179,6 +192,11 @@ fn defaults_ports_logs_and_startup() {
     assert!(t.elapsed() < Duration::from_secs(5), "stop took {:?}", t.elapsed());
     let code = docker::docker(&["inspect", "-f", "{{.State.ExitCode}}", &c.name]);
     assert_eq!(String::from_utf8_lossy(&code.stdout).trim(), "0");
+    // Started again, with its data there. (Docker may give it another address.)
+    docker::docker_ok(&["restart", "-t", "10", &c.name]);
+    c.wait_cql(Duration::from_secs(30));
+    let again = startup_ms(&c);
+    assert!(again < 1000, "a later start took {again} ms");
 }
 
 /// cassandra:5.0's environment: the dialect, cluster name, token count, broadcast address; dc
