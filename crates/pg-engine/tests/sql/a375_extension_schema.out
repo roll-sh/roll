@@ -141,6 +141,15 @@ ERROR 42710: type "hstore" already exists in schema "a375es_a"
 > drop type a375es_a.hstore
 -- DROP TYPE
 
+> create type a375es_a._hstore as enum ('mine')
+-- CREATE TYPE
+
+> alter extension hstore set schema a375es_a
+ERROR 42710: type "_hstore" already exists in schema "a375es_a"
+
+> drop type a375es_a._hstore
+-- DROP TYPE
+
 > create function a375es_a.akeys(a375es_b.hstore) returns int language sql as 'select 1'
 -- CREATE FUNCTION
 
@@ -168,6 +177,136 @@ DETAIL: table a375es_elsewhere is not in the extension's schema "a375es_b"
 nspname:name
 a375es_b
 -- SELECT 1
+
+> create type a375es_c as (h a375es_b.hstore, hs a375es_b.hstore[])
+-- CREATE TYPE
+
+> create type a375es_r as range (subtype = a375es_b.hstore)
+-- CREATE TYPE
+
+> create aggregate a375es_g(a375es_b.hstore) (sfunc = a375es_b.hs_concat, stype = a375es_b.hstore)
+-- CREATE AGGREGATE
+
+> create table a375es_w (h a375es_b.hstore, hs a375es_b.hstore[], c a375es_c, r a375es_r, d a375es_d)
+-- CREATE TABLE
+
+> insert into a375es_w values ('a=>1', '{b=>2}', row('c=>3', '{d=>4}'), '[a=>1,b=>2]', 'e=>5')
+-- INSERT 0 1
+
+> alter type a375es_b.hstore rename to hs
+-- ALTER TYPE
+
+> alter type a375es_b.hs set schema a375es_a
+-- ALTER TYPE
+
+> select typname, typnamespace::regnamespace from pg_type where typname in ('hs', '_hs', 'hstore', '_hstore') order by 1
+typname:name | typnamespace:4089
+_hs | a375es_a
+hs | a375es_a
+-- SELECT 2
+
+> select a.attname, format_type(atttypid, atttypmod) from pg_attribute a join pg_class c on c.oid = attrelid where relname in ('a375es_w', 'a375es_c', 'a375es_v', 'a375es_u') and attnum > 0 order by relname, attnum
+attname:name | format_type:text
+h | a375es_a.hs
+hs | a375es_a.hs[]
+h | a375es_a.hs
+g | text
+x | text
+k | text[]
+h | a375es_a.hs
+hs | a375es_a.hs[]
+c | a375es_c
+r | a375es_r
+d | a375es_d
+-- SELECT 11
+
+> select format_type(typbasetype, typtypmod), rngsubtype::regtype, aggtranstype::regtype, proargtypes::regtype[] from pg_type t, pg_range, pg_aggregate a join pg_proc p on p.oid = aggfnoid
+>   where t.oid = 'a375es_d'::regtype and rngtypid = 'a375es_r'::regtype and aggfnoid = 'a375es_g'::regproc
+format_type:text | rngsubtype:regtype | aggtranstype:regtype | proargtypes:2211
+a375es_a.hs | a375es_a.hs | a375es_a.hs | [0:0]={a375es_a.hs}
+-- SELECT 1
+
+> select * from a375es_w
+h:user | hs:user | c:user | r:user | d:user
+"a"=>"1" | {"\"b\"=>\"2\""} | ("""c""=>""3""","{""\\""d\\""=>\\""4\\""""}") | ["""a""=>""1""","""b""=>""2"""] | "e"=>"5"
+-- SELECT 1
+
+> select a375es_g(h), pg_typeof(a375es_g(h)), pg_typeof(array_agg(h)) from a375es_w
+a375es_g:user | pg_typeof:regtype | pg_typeof:regtype
+"a"=>"1" | a375es_a.hs | a375es_a.hs[]
+-- SELECT 1
+
+> select h + 1 from a375es_w
+ERROR 42883: operator does not exist: a375es_a.hs + integer (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select (c).h + 1 from a375es_w
+ERROR 42883: operator does not exist: a375es_a.hs + integer (at 14)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select lower(r) + 1 from a375es_w
+ERROR 42883: operator does not exist: a375es_a.hs + integer (at 17)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select a375es_g(h) + 1 from a375es_w
+ERROR 42883: operator does not exist: a375es_a.hs + integer (at 20)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select k from (select h as k from a375es_w) s where k = 1
+ERROR 42883: operator does not exist: a375es_a.hs = integer (at 55)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> select '{"a=>1"}'::a375es_a.hs[], 'nonsense'::a375es_b.hstore
+ERROR 42704: type "a375es_b.hstore" does not exist (at 47)
+
+> select pg_get_functiondef('a375es_f'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.a375es_f(a375es_a.hs)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT a375es_b.fetchval($1, 'x'::text) AS fetchval;
+END
+
+-- SELECT 1
+
+> select pg_get_viewdef('a375es_v'::regclass)
+pg_get_viewdef:text
+ SELECT (h OPERATOR(a375es_b.->) 'x'::text) AS x,
+    a375es_b.akeys(h) AS k
+   FROM a375es_u;
+-- SELECT 1
+
+> insert into a375es_u (h) values ('x=>9')
+-- INSERT 0 1
+
+> create type a375es_b.hs as (i int)
+-- CREATE TYPE
+
+> alter type a375es_a.hs set schema a375es_b
+ERROR 42710: type "hs" already exists in schema "a375es_b"
+
+> drop type a375es_b.hs
+-- DROP TYPE
+
+> alter extension hstore set schema a375es_a
+ERROR 0A000: extension "hstore" does not support SET SCHEMA
+DETAIL: type a375es_a.hs is not in the extension's schema "a375es_b"
+
+> alter type a375es_a.hs set schema a375es_b
+-- ALTER TYPE
+
+> alter type a375es_b.hs rename to hstore
+-- ALTER TYPE
+
+> drop table a375es_w
+-- DROP TABLE
+
+> drop type a375es_c, a375es_r cascade
+-- DROP TYPE
+
+> drop aggregate a375es_g(a375es_b.hstore)
+-- DROP AGGREGATE
 
 > alter extension hstore set schema a375es_b
 -- ALTER EXTENSION
