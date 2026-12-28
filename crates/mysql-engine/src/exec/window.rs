@@ -4,7 +4,7 @@ use super::sort::{Sorter, compare};
 use super::spill::{Kept, List, Reader};
 use super::work::Charge;
 use super::{Block, Cx, one_key, stored};
-use crate::plan::{Edge, Expr, Order, Window, WindowFunction, WindowKind};
+use crate::plan::{Edge, Expr, ExprKind, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
 use mysql_types::agg::{State, Window as Ranking};
 use mysql_types::{Collation, Error, Result, Row, Type, Value, cast};
@@ -41,12 +41,18 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
             let mut key = Vec::with_capacity(by.len());
             key.push(Value::bytes(partition));
             for o in &w.order {
-                key.push(block.value(cx, &o.expr, &row).await?);
+                let mut v = block.value(cx, &o.expr, &row).await?;
+                stored(&mut v, &o.expr.ty);
+                key.push(v);
             }
             // Behind the row: each function's arguments, and its edges.
             let mut asked = Vec::new();
             for f in &w.functions {
-                asked.extend(block.values(cx, f.args(), &row).await?);
+                let mut args = block.values(cx, f.args(), &row).await?;
+                // (An aggregate of a constant has nothing of a row in it, and all its digits.)
+                let constant = |e: &Expr| matches!((&f.kind, &e.kind), (WindowKind::Aggregate(_), ExprKind::Const(_)));
+                args.iter_mut().zip(f.args()).filter(|(_, e)| !constant(e)).for_each(|(v, e)| stored(v, &e.ty));
+                asked.append(&mut args);
                 for e in [&f.frame.start, &f.frame.end] {
                     asked.push(match e {
                         Edge::Value(e, _) => block.value(cx, e, &row).await?,

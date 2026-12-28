@@ -208,7 +208,8 @@ pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
     Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), rows.table.name, rows.table.indexes[index].name))
 }
 
-/// What the columns without a value get.
+/// What the columns without a value get. An error is one only for a row that needs it: a table of a dump may have a default of
+/// '0000-00-00', which a strict mode refuses, and its rows can be changed all the same.
 struct Defaults {
     values: Vec<Result<Value>>,
 }
@@ -220,7 +221,7 @@ impl Defaults {
                 _ if c.auto_increment => Ok(Value::Null),
                 Some(DefaultValue::Null) => Ok(Value::Null),
                 Some(DefaultValue::Now(_)) => Ok(now(ty, env)?),
-                Some(DefaultValue::Text { .. }) => Ok(text_default(c, ty, env)?),
+                Some(DefaultValue::Text { .. }) => text_default(c, ty, env),
                 // The row's rules give these, from the row.
                 Some(DefaultValue::Expr(_)) => Ok(Value::Null),
                 _ if c.generated.is_some() => Ok(Value::Null),
@@ -232,8 +233,11 @@ impl Defaults {
     }
 
     /// The default, or NULL where there is none: what a BEFORE trigger sees, and may still change.
-    fn or_null(&self, at: usize) -> Value {
-        self.values[at].clone().unwrap_or(Value::Null)
+    fn or_null(&self, at: usize) -> Result<Value> {
+        match &self.values[at] {
+            Err(e) if e.code != 1364 => Err(Error::new(e.code, e.message.clone())),
+            v => Ok(v.as_ref().map_or(Value::Null, Value::clone)),
+        }
     }
 
     /// The default, or in a lax mode the type's zero with a warning.
@@ -422,7 +426,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 continue;
             }
             if !given[at] {
-                row[at] = if fires { defaults.or_null(at) } else { defaults.of(at, &types[at], cx.env)? };
+                row[at] = if fires { defaults.or_null(at)? } else { defaults.of(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
                 row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
                 if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
@@ -767,7 +771,8 @@ async fn assigned(cx: &mut Cx<'_>, expressions: &mut Expressions, at: usize, giv
         Given::Value(_) if c.generated.is_some() => Err(not_yours(&me.rows.table, c)),
         Given::Value(e) => {
             let v = expressions.value(cx, e, row).await?;
-            let v = cast::store(&v, &e.ty, ty, &c.name, cx.env)?;
+            // (`SET d = d` keeps what a stricter mode refuses, a zero date.)
+            let v = if matches!(e.kind, crate::plan::ExprKind::Slot(_)) && v == row[at] && e.ty == *ty { v } else { cast::store(&v, &e.ty, ty, &c.name, cx.env)? };
             // A trigger may still give it another.
             if me.fires(true, RowEvent::Update) { Ok(v) } else { not_null(v, c, ty, false, cx.env) }
         }

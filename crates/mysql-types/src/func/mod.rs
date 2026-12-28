@@ -10,7 +10,7 @@ mod json;
 mod look;
 mod math;
 mod misc;
-mod op;
+pub(crate) mod op;
 mod pike;
 mod regexp;
 mod schema;
@@ -140,6 +140,15 @@ pub struct Call {
     pub(crate) data: Option<Arc<dyn Any + Send + Sync>>,
     /// It goes through documents level by level.
     deep: bool,
+    /// Its number goes straight into a text column, with the digits it has: `COALESCE(n, 0)` is `0` there, and not the `0.00` of its type.
+    pub kept: bool,
+}
+
+impl Call {
+    /// `LEAST(t, 5) + 0`: of a time and a number it is a text, but where a number is asked for the two are compared as numbers.
+    pub fn compares_numbers(&mut self) {
+        self.ty = Type::double();
+    }
 }
 
 impl fmt::Debug for Call {
@@ -198,7 +207,7 @@ pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
     let mut call = Call {
         def, args, ty: Type::new(Kind::Null), coercibility: Coercibility::Numeric, nullable,
         collation: env.collation, text: name.to_string(), data: None,
-        deep: def.name.contains("json") || matches!(def.name, "->" | "->>" | "member of"),
+        deep: def.name.contains("json") || matches!(def.name, "->" | "->>" | "member of"), kept: false,
     };
     (def.bind)(&mut call, env)?;
     Ok(call)
@@ -267,6 +276,15 @@ impl Call {
         // A long text is gone through in one piece: whether the statement is to end is asked before each.
         env.work.before(args.iter().map(|a| if let Value::Bytes(b) = a { b.len() } else { 0 }).sum())?;
         match (self.def.eval)(self, args, env) {
+            // (A calculation that comes to nothing has no digits at all, but for a sum of two zeros.)
+            Ok(Value::Decimal(d)) if self.kept => {
+                let bare = d.is_zero() && match self.def.name {
+                    "-" | "*" | "/" | "%" => true,
+                    "+" => !args.iter().all(|a| matches!(a, Value::Decimal(d) if d.is_zero()) || matches!(a, Value::Int(0) | Value::UInt(0))),
+                    _ => false,
+                };
+                Ok(Value::Decimal(if bare { crate::Decimal::ZERO } else { d }))
+            }
             // Only what chooses hands a number on as it is, `1` of a DECIMAL(3, 2).
             Ok(Value::Decimal(d)) if !matches!(self.def.name, "if" | "case" | "nullif") => Ok(Value::Decimal(d.padded(self.ty.scale))),
             Ok(v) => env.work.done(v, args),

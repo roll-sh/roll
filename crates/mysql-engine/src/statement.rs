@@ -385,7 +385,7 @@ impl Session {
         let grown = self.grown.mark();
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_) | What::Values(..)), lets_go)), false);
-        let mut assigns = false;
+        let (mut assigns, mut anew) = (false, false);
         let engine = self.engine.clone();
         let (mut waits, mut since) = (engine.turns.line.middle(), None);
         loop {
@@ -432,12 +432,17 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
+                b.anew = anew;
                 // (Whatever becomes of the text: see `bounds`.)
                 let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)));
                 match bound.unwrap_or_else(|e| Err(Fail::Error(e))) {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
+                        vec![]
+                    }
+                    Ok(_) if b.timed && b.unfit && !anew => {
+                        anew = true;
                         vec![]
                     }
                     // It is planned once more with what it wanted to know.
@@ -940,6 +945,8 @@ impl Session {
             S::Insert(i) => Some(What::Insert(i)),
             S::Update(u) => Some(What::Update(u)),
             S::Delete(d) => Some(What::Delete(d)),
+            // (`CREATE TABLE … SELECT IFNULL(b, ?)`: who isn't told that b is a BIGINT sends a double, and the new column is one.)
+            S::CreateTable(c) => c.query.as_ref().map(|q| What::Query(q)),
             _ => None,
         };
         if let Some(what) = change.filter(|_| parsed.params > 0) {

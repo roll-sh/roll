@@ -360,3 +360,22 @@ fn expr_here(e: &mut Expr, f: &mut impl Names) {
         }
     }
 }
+
+/// How often a query names a table, wherever in it.
+pub fn named(q: &Query, table: &str) -> usize {
+    struct Count<'a>(&'a str, usize);
+    impl Names for Count<'_> {
+        fn column(&mut self, _: &mut ColumnName) {}
+        fn table(&mut self, t: &mut NamedTable) {
+            self.1 += (t.name.schema.is_none() && crate::catalog::same_name(&t.name.name.name, self.0)) as usize;
+        }
+        fn items(&mut self, _: &mut Vec<SelectItem>) {}
+        fn join(&mut self, _: &mut Join) {}
+        fn whole(&mut self, t: &ObjectName) {
+            self.1 += (t.schema.is_none() && crate::catalog::same_name(&t.name.name, self.0)) as usize;
+        }
+    }
+    let mut count = Count(table, 0);
+    names(&mut q.clone(), &mut count);
+    count.1
+}

@@ -308,6 +308,15 @@ in `tests/compat/pending.txt`.
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
   with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
   that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
+- **A row can be read a moment before it is stored, by a transaction that holds a lock. MySQL doesn't do that by
+  default.** A commit gives up its locks before object storage has it, so that nobody waits for storage in line. Who is
+  given a lock meanwhile sees that commit, in plain reads after it too, and is answered at its own end, `COMMIT` or
+  `ROLLBACK`, once the commit is stored. If the node is lost in those milliseconds, such a row never was: the client gets
+  error 1053 or finds its connection gone, whichever way it ends the transaction. So what a transaction with a lock
+  read is certain once its end is answered; a client that closes the connection instead is told nothing. Everybody else
+  reads only what is stored. A locking read outside a transaction is over only then too, but if its answer is longer
+  than 32 KB, its first rows are sent before. MySQL has its log on disk before it lets go of the locks
+  (`sync_binlog` and `innodb_flush_log_at_trx_commit` at 1).
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -577,43 +586,111 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 - What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
   the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
 - `SET column = ?` stores what was sent, as a literal would be stored.
+- What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
+  stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
+- So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
+  `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT) has those of the type, and so has what is kept
+  in a table on the way (see "The digits of a quotient").
 - A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
   `IF` and `CASE` only where a row gets to it.
+- Beside a DATE a value that is no date is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. Where another value of
+  the statement that is compared with a DATE has a time too, or is the number 0, it comes before all days: `d BETWEEN '' AND
+  '2024-02-29 12:00'` and `d >= '' AND d <= '2024-02-29 12:00'` find what is up to then. (MySQL prepares the statement anew for
+  such a value. After that `d = ''` is an error there; here it finds nothing. And '2024-02-30' as the beginning is before all days
+  there without an index on `d` and finds nothing with one; here it is always before all days.)
 - `PREPARE` tells the client these types. mysql2 for Node sends whole numbers as integers where it is told of one.
 
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
 
-**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with:
-a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
-stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
-BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
-doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it.
-That isn't copied.
+**The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
+digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
+`tests/compat/sql/query/calculated_digits.sql`, and `calculated_digits_by_plan.sql` for larger tables):
+
+- A derived table, a view and a WITH are a part of the query around them and have all digits. They have the shown ones with DISTINCT,
+  GROUP BY, an aggregate, HAVING, LIMIT, UNION, a window function, no FROM, a subquery or `@v :=` in the select list, LATERAL,
+  `ALGORITHM = TEMPTABLE` and `NO_MERGE`; and in a subquery of an INSERT, UPDATE or DELETE. A condition on such a table alone still compares all digits.
+- INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself. (One row that is
+  found by a whole key, `WHERE id = 3`, has all of them there too.)
+- GROUP BY adds up and compares the shown digits where no index has the order of the groups. (Without an aggregate, a whole key of the only
+  table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
+- ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
+  show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
+- `c IN (SELECT a / b …)` and EXISTS compare the shown digits; in an UPDATE, a `DELETE … LIMIT` and a `DELETE t FROM …` all of them.
+
+MySQL itself decides the last one by its plan: the same statement finds other rows on a small table than on a large one; ours always does
+what it does on large ones. With `c` 0.3333 in one row and 0.333333333 in another, `DELETE FROM t WHERE c IN (SELECT a / b FROM r)`
+deletes the first of them here, and in MySQL from some hundred rows on or with an index; on ten rows without one MySQL deletes the second.
+A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits.
+`optimizer_switch` changes none of this here.
+
+**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
+whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
+FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
+year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
+
+**A DOUBLE that is too long for a text column** isn't shortened to fit, as MySQL does it in every mode (1e10 in a VARCHAR(8) is `1e10` there,
+12345.678 is `12345.68`). In strict mode it is refused here, with 1406. Without strict mode it is cut like any other text, with warning 1265,
+and what is left is another number: 1e10 becomes `10000000`.
+
+**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
+Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
+
+- **A text read as a number.** Of a TEXT or BLOB column anything goes, and is the number it begins with, or 0. Of any other column,
+  and of a text that was computed, what is no number from beginning to end is refused. (8.4.13 takes some words of a VARCHAR for 0, by
+  their length: of four bytes in a column of more than 255 bytes, `'blue'` for one, and of two in a VARCHAR(63). That isn't copied.)
+  What COALESCE chose, and a query that stands beside a number by itself, are never refused.
+- **A number column with an index is asked for the number that the text says**, and only the rows that have it are compared with it.
+  So `DELETE m FROM m LEFT JOIN p ON p.id = m.v WHERE p.id IS NULL`, `NOT EXISTS` and `NOT IN (SELECT id …)` clean up whatever
+  is in `v`. (Of the first two a word is refused where p has a row 0.)
+- **A constant that is no date, time or number** beside a column of those, also in NULLIF, GREATEST, LEAST and lists, and what
+  COALESCE, IF and CASE chose when it's compared with a date, also in a list with dates and texts. A list of several is read where the
+  column beside it is NULL too (`d IN (v, '1999-12-31')`). Among several rows,
+  `(y, 1) IN (('x', 1), (2, 2))`, before a row is read; in `NOT IN` where a row gets there. A text read as a time has to be one from beginning to end.
+- **A number that is written beside a TIMESTAMP** and is outside of 1970 to 2038, or a day that isn't there (`ts > 20240230`). A text there
+  isn't refused: `ts <= '9999-12-31'` works.
+- **An integer or a YEAR of another table that is no date**, where it is looked up in an index of the dates. Without one the two are
+  compared as numbers, and nothing is refused; nor where the dates are read first, `dates LEFT JOIN numbers`.
+- **The parts of a condition that are constant all through** before a row is read, whether one gets there or not. Not what stands
+  in an IF, CASE or COALESCE that asks a column.
+
+Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found before the constant that fails; a JSON column in a BETWEEN with texts, a text in `(h, 1) IN (('x', 1))` beside a TIME, beside a BIT column in rows that aren't
+reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
+mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
+
+**A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
+table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
+
+**A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
+where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole
+number it is a BIGINT UNSIGNED, and a DECIMAL(20,0) in MySQL: a negative value that is inserted later is refused with 1264.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
 operator value` isn't among them, whether the value is written, a variable or sent. Of 4,955 changes at random over such
-columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
+columns 8 were of these kinds.
 
 | Condition | MySQL refuses because |
 | --- | --- |
-| `ti IN (1e0, 0x32, da, f)`, `dt IN (dt, en, vb)`, `vb NOT IN (en, ts)`, `v IN (v, '25:61:00')` with a date's type on the left: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
-| `o.i NOT IN (o.ts, o.u, t.v, …)` | a text in the list is no number |
-| `i = da` between an integer and a DATE column, in a join, a list or a subquery (`u IN (SELECT da …)`) | the integer is no date |
+| `ti IN (1e0, 0x32, da, f)`, `vb NOT IN (en, ts)`, `COALESCE(w, TIME '10:00') IN (w, 'abc', ti, da)`, `v IN (v, '25:61:00')` with a date's type on the left, `CONCAT(da) IN (da, v)` where da is NULL: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
+| `TIME '10:00' NOT IN (o.i, @s, …)` in a row where `o.i` is NULL | a text in the list is no time |
 | `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
 | `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
-| `NULLIF(da, 2) <> v` | 2 is no date |
 | `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
 | `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
+| `(d, 1) IN ((v, 1), …)` in a row where `d` is NULL | `v` is no date |
 | a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
-| `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
+| `id > 0 OR ti < ?` with a text that is no time | it looks at the value although no row gets there |
 
-Queries over the same mixtures answer with other rows in 50 of 2,400 at random: a text or an ENUM column beside a date
-column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), and `i IN (SELECT da …)`. Compare columns of
-one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
+Queries over the same mixtures answer with other rows in 51 of 2,400 at random: a text or an ENUM column beside a date
+column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), `i IN (SELECT da …)`, and LEAST of a date and what is none where a
+number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
 `tests/compat/sql/review`, and listed in `pending.txt`.
+
+**An UPDATE that reads its own table in a derived table's sub-select** is done here, with the values the table had before it:
+`UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open
+the table a second time there. Without the inner sub-select both do it.
 
 ### What a function may take
 

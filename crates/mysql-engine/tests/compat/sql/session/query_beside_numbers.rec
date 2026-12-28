@@ -1,0 +1,842 @@
+>>> fa0dc68c s1 CREATE TABLE a (id INT PRIMARY KEY, z INT, i INT, b BIGINT, n DECIMAL(8,2), f DOUBLE, y YEAR, w BIT(
+  ok 0
+>>> ff3560a6 s1 INSERT INTO a VALUES (1,0,1,1,1,1,2001,1,'1'),(2,0,2,2,2,2,2002,2,'2'),(3,0,0,0,0,0,0,0,'0')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4e936b27 s1 CREATE TABLE k LIKE a
+  ok 0
+>>> ae908205 s1 ALTER TABLE k ADD KEY (i), ADD KEY (n), ADD KEY (f)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 36592fc1 s1 INSERT INTO k SELECT * FROM a
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6cfea8c1 s1 CREATE TABLE x (id INT PRIMARY KEY, s VARCHAR(20))
+  ok 0
+>>> 84f4afaf s1 INSERT INTO x VALUES (1, 'x')
+  ok 1
+>>> 2bc0fd37 s1 CREATE TABLE x2 (id INT PRIMARY KEY, s VARCHAR(20))
+  ok 0
+>>> 6f26419f s1 INSERT INTO x2 VALUES (1, '2x')
+  ok 1
+>>> d65254db s1 CREATE TABLE ok (id INT PRIMARY KEY, s VARCHAR(20))
+  ok 0
+>>> cc1a1b45 s1 INSERT INTO ok VALUES (1, '2')
+  ok 1
+>>> e9cbfabf s1 CREATE TABLE em (id INT PRIMARY KEY, s VARCHAR(20))
+  ok 0
+>>> 3ea64b95 s1 INSERT INTO em VALUES (1, '')
+  ok 1
+>>> f6521713 s1 UPDATE a SET z = z WHERE i = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 14fe5f65 s1 UPDATE a SET z = z WHERE i = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0d6d9901 s1 UPDATE a SET z = z WHERE i = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 145031ed s1 UPDATE a SET z = z WHERE i = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a7cabdde s1 UPDATE a SET z = z WHERE i <> (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e18972fe s1 UPDATE a SET z = z WHERE i <> (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7c45ec16 s1 UPDATE a SET z = z WHERE i <> (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> aa2c1766 s1 UPDATE a SET z = z WHERE i <> (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 29966bea s1 UPDATE a SET z = z WHERE i < (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d0ca832 s1 UPDATE a SET z = z WHERE i < (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 25b86e72 s1 UPDATE a SET z = z WHERE i < (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a0789c5a s1 UPDATE a SET z = z WHERE i < (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a7de2403 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x) = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9eabefd5 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x2) = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> abeb3251 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM ok) = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1468eddd s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM em) = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dab03a18 s1 UPDATE a SET z = z WHERE i + 0 = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 08288200 s1 UPDATE a SET z = z WHERE i + 0 = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5c33af7c s1 UPDATE a SET z = z WHERE i + 0 = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dc232b6c s1 UPDATE a SET z = z WHERE i + 0 = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 35c6a86e s1 UPDATE a SET z = z WHERE i = (SELECT s FROM x WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c3eb58de s1 UPDATE a SET z = z WHERE i = (SELECT s FROM x2 WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4d16dc62 s1 UPDATE a SET z = z WHERE i = (SELECT s FROM ok WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 66907f7a s1 UPDATE a SET z = z WHERE i = (SELECT s FROM em WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5f5292fa s1 UPDATE a SET z = z WHERE i = (SELECT s FROM x WHERE x.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f57cf798 s1 UPDATE a SET z = z WHERE i = (SELECT s FROM x2 WHERE x2.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cbd6b0ec s1 UPDATE a SET z = z WHERE i = (SELECT s FROM ok WHERE ok.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fa8d0bd0 s1 UPDATE a SET z = z WHERE i = (SELECT s FROM em WHERE em.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 20f3e37d s1 UPDATE a SET z = z WHERE i BETWEEN 0 AND (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3635efaf s1 UPDATE a SET z = z WHERE i BETWEEN 0 AND (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> d938d76f s1 UPDATE a SET z = z WHERE i BETWEEN 0 AND (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> f125ed6b s1 UPDATE a SET z = z WHERE i BETWEEN 0 AND (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cae2cbb3 s1 UPDATE a SET z = z WHERE i IN ((SELECT MAX(s) FROM x), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e77d48c5 s1 UPDATE a SET z = z WHERE i IN ((SELECT MAX(s) FROM x2), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 96075c05 s1 UPDATE a SET z = z WHERE i IN ((SELECT MAX(s) FROM ok), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d8f9da09 s1 UPDATE a SET z = z WHERE i IN ((SELECT MAX(s) FROM em), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7fb364aa s1 UPDATE a SET z = z WHERE i = ANY (SELECT s FROM x)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dca83e72 s1 UPDATE a SET z = z WHERE i = ANY (SELECT s FROM x2)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 5f347c32 s1 UPDATE a SET z = z WHERE i = ANY (SELECT s FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d9f4aa1a s1 UPDATE a SET z = z WHERE i = ANY (SELECT s FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4076ab7a s1 UPDATE a SET z = z WHERE i = CONCAT((SELECT MAX(s) FROM x))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 32de2178 s1 UPDATE a SET z = z WHERE i = CONCAT((SELECT MAX(s) FROM x2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 9bf57324 s1 UPDATE a SET z = z WHERE i = CONCAT((SELECT MAX(s) FROM ok))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 471ca5c0 s1 UPDATE a SET z = z WHERE i = CONCAT((SELECT MAX(s) FROM em))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5d193c7e s1 UPDATE a SET z = z WHERE id = 99 AND i = (SELECT MAX(s) FROM x) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c82aca66 s1 UPDATE a SET z = z WHERE id = 99 AND i = (SELECT MAX(s) FROM x2) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f18acfba s1 UPDATE a SET z = z WHERE id = 99 AND i = (SELECT MAX(s) FROM ok) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3c4d4efa s1 UPDATE a SET z = z WHERE id = 99 AND i = (SELECT MAX(s) FROM em) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dc26a0b0 s1 UPDATE a SET z = z WHERE b = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3da127e8 s1 UPDATE a SET z = z WHERE b = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2c2d7634 s1 UPDATE a SET z = z WHERE b = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a52e4a74 s1 UPDATE a SET z = z WHERE b = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3fd9d39f s1 UPDATE a SET z = z WHERE b <> (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fb58d029 s1 UPDATE a SET z = z WHERE b <> (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 18d96b0d s1 UPDATE a SET z = z WHERE b <> (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f27d6971 s1 UPDATE a SET z = z WHERE b <> (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a07be071 s1 UPDATE a SET z = z WHERE b < (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 788a5d1b s1 UPDATE a SET z = z WHERE b < (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 57b581c3 s1 UPDATE a SET z = z WHERE b < (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c39765a7 s1 UPDATE a SET z = z WHERE b < (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2f8fa1b6 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x) = b
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> eac23b9c s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x2) = b
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c5ceafa8 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM ok) = b
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2e4c6b34 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM em) = b
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bd3cd68b s1 UPDATE a SET z = z WHERE b + 0 = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> de1da16d s1 UPDATE a SET z = z WHERE b + 0 = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8273c979 s1 UPDATE a SET z = z WHERE b + 0 = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 28c29015 s1 UPDATE a SET z = z WHERE b + 0 = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6d5a9095 s1 UPDATE a SET z = z WHERE b = (SELECT s FROM x WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 81bd6a63 s1 UPDATE a SET z = z WHERE b = (SELECT s FROM x2 WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c9e8210b s1 UPDATE a SET z = z WHERE b = (SELECT s FROM ok WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 274e1f6f s1 UPDATE a SET z = z WHERE b = (SELECT s FROM em WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c30ec387 s1 UPDATE a SET z = z WHERE b = (SELECT s FROM x WHERE x.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b7feda0d s1 UPDATE a SET z = z WHERE b = (SELECT s FROM x2 WHERE x2.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d623158d s1 UPDATE a SET z = z WHERE b = (SELECT s FROM ok WHERE ok.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fab2ef19 s1 UPDATE a SET z = z WHERE b = (SELECT s FROM em WHERE em.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8381b71e s1 UPDATE a SET z = z WHERE b BETWEEN 0 AND (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0293d2be s1 UPDATE a SET z = z WHERE b BETWEEN 0 AND (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b36fd456 s1 UPDATE a SET z = z WHERE b BETWEEN 0 AND (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e155ffa6 s1 UPDATE a SET z = z WHERE b BETWEEN 0 AND (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2c96a29c s1 UPDATE a SET z = z WHERE b IN ((SELECT MAX(s) FROM x), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 41558cb4 s1 UPDATE a SET z = z WHERE b IN ((SELECT MAX(s) FROM x2), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d0555744 s1 UPDATE a SET z = z WHERE b IN ((SELECT MAX(s) FROM ok), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f5406f3c s1 UPDATE a SET z = z WHERE b IN ((SELECT MAX(s) FROM em), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a67f1d27 s1 UPDATE a SET z = z WHERE b = ANY (SELECT s FROM x)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 33499381 s1 UPDATE a SET z = z WHERE b = ANY (SELECT s FROM x2)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 40fc2f35 s1 UPDATE a SET z = z WHERE b = ANY (SELECT s FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2f02d6a9 s1 UPDATE a SET z = z WHERE b = ANY (SELECT s FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f80d5889 s1 UPDATE a SET z = z WHERE b = CONCAT((SELECT MAX(s) FROM x))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bafeec61 s1 UPDATE a SET z = z WHERE b = CONCAT((SELECT MAX(s) FROM x2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> c138d771 s1 UPDATE a SET z = z WHERE b = CONCAT((SELECT MAX(s) FROM ok))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 29e9c0e9 s1 UPDATE a SET z = z WHERE b = CONCAT((SELECT MAX(s) FROM em))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 46f56181 s1 UPDATE a SET z = z WHERE id = 99 AND b = (SELECT MAX(s) FROM x) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4e06dcd3 s1 UPDATE a SET z = z WHERE id = 99 AND b = (SELECT MAX(s) FROM x2) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6f5c1707 s1 UPDATE a SET z = z WHERE id = 99 AND b = (SELECT MAX(s) FROM ok) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1364f32b s1 UPDATE a SET z = z WHERE id = 99 AND b = (SELECT MAX(s) FROM em) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 92183284 s1 UPDATE a SET z = z WHERE n = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f4eccdd4 s1 UPDATE a SET z = z WHERE n = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> acaa0758 s1 UPDATE a SET z = z WHERE n = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b1eaa2f0 s1 UPDATE a SET z = z WHERE n = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e2544443 s1 UPDATE a SET z = z WHERE n <> (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 26948515 s1 UPDATE a SET z = z WHERE n <> (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 65c230f1 s1 UPDATE a SET z = z WHERE n <> (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4c134ddd s1 UPDATE a SET z = z WHERE n <> (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f0a49125 s1 UPDATE a SET z = z WHERE n < (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> daa04747 s1 UPDATE a SET z = z WHERE n < (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d138c7f7 s1 UPDATE a SET z = z WHERE n < (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 17f40703 s1 UPDATE a SET z = z WHERE n < (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 61c10a3a s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a65ca408 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x2) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8a337dbc s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM ok) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7c1a3930 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM em) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2d657eaf s1 UPDATE a SET z = z WHERE n + 0 = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 97c11e79 s1 UPDATE a SET z = z WHERE n + 0 = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3743949d s1 UPDATE a SET z = z WHERE n + 0 = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9e5554c1 s1 UPDATE a SET z = z WHERE n + 0 = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d8499889 s1 UPDATE a SET z = z WHERE n = (SELECT s FROM x WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> eb650fcf s1 UPDATE a SET z = z WHERE n = (SELECT s FROM x2 WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a4de4f9f s1 UPDATE a SET z = z WHERE n = (SELECT s FROM ok WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 97e0554b s1 UPDATE a SET z = z WHERE n = (SELECT s FROM em WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c97df05b s1 UPDATE a SET z = z WHERE n = (SELECT s FROM x WHERE x.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0f4bfe81 s1 UPDATE a SET z = z WHERE n = (SELECT s FROM x2 WHERE x2.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6f812781 s1 UPDATE a SET z = z WHERE n = (SELECT s FROM ok WHERE ok.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5cba518d s1 UPDATE a SET z = z WHERE n = (SELECT s FROM em WHERE em.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9c6aa6aa s1 UPDATE a SET z = z WHERE n BETWEEN 0 AND (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 11252472 s1 UPDATE a SET z = z WHERE n BETWEEN 0 AND (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 93b16232 s1 UPDATE a SET z = z WHERE n BETWEEN 0 AND (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 0e71901a s1 UPDATE a SET z = z WHERE n BETWEEN 0 AND (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d6ab77e8 s1 UPDATE a SET z = z WHERE n IN ((SELECT MAX(s) FROM x), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> aeeaf2b8 s1 UPDATE a SET z = z WHERE n IN ((SELECT MAX(s) FROM x2), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 22bfdfe0 s1 UPDATE a SET z = z WHERE n IN ((SELECT MAX(s) FROM ok), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cbd528a0 s1 UPDATE a SET z = z WHERE n IN ((SELECT MAX(s) FROM em), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fc5db233 s1 UPDATE a SET z = z WHERE n = ANY (SELECT s FROM x)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> eb5f9f05 s1 UPDATE a SET z = z WHERE n = ANY (SELECT s FROM x2)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 650cd6a1 s1 UPDATE a SET z = z WHERE n = ANY (SELECT s FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ebeea60d s1 UPDATE a SET z = z WHERE n = ANY (SELECT s FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 69f66365 s1 UPDATE a SET z = z WHERE n = CONCAT((SELECT MAX(s) FROM x))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 259587f5 s1 UPDATE a SET z = z WHERE n = CONCAT((SELECT MAX(s) FROM x2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> d02e029d s1 UPDATE a SET z = z WHERE n = CONCAT((SELECT MAX(s) FROM ok))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bb27a4dd s1 UPDATE a SET z = z WHERE n = CONCAT((SELECT MAX(s) FROM em))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ce3aefad s1 UPDATE a SET z = z WHERE id = 99 AND n = (SELECT MAX(s) FROM x) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8013b557 s1 UPDATE a SET z = z WHERE id = 99 AND n = (SELECT MAX(s) FROM x2) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 666c8d93 s1 UPDATE a SET z = z WHERE id = 99 AND n = (SELECT MAX(s) FROM ok) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e1aa8b8f s1 UPDATE a SET z = z WHERE id = 99 AND n = (SELECT MAX(s) FROM em) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2a9cdf6c s1 UPDATE a SET z = z WHERE f = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a3ce5bcc s1 UPDATE a SET z = z WHERE f = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> abe2e800 s1 UPDATE a SET z = z WHERE f = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2dca4ea8 s1 UPDATE a SET z = z WHERE f = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bfa4fccb s1 UPDATE a SET z = z WHERE f <> (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e811d82d s1 UPDATE a SET z = z WHERE f <> (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 764877b9 s1 UPDATE a SET z = z WHERE f <> (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 48d64f55 s1 UPDATE a SET z = z WHERE f <> (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2f2c4c2d s1 UPDATE a SET z = z WHERE f < (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 232af65f s1 UPDATE a SET z = z WHERE f < (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a09eb89f s1 UPDATE a SET z = z WHERE f < (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 439c5c5b s1 UPDATE a SET z = z WHERE f < (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a8b6fe2 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x) = f
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af2709b0 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x2) = f
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0207b254 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM ok) = f
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 734fd388 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM em) = f
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4c395627 s1 UPDATE a SET z = z WHERE f + 0 = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 17714e81 s1 UPDATE a SET z = z WHERE f + 0 = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2523ea35 s1 UPDATE a SET z = z WHERE f + 0 = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 132a91a9 s1 UPDATE a SET z = z WHERE f + 0 = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 667bdf21 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM x WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed34d237 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM x2 WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af15fd77 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM ok WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> df2aae73 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM em WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6a16b003 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM x WHERE x.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2619d429 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM x2 WHERE x2.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed78aa29 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM ok WHERE ok.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c2726435 s1 UPDATE a SET z = z WHERE f = (SELECT s FROM em WHERE em.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 19e2eb42 s1 UPDATE a SET z = z WHERE f BETWEEN 0 AND (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b8d1ad5a s1 UPDATE a SET z = z WHERE f BETWEEN 0 AND (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 37f3854a s1 UPDATE a SET z = z WHERE f BETWEEN 0 AND (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 360ce822 s1 UPDATE a SET z = z WHERE f BETWEEN 0 AND (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 57e92070 s1 UPDATE a SET z = z WHERE f IN ((SELECT MAX(s) FROM x), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1c9f6290 s1 UPDATE a SET z = z WHERE f IN ((SELECT MAX(s) FROM x2), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d1118308 s1 UPDATE a SET z = z WHERE f IN ((SELECT MAX(s) FROM ok), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1122d038 s1 UPDATE a SET z = z WHERE f IN ((SELECT MAX(s) FROM em), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c5469d4b s1 UPDATE a SET z = z WHERE f = ANY (SELECT s FROM x)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 458181ad s1 UPDATE a SET z = z WHERE f = ANY (SELECT s FROM x2)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> d3b82139 s1 UPDATE a SET z = z WHERE f = ANY (SELECT s FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a645f8d5 s1 UPDATE a SET z = z WHERE f = ANY (SELECT s FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ba4067cd s1 UPDATE a SET z = z WHERE f = CONCAT((SELECT MAX(s) FROM x))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a42ef7ed s1 UPDATE a SET z = z WHERE f = CONCAT((SELECT MAX(s) FROM x2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e19be825 s1 UPDATE a SET z = z WHERE f = CONCAT((SELECT MAX(s) FROM ok))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 53419695 s1 UPDATE a SET z = z WHERE f = CONCAT((SELECT MAX(s) FROM em))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 49673f15 s1 UPDATE a SET z = z WHERE id = 99 AND f = (SELECT MAX(s) FROM x) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6c71930f s1 UPDATE a SET z = z WHERE id = 99 AND f = (SELECT MAX(s) FROM x2) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b424191b s1 UPDATE a SET z = z WHERE id = 99 AND f = (SELECT MAX(s) FROM ok) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 31fdd727 s1 UPDATE a SET z = z WHERE id = 99 AND f = (SELECT MAX(s) FROM em) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f0888263 s1 UPDATE a SET z = z WHERE y = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d4ee5db5 s1 UPDATE a SET z = z WHERE y = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ff39b591 s1 UPDATE a SET z = z WHERE y = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 908d787d s1 UPDATE a SET z = z WHERE y = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0a642dae s1 UPDATE a SET z = z WHERE y <> (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 03dc798e s1 UPDATE a SET z = z WHERE y <> (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 3f5c30e6 s1 UPDATE a SET z = z WHERE y <> (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 329e56f6 s1 UPDATE a SET z = z WHERE y <> (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1cd794ba s1 UPDATE a SET z = z WHERE y < (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2114bc82 s1 UPDATE a SET z = z WHERE y < (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7e11d4c2 s1 UPDATE a SET z = z WHERE y < (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ca342aaa s1 UPDATE a SET z = z WHERE y < (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 58d48773 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x) = y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6d16f225 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x2) = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fa56fe21 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM ok) = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e2361f6d s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM em) = y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0adc7fc8 s1 UPDATE a SET z = z WHERE y + 0 = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 73b197b0 s1 UPDATE a SET z = z WHERE y + 0 = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d42fca6c s1 UPDATE a SET z = z WHERE y + 0 = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6d3b669c s1 UPDATE a SET z = z WHERE y + 0 = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 69f0895e s1 UPDATE a SET z = z WHERE y = (SELECT s FROM x WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9379548e s1 UPDATE a SET z = z WHERE y = (SELECT s FROM x2 WHERE id = 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 753d1e52 s1 UPDATE a SET z = z WHERE y = (SELECT s FROM ok WHERE id = 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 67e3e66a s1 UPDATE a SET z = z WHERE y = (SELECT s FROM em WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6d2be96a s1 UPDATE a SET z = z WHERE y = (SELECT s FROM x WHERE x.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7db457c8 s1 UPDATE a SET z = z WHERE y = (SELECT s FROM x2 WHERE x2.id < a.id + 9)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7e833a1c s1 UPDATE a SET z = z WHERE y = (SELECT s FROM ok WHERE ok.id < a.id + 9)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dce91bc0 s1 UPDATE a SET z = z WHERE y = (SELECT s FROM em WHERE em.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> febeb38d s1 UPDATE a SET z = z WHERE y BETWEEN 0 AND (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 87e14bbf s1 UPDATE a SET z = z WHERE y BETWEEN 0 AND (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 05550dff s1 UPDATE a SET z = z WHERE y BETWEEN 0 AND (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 34f90c3b s1 UPDATE a SET z = z WHERE y BETWEEN 0 AND (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7bd4d603 s1 UPDATE a SET z = z WHERE y IN ((SELECT MAX(s) FROM x), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ffcf9195 s1 UPDATE a SET z = z WHERE y IN ((SELECT MAX(s) FROM x2), 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 839da755 s1 UPDATE a SET z = z WHERE y IN ((SELECT MAX(s) FROM ok), 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d7f55c99 s1 UPDATE a SET z = z WHERE y IN ((SELECT MAX(s) FROM em), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 51d6041a s1 UPDATE a SET z = z WHERE y = ANY (SELECT s FROM x)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3906d1e2 s1 UPDATE a SET z = z WHERE y = ANY (SELECT s FROM x2)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 9603ea22 s1 UPDATE a SET z = z WHERE y = ANY (SELECT s FROM ok)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 557fe58a s1 UPDATE a SET z = z WHERE y = ANY (SELECT s FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 27955a6a s1 UPDATE a SET z = z WHERE y = CONCAT((SELECT MAX(s) FROM x))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> c9469f68 s1 UPDATE a SET z = z WHERE y = CONCAT((SELECT MAX(s) FROM x2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> f4a0ee14 s1 UPDATE a SET z = z WHERE y = CONCAT((SELECT MAX(s) FROM ok))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 521fa7f0 s1 UPDATE a SET z = z WHERE y = CONCAT((SELECT MAX(s) FROM em))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fd476d6e s1 UPDATE a SET z = z WHERE id = 99 AND y = (SELECT MAX(s) FROM x) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a6aa19d6 s1 UPDATE a SET z = z WHERE id = 99 AND y = (SELECT MAX(s) FROM x2) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5877146a s1 UPDATE a SET z = z WHERE id = 99 AND y = (SELECT MAX(s) FROM ok) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a98839aa s1 UPDATE a SET z = z WHERE id = 99 AND y = (SELECT MAX(s) FROM em) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e3b46dd5 s1 UPDATE a SET z = z WHERE w = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d8c275b7 s1 UPDATE a SET z = z WHERE w = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 62dad2e7 s1 UPDATE a SET z = z WHERE w = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 28f777b3 s1 UPDATE a SET z = z WHERE w = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e2747120 s1 UPDATE a SET z = z WHERE w <> (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3b3a4958 s1 UPDATE a SET z = z WHERE w <> (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 020241a4 s1 UPDATE a SET z = z WHERE w <> (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4ec404e4 s1 UPDATE a SET z = z WHERE w <> (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6bda5174 s1 UPDATE a SET z = z WHERE w < (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 16bc4904 s1 UPDATE a SET z = z WHERE w < (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4167e308 s1 UPDATE a SET z = z WHERE w < (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 21849e20 s1 UPDATE a SET z = z WHERE w < (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1ba5565d s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x) = w
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fc79240b s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM x2) = w
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2f599a4f s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM ok) = w
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a0a1bb83 s1 UPDATE a SET z = z WHERE (SELECT MAX(s) FROM em) = w
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 188ee126 s1 UPDATE a SET z = z WHERE w + 0 = (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d69e2bd6 s1 UPDATE a SET z = z WHERE w + 0 = (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f257a15e s1 UPDATE a SET z = z WHERE w + 0 = (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a595de1e s1 UPDATE a SET z = z WHERE w + 0 = (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 18c75160 s1 UPDATE a SET z = z WHERE w = (SELECT s FROM x WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ae4a5928 s1 UPDATE a SET z = z WHERE w = (SELECT s FROM x2 WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a943f868 s1 UPDATE a SET z = z WHERE w = (SELECT s FROM ok WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0bce4e30 s1 UPDATE a SET z = z WHERE w = (SELECT s FROM em WHERE id = 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2dea29f4 s1 UPDATE a SET z = z WHERE w = (SELECT s FROM x WHERE x.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 07765d2a s1 UPDATE a SET z = z WHERE w = (SELECT s FROM x2 WHERE x2.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3ef7a64e s1 UPDATE a SET z = z WHERE w = (SELECT s FROM ok WHERE ok.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b50f52a s1 UPDATE a SET z = z WHERE w = (SELECT s FROM em WHERE em.id < a.id + 9)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1b67919f s1 UPDATE a SET z = z WHERE w BETWEEN 0 AND (SELECT MAX(s) FROM x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b7aea29 s1 UPDATE a SET z = z WHERE w BETWEEN 0 AND (SELECT MAX(s) FROM x2)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b8fb850d s1 UPDATE a SET z = z WHERE w BETWEEN 0 AND (SELECT MAX(s) FROM ok)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 929f8371 s1 UPDATE a SET z = z WHERE w BETWEEN 0 AND (SELECT MAX(s) FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 63de3ee1 s1 UPDATE a SET z = z WHERE w IN ((SELECT MAX(s) FROM x), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9617d5cb s1 UPDATE a SET z = z WHERE w IN ((SELECT MAX(s) FROM x2), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7f669e3f s1 UPDATE a SET z = z WHERE w IN ((SELECT MAX(s) FROM ok), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 021105f3 s1 UPDATE a SET z = z WHERE w IN ((SELECT MAX(s) FROM em), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 66c1eb54 s1 UPDATE a SET z = z WHERE w = ANY (SELECT s FROM x)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b1531fe4 s1 UPDATE a SET z = z WHERE w = ANY (SELECT s FROM x2)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 5bff8368 s1 UPDATE a SET z = z WHERE w = ANY (SELECT s FROM ok)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1c82be80 s1 UPDATE a SET z = z WHERE w = ANY (SELECT s FROM em)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> edf4d88c s1 UPDATE a SET z = z WHERE w = CONCAT((SELECT MAX(s) FROM x))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 95a7acb2 s1 UPDATE a SET z = z WHERE w = CONCAT((SELECT MAX(s) FROM x2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> c9b3a942 s1 UPDATE a SET z = z WHERE w = CONCAT((SELECT MAX(s) FROM ok))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d3dc97e6 s1 UPDATE a SET z = z WHERE w = CONCAT((SELECT MAX(s) FROM em))
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d7197aec s1 UPDATE a SET z = z WHERE id = 99 AND w = (SELECT MAX(s) FROM x) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e855cb8c s1 UPDATE a SET z = z WHERE id = 99 AND w = (SELECT MAX(s) FROM x2) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e4fe0994 s1 UPDATE a SET z = z WHERE id = 99 AND w = (SELECT MAX(s) FROM ok) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 76795404 s1 UPDATE a SET z = z WHERE id = 99 AND w = (SELECT MAX(s) FROM em) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ecc4130d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> eed5a845 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e42fdeb5 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d2fb08ed s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fad2f34d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> cc960625 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 44751055 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4e2589ad s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5ddeca7c s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 90b8a6f4 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4cd220a4 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 49bae55c s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 192750d8 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING S
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0b5af9a0 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> f8286130 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3c71f1b8 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 719a8bef s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING C
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 09dacd27 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 56d6ec57 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> af909d4f s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3c9da254 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5ec81a7c s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4e4ea8ac s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 70793eb4 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 098947a6 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 25d8670e s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> f4e8033e s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> aa0de786 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 96c527a5 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> edad630d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 97f6fffd s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f4f5a805 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1a9a2cf1 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING S
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e33d2f49 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> cf974c59 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 883973d1 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 709a8a5c s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING C
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 08dacb94 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 55d6eac4 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ae909bbc s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 43ad1760 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> cf9c0878 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e3c7e328 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> de7b9c40 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4896b18a s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3616f682 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 052692b2 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9d267c6a s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 38ed3ff1 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6e0b5249 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> cee37d79 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ed292d51 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0e2b92a5 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING S
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b685724d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 57e028dd s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fa4c7085 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 739a8f15 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING C
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0bdad04d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 58d6ef7d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b190a075 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f4798658 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> eee0b600 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> bf7a0ff0 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f41a4bb8 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 64cc6972 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6f09119a s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e8f0daca s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e41091d2 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9149aca9 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 54de6811 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 50268041 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1f682f89 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1171dd8d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING S
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e3ad8f65 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 066a42f5 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1b52aeed s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 729a8d82 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING C
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0adaceba s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 57d6edea s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0909ee2 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a1f6fabd s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7bf7c375 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b7709985 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 49aa769d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 88f66a7d s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b6321c35 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4cf4a1c5 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dee58ddd s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9ddc7f6c s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7e578664 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 32f43034 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1ebd2fcc s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b993e3c8 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING S
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> fc668ad0 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 79533580 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 26a3ba28 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6d9a85a3 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING C
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 05dac6db s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 52d6e60b s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ab909703 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8f680e93 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 329957db s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> dc0dcaeb s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 80ec8f73 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c7cbd963 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f34b5ecb s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 9a7437db s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 715ede43 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fd551042 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING M
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 9079e42a s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> caec2c7a s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 326e0fa2 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ddfd8ec2 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING S
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 129c813a s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> af166dea s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af133ea2 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6c9a8410 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x r GROUP BY x.id HAVING C
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 04dac548 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN x2 r GROUP BY x.id HAVING 
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 51d6e478 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN ok r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> aa909570 s1 UPDATE a SET z = z WHERE id IN (SELECT id FROM (SELECT x.id FROM k x JOIN em r GROUP BY x.id HAVING 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
