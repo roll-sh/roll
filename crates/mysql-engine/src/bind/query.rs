@@ -274,7 +274,10 @@ impl Binder<'_> {
             conjuncts(e, &mut from.filter);
         }
 
-        let items = self.items(&s.items, &star)?;
+        let items = match self.given {
+            Some(list) if s.items.is_empty() => list.iter().map(|e| ListItem { name: String::new(), ast: Cow::Borrowed(e), aliased: false }).collect(),
+            _ => self.items(&s.items, &star)?,
+        };
         if items.len() > MOST_COLUMNS {
             return Err(Error::new(1117, "Too many columns").into());
         }
