@@ -145,13 +145,14 @@ def main():
         saw = {k: limits.get(k) for k in ("Max open files", "Max file size", "Max core file size")}
         must("its limits", list(saw.values()) == ["256", "0", "0"], saw)
         must("the kernel ends it before rolld", read(f"/proc/{w}/oom_score_adj").strip() == "1000", read(f"/proc/{w}/oom_score_adj").strip())
-        files = as_root("find", f"/proc/{w}/fd", "-type", "l", "-printf", "%l\\n")
+        files = as_root("find", f"/proc/{w}/fd", "-type", "l", "-printf", "%f %l\\n")
         if files is None:
             print("??? its open files and environment: NOT LOOKED AT")
         else:
-            files = files.split("\n")[:-1]
-            kinds = {k: sum(f.split(":")[0] == k for f in files) for k in {f.split(":")[0] for f in files}}
-            must("its open files are sockets", files and set(kinds) == {"socket"}, kinds)
+            # Its output and errors go nowhere (process.rs starts it so), and what else it has are sockets: to rolld, and one a connection.
+            files = dict(l.split(" ", 1) for l in files.splitlines())
+            odd = {n: f for n, f in files.items() if not f.startswith("socket:") and not (n in ("1", "2") and f == "/dev/null")}
+            must("open: sockets, and /dev/null as 1 and 2", files and not odd, odd or {n: f.split(":")[0] for n, f in files.items()})
             names = [e.split("=")[0] for e in as_root("cat", f"/proc/{w}/environ").split("\0") if e]
             must("its environment holds nothing", not set(names) - {"TZ", "ROLL_SQLITE_WORKER", "MIMALLOC_ARENA_EAGER_COMMIT"}, names)
 
