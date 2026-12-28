@@ -405,6 +405,19 @@ impl Hold {
         self.budget.allows(&self.budget.held.lock().all, &self.who, n).is_ok()
     }
 
+    /// How much more this one's database could have now if `goes` of what it holds went back: more isn't worth waiting for as
+    /// long as others keep what they have.
+    pub fn could_have(&self, goes: usize) -> usize {
+        let b = &self.budget;
+        let (its, owners) = b.bounds(&self.who);
+        let h = b.held.lock();
+        let (owner, database) = h.all.of(&self.who);
+        let [node, owner, database] = [h.all.node, owner, database].map(|held| held.saturating_sub(goes));
+        // Who holds little then may fill more of the node.
+        let node = [0, b.small, b.small.saturating_mul(16), usize::MAX].windows(2).map(|w| b.part(w[1]).saturating_sub(node).min(w[1].saturating_sub(owner))).max();
+        node.unwrap_or(0).min(owners.saturating_sub(owner)).min(its.saturating_sub(database))
+    }
+
     /// For one who may have to wait for more and keep what they have.
     pub fn stays(&self) -> Stays {
         Stays { budget: self.budget.clone(), who: self.who.clone(), n: 0 }

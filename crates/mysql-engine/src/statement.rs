@@ -830,6 +830,13 @@ impl Session {
             looks += 1;
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
         };
+        // Of the owner's part and the node's others may have much, and keep it: whoever asked for more than is left beside them
+        // would wait in vain, and everybody behind them.
+        let goes = self.engine.held.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(place.has());
+        let all = match all.min(hold.could_have(goes)) {
+            could if could > wanted => could,
+            _ => all,
+        };
         // Not all of it, unless it must be: somebody else has room beside it.
         let fair = all.min(most / 4 * 3);
         let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
