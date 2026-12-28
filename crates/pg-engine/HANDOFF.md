@@ -50490,3 +50490,7 @@ Rows stored that way stay as they are: for a release note. Golden `plpgsql_lost_
 The row a trigger returns is compared with the table's types, column by column (`row_mismatch`, as for a function that returns a composite type). Only the number of columns was: `RETURN ROW('x'::text, 5)` put text into an integer column, and a value too long into a varchar(n), on any table.
 For a release note: such a trigger fails now with 42804, as in 18.6, also for a bigint in an integer column or a varchar without its length.
 Open, older: `r := NEW` where there is no NEW (a DELETE, a statement's trigger), then `r.a := 1`: 55000 in 18.6, nothing here. Golden `plpgsql_trigger_returns`.
+
+### SELECT without FROM into a record (agent 374, cand/a374-15, 2026-12-28)
+
+`SELECT v.a INTO r` named every column without an alias `?column?` (`bind_simple`), so `r.a` was 42703, and `SELECT (v).* INTO r` was one column holding the row (RETURN QUERY of it: 42804). For a release note: to_json(r) and the like show the names now. Golden `plpgsql_into_names`.

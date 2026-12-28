@@ -5635,13 +5635,18 @@ fn bind_simple(
         let Some(v) = rt.val.as_deref() else {
             return Ok(None);
         };
-        if matches!(v.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))))
-        {
+        // (`v.*` and `(v).*` are as many columns as v has.)
+        let parts = match v.node.as_ref() {
+            Some(NodeEnum::ColumnRef(c)) => &c.fields[..],
+            Some(NodeEnum::AIndirection(i)) => &i.indirection[..],
+            _ => &[],
+        };
+        if parts.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))) {
             return Ok(None);
         }
         let e = b.bind_scalar(v, crate::sql::binder::Clause::Select)?;
         let name = if rt.name.is_empty() {
-            "?column?".to_string()
+            crate::sql::binder::figure_colname(v)
         } else {
             rt.name.clone()
         };
