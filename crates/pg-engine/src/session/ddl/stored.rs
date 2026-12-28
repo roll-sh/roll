@@ -2342,9 +2342,15 @@ fn sequence_default(schema: &str, name: &str) -> String {
 }
 
 impl Ddl<'_, '_> {
+    /// `ctx` over `cat`, the names of the command's statement looked up as they are after what it waited for (`Ddl::path`).
+    pub(super) fn names_over<'x>(&self, ctx: &'x crate::exec::ExecCtx, cat: &Arc<Catalog>) -> crate::exec::ExecCtx<'x> {
+        let path = if ctx.search_path == self.ctx.search_path { self.search_path() } else { &ctx.search_path };
+        ctx.child_over_by(cat.clone(), path.clone())
+    }
+
     /// A context to bind definitions over `cat` in, whose names (regclass input ...) are `cat`'s too.
     pub(super) fn over<'x>(&self, ctx: &'x crate::exec::ExecCtx, cat: &Arc<Catalog>) -> crate::exec::ExecCtx<'x> {
-        let ctx = ctx.child_over(cat.clone());
+        let ctx = self.names_over(ctx, cat);
         #[cfg(test)]
         super::stored_tests::before_binding(self);
         ctx
@@ -2395,7 +2401,7 @@ impl Ddl<'_, '_> {
             text = ast::deparse_expr(&node)?;
             log = read(&text)?.0;
         }
-        Ok(qualify_text(&text, &expr_log(log), &cat, &ctx.search_path, own.is_some())?.unwrap_or(text))
+        Ok(qualify_text(&text, &expr_log(log), &cat, &nctx.search_path, own.is_some())?.unwrap_or(text))
     }
 
     /// Whether definition `d` reads its table's row as a whole: it can't be copied to another.

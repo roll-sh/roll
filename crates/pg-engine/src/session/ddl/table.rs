@@ -1396,7 +1396,7 @@ impl Ddl<'_, '_> {
         // Over the catalog as the statement has it so far: names (regclass input) of a
         // relation being created resolve.
         let cat = Arc::new(self.cat.clone());
-        let nctx = self.ctx.child_over(cat.clone());
+        let nctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
         b.cat = cat;
         // cookDefault doesn't simplify the expression: what fails folding fails when used.
@@ -1459,7 +1459,7 @@ impl Ddl<'_, '_> {
         }
         // Cooked once the relation exists: names (regclass input) resolve through it.
         let cat = Arc::new(self.cat.clone());
-        let nctx = self.ctx.child_over(cat.clone());
+        let nctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
         b.cat = cat;
         let ta = Arc::new(t.clone());
@@ -3034,7 +3034,7 @@ impl Ddl<'_, '_> {
         let mut cat = self.cat.clone();
         cat.put_table((**t).clone());
         let cat = Arc::new(cat);
-        let ctx = self.ctx.child_over(cat.clone());
+        let ctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
         b.cat = cat;
         b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)
@@ -3045,7 +3045,7 @@ impl Ddl<'_, '_> {
         let mut cat = self.cat.clone();
         cat.put_table((**t).clone());
         let cat = Arc::new(cat);
-        let ctx = self.ctx.child_over(cat.clone());
+        let ctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
         b.cat = cat;
         b.table_rules(t)
@@ -9130,6 +9130,7 @@ impl Ddl<'_, '_> {
         let cur = self.ctx.txn.borrow().catalog();
         if cur.version != self.synced.version {
             let cat = catmerge::merge(&self.synced, &self.cat, &cur)?;
+            self.path = self.path.over(&cur);
             (self.cat, self.synced) = (cat, cur);
         }
         Ok(())
@@ -9868,7 +9869,7 @@ impl Ddl<'_, '_> {
         let mut out: Vec<u32> = ix.columns.iter().map(|c| c.opclass).collect();
         for (c, o) in ix.columns.iter().zip(&mut out) {
             let Some((from, to)) = &self.key_types(c, idx, old, new) else { continue };
-            let shown = self.cat.format_type(&to.without_typmod(), None, &self.ctx.search_path);
+            let shown = self.cat.format_type(&to.without_typmod(), None, self.search_path());
             let was = self.cat.default_opclass(am, from);
             let class = if c.opclass != 0 { c.opclass } else { was };
             // (With options it is named all the same.)
@@ -9876,7 +9877,7 @@ impl Ddl<'_, '_> {
                 if let Some(oc) = self.cat.opclass_info(class)
                     && !self.cat.class_accepts(oc.intype, to)
                 {
-                    let name = match self.cat.opclass_visible(&oc, &self.ctx.search_path) {
+                    let name = match self.cat.opclass_visible(&oc, self.search_path()) {
                         true => oc.name.clone(),
                         false => format!("{}.{}", self.cat.schema_name(oc.schema), oc.name),
                     };

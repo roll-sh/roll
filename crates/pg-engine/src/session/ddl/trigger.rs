@@ -534,6 +534,8 @@ impl Ddl<'_, '_> {
         let t = match self.open_rel_locked(&rv, super::table::lockmode::ACCESS_SHARE)? {
             Some(Relation::Table(t)) => t,
             Some(Relation::View(v)) => v.as_table(),
+            // (Gone while its lock was waited for.)
+            None if missing_ok && self.skip_missing_relation(rel) => return Ok(None),
             Some(_) | None => return Err(crate::catalog::no_such_relation(schema, &table)),
         };
         match self
