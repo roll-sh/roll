@@ -74,10 +74,10 @@ pub enum Source {
     Query(Query),
 }
 
-/// The slots of a table's JSON columns.
+/// The slots of a table's JSON columns, but for the elements that an index is over: a row that goes takes its entries along.
 fn documents(i: &Item) -> Vec<usize> {
     let Item::Table { table, first_slot, .. } = i else { return vec![] };
-    (*first_slot..).zip(&table.columns).filter(|(_, c)| c.ty.kind == "json").map(|(s, _)| s).collect()
+    (*first_slot..).zip(&table.columns).filter(|(_, c)| c.ty.kind == "json" && c.array().is_none()).map(|(s, _)| s).collect()
 }
 
 impl Binder<'_> {
