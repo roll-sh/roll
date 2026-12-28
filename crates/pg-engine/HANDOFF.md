@@ -42343,8 +42343,9 @@ Golden a365_with_fails.
 - **One that gives no set** stops at its last statement's first row; a void one runs to its end.
 - **RETURNS SETOF void** in a select list runs to its end and gives no rows. (In FROM it still doesn't run at all: the binder, `range_fn_body`; the next candidate.)
 - **A function in FROM is called when its first row is asked for** (`CallNode`, `FunctionScanNode::start`), not when the plan is opened: `SELECT * FROM f() LIMIT 0` and DECLARE CURSOR ran it.
-- Open: a select list computes all its sets before its other columns, 18.6 in the list's order (`SELECT f(), g()`, f volatile and no set: f first); two equal volatile sets are one here (cured by cand/a365-47c).
-Golden a365_sets_row_by_row.
+- **A select list with set-returning calls is computed in its order** (`listed`, ExecProjectSRF): `SELECT f(), g()`, f volatile and no set, called g first. Where a call is inside an expression (`g() + 1`), the others are computed above it, after all the calls.
+- Open: under an ORDER BY the columns beside the sets are computed before the sort, in 18.6 after it when it doesn't read them (make_sort_input_target); two equal volatile sets are one here (cured by cand/a365-47c).
+Goldens a365_sets_row_by_row, a365_list_order.
 
 ## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
 
