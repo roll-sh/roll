@@ -422,6 +422,8 @@ struct Wire {
     cut: AtomicBool,
     /// A notice couldn't be sent: the statement that raised it ends, and its transaction doesn't commit.
     unsent: AtomicBool,
+    /// The errno of the last send of rows that failed, 0 for none (`lose`): the client has gone.
+    lost: std::sync::atomic::AtomicI32,
     /// The session's cancel flag, once it has one: what the statement looks at.
     cancel: std::sync::OnceLock<Arc<AtomicBool>>,
     /// Held while something is written, so that no message goes into another one: the session writes, and who notifies it.
@@ -437,13 +439,16 @@ struct Owed {
     sender: bool,
 }
 
+/// PostgreSQL's send buffer (PQ_SEND_BUFFER_SIZE).
+const SEND_BUFFER: usize = 8 << 10;
+
 /// How long a send waits for a client that doesn't read before it looks whether the session was terminated.
 const SEND_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl Wire {
     fn new(s: Arc<TcpStream>) -> std::io::Result<Wire> {
         s.set_write_timeout(Some(SEND_LOOK))?;
-        Ok(Wire { s, terminated: Default::default(), cut: AtomicBool::new(false), unsent: AtomicBool::new(false), cancel: Default::default(), writing: Default::default(), owed: Default::default() })
+        Ok(Wire { s, terminated: Default::default(), cut: AtomicBool::new(false), unsent: AtomicBool::new(false), lost: Default::default(), cancel: Default::default(), writing: Default::default(), owed: Default::default() })
     }
 
     /// Send all of `b`, however long the client takes to read. Only a termination ends the wait
@@ -540,12 +545,26 @@ impl Wire {
         }
     }
 
+    /// A finished statement's rows couldn't be sent because of `e`. Whether it goes on all the same, as internal_flush does: it
+    /// only notes that the client is lost, for the next look for an interrupt. (One is as the second kind of error is logged.
+    /// So a client that reset its connection ends the statement, and one that closed it only what comes after.)
+    fn lose(&self, e: &std::io::Error) -> bool {
+        let over = self.cut.load(Ordering::Relaxed) || self.terminated.get().is_some_and(|t| t.load(Ordering::Relaxed));
+        let Some(errno) = e.raw_os_error().filter(|_| !over) else { return false };
+        let before = self.lost.swap(errno, Ordering::Relaxed);
+        // (What runs as the transaction ends, a deferred trigger, looks.)
+        if let Some(c) = self.cancel.get() {
+            c.store(true, Ordering::Relaxed);
+        }
+        before == 0 || before == errno
+    }
+
     /// ProcessInterrupts: ProcDiePending, then ClientConnectionLost.
     fn end(&self) -> Option<crate::exec::ClientEnd> {
         let unsent = self.unsent.load(Ordering::Relaxed);
         let error = if self.terminated.get().is_some_and(|t| t.load(Ordering::Relaxed)) {
             Error::new(code::ADMIN_SHUTDOWN, "terminating connection due to administrator command")
-        } else if unsent {
+        } else if unsent || self.lost.load(Ordering::Relaxed) != 0 {
             Error::new(code::CONNECTION_FAILURE, "connection to client lost")
         } else {
             return None;
@@ -736,9 +755,10 @@ impl Conn {
         Ok(())
     }
 
-    /// Flush when the buffer gets big (long result sets).
+    /// Flush when the buffer is as big as PostgreSQL's (long result sets). A client that has gone is noticed by it, before
+    /// the statement's transaction commits: with a bigger one, work was committed that 18.6 rolls back.
     fn maybe_flush(&mut self) -> std::io::Result<()> {
-        if self.out.len() >= 64 << 10 {
+        if self.out.len() >= SEND_BUFFER {
             self.flush()
         } else {
             Ok(())
@@ -2934,15 +2954,21 @@ fn data_rows(c: &mut Conn, s: &Session, r: &QueryResult, formats: &[i16]) -> Res
     if r.rows.is_empty() {
         return Ok(());
     }
-    send_rows(c, s, r, 0..r.rows.len(), formats)
+    send_rows(c, s, r, formats, false)
 }
 
-fn send_rows(c: &mut Conn, s: &Session, r: &QueryResult, which: std::ops::Range<usize>, formats: &[i16]) -> Result<()> {
+/// (`before_commit`: of a statement that has only its transaction's end before it.)
+fn send_rows(c: &mut Conn, s: &Session, r: &QueryResult, formats: &[i16], before_commit: bool) -> Result<()> {
     let fmt = s.format_ctx();
     let cols = r.cols.as_deref().unwrap_or(&[]);
-    for row in &r.rows[which] {
+    for row in &r.rows {
         put_data_row(&mut c.out, row, cols, formats, &fmt)?;
-        c.maybe_flush().map_err(|e| crate::session::sink::connection_lost(&e))?;
+        if let Err(e) = c.maybe_flush() {
+            if !(before_commit && c.wr.lose(&e)) {
+                return Err(crate::session::sink::connection_lost(&e));
+            }
+            c.out.clear();
+        }
     }
     Ok(())
 }
@@ -2966,7 +2992,7 @@ impl WireSink {
         UNFLUSHED.with(|u| {
             let mut b = u.borrow_mut();
             f(&mut b)?;
-            if b.len() >= 8 << 10 {
+            if b.len() >= SEND_BUFFER {
                 self.wr
                     .send(&b)
                     .map_err(|e| crate::session::sink::connection_lost(&e))?;
@@ -3167,8 +3193,9 @@ fn simple_batch(
         send_notices(c, s);
         s.set_ps(p);
         let last = i + 1 == stmts.len();
-        let mut out = match crate::exec::client_end().filter(|e| e.unsent) {
-            // (CHECK_FOR_INTERRUPTS between the string's statements.)
+        let mut out = match crate::exec::client_end() {
+            // (CHECK_FOR_INTERRUPTS between the string's statements: a termination that came as the last one's rows went out,
+            // to a client that read them after all, too.)
             Some(end) => {
                 s.on_error();
                 Err(end.error)
@@ -3187,16 +3214,9 @@ fn simple_batch(
         {
             send_notices(c, s);
             row_description(c, cols, &[]);
-            // One that can't be sent rolls it back, the session being terminated or the client gone. Of the last row
-            // of all only the first is seen: the client's end is looked for before the next one, in PostgreSQL too.
-            let n = r.rows.len();
-            let sent = send_rows(c, s, r, 0..n.saturating_sub(1), &[]).and_then(|()| {
-                match send_rows(c, s, r, n.saturating_sub(1)..n, &[]) {
-                    Err(e) if last && e.code == code::CONNECTION_FAILURE => Ok(()),
-                    sent => sent,
-                }
-            });
-            s.sent = Some(n);
+            // One that can't be sent rolls it back if the session is being terminated; if the client is gone, `Wire::lose`.
+            let sent = send_rows(c, s, r, &[], true);
+            s.sent = Some(r.rows.len());
             r.rows.clear();
             if let Err(e) = sent {
                 s.on_error();
