@@ -2124,6 +2124,7 @@ async fn a_member_reaches_the_projects_databases_and_services_as_their_role_allo
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_builds_a_service_from_her_own_repo_and_not_from_one_she_cant_read() {
     let home = tempfile::tempdir().unwrap();
+    let _made = common::AppsLeftovers::of(home.path());
     let env = vec![
         ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
         ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
