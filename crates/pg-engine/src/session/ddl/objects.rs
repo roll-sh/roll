@@ -815,7 +815,11 @@ impl Ddl<'_, '_> {
                     // (index_create's CheckAttributeType, under that name.)
                     check_column_type(&colname, &bx.ty())?;
                     name_parts.push(colname);
-                    (IndexKey::Expr(ast::deparse_expr(x)?), bx.ty())
+                    match &bx {
+                        // (A cast to the column's own type is no node, coerce_type: DefineIndex sees the column.)
+                        crate::sql::expr::Expr::Col(i, _) if cast_column(x) && t.columns[*i].domain.is_none() => (IndexKey::Column(*i), t.columns[*i].ty.clone()),
+                        _ => (IndexKey::Expr(ast::deparse_expr(x)?), bx.ty()),
+                    }
                 }
             };
             let collation = names(&e.collation).last().cloned().or(top_coll);
@@ -7466,5 +7470,14 @@ impl Deleted {
             }
             (cons, defs)
         })
+    }
+}
+
+/// Whether `n` is a column as written, or casts of one.
+fn cast_column(n: &pb::Node) -> bool {
+    match inner(n) {
+        Some(NodeEnum::ColumnRef(_)) => true,
+        Some(NodeEnum::TypeCast(c)) => c.arg.as_deref().is_some_and(cast_column),
+        _ => false,
     }
 }
