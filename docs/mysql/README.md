@@ -522,9 +522,13 @@ one on x86-64, most of them with working time counted too). Measurements of the 
 4% fewer in one measurement, whose runs differed by more than that.
 
 Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
-customer's join takes 1.05 to 1.12 times as long as its fair share of two processors would let it, beside six such customers
-and beside thirty (x86-64 and arm64, medians of six runs; the node held to two processors, as the fleet's nodes have, and its
-clients on two others).
+customer's join takes 1.09 and 1.12 times as long as its fair share of two processors would let it, beside six such customers
+and beside thirty (arm64; 1.21 and 1.23 on x86-64; medians of six runs; the node held to two processors, as the fleet's nodes
+have, and its clients on two others).
+
+Whoever asks again after a short pause goes before others by what they were kept from, and no more: at most three of the longest
+pieces that somebody waited for lately, each counted as 150 ms at most. Who uses less than their share saves nothing up. The price
+is that beside pieces of a second somebody with short ones has less than their share.
 
 **Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
 customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
