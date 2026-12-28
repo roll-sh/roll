@@ -1,0 +1,381 @@
+> create schema a57s
+-- CREATE SCHEMA
+
+> set search_path = a57s, public
+-- SET
+
+> create type ct as (u int, w text)
+-- CREATE TYPE
+
+> create type two as (c ct, k int)
+-- CREATE TYPE
+
+> create table tg(u int unique, w text, n int default 5)
+-- CREATE TABLE
+
+> create table src(id int, c ct, u int, w text)
+-- CREATE TABLE
+
+> insert into src values (1, row(70, 'seven')::ct, 1, 'a')
+-- INSERT 0 1
+
+> create function pc(int) returns ct language plpgsql stable as 'begin return row($1, ''p'')::a57s.ct; end'
+-- CREATE FUNCTION
+
+> create function b01(x ct) returns void begin atomic insert into tg values ((x).*, 1); end
+-- CREATE FUNCTION
+
+> create function b02(x ct) returns void begin atomic insert into tg values ((x).*, 1), (92, 'b', default), ((pc(93)).*, 3); end
+-- CREATE FUNCTION
+
+> create function b03(x ct, y two) returns void begin atomic insert into tg values (x.*, default); insert into tg(w, n, u) values ((y.c).w, y.k, ((y).c).u); end
+-- CREATE FUNCTION
+
+> create function b04(x ct) returns setof tg begin atomic insert into tg values ((x).*, 4) returning *; end
+-- CREATE FUNCTION
+
+> create function b05(x ct) returns void begin atomic insert into tg values ((x).*, 1) on conflict (u) do update set w = excluded.w || '+' where tg.n > 0; end
+-- CREATE FUNCTION
+
+> create function b06(x ct) returns bigint begin atomic with q as (insert into tg values ((coalesce(x, row(1, 'a')::ct)).*, 6) returning *) select count(*) from q; end
+-- CREATE FUNCTION
+
+> create function b07(x ct) returns void begin atomic merge into tg using (select x.*) m(a, b) on tg.u = m.a when matched then update set w = m.b || '!' when not matched then insert values (m.*, 7); end
+-- CREATE FUNCTION
+
+> create function b08(x ct) returns ct begin atomic select x.*; end
+-- CREATE FUNCTION
+
+> create function b09(x ct) returns setof ct begin atomic select x.* union all values ((x).*), (3, 'c'); end
+-- CREATE FUNCTION
+
+> create function b10() returns void begin atomic insert into tg select (s.c).*, 10 from src s; insert into tg(u) select count(*) + 100 from (select a57s.src.* from a57s.src) z; end
+-- CREATE FUNCTION
+
+> create function b11(x ct) returns void begin atomic update tg set (u, w) = (select x.*) where n = 1; delete from tg using (select (x).*) d(a, b) where tg.u = d.a and tg.n = 4; end
+-- CREATE FUNCTION
+
+> create function b13(x ct) returns void begin atomic update tg set (u, w) = row(x.*) where u = 11; update tg set (w, n) = ('set', default) where u = 12; end
+-- CREATE FUNCTION
+
+> create function b12(x ct) returns void begin atomic insert into tg values (((array[x])[1]).*, 1), ((select c from src limit 1).u, (row(1, 'z')::ct).w, 2); end
+-- CREATE FUNCTION
+
+> select proname, pg_get_functiondef(oid) from pg_proc where pronamespace = 'a57s'::regnamespace and proname ~ '^b' order by 1
+proname:name | pg_get_functiondef:text
+b01 | CREATE OR REPLACE FUNCTION a57s.b01(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n)
+   VALUES ((b01.x).u, (b01.x).w, 1);
+END
+
+b02 | CREATE OR REPLACE FUNCTION a57s.b02(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n) VALUES ((b02.x).u,(b02.x).w,1), (92,'b'::text,DEFAULT), ((pc(93)).u,(pc(93)).w,3);
+END
+
+b03 | CREATE OR REPLACE FUNCTION a57s.b03(x ct, y two)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n)
+   VALUES ((b03.x).u, (b03.x).w, DEFAULT);
+ INSERT INTO tg (w, n, u)
+   VALUES ((b03.y).c.w, (b03.y).k, (b03.y).c.u);
+END
+
+b04 | CREATE OR REPLACE FUNCTION a57s.b04(x ct)
+ RETURNS SETOF tg
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n)
+   VALUES ((b04.x).u, (b04.x).w, 4)
+   RETURNING tg.u,
+     tg.w,
+     tg.n;
+END
+
+b05 | CREATE OR REPLACE FUNCTION a57s.b05(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n)
+   VALUES ((b05.x).u, (b05.x).w, 1) ON CONFLICT(u) DO UPDATE SET w = (excluded.w || '+'::text)
+   WHERE (tg.n > 0);
+END
+
+b06 | CREATE OR REPLACE FUNCTION a57s.b06(x ct)
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ WITH q AS (
+          INSERT INTO tg (u, w, n)
+           VALUES ((COALESCE(b06.x, ROW(1, 'a'::text)::ct)).u, (COALESCE(b06.x, ROW(1, 'a'::text)::ct)).w, 6)
+           RETURNING tg.u,
+             tg.w,
+             tg.n
+         )
+  SELECT count(*) AS count
+    FROM q;
+END
+
+b07 | CREATE OR REPLACE FUNCTION a57s.b07(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO tg
+    USING ( SELECT (b07.x).u AS u,
+             (b07.x).w AS w) m(a, b)
+    ON (tg.u = m.a)
+    WHEN MATCHED
+     THEN UPDATE SET w = (m.b || '!'::text)
+    WHEN NOT MATCHED
+     THEN INSERT (u, w, n)
+      VALUES (m.a, m.b, 7);
+END
+
+b08 | CREATE OR REPLACE FUNCTION a57s.b08(x ct)
+ RETURNS ct
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT (x).u AS u,
+     (x).w AS w;
+END
+
+b09 | CREATE OR REPLACE FUNCTION a57s.b09(x ct)
+ RETURNS SETOF ct
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT (b09.x).u AS u,
+     (b09.x).w AS w
+ UNION ALL
+  VALUES ((b09.x).u,(b09.x).w), (3,'c'::text);
+END
+
+b10 | CREATE OR REPLACE FUNCTION a57s.b10()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n)  SELECT (s.c).u AS u,
+             (s.c).w AS w,
+             10
+            FROM src s;
+ INSERT INTO tg (u)  SELECT (count(*) + 100)
+            FROM ( SELECT src.id,
+                     src.c,
+                     src.u,
+                     src.w
+                    FROM src) z;
+END
+
+b11 | CREATE OR REPLACE FUNCTION a57s.b11(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ UPDATE tg SET (u, w) = ( SELECT (b11.x).u AS u,
+             (b11.x).w AS w)
+   WHERE (tg.n = 1);
+ DELETE FROM tg
+    USING ( SELECT (b11.x).u AS u,
+             (b11.x).w AS w) d(a, b)
+   WHERE ((tg.u = d.a) AND (tg.n = 4));
+END
+
+b12 | CREATE OR REPLACE FUNCTION a57s.b12(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO tg (u, w, n) VALUES ((ARRAY[b12.x])[1].u,(ARRAY[b12.x])[1].w,1), ((( SELECT src.c
+            FROM src
+          LIMIT 1)).u,(ROW(1, 'z'::text)::ct).w,2);
+END
+
+b13 | CREATE OR REPLACE FUNCTION a57s.b13(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ UPDATE tg SET u = (b13.x).u, w = (b13.x).w
+   WHERE (tg.u = 11);
+ UPDATE tg SET w = 'set'::text, n = DEFAULT
+   WHERE (tg.u = 12);
+END
+
+-- SELECT 13
+
+> do $$ declare f record; d text; e text; begin
+>   for f in select oid, proname from pg_proc where pronamespace = 'a57s'::regnamespace and proname ~ '^b' order by proname loop
+>     d := pg_get_functiondef(f.oid); execute 'drop function ' || f.oid::regprocedure; execute d;
+>     select pg_get_functiondef(p.oid) into e from pg_proc p where p.pronamespace = 'a57s'::regnamespace and p.proname = f.proname; raise notice '% made again, the same: %', f.proname, e = d;
+>   end loop; end $$
+NOTICE 00000: b01 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b02 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b03 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b04 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b05 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b06 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b07 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b08 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b09 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b10 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b11 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b12 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+NOTICE 00000: b13 made again, the same: t
+CONTEXT: PL/pgSQL function inline_code_block line 4 at RAISE
+-- DO
+
+> select b01(row(11, 'one')::ct)
+b01:void
+NULL
+-- SELECT 1
+
+> select b02(row(12, 'two')::ct)
+b02:void
+NULL
+-- SELECT 1
+
+> select b03(row(13, 'three')::ct, row(row(14, 'four')::ct, 9)::two)
+b03:void
+NULL
+-- SELECT 1
+
+> select * from b04(row(15, 'five')::ct)
+u:int4 | w:text | n:int4
+15 | five | 4
+-- SELECT 1
+
+> select b05(row(15, 'again')::ct)
+b05:void
+NULL
+-- SELECT 1
+
+> select b06(null)
+b06:int8
+1
+-- SELECT 1
+
+> select b07(row(15, 'm')::ct), b07(row(16, 'm')::ct)
+b07:void | b07:void
+NULL | NULL
+-- SELECT 1
+
+> select * from b08(row(1, 'r')::ct)
+u:int4 | w:text
+1 | r
+-- SELECT 1
+
+> select * from b09(row(2, 'q')::ct) order by 1
+u:int4 | w:text
+2 | q
+2 | q
+3 | c
+-- SELECT 3
+
+> select b10()
+b10:void
+NULL
+-- SELECT 1
+
+> select b11(row(15, 'gone')::ct)
+ERROR 23505: duplicate key value violates unique constraint "tg_u_key"
+DETAIL: Key (u)=(15) already exists.
+CONTEXT: SQL function "b11" statement 1
+OBJECTS: schema=a57s table=tg constraint=tg_u_key
+
+> select b12(row(17, 'l')::ct)
+ERROR 23505: duplicate key value violates unique constraint "tg_u_key"
+DETAIL: Key (u)=(70) already exists.
+CONTEXT: SQL function "b12" statement 1
+OBJECTS: schema=a57s table=tg constraint=tg_u_key
+
+> select b13(row(18, 'row')::ct)
+b13:void
+NULL
+-- SELECT 1
+
+> select * from tg order by 1
+u:int4 | w:text | n:int4
+1 | a | 6
+12 | set | 5
+13 | three | 5
+14 | four | 9
+15 | m! | 4
+16 | m | 7
+18 | row | 1
+70 | seven | 10
+92 | b | 5
+93 | p | 3
+101 | NULL | 5
+-- SELECT 11
+
+> alter type ct rename attribute w to ww
+-- ALTER TYPE
+
+> alter table tg rename w to t
+-- ALTER TABLE
+
+> create schema a57z
+-- CREATE SCHEMA
+
+> create table a57z.tg(z int)
+-- CREATE TABLE
+
+> set search_path = a57z, a57s, public
+-- SET
+
+> select pg_get_functiondef('b02'::regproc), pg_get_functiondef('b07'::regproc)
+pg_get_functiondef:text | pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a57s.b02(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO a57s.tg (u, t, n) VALUES ((b02.x).u,(b02.x).ww,1), (92,'b'::text,DEFAULT), ((pc(93)).u,(pc(93)).ww,3);
+END
+ | CREATE OR REPLACE FUNCTION a57s.b07(x ct)
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO a57s.tg
+    USING ( SELECT (b07.x).u AS u,
+             (b07.x).ww AS w) m(a, b)
+    ON (tg.u = m.a)
+    WHEN MATCHED
+     THEN UPDATE SET t = (m.b || '!'::text)
+    WHEN NOT MATCHED
+     THEN INSERT (u, t, n)
+      VALUES (m.a, m.b, 7);
+END
+
+-- SELECT 1
+
+> select b01(row(21, 'x')::ct)
+b01:void
+NULL
+-- SELECT 1
+
+> select u, t, n from a57s.tg where u = 21
+u:int4 | t:text | n:int4
+21 | x | 1
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a57s, a57z cascade
+-- DROP SCHEMA
+

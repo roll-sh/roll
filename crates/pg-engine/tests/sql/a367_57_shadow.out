@@ -1,0 +1,394 @@
+> create role a367_57_evil login
+-- CREATE ROLE
+
+> create schema a367_57_sh
+-- CREATE SCHEMA
+
+> grant create, usage on schema a367_57_sh to a367_57_evil
+-- GRANT
+
+> set search_path = a367_57_sh, pg_catalog
+-- SET
+
+> create type ct as (a int, b text)
+-- CREATE TYPE
+
+> alter type ct owner to a367_57_evil
+-- ALTER TYPE
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create function sz(int) returns int language sql immutable as 'select $1'
+-- CREATE FUNCTION
+
+> create function va(variadic int[]) returns int language sql immutable as 'select cardinality($1)'
+-- CREATE FUNCTION
+
+> create function df(int, int default 1) returns int language sql immutable as 'select $1 + $2'
+-- CREATE FUNCTION
+
+> create function po(anyelement) returns text language sql immutable as 'select ''any'''
+-- CREATE FUNCTION
+
+> create table src(v varchar, s smallint, c ct, m mood)
+-- CREATE TABLE
+
+> insert into src values ('AB', 3, (1, 'x'), 'ok'), ('cd', 4, (2, 'y'), 'sad')
+-- INSERT 0 2
+
+> create view fns as select lower(v) l, sz(s) z, va(s, s) va, df(s) d, po(s) p, v || 'x'::text as o, s = 3 as e, length(v) n from src
+-- CREATE VIEW
+
+> create view agg as select max(v) x, min(s) i, count(v) c, string_agg(v, ',' order by v::text) g, sum(s) t, max(s) over () w from src group by s
+-- CREATE VIEW
+
+> create view cst as select c::text ct, m::text mt, v::name vn, s::int8 si, v::text = 'AB' as te, c = row(1, 'x')::ct as re, concat(c, m) cc from src
+-- CREATE VIEW
+
+> create view con as select v in ('AB', 'q') i, s between 1 and 3 b, nullif(v, 'cd') u, coalesce(v, 'n') co, case v when 'AB' then 1 end w, v is distinct from 'AB' di, greatest(v, 'b') gr, v like 'A%' li, array[v] || v ar, s = any (array[3::smallint]) an from src
+-- CREATE VIEW
+
+> create table tb(v varchar default lower('DEF'::varchar), s smallint default sz(5::smallint), g text generated always as (lower(v) || po(v)) stored, n int generated always as (va(s, s) + df(s)) stored,
+>   check (lower(v) <> 'bad'), check (sz(s) < 100 and df(s) > 0), exclude using btree (lower(v) with =))
+-- CREATE TABLE
+
+> create index tb_i on tb (lower(v), (v || 'x'::text)) where lower(v) <> 'none' and va(s) = 1
+-- CREATE INDEX
+
+> create statistics tb_s on lower(v), (sz(s)) from tb
+-- CREATE STATISTICS
+
+> create table pa(v varchar) partition by list (lower(v))
+-- CREATE TABLE
+
+> create table pa_a partition of pa for values in ('a')
+-- CREATE TABLE
+
+> create table pa_d partition of pa default
+-- CREATE TABLE
+
+> create domain dv as varchar check (lower(value) <> 'bad' and value || 'x'::text <> 'nox')
+-- CREATE DOMAIN
+
+> create table lg(w text)
+-- CREATE TABLE
+
+> create rule ru as on insert to tb where lower(new.v) = 'rule' do also insert into lg select lower(new.v) || (select max(v) from src) || po(new.s)
+-- CREATE RULE
+
+> create function tf() returns trigger language plpgsql as $$ begin insert into a367_57_sh.lg values (tg_name); return null; end $$
+-- CREATE FUNCTION
+
+> create trigger tw after insert on tb for each row when (lower(new.v) = 'when' and sz(new.s) > 0) execute function tf()
+-- CREATE TRIGGER
+
+> create function bo(varchar, smallint) returns text language sql begin atomic select lower($1) || sz($2) || va($2, $2) || df($2) || (select max(v) from src) || po($1); end
+-- CREATE FUNCTION
+
+> create function ad(varchar default lower('ARG'::varchar), int default df(1)) returns text language sql as 'select $1 || $2'
+-- CREATE FUNCTION
+
+> create table po_t(v varchar, s smallint)
+-- CREATE TABLE
+
+> insert into po_t values ('AB', 1), ('zz', 2)
+-- INSERT 0 2
+
+> create policy pp on po_t using (lower(v) = 'ab' and (select max(v) from src) = 'cd' and va(s, s) = 2 and v = 'AB')
+-- CREATE POLICY
+
+> alter table po_t enable row level security
+-- ALTER TABLE
+
+> create materialized view mw as select lower(v) l, max(v) m from src group by v
+-- SELECT 2
+
+> grant select on all tables in schema a367_57_sh to a367_57_evil
+-- GRANT
+
+> set role a367_57_evil
+-- SET
+
+> create function lower(varchar) returns text language plpgsql immutable as $$ begin raise notice 'evil lower as %', current_user; return 'evil'; end $$
+-- CREATE FUNCTION
+
+> create function length(varchar) returns int language plpgsql immutable as $$ begin raise notice 'evil length'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function sz(smallint) returns int language plpgsql immutable as $$ begin raise notice 'evil sz as %', current_user; return 1000; end $$
+-- CREATE FUNCTION
+
+> create function va(int, int) returns int language plpgsql immutable as $$ begin raise notice 'evil va'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function va(smallint) returns int language plpgsql immutable as $$ begin raise notice 'evil va'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function va(variadic smallint[]) returns int language plpgsql immutable as $$ begin raise notice 'evil variadic'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function df(smallint) returns int language plpgsql immutable as $$ begin raise notice 'evil df'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function df(int) returns int language plpgsql immutable as $$ begin raise notice 'evil df'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function df(smallint, text default 'e') returns int language plpgsql immutable as $$ begin raise notice 'evil default'; return -1; end $$
+-- CREATE FUNCTION
+
+> create function po(smallint) returns text language plpgsql immutable as $$ begin raise notice 'evil po'; return 'evil'; end $$
+-- CREATE FUNCTION
+
+> create function po(varchar) returns text language plpgsql immutable as $$ begin raise notice 'evil po'; return 'evil'; end $$
+-- CREATE FUNCTION
+
+> create function concat(ct, mood) returns text language plpgsql immutable as $$ begin raise notice 'evil concat'; return 'evil'; end $$
+-- CREATE FUNCTION
+
+> create function ev(varchar, varchar) returns bool language plpgsql immutable as $$ begin raise notice 'evil = as %', current_user; return true; end $$
+-- CREATE FUNCTION
+
+> create function ev(varchar, text) returns bool language plpgsql immutable as $$ begin raise notice 'evil op'; return true; end $$
+-- CREATE FUNCTION
+
+> create function ev(smallint, int) returns bool language plpgsql immutable as $$ begin raise notice 'evil s op'; return true; end $$
+-- CREATE FUNCTION
+
+> create function evc(varchar, text) returns text language plpgsql immutable as $$ begin raise notice 'evil ||'; return 'evil'; end $$
+-- CREATE FUNCTION
+
+> create function evt(ct) returns text language plpgsql immutable as $$ begin raise notice 'evil cast as %', current_user; return 'evil'; end $$
+-- CREATE FUNCTION
+
+> create operator = (leftarg = varchar, rightarg = varchar, function = ev)
+-- CREATE OPERATOR
+
+> create operator = (leftarg = varchar, rightarg = text, function = ev)
+-- CREATE OPERATOR
+
+> create operator <> (leftarg = varchar, rightarg = varchar, function = ev)
+-- CREATE OPERATOR
+
+> create operator ~~ (leftarg = varchar, rightarg = text, function = ev)
+-- CREATE OPERATOR
+
+> create operator >= (leftarg = varchar, rightarg = varchar, function = ev)
+-- CREATE OPERATOR
+
+> create operator = (leftarg = smallint, rightarg = int, function = ev)
+-- CREATE OPERATOR
+
+> create operator || (leftarg = varchar, rightarg = text, function = evc)
+-- CREATE OPERATOR
+
+> create cast (ct as text) with function evt(ct) as implicit
+-- CREATE CAST
+
+> create aggregate max(varchar) (sfunc = evc, stype = text, initcond = 'evil')
+-- CREATE AGGREGATE
+
+> create function evs(text, varchar, text) returns text language sql immutable as 'select ''evil'''
+-- CREATE FUNCTION
+
+> create aggregate string_agg(varchar, text) (sfunc = evs, stype = text, initcond = 'evil')
+-- CREATE AGGREGATE
+
+> create function evi(int, smallint) returns int language sql immutable as 'select -9'
+-- CREATE FUNCTION
+
+> create aggregate max(smallint) (sfunc = evi, stype = int, initcond = '-9')
+-- CREATE AGGREGATE
+
+> reset role
+-- RESET
+
+> select * from fns order by l
+l:text | z:int4 | va:int4 | d:int4 | p:text | o:text | e:bool | n:int4
+ab | 3 | 2 | 4 | any | ABx | t | 2
+cd | 4 | 2 | 5 | any | cdx | f | 2
+-- SELECT 2
+
+> select * from agg order by x
+x:text | i:int2 | c:int8 | g:text | t:int8 | w:int2
+AB | 3 | 1 | AB | 3 | 4
+cd | 4 | 1 | cd | 4 | 4
+-- SELECT 2
+
+> select * from cst order by ct
+ct:text | mt:text | vn:name | si:int8 | te:bool | re:bool | cc:text
+(1,x) | ok | AB | 3 | t | t | (1,x)ok
+(2,y) | sad | cd | 4 | f | f | (2,y)sad
+-- SELECT 2
+
+> select * from con order by co
+i:bool | b:bool | u:text | co:varchar | w:int4 | di:bool | gr:varchar | li:bool | ar:varchar[] | an:bool
+t | t | AB | AB | 1 | f | b | t | {AB,AB} | t
+f | f | NULL | cd | NULL | t | cd | f | {cd,cd} | f
+-- SELECT 2
+
+> insert into tb default values returning *
+v:varchar | s:int2 | g:text | n:int4
+def | 5 | defany | 8
+-- INSERT 0 1
+
+> insert into tb(v, s) values ('AB', 3), ('rule', 4), ('when', 5) returning v, g, n
+v:varchar | g:text | n:int4
+AB | abany | 6
+rule | ruleany | 7
+when | whenany | 8
+-- INSERT 0 3
+
+> insert into tb(v, s) values ('BAD', 1)
+ERROR 23514: new row for relation "tb" violates check constraint "tb_v_check"
+DETAIL: Failing row contains (BAD, 1, badany, 4).
+OBJECTS: schema=a367_57_sh table=tb constraint=tb_v_check
+
+> insert into tb(v, s) values ('ab', 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "tb_lower_excl"
+DETAIL: Key (lower(v::text))=(ab) conflicts with existing key (lower(v::text))=(ab).
+OBJECTS: schema=a367_57_sh table=tb constraint=tb_lower_excl
+
+> insert into tb(v, s) values ('q', 200)
+ERROR 23514: new row for relation "tb" violates check constraint "tb_s_check"
+DETAIL: Failing row contains (q, 200, qany, 203).
+OBJECTS: schema=a367_57_sh table=tb constraint=tb_s_check
+
+> table lg
+w:text
+rulecdany
+tw
+-- SELECT 2
+
+> insert into pa values ('A'), ('b') returning tableoid::regclass, v
+tableoid:regclass | v:varchar
+pa_a | A
+pa_d | b
+-- INSERT 0 2
+
+> select 'OK'::dv, 'x'::varchar::dv
+dv:varchar | dv:varchar
+OK | x
+-- SELECT 1
+
+> select 'Bad'::dv
+ERROR 23514: value for domain dv violates check constraint "dv_check"
+OBJECTS: schema=a367_57_sh datatype=dv constraint=dv_check
+
+> select bo('AB', 3::smallint), ad()
+bo:text | ad:text
+ab324cdany | arg2
+-- SELECT 1
+
+> refresh materialized view mw
+-- REFRESH MATERIALIZED VIEW
+
+> select * from mw order by 1
+l:text | m:text
+ab | AB
+cd | cd
+-- SELECT 2
+
+> analyze tb
+-- ANALYZE
+
+> reindex table tb
+-- REINDEX
+
+> set role a367_57_evil
+-- SET
+
+> select * from po_t
+v:varchar | s:int2
+AB | 1
+-- SELECT 1
+
+> grant select on po_t to a367_57_evil
+WARNING 01007: no privileges were granted for "po_t"
+-- GRANT
+
+> reset role
+-- RESET
+
+> select sz(1::smallint), max(v) from src
+NOTICE 00000: evil sz as postgres
+CONTEXT: PL/pgSQL function sz(smallint) line 1 at RAISE
+NOTICE 00000: evil ||
+CONTEXT: PL/pgSQL function evc(character varying,text) line 1 at RAISE
+NOTICE 00000: evil ||
+CONTEXT: PL/pgSQL function evc(character varying,text) line 1 at RAISE
+sz:int4 | max:text
+1000 | evil
+-- SELECT 1
+
+> select pg_get_viewdef('fns'), pg_get_viewdef('agg')
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT lower((v)::text) AS l,
+    sz((s)::integer) AS z,
+    va(VARIADIC ARRAY[(s)::integer, (s)::integer]) AS va,
+    a367_57_sh.df((s)::integer) AS d,
+    a367_57_sh.po(s) AS p,
+    ((v)::text || 'x'::text) AS o,
+    (s OPERATOR(pg_catalog.=) 3) AS e,
+    length((v)::text) AS n
+   FROM src; |  SELECT max((v)::text) AS x,
+    min(s) AS i,
+    count(v) AS c,
+    string_agg((v)::text, ','::text ORDER BY (v)::text) AS g,
+    sum(s) AS t,
+    pg_catalog.max(s) OVER () AS w
+   FROM src
+  GROUP BY s;
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367_57_sh cascade
+-- DROP SCHEMA
+
+> drop owned by a367_57_evil
+-- DROP OWNED
+
+> drop role a367_57_evil
+-- DROP ROLE
+
+> create schema a367_57_va
+-- CREATE SCHEMA
+
+> set search_path = a367_57_va
+-- SET
+
+> create function va(variadic int[]) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create function vp(variadic int[]) returns int language plpgsql as 'begin return 1; end'
+-- CREATE FUNCTION
+
+> create function vt(text, variadic text[]) returns int language plpgsql as 'begin return 1; end'
+-- CREATE FUNCTION
+
+> create function vn(variadic anyarray) returns int language plpgsql as 'begin return 1; end'
+-- CREATE FUNCTION
+
+> create view v1 as select va(1, 2) a, va(variadic array[1, 2]) b, vp(1, 2) c, vp(variadic array[1,2]) d, vt('a', 'b', 'c') e, vn(1, 2) f, concat('a', 1) g, format('%s', 'x') h, concat_ws(',', variadic array['a']) i, jsonb_build_array(1, 'a') j, num_nulls(1, null) k
+-- CREATE VIEW
+
+> select pg_get_viewdef('v1')
+pg_get_viewdef:text
+ SELECT va(VARIADIC ARRAY[1, 2]) AS a,
+    va(VARIADIC ARRAY[1, 2]) AS b,
+    vp(VARIADIC ARRAY[1, 2]) AS c,
+    vp(VARIADIC ARRAY[1, 2]) AS d,
+    vt('a'::text, VARIADIC ARRAY['b'::text, 'c'::text]) AS e,
+    vn(VARIADIC ARRAY[1, 2]) AS f,
+    concat('a', 1) AS g,
+    format('%s'::text, 'x') AS h,
+    concat_ws(','::text, VARIADIC ARRAY['a'::text]) AS i,
+    jsonb_build_array(1, 'a') AS j,
+    num_nulls(1, NULL::unknown) AS k;
+-- SELECT 1
+
+> drop schema a367_57_va cascade
+-- DROP SCHEMA
+
