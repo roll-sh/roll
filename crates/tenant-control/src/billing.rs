@@ -35,6 +35,8 @@ pub struct AccountDay {
     pub queries: i64,
     pub commits: i64,
     pub wakes: i64,
+    /// Working time, in microseconds. No line of a bill: it has no price ([`Prices`]).
+    pub work_us: i64,
 }
 
 /// A line of a bill.
@@ -83,13 +85,13 @@ impl Catalog {
     pub fn used_on(&self, day: i64) -> Result<Vec<AccountDay>> {
         let on = |c: &str| format!("CAST(SUM(CASE WHEN u.day = ?1 THEN u.{c} ELSE 0 END) AS BIGINT)");
         let sql = format!(
-            "SELECT u.account, CAST(SUM(u.stored_bytes + u.kept_bytes + u.growing_bytes) AS BIGINT), {}, {}, {}, {}, {}
+            "SELECT u.account, CAST(SUM(u.stored_bytes + u.kept_bytes + u.growing_bytes) AS BIGINT), {}, {}, {}, {}, {}, {}
              FROM usage_days u JOIN (SELECT id, MAX(day) AS day FROM usage_days WHERE day <= ?1 GROUP BY id) l ON l.id = u.id AND l.day = u.day
              WHERE u.account IS NOT NULL GROUP BY u.account ORDER BY u.account",
-            on("rows_read"), on("rows_written"), on("queries"), on("commits"), on("wakes"),
+            on("rows_read"), on("rows_written"), on("queries"), on("commits"), on("wakes"), on("work_us"),
         );
         let days = self.sql().query(&sql, [day], |r| {
-            Ok(AccountDay { account: r.get(0)?, stored_bytes: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, queries: r.get(4)?, commits: r.get(5)?, wakes: r.get(6)? })
+            Ok(AccountDay { account: r.get(0)?, stored_bytes: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, queries: r.get(4)?, commits: r.get(5)?, wakes: r.get(6)?, work_us: r.get(7)? })
         })?;
         Ok(days.into_iter().filter(|d| *d != AccountDay { account: d.account.clone(), ..Default::default() }).collect())
     }
@@ -166,9 +168,9 @@ mod tests {
     #[test]
     fn a_days_items_have_its_prices_and_a_key_of_their_own() {
         let p = Prices { usd_per_gb_month: 0.3, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 2.0 };
-        let used = AccountDay { account: "usr_a".into(), stored_bytes: 10_000_000_000, rows_written: 500_000, ..Default::default() };
+        let used = AccountDay { account: "usr_a".into(), stored_bytes: 10_000_000_000, rows_written: 500_000, work_us: 9_000_000, ..Default::default() };
         let i = items("sqlite", &p, 20_813, vec![used]);
-        // 10 GB for a thirtieth of a month, and half a million rows. What it didn't do has no line.
+        // 10 GB for a thirtieth of a month, and half a million rows. What it didn't do has no line, nor has working time.
         assert_eq!(i.iter().map(|i| (i.key.as_str(), i.description.as_str())).collect::<Vec<_>>(), [
             ("sqlite:stored:usr_a:2026-12-26", "Stored on 2026-12-26"),
             ("sqlite:written:usr_a:2026-12-26", "Rows written on 2026-12-26"),

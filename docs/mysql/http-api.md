@@ -153,7 +153,7 @@ interface Usage {                    // as roll sqlite's
   rows_written: number;
   commits: number;                   // transactions that wrote
   wakes: number;                     // times it was opened from object storage
-  work_ms: number;                   // working time: processor time that its clients' statements had, no waiting in it. Counted, not charged for
+  work_ms: number;                   // working time. **Not counted yet: always 0**, here and in `by_day`. (roll sqlite's is.)
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices

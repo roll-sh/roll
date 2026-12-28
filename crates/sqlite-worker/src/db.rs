@@ -2,7 +2,7 @@
 
 use budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
-use crate::process::{Pool, Worker};
+use crate::process::{Pool, Tell, Worker};
 use crate::store::{self, Snapshot, Writer};
 use crate::wire::{self, Bounds, Column, Cost, Counts, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
 use bytes::Bytes;
@@ -95,7 +95,7 @@ pub struct Db {
     commits: tokio::sync::Mutex<()>,
     /// `users` became zero, or more.
     used: Notify,
-    meter: Box<dyn Fn(Used) + Send + Sync>,
+    meter: Arc<dyn Fn(Used) + Send + Sync>,
 }
 
 /// What a request did, for metering.
@@ -196,7 +196,7 @@ impl Link {
     }
 }
 
-/// An end is never longer: a state, and an error's message.
+/// The end of what counts is never longer: a state, and an error's message.
 const SHORT: usize = 2 * wire::MAX_ERROR;
 
 /// What a worker says that a request cost, which a tenant's code can be in: no more than `time` allows.
@@ -209,8 +209,9 @@ impl Db {
     /// `store` is this database's alone: nothing else writes to it. Whoever opened it closes it, after this, and gives both up
     /// once [`store::Db::lost`] says so: from then on every answer is an error.
     ///
-    /// `meter` hears of all that is done with it: each statement once it ended, failed ones too. One that was cut off, by a client
-    /// that left or by the end of its process, counts a row for each microsecond it ran, since nobody knows what it read.
+    /// `meter` hears of all that is done with it: each statement once it ended, failed ones too. One whose client left counts for
+    /// what it had done. Where its process had to be ended nobody knows what it read, and its working time counts alone. (It's told
+    /// under locks of this database's: it calls nothing of it.)
     pub fn open(pool: &Arc<Pool>, store: store::Db, meter: impl Fn(Used) + Send + Sync + 'static) -> Result<Arc<Self>, Error> {
         let who = Who::new(store.id(), store.id());
         Self::open_of(pool, who, store, meter)
@@ -222,7 +223,13 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Arc::new(meter) }))
+    }
+
+    /// The meter, for working time alone.
+    fn tell(&self) -> Tell {
+        let meter = self.meter.clone();
+        Arc::new(move |work_us| meter(Used { work_us, ..Used::default() }))
     }
 
     /// For whom what this database takes is held.
@@ -329,7 +336,7 @@ impl Db {
             let worker = match worker {
                 Some(w) => w,
                 None => {
-                    let w = Arc::new(self.pool.take(&self.who()).await?);
+                    let w = Arc::new(self.pool.take(&self.who(), self.tell()).await?);
                     let mut s = self.state.lock();
                     // (It may have been closed meanwhile. From here on `close` ends this one too.)
                     if s.closed {
@@ -538,7 +545,7 @@ impl Rewrite {
     /// Ask SQLite something about the database as it will be, with `count` pages, before any of it counts.
     pub async fn ask(&mut self, count: u32, sql: &str, bounds: Bounds) -> Result<Answer, Error> {
         let db = self.user.0.clone();
-        let worker = Arc::new(db.pool.take(&db.who()).await?);
+        let worker = Arc::new(db.pool.take(&db.who(), db.tell()).await?);
         worker.order(Order::Start { version: self.version() + 1, pages: count }, None).map_err(Error::Start)?;
         let socket = worker.connect(1).map_err(Error::Start)?;
         let link = Link::new(1, socket, worker);
@@ -859,13 +866,10 @@ impl Conn {
     fn leave(&mut self) {
         self.cut_off();
         let Some(link) = self.link.take() else { return };
-        let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), began: self.began, db: self.user.0.clone(), _user: User::new(&self.user.0), _slot: self.slot.take() };
+        let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), began: self.began, db: self.user.0.clone(), _user: User::new(&self.user.0), slot: self.slot.take() };
         self.writer = None;
         self.state = State { autocommit: true, version: self.state.version, ..State::default() };
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => drop(rt.spawn(left.end())),
-            Err(_) => left.link.worker.kill(),
-        }
+        left.go();
     }
 
     /// What the worker did can't be trusted, or it doesn't answer.
@@ -976,14 +980,14 @@ impl Conn {
                 }
                 FromWorker::Commit { base, count, pages, in_use } => {
                     let writer = self.writer(base).await;
-                    let (user, mut link, told) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?, self.told.clone());
+                    let (user, link, told) = (User::new(&self.user.0)?, self.link.take().ok_or(CRASHED)?, self.told.clone());
                     // (From here on it may be there, also if nobody waits for the answer.)
                     let before = (self.handed, self.pages);
                     (self.handed, self.pages) = (true, Some(count));
                     // To its end, even if nobody waits for this connection any more: the worker must hear what became of it, and what
                     // it wrote counts.
                     let (to, whole) = tokio::sync::oneshot::channel();
-                    let (db, began, kill_at) = (self.user.0.clone(), self.began, self.kill_at);
+                    let mut left = Handed(Some(Left { link, kill_at: self.kill_at, began: self.began, db: self.user.0.clone(), _user: User::new(&self.user.0), slot: self.slot.take() }));
                     let whole_commit = async move {
                         let _held = held;
                         let answer = match user.0.commit(writer, base, count, &pages, in_use, raw).await? {
@@ -995,16 +999,14 @@ impl Conn {
                             Err(message) => ToWorker::Refused { message },
                         };
                         let frame = wire::header(&answer, 0).map_err(|_| CRASHED)?;
-                        link.socket.get_mut().write_all(&frame).await.map_err(|_| CRASHED)?;
-                        Ok::<_, Error>((link, matches!(answer, ToWorker::Committed { .. })))
+                        left.0.as_mut().ok_or(CRASHED)?.link.socket.get_mut().write_all(&frame).await.map_err(|_| CRASHED)?;
+                        Ok::<_, Error>((left, matches!(answer, ToWorker::Committed { .. })))
                     };
-                    tokio::spawn(async move {
-                        if let Err(Ok((link, _))) = to.send(whole_commit.await) {
-                            Left { link, kill_at: kill_at.max(Instant::now() + GRACE), began, _user: User::new(&db), db, _slot: None }.end().await;
-                        }
-                    });
-                    let (link, handed) = whole.await.map_err(|_| CRASHED)??;
-                    self.link = Some(link);
+                    // (Whether nobody waits for it, or nobody looks any more once it's there: then it's dropped.)
+                    tokio::spawn(async move { _ = to.send(whole_commit.await) });
+                    let (mut left, handed) = whole.await.map_err(|_| CRASHED)??;
+                    let left = left.0.take().ok_or(CRASHED)?;
+                    (self.link, self.slot) = (Some(left.link), left.slot);
                     if !handed {
                         (self.handed, self.pages) = before;
                     }
@@ -1141,10 +1143,28 @@ struct Left {
     began: Instant,
     db: Arc<Db>,
     _user: Result<User, Error>,
-    _slot: Option<OwnedSemaphorePermit>,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
+/// One whose commit is on its way: whoever waits for that takes it. If nobody does, it's left.
+struct Handed(Option<Left>);
+
+impl Drop for Handed {
+    fn drop(&mut self) {
+        if let Some(left) = self.0.take() {
+            Left { kill_at: left.kill_at.max(Instant::now() + GRACE), ..left }.go();
+        }
+    }
 }
 
 impl Left {
+    fn go(self) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn(self.end())),
+            Err(_) => self.link.worker.kill(),
+        }
+    }
+
     async fn end(mut self) {
         let _ = self.link.worker.order(Order::Interrupt { id: self.link.id, request: self.link.requests }, None);
         let _ = self.link.socket.get_mut().shutdown().await;
