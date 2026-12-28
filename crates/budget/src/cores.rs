@@ -1340,9 +1340,12 @@ mod tests {
             }
             longest.store(0, Relaxed);
             works(&runs, 40, 5).await;
+            // (Who still waits says so when they have a place.)
+            tokio::time::sleep(20 * MS).await;
             all.push(longest.load(Relaxed));
         }
         over.store(true, Relaxed);
+        println!("a busy one waited for so many ms in each round: {all:?}");
         assert!(all.iter().filter(|l| **l > 100).count() <= 1, "a busy one waited for so many ms in each round: {all:?}");
     }
 
