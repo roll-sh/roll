@@ -1944,7 +1944,8 @@ impl Engine {
                 }),
                 crate::catalog::IndexKey::Expr(_) => false,
             });
-        nulls || collated || composite || bpchar || ordered
+        let gist = from < 6 && ix.method == "gist" && !colls.is_empty();
+        nulls || collated || composite || bpchar || ordered || gist
     }
 
     /// Whether the entries index `oid` had before the upgrade from format `from` are those this build
