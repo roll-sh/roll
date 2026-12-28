@@ -598,8 +598,8 @@ fn level_order(members: &[(&ScanPlan, Vec<Expr>)], parent: u32, idx: &[usize], d
     let fixed = |e: &Expr| {
         parts.iter().any(|q| match q {
             Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 && !args.iter().any(|a| matches!(a, Expr::Collate(..))) => {
-                (pseudo_constant(&args[1]) && strip(&args[0]).same_as(&strip(e)))
-                    || (pseudo_constant(&args[0]) && strip(&args[1]).same_as(&strip(e)))
+                ((pseudo_constant(&args[1]) && strip(&args[0]).same_as(&strip(e))) || (pseudo_constant(&args[0]) && strip(&args[1]).same_as(&strip(e))))
+                    && crate::sql::binder::optimize::fixes_order(d, || super::derived_collation(&scan.table, e))
             }
             _ => false,
         })
