@@ -3853,27 +3853,30 @@ impl Binder<'_, '_> {
                     args.extend(rights.iter().filter(|r| plain(r)).cloned());
                     (self.input_collation_def(res.def.clone(), &args), args)
                 });
-                // All constants: one array probe.
+                // All constants, or what comes to one value a statement (a cast by a setting, current_date): one array probe.
+                let fixed = |r: &Expr| {
+                    let mut ok = !r.is_volatile();
+                    r.walk(&mut |x| {
+                        ok &= !matches!(
+                            x,
+                            Expr::Param(..) | Expr::Col(..) | Expr::Outer(..) | Expr::Subquery(_) | Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..) | Expr::Grouping(..) | Expr::CaseTest(_)
+                        );
+                    });
+                    ok
+                };
                 if !self.deparse
-                    && rights.iter().all(|r| matches!(r, Expr::Const(..)))
+                    && rights.iter().all(fixed)
                     && rights.len() > 1
                 {
                     let elem = res.arg_types[1].clone();
-                    let vals: Vec<Value> = rights
-                        .iter()
-                        .map(|r| {
-                            if let Expr::Const(v, _) = r {
-                                v.clone()
-                            } else {
-                                Value::Null
-                            }
-                        })
-                        .collect();
-                    let arr = Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(
-                        elem.clone(),
-                        vals,
-                    )));
-                    let right = Expr::Const(arr, DataType::array_of(elem));
+                    let vals: Option<Vec<Value>> = rights.iter().map(|r| if let Expr::Const(v, _) = r { Some(v.clone()) } else { None }).collect();
+                    let right = match vals {
+                        Some(vals) => {
+                            let arr = Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(elem.clone(), vals)));
+                            Expr::Const(arr, DataType::array_of(elem))
+                        }
+                        None => Expr::Array(rights, DataType::array_of(elem)),
+                    };
                     // NOT IN: `x <> ALL (array)`, as Postgres's parser makes it.
                     if not
                         && let Ok(ne) = func::planner_op("<>", &res.arg_types[0], &res.arg_types[1])

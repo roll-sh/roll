@@ -2450,7 +2450,7 @@ fn array_slice(a: &ArrayValue, bounds: &[(Option<i64>, Option<i64>, bool)]) -> V
 }
 
 /// Whether a cast runs only immutable functions: Postgres's casts through stable I/O or
-/// conversion functions (text to date, timestamp to timestamptz, an enum to text) aren't.
+/// conversion functions (text to date, timestamp to timestamptz, an enum or a regclass to text) aren't.
 pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
     use DataType as T;
     if matches!(from, T::Unknown) || from.same_base(to) {
@@ -2477,10 +2477,22 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
                 | T::Record
                 | T::Row(_)
                 | T::Array(_)
+                | T::Regclass
+                | T::Regtype
+                | T::Regproc
+                | T::Regprocedure
+                | T::Regnamespace
+                | T::Regrole
+                | T::Regconfig
+                | T::Regdictionary
+                | T::Regoper
+                | T::Regoperator
+                | T::Regcollation
+                | T::Aclitem
         )
     };
     let stable_in = |t: &DataType| {
-        stable_out(t) || matches!(t, T::Time(_) | T::Timetz(_) | T::Xml | T::Regclass)
+        stable_out(t) || matches!(t, T::Time(_) | T::Timetz(_) | T::Xml)
     };
     match (from, to) {
         (T::Array(a), T::Array(b)) => cast_immutable(a, b),

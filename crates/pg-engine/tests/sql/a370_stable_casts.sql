@@ -1,0 +1,37 @@
+-- A constant's cast that goes by a setting isn't folded into a plan that is kept: it runs under the setting of the moment.
+set timezone = 'UTC'; set datestyle = 'ISO, MDY'; create schema a370_o; create table a370_o.sc (id int, d date, ts timestamp, tz timestamptz, t text);
+insert into a370_o.sc select g, date '2020-01-01' + g % 300, timestamp '2020-01-01' + g * interval '1 hour', timestamptz '2020-01-01 00:00+00' + g * interval '1 hour', (g % 100)::text from generate_series(1, 5000) g; create index on a370_o.sc (d); create index on a370_o.sc (ts); create index on a370_o.sc (tz); create index on a370_o.sc (t); analyze a370_o.sc;
+prepare p1 as select '2020-01-02'::date::text; execute p1; set datestyle = 'German'; execute p1; set datestyle = 'ISO, MDY'; execute p1;
+prepare p2 as select ('2020-01-02'::date)::varchar; execute p2; set datestyle = 'German'; execute p2; set datestyle = 'ISO, MDY'; execute p2;
+prepare p3 as select '2020-01-02 03:04'::timestamp::text; execute p3; set datestyle = 'German'; execute p3; set datestyle = 'ISO, MDY'; execute p3;
+prepare p4 as select array['2020-01-02'::date]::text; execute p4; set datestyle = 'German'; execute p4; set datestyle = 'ISO, MDY'; execute p4;
+prepare p5 as select '2020-01-02'::date::text = '2020-01-02'; execute p5; set datestyle = 'German'; execute p5; set datestyle = 'ISO, MDY'; execute p5;
+prepare p6 as select daterange('2020-01-02','2020-01-05')::text; execute p6; set datestyle = 'German'; execute p6; set datestyle = 'ISO, MDY'; execute p6;
+prepare p7 as select '03/02/2020'::text::date; execute p7; set datestyle = 'SQL, DMY'; execute p7; set datestyle = 'ISO, MDY'; execute p7;
+prepare p8 as select ('03/02/'||'2020')::date - 1; execute p8; set datestyle = 'SQL, DMY'; execute p8; set datestyle = 'ISO, MDY'; execute p8;
+prepare p9 as select '{03/02/2020}'::text::date[]; execute p9; set datestyle = 'SQL, DMY'; execute p9; set datestyle = 'ISO, MDY'; execute p9;
+prepare p10 as select '2020-01-02 23:04+00'::timestamptz::text; execute p10; set timezone = 'Asia/Tokyo'; execute p10; set timezone = 'UTC'; execute p10;
+prepare p11 as select '2020-01-02 23:04+00'::timestamptz::date; execute p11; set timezone = 'Asia/Tokyo'; execute p11; set timezone = 'UTC'; execute p11;
+prepare p12 as select '2020-01-02'::date::timestamptz = '2020-01-02 00:00+00'; execute p12; set timezone = 'Asia/Tokyo'; execute p12; set timezone = 'UTC'; execute p12;
+prepare p13 as select '2020-01-02 23:04+00'::timestamptz::timestamp; execute p13; set timezone = 'Asia/Tokyo'; execute p13; set timezone = 'UTC'; execute p13;
+prepare p14 as select '03:04'::time::timetz::text; execute p14; set timezone = 'Asia/Tokyo'; execute p14; set timezone = 'UTC'; execute p14;
+prepare p15 as select interval '1 day 2 hours'::text; execute p15; set intervalstyle = iso_8601; execute p15; reset intervalstyle; execute p15;
+prepare p16 as select 'a370_o.sc'::regclass::text; execute p16; set search_path = a370_o; execute p16; reset search_path; execute p16;
+create function a370_o.k(p text) returns text language plpgsql as $$ declare r text := ''; begin for i in 1..2 loop execute 'set local datestyle = '||quote_literal(p); r := r||' '||'2020-01-02'::date::text; set local datestyle = 'ISO, MDY'; r := r||' '||'2020-01-02'::date::text; end loop; return r; end $$;
+select a370_o.k('German'); select a370_o.k('SQL, DMY');
+do $$ declare i int; begin for k in 1..2 loop begin raise notice 'a %', '2020-01-02'::date::text; set local datestyle = 'German'; raise notice 'b %', '2020-01-02'::date::text; i := 1/0; exception when others then raise notice 'c %', '2020-01-02'::date::text; end; end loop; end $$;
+create view a370_o.v as select '2020-01-02'::date::text x; select * from a370_o.v; set datestyle = 'German'; select * from a370_o.v; reset datestyle; set datestyle = 'ISO, MDY';
+-- As a condition it still finds its rows by an index and prunes partitions.
+explain (costs off, verbose) select count(*) from a370_o.sc where ts < '2020-01-03'::text::timestamp; select count(*) from a370_o.sc where ts < '2020-01-03'::text::timestamp;
+explain (costs off, verbose) select count(*) from a370_o.sc where tz < '2020-01-03'::date::timestamptz; select count(*) from a370_o.sc where tz < '2020-01-03'::date::timestamptz;
+explain (costs off, verbose) select count(*) from a370_o.sc where d = '2020-01-03 04:00+00'::timestamptz::date; select count(*) from a370_o.sc where d = '2020-01-03 04:00+00'::timestamptz::date;
+explain (costs off, verbose) select count(*) from a370_o.sc where t in ('2020-01-03'::date::text, '5'); select count(*) from a370_o.sc where t in ('2020-01-03'::date::text, '5');
+explain (costs off, verbose) select count(*) from a370_o.sc where tz between '2020-01-03'::timestamp::timestamptz and '2020-01-04'::timestamp::timestamptz; select count(*) from a370_o.sc where tz between '2020-01-03'::timestamp::timestamptz and '2020-01-04'::timestamp::timestamptz;
+create table a370_o.pt (d date, x int) partition by range (d); create table a370_o.p1 partition of a370_o.pt for values from ('2020-01-01') to ('2020-06-01'); create table a370_o.p2 partition of a370_o.pt for values from ('2020-06-01') to ('2021-01-01'); insert into a370_o.pt values ('2020-07-01', 1);
+explain (costs off, verbose) select count(*) from a370_o.pt where d = '2020-07-01'::text::date; select count(*) from a370_o.pt where d = '2020-07-01'::text::date;
+explain (costs off, verbose) select '2020-01-03'::date::text, 'a370_o.sc'::regclass::text from a370_o.sc limit 1; select '2020-01-03'::date::text, 'a370_o.sc'::regclass::text from a370_o.sc limit 1;
+explain (costs off) select count(*) from a370_o.sc where '2020-01-03'::date::text = '2020-01-03'; select count(*) from a370_o.sc where '2020-01-03'::date::text = '2020-01-03';
+select count(*) from a370_o.pt where d = 'x'::text::date; select 'x'::text::date from a370_o.sc where false; prepare e1 as select 'x'::text::date from a370_o.sc; execute e1;
+create table a370_o.dd (a text default '2020-01-02'::date::text, b timestamptz default '2020-01-02'::date); insert into a370_o.dd default values; set datestyle = 'German'; insert into a370_o.dd default values; insert into a370_o.dd values ('2020-01-03'::date, '2020-01-03'::date); set datestyle = 'ISO, MDY'; select * from a370_o.dd; select count(*) from a370_o.sc limit '1'::text::int;
+create index on a370_o.sc (('a370_o.sc'::regclass::text || t)); create index on a370_o.sc ((d::text));
+deallocate all; drop schema a370_o cascade; reset timezone; reset datestyle;
