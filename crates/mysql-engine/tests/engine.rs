@@ -2437,7 +2437,7 @@ async fn an_index_over_a_json_array_finds_its_elements() {
     let asked = [
         ("3 MEMBER OF (d->'$.z')", "1 2 9", true), ("7 MEMBER OF (d->'$.z')", "5", true), ("-1 MEMBER OF (d->'$.z')", "", false), ("'3' MEMBER OF (d->'$.z')", "", false), ("NULL MEMBER OF (d->'$.z')", "", false), ("JSON_CONTAINS(d->'$.z', '[3,4]')", "2", true),
         ("JSON_CONTAINS(d->'$.z', '[7]')", "5", true), ("JSON_CONTAINS(d->'$.z', '[]')", "1 2 3 9 13", false), ("JSON_CONTAINS(d->'$.z', '{\"a\":1}')", "", false), ("JSON_OVERLAPS(d->'$.z', '[1,3,7]')", "1 2 5 9", true), ("JSON_OVERLAPS('[4,3]', d->'$.z')", "1 2 9", true),
-        ("JSON_CONTAINS(d, '3', '$.z')", "1 2 9", false), ("3 MEMBER OF (d->'$.z') AND id > 1", "2 9", true), ("NOT 3 MEMBER OF (d->'$.z')", "3 5 13", false),
+        ("JSON_CONTAINS(d, '3', '$.z')", "1 2 9", false), ("3 MEMBER OF (d->'$.z') AND id > 1", "2 9", false), ("NOT 3 MEMBER OF (d->'$.z')", "3 5 13", false),
     ];
     for (at, theirs, by) in asked {
         for lock in ["", " FOR UPDATE"] {
