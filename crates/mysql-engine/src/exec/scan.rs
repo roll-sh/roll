@@ -402,7 +402,9 @@ fn number_in(v: Value, ty: &Type, part: Option<&KeyPart>) -> Value {
         (Value::Bytes(b), Some(p)) if p.ty.is_numeric() && ty.is_string() && !ty.literal_bits && ty.charset().is_ascii_based() => {
             // (An integer has all its digits.)
             let exact = std::str::from_utf8(b).is_ok_and(|s| s.parse::<i128>().is_ok());
-            if exact { v } else { Value::Real(cast::parse_real(b).0) }
+            let n = cast::parse_real(b).0;
+            // (The key of `.5x` is 1: the row that has it isn't equal, but it is what refuses the text.)
+            if exact { v } else { Value::Real(if p.ty.is_integer() { n.round() } else { n }) }
         }
         _ => v,
     }

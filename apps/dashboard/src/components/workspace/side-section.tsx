@@ -1,15 +1,16 @@
 import { ChevronRight, GripVertical } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
-/** Whether a section of the sidebar is open: it is, until the viewer folds it (kept in this browser). */
-export function useFolded(id: string): [open: boolean, toggle: () => void] {
+/** Whether a section of the sidebar is open: it is, until the viewer folds it (kept in this browser). `tall`: from the start only in a window with the room. */
+export function useFolded(id: string, tall = 0): [open: boolean, toggle: () => void] {
   const key = `roll.sidebar.folded.${id}`;
   const [open, setOpen] = useState(true);
   useEffect(() => {
     try {
-      setOpen(localStorage.getItem(key) !== "1");
+      const kept = localStorage.getItem(key);
+      setOpen(kept === null ? window.innerHeight >= tall : kept !== "1");
     } catch {}
-  }, [key]);
+  }, [key, tall]);
   const toggle = () => {
     setOpen(!open);
     try {

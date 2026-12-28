@@ -573,20 +573,21 @@ in both.
 **A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
 Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
 
-- **A text read as a number.** Of a TEXT or BLOB column anything goes, and is the number it begins with, or 0. In a VARCHAR of
-  more than 255 bytes a word is 0, and `'2x'` is refused; in a shorter one, a CHAR and a text that was computed, both are. (It
-  hangs on how MySQL stores the column.) What COALESCE chose, and a query that stands beside a number by itself, are never refused.
+- **A text read as a number.** Of a TEXT or BLOB column anything goes, and is the number it begins with, or 0. Of any other column,
+  and of a text that was computed, what is no number from beginning to end is refused. (8.4.13 takes some words of a VARCHAR for 0, by
+  their length: of four bytes in a column of more than 255 bytes, `'blue'` for one, and of two in a VARCHAR(63). That isn't copied.)
+  What COALESCE chose, and a query that stands beside a number by itself, are never refused.
 - **A number column with an index is asked for the number that the text says**, and only the rows that have it are compared with it.
   So `DELETE m FROM m LEFT JOIN p ON p.id = m.v WHERE p.id IS NULL`, `NOT EXISTS` and `NOT IN (SELECT id …)` clean up whatever
-  is in `v`.
+  is in `v`. (Of the first two a word is refused where p has a row 0.)
 - **A constant that is no date, time or number** beside a column of those, also in NULLIF, GREATEST, LEAST and lists, and what
   COALESCE, IF and CASE chose when it's compared with a date. A text read as a time has to be one from beginning to end.
-- **An integer or a YEAR of another table that is no date**, where an index has the dates. Without one the two are compared as
-  numbers, and nothing is refused.
+- **An integer or a YEAR of another table that is no date**, where it is looked up in an index of the dates. Without one the two are
+  compared as numbers, and nothing is refused; nor where the dates are read first, `dates LEFT JOIN numbers`.
 - **The parts of a condition that are constant all through** before a row is read, whether one gets there or not. Not what stands
   in an IF, CASE or COALESCE that asks a column.
 
-Some more are refused here than there: a JSON column in a BETWEEN with texts, a text beside a BIT column in rows that aren't
+Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found before the constant that fails; a JSON column in a BETWEEN with texts, a text beside a BIT column in rows that aren't
 reached, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 

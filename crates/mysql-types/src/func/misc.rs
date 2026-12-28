@@ -112,7 +112,7 @@ fn first_of(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
     if c.ty.is_string() {
-        c.ty.loose = crate::types::Loose::All;
+        c.ty.loose = true;
     }
     c.nullable = c.args.iter().all(|a| a.nullable);
     Ok(())

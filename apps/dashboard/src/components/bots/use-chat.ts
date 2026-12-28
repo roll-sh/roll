@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { sayFrom, type Here } from "@/lib/here";
 import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type SessionView, type Turn } from "@/lib/bots-api";
 import { activeTurn, turnGoing } from "@/lib/bot-state";
 import { readOrder, useBotStream } from "@/lib/bots-live";
@@ -163,7 +164,7 @@ export function useChat(b: BotRow, viewer: string | null) {
     // Refresh the chat that's open now, even when it missed the live event.
     chatChanged(b.id);
   };
-  const send = async (message: string, model?: string | null) => {
+  const send = async (message: string, model?: string | null, here?: Here | null) => {
     if (question) {
       try {
         answered(await submitAnswer(b.owner, question, { text: message }));
@@ -178,7 +179,7 @@ export function useChat(b: BotRow, viewer: string | null) {
       }
       return;
     }
-    const t = await viewerBots.say(b.owner, b.handle, { message, key: newKey(), ...(model ? { model } : {}) }).catch((e) => {
+    const t = await viewerBots.say(b.owner, b.handle, { message: sayFrom(message, here), key: newKey(), ...(model ? { model } : {}) }).catch((e) => {
       // The bot may have asked for input while the person was typing. Show it with their draft.
       chatChanged(b.id);
       throw e;

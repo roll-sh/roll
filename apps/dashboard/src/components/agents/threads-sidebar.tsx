@@ -10,7 +10,7 @@
  */
 
 import { AlarmClock, AlarmClockOff, Archive, ArchiveRestore, Check, ChevronDown, Eraser, ChevronRight, MoreHorizontal, PanelLeft, PanelLeftClose, Plus, Undo2, X } from "lucide-react";
-import { memo, startTransition, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, startTransition, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cloneLabel, reachable, type Command, type Machine, type MachineId, type Project, type Thread } from "@/lib/agents-api";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
@@ -33,7 +33,8 @@ import {
   type SnoozeUnit,
 } from "@/lib/agents-inbox";
 import { runsOf, type AgentsData } from "@/lib/agents-store";
-import { agentsSurface, setAgentsView } from "@/lib/agents-surface";
+import { useSpace } from "@/lib/agents-space";
+import { agentsSurface, closeAgentsView, setAgentsView } from "@/lib/agents-surface";
 import { useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
@@ -49,6 +50,8 @@ import { useAgents } from "./use-agents";
 import { onThreadContextMenu, ThreadMenuButton, useThreadMenuOpen } from "./thread-menu";
 import { Tip } from "./ui/tooltip";
 import { selectFromClick, useSelected } from "@/lib/agents-selection";
+import { CloseShellMenu } from "../shell-context";
+import { SectionHead, useFolded } from "../workspace/side-section";
 import { MachineIcon, ProjectIcon } from "./identity";
 
 const OPEN_KEY = "roll:agents:sidebar";
@@ -273,7 +276,7 @@ export function useInboxActions() {
       // Planned before: the settled thread leaves the order.
       const next = open ? nextAfter(inbox(client.data, Date.now()), t.id) : null;
       if (!(await send(m, { type: "thread.settle", thread: t.id }))) return;
-      if (open) setAgentsView(next ? { kind: "thread", thread: next } : { kind: "canvas" });
+      if (open) setAgentsView(next ? { kind: "thread", thread: next } : agentsSurface.get().page);
       // Undo puts the inbox back as it was (under the project's auto-settle rules again), not "kept active by hand".
       const restore = { settle: t.inbox.settle, snooze: t.inbox.snooze };
       showInboxToast({ text: `Settled ${quoted(t.title)}`, undo: () => void send(m, { type: "thread.unsettle", thread: t.id, restore }) });
@@ -324,7 +327,7 @@ export function useInboxActions() {
       if (!m || readOnly) return;
       if (!(await send(m, { type: "thread.archive", thread: t.id }))) return;
       const view = agentsSurface.get().view;
-      if (view.kind === "thread" && view.thread === t.id) setAgentsView({ kind: "canvas" });
+      if (view.kind === "thread" && view.thread === t.id) closeAgentsView();
       showInboxToast({ text: `Archived ${quoted(t.title)}`, undo: () => void send(m, { type: "thread.unarchive", thread: t.id }) });
     },
     [machineOf, readOnly, send],
@@ -357,7 +360,7 @@ export function useInboxActions() {
       if (!m || readOnly) return;
       if (!(await send(m, { type: "thread.delete", thread: t.id }))) return;
       const view = agentsSurface.get().view;
-      if (view.kind === "thread" && view.thread === t.id) setAgentsView({ kind: "canvas" });
+      if (view.kind === "thread" && view.thread === t.id) closeAgentsView();
       showInboxToast({ text: `Deleted ${quoted(t.title)}` });
     },
     [machineOf, readOnly, send],
@@ -466,7 +469,16 @@ function ThreadsSidebarBody({
   only = null,
   onShowAll,
   onAddMachine,
+  inline = false,
+  below,
+  here,
 }: {
+  /** The project the canvas shows alone. */
+  here?: string;
+  /** In the dashboard, whose own sidebar holds the list (`agents-space.ts`): no sheet of its own. */
+  inline?: boolean;
+  /** Under the projects there: the machines. */
+  below?: ReactNode;
   data: AgentsData;
   open: boolean;
   setOpen: (open: boolean) => void;
@@ -478,7 +490,7 @@ function ThreadsSidebarBody({
   /** The empty sidebar's next step when no machine can take a project. */
   onAddMachine?: () => void;
 }) {
-  const { client, startNew, readOnly } = useAgents();
+  const { client, startNew, readOnly, focusProject } = useAgents();
   const actions = useInboxActions();
   const settled = useAfterFirstFrame();
   const [now, setNow] = useState(() => Date.now());
@@ -488,7 +500,11 @@ function ThreadsSidebarBody({
     return () => clearInterval(t);
   }, []);
   const everyGroup = useMemo(() => inbox(data, now), [data, now]);
-  const groups = useMemo(() => (only ? everyGroup.filter((g) => g.project.id === only) : everyGroup), [everyGroup, only]);
+  const groups = useMemo(() => {
+    if (only) return everyGroup.filter((g) => g.project.id === only);
+    // Little room in the dashboard's sidebar: the projects something goes on in come first.
+    return inline ? [...everyGroup.filter((g) => g.active.length), ...everyGroup.filter((g) => !g.active.length)] : everyGroup;
+  }, [everyGroup, only, inline]);
   const onlyProject = only ? data.projects.get(only)?.value : undefined;
 
   // Seen: the open conversation, again when a run of it ends while it's open.
@@ -521,14 +537,14 @@ function ThreadsSidebarBody({
         if (!t) return;
         e.preventDefault();
         void (t.inbox.settle?.state === "settled" ? actions.unsettle(t) : actions.settle(t));
-      } else if (!e.shiftKey && key === "b") {
+      } else if (!inline && !e.shiftKey && key === "b") {
         e.preventDefault();
         setOpen(!open);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [client, actions, open, setOpen]);
+  }, [client, actions, inline, open, setOpen]);
 
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   useEffect(() => {
@@ -583,15 +599,88 @@ function ThreadsSidebarBody({
     nav.setAttribute("aria-label", "Projects");
     setList(nav);
   }, []);
+  const { slot } = useSpace();
+  const closeDrawer = useContext(CloseShellMenu);
+  const [threads, foldThreads] = useFolded("space-projects");
   const [kept, setKept] = useState(open);
   if (open && !kept) setKept(true);
   // The first opening shows the first rows with the key press and fills in the rest in a transition
   // (React renders it in slices).
   const [filled, setFilled] = useState(false);
   useEffect(() => {
-    if (open && !filled) startTransition(() => setFilled(true));
-  }, [open, filled]);
+    if ((open || inline) && !filled) startTransition(() => setFilled(true));
+  }, [open, inline, filled]);
   let left = filled ? Infinity : FIRST_ROWS;
+
+  const projects = (
+    <>
+      {onlyProject && (
+        <p className="mt-1 flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-panel-2 pr-0.5 pl-2 text-[12px] inset-shadow-highlight" role="status">
+          <span className="min-w-0 flex-1 truncate text-muted">
+            Only <span className="text-fg">{onlyProject.name}</span>
+          </span>
+          {onShowAll && (
+            <button type="button" onClick={onShowAll} title="Show every project (Esc)" aria-label={`Show every project, not only ${onlyProject.name}`} className="grid size-6 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg">
+              <X className="size-3" />
+            </button>
+          )}
+        </p>
+      )}
+      {groups.length === 0 && (!inline || data.machines.size > 0) && <EmptySidebar data={data} readOnly={readOnly} onAddMachine={onAddMachine} />}
+      <ul aria-label="Projects">
+        {groups.map((g) => {
+          const limit = left;
+          left -= g.active.length;
+          return (
+            <ProjectGroup
+              key={g.project.id}
+              limit={Math.max(0, limit)}
+              group={g}
+              machine={data.machines.get(g.machine)?.value}
+              tight={inline}
+              here={g.project.id === here}
+              onOnly={inline ? focusProject : undefined}
+              collapsed={collapsed.has(g.project.id)}
+              onToggle={toggleProject}
+              shelves={shelves}
+              onShelf={toggleShelf}
+              openThread={openThread}
+              onPick={pick}
+              onNew={newIn}
+              now={now}
+              actions={actions}
+            />
+          );
+        })}
+      </ul>
+    </>
+  );
+  if (inline)
+    return (
+      <>
+        <InboxToast />
+        {slot &&
+          createPortal(
+            // The drawer's own clicks don't reach here: what's drawn into it is this page's.
+            <div onClick={(e) => (e.target as Element).closest("[data-goes]") && closeDrawer()}>
+              {data.machines.size > 0 && (
+                <section aria-label="Projects">
+                  <SectionHead title="Projects" open={threads} onToggle={foldThreads}>
+                    {startNew && !readOnly && data.projects.size > 0 && (
+                      <button type="button" data-goes="" onClick={() => startNew()} aria-label="New agent" title="New agent" className="mr-2 grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+                        <Plus className="size-3.5" />
+                      </button>
+                    )}
+                  </SectionHead>
+                  {threads && <nav aria-label="Threads by project">{projects}</nav>}
+                </section>
+              )}
+              {below}
+            </div>,
+            slot,
+          )}
+      </>
+    );
 
   return (
     <>
@@ -618,49 +707,7 @@ function ThreadsSidebarBody({
         </EdgeSheet>
         )}
       </AnimatePresence>
-      {kept &&
-        list &&
-        createPortal(
-          <>
-            {onlyProject && (
-              <p className="mt-1 flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-panel-2 pr-0.5 pl-2 text-[12px] inset-shadow-highlight" role="status">
-                <span className="min-w-0 flex-1 truncate text-muted">
-                  Only <span className="text-fg">{onlyProject.name}</span>
-                </span>
-                {onShowAll && (
-                  <button type="button" onClick={onShowAll} title="Show every project (Esc)" aria-label={`Show every project, not only ${onlyProject.name}`} className="grid size-6 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg">
-                    <X className="size-3" />
-                  </button>
-                )}
-              </p>
-            )}
-            {groups.length === 0 && <EmptySidebar data={data} readOnly={readOnly} onAddMachine={onAddMachine} />}
-            <ul aria-label="Projects">
-            {groups.map((g) => {
-              const limit = left;
-              left -= g.active.length;
-              return (
-              <ProjectGroup
-                key={g.project.id}
-                limit={Math.max(0, limit)}
-                group={g}
-                machine={data.machines.get(g.machine)?.value}
-                collapsed={collapsed.has(g.project.id)}
-                onToggle={toggleProject}
-                shelves={shelves}
-                onShelf={toggleShelf}
-                openThread={openThread}
-                onPick={pick}
-                onNew={newIn}
-                now={now}
-                actions={actions}
-              />
-              );
-            })}
-            </ul>
-          </>,
-          list,
-        )}
+      {kept && list && createPortal(projects, list)}
     </>
   );
 }
@@ -689,9 +736,12 @@ type Actions = ReturnType<typeof useInboxActions>;
 const ProjectGroup = memo(ProjectGroupBody);
 
 function ProjectGroupBody({
+  here,
+  onOnly,
   limit,
   group,
   machine,
+  tight,
   collapsed,
   onToggle,
   shelves,
@@ -702,6 +752,12 @@ function ProjectGroupBody({
   now,
   actions,
 }: {
+  /** The canvas shows it alone. */
+  here?: boolean;
+  /** Its name shows it alone on the canvas (its chevron folds it). Unset: the name folds it. */
+  onOnly?: (project: string) => void;
+  /** Little width (the dashboard's sidebar): the machine is its icon. */
+  tight?: boolean;
   /** How many active rows to show yet (the sidebar fills in the rest just after opening). */
   limit: number;
   group: ProjectInbox;
@@ -728,21 +784,36 @@ function ProjectGroupBody({
   const isOpen = (r: InboxRow) => r.thread.id === openThread;
   const hidden = group.settled.length - settledShown;
   return (
-    <li className="mt-2" aria-label={group.project.name}>
-      <div className="group/p flex h-7 items-center gap-1.5 rounded-md pr-1 pl-1.5 text-subtle">
+    <li className={tight ? "mt-1 first:mt-0" : "mt-2"} aria-label={group.project.name}>
+      <div className={`group/p flex h-7 items-center gap-1.5 rounded-md pr-1 pl-1.5 text-subtle ${onOnly ? (here ? "bg-fg/[0.06]" : "transition-colors hover:bg-fg/[0.03]") : ""}`}>
+        {onOnly ? (
+          <>
+            <button type="button" data-goes="" onClick={() => onOnly(group.project.id)} aria-current={here ? "page" : undefined} title={`Only ${group.project.name} on the canvas`} className={`flex h-full min-w-0 items-center gap-1.5 text-left text-[12px] font-medium ${here ? "text-fg" : "text-muted hover:text-fg"}`}>
+              <ProjectIcon project={group.project} className="size-4" />
+              <span className="truncate">{group.project.name}</span>
+              {group.project.clone_status && <span className="shrink-0 text-[11px] font-normal text-subtle">{cloneLabel(group.project.clone_status)}</span>}
+            </button>
+            <button type="button" onClick={() => onToggle(group.project.id)} aria-expanded={!collapsed} aria-label={`${collapsed ? "Show" : "Hide"} ${group.project.name}`} className="flex h-full min-w-5 flex-1 items-center hover:text-fg">
+              {collapsed ? <ChevronRight className="size-3 shrink-0" /> : <ChevronDown className="size-3 shrink-0 opacity-0 group-hover/p:opacity-100 group-focus-within/p:opacity-100" />}
+            </button>
+          </>
+        ) : (
         <button type="button" onClick={() => onToggle(group.project.id)} aria-expanded={!collapsed} className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-fg" aria-label={`${collapsed ? "Show" : "Hide"} ${group.project.name}`}>
           <ProjectIcon project={group.project} className="size-4" />
           <span className="truncate text-[12px] font-medium text-muted">{group.project.name}</span>
           {group.project.clone_status && <span className="shrink-0 text-[11px]">{cloneLabel(group.project.clone_status)}</span>}
           {collapsed ? <ChevronRight className="size-3 shrink-0" /> : <ChevronDown className="size-3 shrink-0 opacity-0 group-hover/p:opacity-100" />}
         </button>
-        {machine && <MachineChip machine={machine} />}
+        )}
+        {machine && <MachineChip machine={machine} tight={tight} />}
+        <span className={tight ? "hidden shrink-0 group-focus-within/p:flex group-hover/p:flex has-data-popup-open:flex [@media(hover:none)]:flex" : "contents"}>
         {onNew && !group.project.clone_status && (
           <button type="button" onClick={() => onNew(group.project.id)} title={`New agent in ${group.project.name}`} aria-label={`New agent in ${group.project.name}`} className="grid size-6 place-items-center rounded-md opacity-0 transition group-hover/p:opacity-100 hover:bg-panel-2 hover:text-fg focus-visible:opacity-100 [@media(hover:none)]:opacity-100">
             <Plus className="size-3.5" strokeWidth={1.5} />
           </button>
         )}
         <ProjectMenu project={group.project} />
+        </span>
       </div>
       {/* A project folds open and shut; its rows fold in and out as they're settled, snoozed or
           woken, and slide from shelf to shelf (list-motion.ts): one list, keyed by thread. */}
@@ -751,7 +822,7 @@ function ProjectGroupBody({
           <AnimatePresence initial={false}>
             {[
               ...group.active.slice(0, limit).map((r, i) => row(r, i)),
-              group.active.length === 0 && group.snoozed.length + group.settled.length + group.archived.length === 0 && (
+              !tight && group.active.length === 0 && group.snoozed.length + group.settled.length + group.archived.length === 0 && (
                 <FoldLi key="empty" className="py-1 pl-8 text-[12px] text-subtle">
                   No threads
                 </FoldLi>
@@ -794,18 +865,18 @@ function ProjectMenu({ project }: { project: Project }) {
 }
 
 /** The machine a project's on, on its group's header: its actions (the same as on its card). */
-function MachineChip({ machine }: { machine: Machine }) {
+function MachineChip({ machine, tight }: { machine: Machine; tight?: boolean }) {
   const items = useMachineActions(machine);
   return (
     <ActionsMenu
-      label={`${machine.name} actions`}
+      label={tight ? `On ${machine.name}: actions` : `${machine.name} actions`}
       align="start"
-      className="min-w-0 shrink"
+      className={tight ? "shrink-0" : "min-w-0 shrink"}
       triggerClassName="flex h-5 min-w-0 items-center gap-1 rounded px-1 text-[11px] text-subtle hover:bg-fg/[0.06]"
       trigger={
         <>
           <MachineIcon machine={machine} className="size-3" />
-          <span className="truncate">{machine.name}</span>
+          {!tight && <span className="truncate">{machine.name}</span>}
         </>
       }
       items={items}

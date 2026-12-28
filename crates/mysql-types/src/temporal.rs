@@ -514,6 +514,25 @@ pub fn parse_time(text: &[u8]) -> Option<Parsed<Time>> {
     Some(Parsed { value: Time(if neg { -t } else { t }), truncated: i < s.len(), fsp, has_time: true, offset: None, odd: None })
 }
 
+/// Whether a number is a day where one is looked for: as [`datetime_of_number`], but a month or a day may be 0.
+pub fn is_a_day(n: i128) -> bool {
+    let (date, time) = match n {
+        0 => return true,
+        101..=99_999_999 => (n, 0),
+        101_000_000..=99_999_999_999_999 => (n / 1_000_000, n % 1_000_000),
+        _ => return false,
+    };
+    let date = match date {
+        ..=691_231 => date + 20_000_000,
+        691_232..=700_100 => return false,
+        700_101..=991_231 => date + 19_000_000,
+        _ => date,
+    };
+    let (year, month, day) = (date / 10_000, date / 100 % 100, date % 100);
+    let days = if month == 0 { 31 } else { days_in_month(year as u32, month.min(12) as u32) as i128 };
+    month <= 12 && day <= days && time / 10_000 < 24 && time / 100 % 100 < 60 && time % 100 < 60
+}
+
 /// The date a number means: `YYMMDD`, `YYYYMMDD`, `YYMMDDhhmmss` or `YYYYMMDDhhmmss`.
 pub fn datetime_of_number(n: u64) -> Option<DateTime> {
     if n == 0 {

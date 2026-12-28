@@ -512,6 +512,29 @@ impl Ddl<'_, '_> {
         ))
     }
 
+    /// The built-in operator `owa` names. (None too if a type isn't there: `operator_object` says so.)
+    fn builtin_named(&self, owa: &pb::ObjectWithArgs) -> Option<BuiltinOperator> {
+        let parts = names(&owa.objname);
+        let mut tys = Vec::new();
+        for a in &owa.objargs {
+            tys.push(match inner(a) {
+                Some(NodeEnum::TypeName(tn)) => Some(resolve_type_name(&self.cat, self.search_path(), tn).ok()?.0.oid()),
+                _ => None,
+            });
+        }
+        match (parts.as_slice(), tys.as_slice()) {
+            ([.., n], [l, Some(r)]) if parts.len() == 1 || parts[0] == "pg_catalog" => {
+                builtin_operator(n, *l, *r)
+            }
+            _ => None,
+        }
+    }
+
+    /// The owner of the built-in operator `owa` names.
+    pub(super) fn builtin_operator_owner(&self, owa: &pb::ObjectWithArgs) -> Option<u32> {
+        self.builtin_named(owa).map(|b| b.owner)
+    }
+
     /// ALTER OPERATOR ... SET (RESTRICT = ..., JOIN = ..., COMMUTATOR = ..., ...): as
     /// AlterOperator checks and changes it.
     pub(super) fn alter_operator(&mut self, s: &pb::AlterOperatorStmt) -> Result<String> {
@@ -520,26 +543,7 @@ impl Ddl<'_, '_> {
             return Ok(TAG.into());
         };
         // A built-in operator: only what the options say is checked (it can't change here).
-        let builtin = {
-            let parts = names(&owa.objname);
-            let mut tys = Vec::new();
-            for a in &owa.objargs {
-                tys.push(match inner(a) {
-                    Some(NodeEnum::TypeName(tn)) => {
-                        resolve_type_name(&self.cat, self.search_path(), tn)
-                            .ok()
-                            .map(|(t, _)| t.oid())
-                    }
-                    _ => None,
-                });
-            }
-            match (parts.as_slice(), tys.as_slice()) {
-                ([.., n], [l, Some(r)]) if parts.len() == 1 || parts[0] == "pg_catalog" => {
-                    builtin_operator(n, *l, *r)
-                }
-                _ => None,
-            }
-        };
+        let builtin = self.builtin_named(owa);
         let o = match builtin {
             Some(_) => None,
             None => match self.operator_object(owa, false)? {

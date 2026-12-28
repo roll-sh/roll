@@ -538,12 +538,12 @@ impl StepKind for GitHubStep {
                     Err(e) => gh(e),
                 }
             }
-            Kind::Pr => open_pr(&code, &hub, &r, &link, &c).await,
+            Kind::Pr => open_pr(&code, &r, &c).await,
         }
     }
 }
 
-async fn open_pr(code: &Arc<Code>, hub: &Hub, r: &RepoRow, link: &Link, c: &Config) -> StepOutcome {
+async fn open_pr(code: &Arc<Code>, r: &RepoRow, c: &Config) -> StepOutcome {
     let Some(n) = num(&c.change) else { return StepOutcome::Fail("github.pr needs the change's number".into()) };
     let ch = match code.db.change_by_number(&r.id, n) {
         Ok(Some(ch)) => ch,
@@ -553,45 +553,18 @@ async fn open_pr(code: &Arc<Code>, hub: &Hub, r: &RepoRow, link: &Link, c: &Conf
     if let (Some(pr), Some(url)) = (ch.github_pr, ch.github_url.clone()) {
         return StepOutcome::Done(json!({ "number": pr, "url": url, "branch": ch.branch }));
     }
-    let head = match code.store.resolve(&r.id, &ch.head) {
-        Ok(Some(cs)) => cs,
-        Ok(None) => return StepOutcome::Fail(format!("change {n}'s head isn't in the repo")),
-        Err(e) => return StepOutcome::Retry(e.to_string()),
+    let title = c.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| ch.title.clone());
+    let body = c.body.clone().unwrap_or_else(|| ch.body.clone());
+    let draft = match &c.draft {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s == "true",
+        _ => ch.draft,
     };
-    let commit = match code.store.derive_git(&r.id, &head) {
-        Ok((commit, _)) => commit.hex(),
-        Err(e) => return StepOutcome::Retry(e.to_string()),
-    };
-    let branch = ch.branch.clone().filter(|b| !b.is_empty() && *b != r.default_branch).unwrap_or_else(|| format!("roll/change-{n}"));
-    if let Err((transient, why)) = crate::github::mirror::push_branch(code, &r.id, &branch, &commit).await {
-        return if transient { StepOutcome::Retry(why) } else { StepOutcome::Fail(why) };
+    match crate::github::pulls::open(code, r, &ch, &title, &body, draft).await {
+        Ok(pr) => StepOutcome::Done(json!({ "number": pr.number, "url": pr.url, "branch": pr.branch, "change": n })),
+        Err((true, why)) => StepOutcome::Retry(why),
+        Err((false, why)) => StepOutcome::Fail(why),
     }
-    let (inst, owner, name) = (link.installation_id, link.owner.as_str(), link.repo.as_str());
-    let gh = |e: code_github::Error| if e.status().is_none_or(|s| s >= 500 || s == 429) { StepOutcome::Retry(e.to_string()) } else { StepOutcome::Fail(e.to_string()) };
-    // A pull request from the branch already (an attempt that ran before): that one.
-    let pr = match hub.client.open_pull_request_from(inst, owner, name, &branch).await {
-        Ok(Some(pr)) => pr,
-        Ok(None) => {
-            let title = c.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| ch.title.clone());
-            let body = c.body.clone().unwrap_or_else(|| ch.body.clone());
-            let draft = match &c.draft {
-                Some(Value::Bool(b)) => *b,
-                Some(Value::String(s)) => s == "true",
-                _ => ch.draft,
-            };
-            match hub.client.create_pull_request(inst, owner, name, &title, &branch, &r.default_branch, &body, draft).await {
-                Ok(pr) => pr,
-                Err(e) => return gh(e),
-            }
-        }
-        Err(e) => return gh(e),
-    };
-    // The change is the pull request's from now on (its webhook finds it, not a new change).
-    let url = pr.html_url.clone().unwrap_or_default();
-    if let Err(e) = code.db.sql().execute("UPDATE changes SET github_pr = ?, github_url = ? WHERE id = ?", code_sql::params![pr.number as i64, url, ch.id]) {
-        return StepOutcome::Retry(e.to_string());
-    }
-    StepOutcome::Done(json!({ "number": pr.number, "url": url, "branch": branch, "change": n }))
 }
 
 #[cfg(test)]

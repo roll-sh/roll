@@ -135,6 +135,8 @@ enum Cmd {
     Stop { sandbox: String },
     /// Start a stopped sandbox.
     Start { sandbox: String },
+    /// Move a sandbox to roll's newest version: its files stay, what runs on it ends.
+    Update { sandbox: String },
     /// Keep a temporary sandbox until someone deletes it.
     Keep { sandbox: String },
     /// Delete sandboxes with everything on them.
@@ -708,6 +710,15 @@ pub async fn run(api: &Api, json_out: bool, a: Sandbox) -> anyhow::Result<()> {
         },
         Cmd::Stop { sandbox } => state(&b, &sandbox, "stop", json_out).await,
         Cmd::Start { sandbox } => state(&b, &sandbox, "start", json_out).await,
+        Cmd::Update { sandbox } => {
+            let id = s(&b.find(&sandbox).await?["id"]);
+            let v = b.sure(Method::POST, &format!("/sandboxes/{id}/update"), None).await?;
+            if json_out {
+                return show(&v);
+            }
+            println!("{sandbox} is on roll's newest version, its files are as they were");
+            Ok(())
+        }
         Cmd::Keep { sandbox } => {
             let x = b.find(&sandbox).await?;
             b.sure(Method::PATCH, &format!("/machines/{}", s(&x["machine"])), Some(json!({ "temporary": null }))).await?;

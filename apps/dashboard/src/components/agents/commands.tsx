@@ -109,8 +109,8 @@ export function CommandsRow({ machine, terminals, onPin }: { machine: Machine; t
         }
       >
         <SquareTerminal className={cn("size-3.5 shrink-0", live ? "text-accent" : "text-subtle")} strokeWidth={1.5} aria-hidden />
-        <span data-line className={cn("min-w-0 flex-1 truncate", said ? "font-mono text-[11px]" : "text-subtle")}>{said?.name ?? "No commands"}</span>
-        {said && <span data-line className={cn("shrink-0 text-[11px] tabular-nums", said.tone === "failed" ? "text-danger" : live ? "text-accent" : "text-subtle")}>{said.state}</span>}
+        <span className={cn("min-w-0 flex-1 truncate", said ? "font-mono text-[11px]" : "text-subtle")}>{said?.name ?? "No commands"}</span>
+        {said && <span className={cn("shrink-0 text-[11px] tabular-nums", said.tone === "failed" ? "text-danger" : live ? "text-accent" : "text-subtle")}>{said.state}</span>}
       </PopoverTrigger>
       <PopoverPopup side="bottom" align="start" sideOffset={6} className="w-[600px] flex-col overflow-hidden rounded-xl" aria-label={`Commands on ${machine.name}`} data-commands-list>
         <Commands
