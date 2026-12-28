@@ -175,7 +175,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/databases",
+    dashboard: "/dashboard",
     facts: [
       { value: "0.66 s", label: "cold start to first query" },
       { value: "205 ms", label: "branch from a suspended parent" },

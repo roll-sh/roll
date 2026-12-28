@@ -143,8 +143,7 @@ Checks, in this order:
 
    In the nodes' log: `edge: ordering a certificate`, then `edge: certificate installed`, with `set=databases`. If it isn't there after
    ten minutes, the log says why (`edge: certificate sync failed`). The other certificates aren't touched by that.
-3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, the Add menu doesn't show it, and
-   `/dashboard/sqlite` says that this roll doesn't run it.
+3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, neither the Add menu nor ⌘K shows it.
 4. As an admin, a database of our own, in a project that only admins are in:
 
    ```sh

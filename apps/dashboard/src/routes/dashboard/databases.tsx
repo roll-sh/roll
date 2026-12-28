@@ -1,10 +1,9 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { Databases } from "@/components/databases";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** A Postgres database's address before it was a card's page: roll's MCP server still reads it. */
 export const Route = createFileRoute("/dashboard/databases")({
-  head: () => pageHead({ title: "Databases" }),
-  loader: () => prefetch("/v1/health", "/v1/projects"),
-  component: Databases,
+  beforeLoad: async ({ search }) => {
+    const { project } = search as { project?: unknown };
+    throw redirect({ href: project ? (await import("@/components/resource/address")).openHref(`postgres:${project}`) : "/dashboard", replace: true });
+  },
 });

@@ -83,7 +83,6 @@ const each = (kind) => ({
   [`${kind}-sql-wrong`]: { path: (w) => card(kind, w[kind].shop, "&place=sql"), before: (page) => type(page, "select * from ordrs") },
   [`${kind}-past`]: { path: (w) => card(kind, w[kind].shop, "&place=past") },
   [`${kind}-settings`]: { path: (w) => card(kind, w[kind].shop, "&place=settings") },
-  [`${kind}-list`]: { path: () => `/dashboard/${kind}` },
 });
 const SHOTS = { ...each("sqlite"), ...each("mysql"), canvas: { path: () => "/dashboard/projects/prj_bakery" } };
 const LOOKS = { dark: { viewport: { width: 1360, height: 850 }, colorScheme: "dark" }, light: { viewport: { width: 1360, height: 850 }, colorScheme: "light" }, phone: { viewport: { width: 390, height: 844 }, colorScheme: "dark", hasTouch: true, isMobile: true } };

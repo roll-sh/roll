@@ -141,9 +141,6 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Chat identities", href: "/dashboard/chat-link", agents: true, also: "slack discord chat" },
   { label: "Connect a machine", href: "/dashboard/agents/connect", agents: true, also: "computer agent up" },
   { label: "Shared threads", href: "/dashboard/agents/shares", agents: true, also: "agents shares" },
-  { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
-  { label: "SQLite databases", href: "/dashboard/sqlite", kind: "sqlite", also: "every all list deleted bring back" },
-  { label: "MySQL databases", href: "/dashboard/mysql", kind: "mysql", also: "every all list deleted bring back" },
   { label: "All of storage", href: "/dashboard/storage/-/all", kind: "bucket", runs: true, also: "buckets size cost growth public keys" },
   { label: "Storage IAM", href: "/dashboard/storage/-/iam", kind: "bucket", also: "users policies" },
   { label: "Storage roles", href: "/dashboard/storage/-/roles", kind: "bucket", also: "iam sts trust" },
@@ -209,7 +206,8 @@ export function jumpTargets(
     const hint = project ? `${KIND_LABEL[v.kind]} · ${project.name}` : KIND_LABEL[v.kind];
     const page = (asked?: Asked) => cardHref(project?.id ?? "", key, asked);
     const href = opensPage(v.kind) ? page() : v.href;
-    if (href) out.push({ id: `resource:${key}`, label: v.name, hint, href });
+    // The only one of its kind answers to the kind's words: several have a row that lists them.
+    if (href) out.push({ id: `resource:${key}`, label: v.name, hint, href, also: many.get(v.kind) === 1 ? KIND_WORDS[v.kind] : undefined });
     if (project && opensPage(v.kind)) for (const p of placesOf(v.kind, canOf(v.kind, project.role)).slice(1)) views.push({ id: `resource:${key}:${p.id}`, label: `${v.name} ${p.name}`, hint, href: p.href?.(v.ref) ?? page({ place: p.id }), also: p.also, of: `${v.name} ${hint}` });
   }
   out.push(...views);
