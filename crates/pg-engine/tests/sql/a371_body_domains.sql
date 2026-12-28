@@ -1,0 +1,26 @@
+-- a SQL function's parameter of a domain with a collation: the domain's own in a BEGIN ATOMIC or RETURN body whatever the call's is, the call's in a quoted one
+create collation bci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+create domain bdz as text collate bci;
+create domain bdzz as bdz check (value <> 'none');
+create function b1(bdz) returns boolean language sql immutable return $1 = 'A';
+create function b2(bdz) returns boolean language sql immutable begin atomic select $1 = 'A'; end;
+create function b3(bdz) returns boolean language sql immutable as $$ select $1 = 'A' $$;
+create function b4(x bdzz, y text) returns boolean language sql immutable return x = 'A' and y = 'A';
+create function b5(x bdz) returns setof text language sql stable begin atomic select v from unnest(array['a','A','b']) v where v = x; end;
+create function b6(x bdz) returns text language sql volatile begin atomic select 1; select case when x = 'A' then 'same' else 'other' end; end;
+create function b7(x text) returns boolean language sql immutable return x = 'A';
+create function b8(x name) returns boolean language sql immutable as $$ select x < 'b' $$;
+create table bt(z text collate bci, d bdz, p text, n name);
+insert into bt values ('a', 'a', 'a', 'a'), ('A', 'A', 'A', 'A'), ('b', 'b', 'b', 'b');
+select b1('a'), b2('a'), b3('a'), b1('a' collate "C"), b2('a' collate "C"), b3('a' collate "C"), b3('a' collate "default");
+select p, b1(p), b2(p), b3(p), b4(p, p), b1(z), b7(z), b7(d), b7(d::text), b8(n) from bt order by p;
+select p, b1(p collate "C"), b2(p collate "C"), b3(p collate "C"), b3(p collate "default"), b8(n collate bci) from bt order by p;
+select * from b5('a'); select p, b5(p) collate "C" from bt order by 1, 2; select b6('a'), b6('b');
+select p, v from bt, lateral b5(p) v order by 1, 2;
+create index bi on bt (b1(p)); set enable_seqscan = off;
+select p from bt where b1(p) order by p collate "C";
+prepare bq(text) as select b1($1), b2($1), b3($1), b6($1);
+execute bq('a'); execute bq('b');
+create function b9(x bdz) returns boolean language plpgsql as $$ begin return b1(x) and x = 'A'; end $$;
+select b9('a'), b9('b');
+deallocate bq; reset enable_seqscan; drop table bt; drop function b1, b2, b3, b4, b5, b6, b7, b8, b9; drop domain bdzz; drop domain bdz; drop collation bci;
