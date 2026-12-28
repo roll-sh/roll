@@ -1079,6 +1079,10 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             if truncated {
                 if strict { bad(env)? } else { cut(env)? }
             }
+            // (A text was looked at where it was read.)
+            if strict && from.has_date() && !allowed(&d, env) {
+                bad(env)?;
+            }
             if to.kind == Kind::Date {
                 // 23:59:59.9 is the next day.
                 let whole = d.round(0, env.mode.time_truncate_fractional);
