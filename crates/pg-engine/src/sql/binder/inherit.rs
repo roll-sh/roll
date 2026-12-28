@@ -158,8 +158,11 @@ impl super::Binder<'_, '_> {
             if let crate::catalog::ConstraintKind::Check { expr, .. } = &c.kind
                 && c.validated
             {
-                let n = super::ast::parse_expr(expr)?;
-                match self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Check)) {
+                // (One nobody can tell the meaning of proves nothing.)
+                if expr.uses.is_broken() {
+                    continue;
+                }
+                match self.bind_def_at(super::place::Place::Check(t), expr) {
                     Ok(e) => out.push(e),
                     Err(e) => {
                         self.perms = saved;
@@ -177,10 +180,8 @@ impl super::Binder<'_, '_> {
         // Virtual generated columns read as their expressions (as the query's do).
         let mut virt: Vec<(usize, Expr)> = Vec::new();
         for (i, c) in t.columns.iter().enumerate() {
-            if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated)
-                && let Ok(n) = super::ast::parse_expr(sql)
-                && let Ok(e) = self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Generated))
-                && let Ok(e) = self.coerce_assign(e, &c.ty, &c.name)
+            if let (true, false, Some(d)) = (c.virtual_gen, c.dropped, &c.generated)
+                && let Some(e) = self.bind_generated_of(t, c, d)?
             {
                 virt.push((i, e));
             }

@@ -994,6 +994,26 @@ pub struct UserAgg {
     pub final_cost: f64,
 }
 
+impl UserAgg {
+    /// One that runs as the built-in aggregate its functions are.
+    pub fn as_builtin() -> UserAgg {
+        UserAgg {
+            trans: Expr::Const(crate::types::Value::Null, DataType::Text),
+            trans_strict: false,
+            final_: None,
+            final_strict: false,
+            init: None,
+            moving: None,
+            inverse: None,
+            combine: None,
+            internal: true,
+            trans_fn: 0,
+            trans_cost: 0.0,
+            final_cost: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameUnit {
     Rows,

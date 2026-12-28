@@ -244,7 +244,7 @@ impl Binder<'_, '_> {
                 }
                 _ => DataType::Name,
             };
-            let r = crate::sql::func::resolve_function(
+            let r = crate::sql::func::construct_call(
                 "convert_from",
                 &[DataType::Bytea, DataType::Name],
             )?;
@@ -1077,7 +1077,7 @@ impl Binder<'_, '_> {
                     code::COLLATION_MISMATCH,
                     "collation of DEFAULT expression conflicts with RETURNING clause",
                 )
-                .detail(format!("\"{c}\" versus \"{dcoll}\"")),
+                .detail(format!("\"{}\" versus \"{}\"", crate::types::collation::label(&c), crate::types::collation::label(&dcoll))),
                 at,
             ));
         }
@@ -1374,6 +1374,7 @@ impl Binder<'_, '_> {
                 continue;
             }
             let (ty, domain) = self.named_type(c.type_name.as_ref().unwrap())?;
+            self.depend_on_type(&ty, domain);
             let path = match c.pathspec.as_deref() {
                 Some(ps) => self.json_table_path(ps)?,
                 None => {

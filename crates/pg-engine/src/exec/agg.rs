@@ -5058,7 +5058,7 @@ pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::pla
         }
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
-    let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
+    let lt = crate::sql::func::family_op("<", &ty).ok()?.def;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 

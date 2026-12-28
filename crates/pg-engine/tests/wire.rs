@@ -3043,7 +3043,8 @@ async fn until_blocked(c: &Client, pid: &str) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("session {pid} never waited");
+    let doing = lines(c, &format!("SELECT state, wait_event_type, wait_event, query FROM pg_stat_activity WHERE pid = {pid}")).await;
+    panic!("session {pid} never waited: {doing:?}");
 }
 
 /// What a unique check sees of other transactions' writes in progress (Postgres's dirty

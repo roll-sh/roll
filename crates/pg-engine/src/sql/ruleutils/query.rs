@@ -13,9 +13,11 @@ use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 
 mod body;
+pub(crate) use body::{bind_body, body_every_way};
 pub(super) use body::function_body;
 mod rule;
-pub(super) use rule::rule_def;
+pub(super) use rule::{rule_def, rule_parts};
+pub(crate) use rule::{rule_every_way, rule_part_text};
 
 /// `PRETTYINDENT_LIMIT`: past it, deeper levels indent less (and wrap around).
 const LIMIT: i32 = 40;
@@ -76,7 +78,7 @@ pub(super) struct ViewLevel {
     /// Range-table names of the scope's relations ("" for a USING join's merged columns).
     refs: Vec<String>,
     /// Window function calls (`Expr::Window(i)`): the call, its name and OVER.
-    windows: Vec<(WindowCall, String, Over)>,
+    windows: Vec<(WindowCall, String, u32, Over)>,
     /// The select list: (output name, expression).
     targets: Vec<(String, Expr)>,
     /// FULL JOIN USING's merged columns: (value, name), shown by name.
@@ -190,6 +192,8 @@ pub(super) trait Nested {
     ) -> Option<()>;
     /// The query a sublink (subquery `id`) runs, as written.
     fn sublink_node(&self, id: usize) -> Option<pb::Node>;
+    /// The relation a name in the query means.
+    fn rel_named(&mut self, rv: &pb::RangeVar) -> Option<u32>;
     /// A WITH query visible by this name.
     fn is_cte(&self, name: &str) -> bool;
     /// The columns a NATURAL join joins on.
@@ -265,19 +269,24 @@ enum Slot<'n> {
 /// `None` for queries it can't print.
 pub(super) fn view_query(
     ctx: &ExecCtx,
-    sql: &str,
+    (node, mode): (impl std::ops::Deref<Target = pb::Node>, crate::sql::binder::decisions::Mode),
     cols: Vec<String>,
     pretty: bool,
     wrap: usize,
     rowtypes: Option<std::sync::Arc<Vec<(u32, i16, String, DataType)>>>,
 ) -> Option<String> {
-    let node = ast::parse_stmt(sql).ok()?;
-    let mut b = Binder::of_bound(ctx, vec![]);
-    b.deparse = true;
+    let mut b = Binder::new(ctx, vec![]);
     b.view_rowtypes = rowtypes;
+    b.with_mode(mode, |b| Ok(view_query_in(b, ctx, &node, cols, pretty, wrap))).0.ok().flatten()
+}
+
+/// `view_query` with a binder, whose mode finds the names.
+pub(super) fn view_query_in<'v, 'b, 'a>(b: &'v mut Binder<'b, 'a>, ctx: &'v ExecCtx<'a>, node: &pb::Node, cols: Vec<String>, pretty: bool, wrap: usize) -> Option<String> {
+    b.deparse = true;
+    b.want_sys = crate::sql::binder::mentions_sys_column(node, None);
     b.level().barrier = true;
     let mut v = Views {
-        b: &mut b,
+        b,
         ctx,
         pretty,
         wrap,
@@ -285,27 +294,39 @@ pub(super) fn view_query(
         enclosing: Vec::new(),
     };
     let mut buf = String::new();
-    v.query(&node, &mut buf, 0, &[], Nest::Top(cols))?;
+    v.query(node, &mut buf, 0, &[], Nest::Top(cols))?;
     buf.push(';');
     Some(buf)
+}
+
+/// The column of the level's FROM items that `e` is, by the name it shows with.
+fn shown_column(b: &Binder, e: &Expr) -> Option<String> {
+    let Expr::Col(i, _) = e else { return None };
+    if fn_arg(b, e) {
+        return None;
+    }
+    (b.scope().rels.iter())
+        .flat_map(|r| r.cols.iter().zip(printed_names(r)))
+        .find(|(c, _)| !c.hidden && matches!(c.expr, Expr::Col(j, _) if j == *i))
+        .map(|(_, name)| name)
 }
 
 /// An expression stored over `table` that holds subqueries (a policy's), printed with the
 /// view printer for them: the table's columns unqualified at its level, qualified by its
 /// name inside the subqueries.
-pub(super) fn stored_expr_query(
-    ctx: &ExecCtx,
+pub(super) fn stored_expr_query<'v, 'b, 'a>(
+    b: &'v mut Binder<'b, 'a>,
+    ctx: &'v ExecCtx<'a>,
     table: &std::sync::Arc<crate::catalog::Table>,
     node: &pb::Node,
     pretty: bool,
 ) -> Option<String> {
-    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let mut lvl = Level::new();
     lvl.barrier = true;
-    lvl.scope = crate::sql::binder::Scope {
-        rels: vec![crate::sql::binder::table_rel(table, &table.name, None)],
-    };
+    let mut rel = crate::sql::binder::table_rel(table, &table.name, Some(b.cat.schema_name(table.schema).to_string()));
+    b.own_columns(table, &mut rel).ok()?;
+    lvl.scope = crate::sql::binder::Scope { rels: vec![rel] };
     b.levels.push(lvl);
     let e = b
         .in_clause(Clause::Where, |b| b.bind_expr(node))
@@ -317,7 +338,7 @@ pub(super) fn stored_expr_query(
         .map(|c| format!("{}.{}", quote_ident(&table.name), quote_ident(&c.name)))
         .collect();
     let mut v = Views {
-        b: &mut b,
+        b,
         ctx,
         pretty,
         wrap: 0,
@@ -335,6 +356,7 @@ pub(super) fn stored_expr_query(
         let _g = crate::scoped::set(&super::RTABLES, super::RTABLES.get() + 1, "ruleutils::RTABLES.expr");
         v.print(&level, 0, &mut buf, &[], |d| d.expr(&e, false))?;
     }
+    v.b.levels.pop();
     Some(buf)
 }
 
@@ -355,6 +377,8 @@ impl Nested for Views<'_, '_, '_> {
             return None;
         };
         crate::stack::check().ok()?;
+        // (Where a sublink stands has been checked: an aggregate in it may be the level's around it.)
+        let clause = std::mem::replace(&mut self.b.level().clause, Clause::Select);
         let saved = if how.new_level() {
             self.enclosing.push(qual.to_vec());
             self.b.levels.push(Level::new());
@@ -385,11 +409,20 @@ impl Nested for Views<'_, '_, '_> {
                 lvl.st = st;
             }
         }
+        self.b.level().clause = clause;
         r
     }
 
     fn sublink_node(&self, id: usize) -> Option<pb::Node> {
         self.b.sublink_nodes.get(&id).cloned()
+    }
+
+    fn rel_named(&mut self, rv: &pb::RangeVar) -> Option<u32> {
+        let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
+        match self.b.named_relation(schema, &rv.relname).ok()? {
+            Some(r) => Some(r.oid()),
+            None => self.b.named_system(schema, &rv.relname).ok()?.map(|t| t.oid()),
+        }
     }
 
     fn is_cte(&self, name: &str) -> bool {
@@ -453,7 +486,8 @@ impl Views<'_, '_, '_> {
                     ctx: self.ctx,
                     cat: &cat,
                     cols: below,
-                    aggs: &[],
+                    // (An aggregate of the level below, inside its sublink.)
+                    aggs: &self.b.levels[l - 1].st.aggs,
                     pretty: self.pretty,
                     indent: 0,
                     buf: String::new(),
@@ -602,7 +636,7 @@ impl Views<'_, '_, '_> {
             };
             order.push((
                 text,
-                sort_key(Expr::Const(Value::Null, DataType::Unknown), sb)?,
+                sort_key(self.b, Expr::Const(Value::Null, DataType::Unknown), sb)?,
             ));
         }
         let offset = self.bind_opt(s.limit_offset.as_deref(), Clause::Offset)?;
@@ -1140,41 +1174,50 @@ impl Views<'_, '_, '_> {
                     Some(NodeEnum::AStar(_))
                 )
             {
-                let rel = match cr.fields.len() {
-                    1 => None,
-                    2 => Some(ast::sval(&cr.fields[0])?.to_string()),
-                    _ => return None,
-                };
-                let mut found = false;
+                let quals = ast::names(&cr.fields[..cr.fields.len() - 1]);
+                let schema = (quals.len() == 2).then(|| quals[0].clone());
+                let rel = quals.last().cloned();
+                let mut found = quals.len() > 2;
                 for r in scope.rels.iter().filter(|r| match &rel {
-                    Some(n) => *n == r.alias && !r.anonymous,
+                    Some(n) => *n == r.alias && !r.anonymous && (schema.is_none() || r.schema == schema),
                     None => !r.qualified_only,
                 }) {
                     found = true;
-                    for c in r
+                    for (c, own) in r
                         .cols
                         .iter()
-                        .filter(|c| !c.hidden && (rel.is_some() || !c.merged))
+                        .zip(printed_names(r))
+                        .filter(|(c, _)| !c.hidden && (rel.is_some() || !c.merged))
                     {
                         targets.push(Target {
                             expr: c.expr.clone(),
-                            name: c.name.clone(),
-                            own: Some(c.name.clone()),
+                            name: c.shown_name(),
+                            own: Some(own),
                         });
                     }
                 }
                 // `rel.*` of an enclosing level (a rule action's OLD / NEW): its columns, as
                 // outer references.
                 if let (false, Some(n)) = (found, &rel) {
-                    let names: Vec<String> = (b.levels.iter().rev())
+                    let names: Option<Vec<String>> = (b.levels.iter().rev())
                         .flat_map(|l| l.scope.rels.iter())
-                        .find(|r| r.alias == *n && !r.anonymous)
+                        .find(|r| r.alias == *n && !r.anonymous && (schema.is_none() || r.schema == schema))
                         .map(|r| {
                             (r.cols.iter())
                                 .filter(|c| !c.hidden)
-                                .map(|c| c.name.clone())
+                                .map(|c| c.shown_name())
                                 .collect()
-                        })?;
+                        });
+                    // No relation: the row of a function's argument, `x.*` or `f.x.*`.
+                    let Some(names) = names else {
+                        let row = ast::mk(NodeEnum::ColumnRef(pb::ColumnRef { fields: cr.fields[..cr.fields.len() - 1].to_vec(), location: -1 }));
+                        let e = b.in_clause(Clause::Select, |b| b.bind_expr(&row)).ok()?;
+                        for (name, expr) in b.star_of(e).ok()? {
+                            let own = shown_column(b, &expr);
+                            targets.push(Target { expr, name, own });
+                        }
+                        continue;
+                    };
                     for c in names {
                         let node = ast::mk(NodeEnum::ColumnRef(pb::ColumnRef {
                             fields: vec![
@@ -1194,24 +1237,13 @@ impl Views<'_, '_, '_> {
                 continue;
             }
             let e = b.in_clause(Clause::Select, |b| b.bind_expr(val)).ok()?;
-            // `(expr).*`: a column for each of the row's (ExpandRowReference).
+            // `(expr).*`
             if let Some(NodeEnum::AIndirection(ind)) = &val.node
-                && matches!(ind.indirection.last().and_then(|n| n.node.as_ref()), Some(NodeEnum::AStar(_)))
+                && matches!(ind.indirection.last().and_then(|x| x.node.as_ref()), Some(NodeEnum::AStar(_)))
             {
-                let DataType::Row(fields) = e.ty() else { return None };
-                for (i, (n, ty)) in fields.iter().enumerate() {
-                    let fe = match &e {
-                        Expr::Row(items, _) => items.get(i)?.clone(),
-                        _ => Expr::Field(Box::new(e.clone()), i, ty.clone()),
-                    };
-                    let own = match &fe {
-                        Expr::Col(c, _) if !fn_arg(b, &fe) => (b.scope().rels.iter())
-                            .flat_map(|r| r.cols.iter())
-                            .find(|x| !x.hidden && matches!(x.expr, Expr::Col(j, _) if j == *c))
-                            .map(|x| x.name.clone()),
-                        _ => None,
-                    };
-                    targets.push(Target { expr: fe, name: n.clone(), own });
+                for (name, expr) in b.star_of(e).ok()? {
+                    let own = shown_column(b, &expr);
+                    targets.push(Target { expr, name, own });
                 }
                 continue;
             }
@@ -1222,11 +1254,7 @@ impl Views<'_, '_, '_> {
                 ) if !fn_arg(b, &e) => cr.fields.last().and_then(ast::sval).map(str::to_string),
                 // A column however written (`(t).a`, a cast to its own type): it shows as
                 // itself.
-                (Expr::Col(i, _), _) if !fn_arg(b, &e) => (b.scope().rels.iter())
-                    .flat_map(|r| r.cols.iter())
-                    .find(|c| !c.hidden && matches!(c.expr, Expr::Col(j, _) if j == *i))
-                    .map(|c| c.name.clone()),
-                _ => None,
+                _ => shown_column(b, &e),
             };
             let name = if rt.name.is_empty() {
                 figure_colname(val)
@@ -1298,7 +1326,7 @@ impl Views<'_, '_, '_> {
                 return None;
             };
             let e = output_item(b, sb.node.as_deref()?, &targets, Clause::OrderBy)?;
-            order.push(sort_key(e, sb)?);
+            order.push(sort_key(b, e, sb)?);
         }
         let mut windows = Vec::new();
         for w in &s.window_clause {
@@ -1341,13 +1369,13 @@ impl Views<'_, '_, '_> {
     }
 
     /// The level's window function calls with their OVER clauses bound.
-    fn window_calls(&mut self) -> Option<Vec<(WindowCall, String, Over)>> {
+    fn window_calls(&mut self) -> Option<Vec<(WindowCall, String, u32, Over)>> {
         let st = &self.b.levels.last()?.st;
         let calls = st.windows.clone();
         let defs = st.window_defs.clone();
         let mut out = Vec::new();
         for (i, call) in calls.into_iter().enumerate() {
-            let (name, over) = defs.get(i)?;
+            let (name, over, of) = defs.get(i)?;
             let over = if !over.name.is_empty()
                 && over.refname.is_empty()
                 && over.partition_clause.is_empty()
@@ -1358,7 +1386,7 @@ impl Views<'_, '_, '_> {
             } else {
                 Over::Spec(Box::new(bind_spec(self.b, over)?))
             };
-            out.push((call, name.clone(), over));
+            out.push((call, name.clone(), *of, over));
         }
         Some(out)
     }
@@ -1411,6 +1439,27 @@ fn rte_count(n: &pb::Node) -> usize {
     }
 }
 
+/// What each of `r`'s columns is called where it is printed: `a k(x)` has a column x and, if one of the others is an x too, an x_1
+/// (set_relation_column_names), as the list of names beside it says. (A hidden one's name is nobody's.)
+fn printed_names(r: &crate::sql::binder::ScopeRel) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(r.cols.len());
+    let mut taken = std::collections::HashSet::new();
+    for c in &r.cols {
+        let own = c.shown_name();
+        let mut n = own.clone();
+        if !c.hidden && !r.anonymous {
+            let mut i = 0;
+            while taken.contains(&n) {
+                i += 1;
+                n = crate::catalog::suffixed_name(&own, &format!("_{i}"));
+            }
+            taken.insert(n.clone());
+        }
+        out.push(n);
+    }
+    out
+}
+
 /// Each scope relation's columns as the level shows them, and always qualified.
 fn column_names(
     scope: &crate::sql::binder::Scope,
@@ -1423,18 +1472,30 @@ fn column_names(
         if refname.is_empty() {
             continue;
         }
-        for c in r.cols.iter().filter(|c| !c.hidden) {
+        for (c, name) in r.cols.iter().zip(printed_names(r)).filter(|(c, _)| !c.hidden) {
             if let Expr::Col(i, _) = c.expr {
                 if cols.len() <= i {
                     cols.resize(i + 1, String::new());
                     qual.resize(i + 1, String::new());
                 }
-                qual[i] = format!("{}.{}", quote_ident(refname), quote_ident(&c.name));
-                cols[i] = if prefix {
-                    qual[i].clone()
-                } else {
-                    quote_ident(&c.name)
-                };
+                // (One added since the definition was made is out of its names' reach, and has a place all the same.)
+                let name = quote_ident(&name);
+                qual[i] = format!("{}.{name}", quote_ident(refname));
+                cols[i] = if prefix { qual[i].clone() } else { name };
+            }
+        }
+        // (Its system columns, past its row's.)
+        if let Some(at) = r.sys_col {
+            for (k, (name, _)) in crate::exec::scan::SYS_COLS.iter().enumerate() {
+                let i = at + k;
+                if cols.len() <= i {
+                    cols.resize(i + 1, String::new());
+                    qual.resize(i + 1, String::new());
+                }
+                if qual[i].is_empty() {
+                    qual[i] = format!("{}.{name}", quote_ident(refname));
+                    cols[i] = if prefix { qual[i].clone() } else { name.to_string() };
+                }
             }
         }
     }
@@ -1477,14 +1538,12 @@ fn join_slots<'n>(
     let using = if j.is_natural {
         natural(j)?
     } else {
-        ast::names(&j.using_clause)
+        ast::using(j)
     };
     if !using.is_empty() {
         // The USING alias's columns, then the merged columns.
         if j.join_using_alias.is_some() {
-            if j.jointype == pb::JoinType::JoinFull as i32 {
-                return None;
-            }
+            // (A FULL one's is the join's merged column too, and shows as that: an unnamed join has no name to show.)
             out.push(Slot::Merged);
         }
         out.push(Slot::Merged);
@@ -1528,22 +1587,9 @@ fn from_slots<'n>(
     }
 }
 
-fn sort_key(e: Expr, sb: &pb::SortBy) -> Option<SortKey> {
-    if sb.sortby_dir == pb::SortByDir::SortbyUsing as i32 {
-        return None;
-    }
-    let desc = sb.sortby_dir == pb::SortByDir::SortbyDesc as i32;
-    let nulls_first = match pb::SortByNulls::try_from(sb.sortby_nulls).ok()? {
-        pb::SortByNulls::SortbyNullsFirst => true,
-        pb::SortByNulls::SortbyNullsLast => false,
-        _ => desc,
-    };
-    Some(SortKey {
-        expr: e,
-        desc,
-        nulls_first,
-        using: None,
-    })
+/// An ORDER BY item over `e`, its operator the definition's.
+fn sort_key(b: &mut Binder, e: Expr, sb: &pb::SortBy) -> Option<SortKey> {
+    b.sort_key_for(e, sb).ok()
 }
 
 /// An ORDER BY / DISTINCT ON item: an output column number or name (a bare name means the
@@ -1561,7 +1607,10 @@ fn output_item(b: &mut Binder, n: &pb::Node, targets: &[Target], clause: Clause)
         && let Some(name) = ast::sval(f)
     {
         let mut found = targets.iter().filter(|t| t.name == name);
-        if let (Some(t), None) = (found.next(), found.next()) {
+        let (one, more) = (found.next(), found.next());
+        if b.names_output(cr, one.is_some()).ok()?
+            && let (Some(t), None) = (one, more)
+        {
             return Some(t.expr.clone());
         }
     }
@@ -1662,7 +1711,7 @@ fn bind_spec(b: &mut Binder, w: &pb::WindowDef) -> Option<Spec> {
         let e = b
             .in_clause(Clause::Window, |b| b.bind_expr(sb.node.as_deref().unwrap()))
             .ok()?;
-        order.push(sort_key(e, sb)?);
+        order.push(sort_key(b, e, sb)?);
     }
     let offset = |f: &FrameBound| match f {
         FrameBound::Preceding(e) | FrameBound::Following(e) => Some(e.clone()),
@@ -1678,16 +1727,21 @@ fn bind_spec(b: &mut Binder, w: &pb::WindowDef) -> Option<Spec> {
     })
 }
 
-/// The relation a stored definition names: PostgreSQL stored its oid, and whoever is shown the definition
-/// isn't asked for USAGE on its schema.
-fn bound_relation(ctx: &ExecCtx, rv: &pb::RangeVar) -> Option<u32> {
-    let names = ctx.fmt().names.clone()?;
-    let name = quote_ident(&rv.relname);
-    let full = if rv.schemaname.is_empty() { name } else { format!("{}.{name}", quote_ident(&rv.schemaname)) };
-    names.as_bound().unwrap_or(names).rel_oid(&full).ok()
-}
-
 impl Deparser<'_, '_> {
+    /// get_from_clause_coldeflist: each column with its type, a domain by its name.
+    fn column_defs<'d>(&mut self, defs: impl Iterator<Item = &'d pb::ColumnDef>) -> Option<Vec<String>> {
+        let mut shown = Vec::new();
+        for d in defs {
+            let tn = d.type_name.as_ref()?;
+            let mut found = None;
+            self.nested.as_deref_mut()?.binder(&mut |b| found = b.named_type(tn).ok());
+            let (t, domain) = found?;
+            let ty = if domain.is_some() { self.cat.format_type(&t, domain, &self.ctx.search_path) } else { self.type_name(&t) };
+            shown.push(format!("{} {ty}", quote_ident(&d.colname)));
+        }
+        Some(shown)
+    }
+
     /// A view's sublink (`get_sublink_expr`).
     pub(super) fn sublink(&mut self, sq: &Subquery) -> Option<()> {
         let level = self.view?;
@@ -1777,9 +1831,6 @@ impl Deparser<'_, '_> {
     /// A set-returning call in the select list.
     pub(super) fn srf(&mut self, i: usize) -> Option<()> {
         let c = self.view?.srfs.get(i)?;
-        if c.body.is_some() {
-            return None;
-        }
         self.expr(
             &Expr::Call(c.func.clone(), c.args.clone(), c.ty.clone()),
             false,
@@ -1789,11 +1840,12 @@ impl Deparser<'_, '_> {
     /// A window function call (`get_windowfunc_expr`).
     pub(super) fn window_func(&mut self, i: usize) -> Option<()> {
         let level = self.view?;
-        let (call, name, over) = level.windows.get(i)?;
+        let (call, name, of, over) = level.windows.get(i)?;
         match &call.func {
             WinFunc::Agg(a) => self.aggregate(a)?,
             WinFunc::Builtin(_) => {
-                self.buf.push_str(&quote_ident(name));
+                let shown = self.user_function(*of, &call.args).unwrap_or_else(|| quote_ident(name));
+                self.buf.push_str(&shown);
                 self.buf.push('(');
                 self.list(&call.args)?;
                 self.buf.push(')');
@@ -2149,7 +2201,7 @@ impl Deparser<'_, '_> {
     /// the range-table name differs from the relation's, or column aliases follow (`aliased`).
     fn relation(&mut self, rv: &pb::RangeVar, refname: &str, aliased: bool) -> Option<u32> {
         let names = self.ctx.fmt().names.clone()?;
-        let oid = bound_relation(self.ctx, rv)?;
+        let oid = self.nested.as_deref_mut()?.rel_named(rv)?;
         if !rv.inh {
             self.buf.push_str("ONLY ");
         }
@@ -2159,6 +2211,7 @@ impl Deparser<'_, '_> {
             .get(&oid)
             .map(|t| (t.schema, t.name.clone()))
             .or_else(|| self.cat.views.get(&oid).map(|v| (v.schema, v.name.clone())))
+            .or_else(|| self.cat.sequences.get(&oid).map(|s| (s.schema, s.name.clone())))
             .or_else(|| {
                 crate::catalog::system::SysTable::by_oid(oid).map(|t| (t.schema(), t.name().to_string()))
             })?;
@@ -2182,15 +2235,25 @@ impl Deparser<'_, '_> {
         let listed = colnames.iter().zip(&real).any(|(a, r)| a != r);
         self.relation(rv, refname, listed)?;
         if listed {
-            let all: Vec<String> = real.iter().enumerate().map(|(i, r)| quote_ident(colnames.get(i).unwrap_or(r))).collect();
-            self.buf.push_str(&format!("({})", all.join(", ")));
+            // (A column added since the names were written gets one of its own: set_relation_column_names.)
+            let mut all = colnames;
+            for r in real.iter().skip(all.len()) {
+                let mut n = r.clone();
+                let mut i = 0;
+                while all.contains(&n) {
+                    i += 1;
+                    n = crate::catalog::suffixed_name(r, &format!("_{i}"));
+                }
+                all.push(n);
+            }
+            self.buf.push_str(&format!("({})", all.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")));
         }
         Some(())
     }
 
     /// The live columns' names of the relation `rv` names.
-    fn rel_column_names(&self, rv: &pb::RangeVar) -> Option<Vec<String>> {
-        let oid = bound_relation(self.ctx, rv)?;
+    fn rel_column_names(&mut self, rv: &pb::RangeVar) -> Option<Vec<String>> {
+        let oid = self.nested.as_deref_mut()?.rel_named(rv)?;
         self.cat
             .tables
             .get(&oid)
@@ -2207,6 +2270,7 @@ impl Deparser<'_, '_> {
                     .get(&oid)
                     .map(|v| v.columns.iter().map(|c| c.0.clone()).collect())
             })
+            .or_else(|| self.cat.sequences.get(&oid).map(|_| ["last_value", "log_cnt", "is_called"].map(String::from).to_vec()))
             .or_else(|| {
                 crate::catalog::system::SysTable::by_oid(oid)
                     .map(|t| t.columns().iter().map(|c| c.0.clone()).collect())
@@ -2229,7 +2293,7 @@ impl Deparser<'_, '_> {
                         self.buf.push_str(&quote_ident(&refname));
                     }
                     if listed {
-                        let all: Vec<String> = self.rel_columns(idx)?.iter().map(|c| quote_ident(c)).collect();
+                        let all: Vec<String> = self.rel_columns(idx, true)?.iter().map(|c| quote_ident(c)).collect();
                         self.buf.push_str(&format!("({})", all.join(", ")));
                     }
                     return Some(());
@@ -2266,7 +2330,7 @@ impl Deparser<'_, '_> {
                 self.buf.push(' ');
                 self.buf.push_str(&quote_ident(&refname));
                 if rs.alias.as_ref().is_some_and(|a| !a.colnames.is_empty()) {
-                    let all = self.rel_columns(idx)?;
+                    let all = self.rel_columns(idx, true)?;
                     self.buf.push_str(&format!(
                         "({})",
                         all.iter()
@@ -2398,6 +2462,7 @@ impl Deparser<'_, '_> {
                                 {
                                     for a in &fc.args {
                                         if let Ok(c) = b.resolve_call(
+                                            schema.as_deref(),
                                             name,
                                             std::slice::from_ref(a),
                                             false,
@@ -2412,7 +2477,7 @@ impl Deparser<'_, '_> {
                                 let before = calls.len();
                                 let builtin = if schema.as_deref().is_none_or(|s| s == "pg_catalog")
                                 {
-                                    b.resolve_call(name, &fc.args, fc.func_variadic, fc.location)
+                                    b.resolve_call(schema.as_deref(), name, &fc.args, fc.func_variadic, fc.location)
                                         .ok()
                                 } else {
                                     None
@@ -2444,8 +2509,9 @@ impl Deparser<'_, '_> {
                         cols = r
                             .cols
                             .iter()
-                            .filter(|c| !c.hidden)
-                            .map(|c| (c.name.clone(), c.expr.ty()))
+                            // (One the result's type got since isn't an alias' to name.)
+                            .filter(|c| !c.hidden && !c.name.starts_with(crate::sql::binder::LATER))
+                            .map(|c| (c.shown_name(), c.expr.ty()))
                             .collect();
                     }
                 });
@@ -2483,20 +2549,7 @@ impl Deparser<'_, '_> {
                         self.expr(&Expr::Call(def, args, ret), false)?;
                         let defs = &items[*call_items.get(i)?].3;
                         if !defs.is_empty() {
-                            let mut shown = Vec::new();
-                            for d in defs {
-                                let (t, _) = crate::sql::binder::resolve_type_name(
-                                    self.cat,
-                                    &self.ctx.search_path.as_bound(),
-                                    d.type_name.as_ref()?,
-                                )
-                                .ok()?;
-                                shown.push(format!(
-                                    "{} {}",
-                                    quote_ident(&d.colname),
-                                    self.type_name(&t)
-                                ));
-                            }
+                            let shown = self.column_defs(defs.iter().copied())?;
                             self.buf.push_str(&format!(" AS ({})", shown.join(", ")));
                         }
                     }
@@ -2505,16 +2558,18 @@ impl Deparser<'_, '_> {
                 if rf.ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
-                let cols: Vec<String> = cols
-                    .iter()
-                    .map(|(n, t)| {
-                        if coldefs {
-                            format!("{} {}", quote_ident(n), self.type_name(t))
-                        } else {
-                            quote_ident(n)
-                        }
-                    })
-                    .collect();
+                let cols: Vec<String> = if !coldefs {
+                    cols.iter().map(|(n, _)| quote_ident(n)).collect()
+                } else if rf.coldeflist.is_empty() {
+                    self.column_defs(items[0].3.iter().copied())?
+                } else {
+                    let def = |n: &'_ pb::Node| match n.node.as_ref() {
+                        Some(NodeEnum::ColumnDef(d)) => Some((**d).clone()),
+                        _ => None,
+                    };
+                    let defs: Vec<pb::ColumnDef> = rf.coldeflist.iter().map(def).collect::<Option<_>>()?;
+                    self.column_defs(defs.iter())?
+                };
                 self.buf
                     .push_str(&format!(" {}({})", quote_ident(&refname), cols.join(", ")));
                 Some(())
@@ -2544,7 +2599,7 @@ impl Deparser<'_, '_> {
                 r?;
                 self.buf.push(' ');
                 self.buf.push_str(&quote_ident(&refname));
-                let all = self.rel_columns(idx)?;
+                let all = self.rel_columns(idx, false)?;
                 // Without column aliases, the join's columns show only when two would share
                 // a name (columns added below it since): they're made unique
                 // (set_join_column_names).
@@ -2696,6 +2751,7 @@ impl Deparser<'_, '_> {
                 }
                 let pretty = Some(self.indent);
                 let text = {
+                    let (cat, path) = (self.cat, self.ctx.search_path.clone());
                     let mut show = |e: &Expr| {
                         let saved = std::mem::take(&mut self.buf);
                         let r = self.expr(e, false);
@@ -2705,7 +2761,7 @@ impl Deparser<'_, '_> {
                     super::json_table_text(
                         &calls[0],
                         &mut show,
-                        &|t: &DataType| t.display(),
+                        &|t: &DataType| cat.format_type(t, None, &path),
                         pretty,
                         false,
                     )?
@@ -2730,7 +2786,7 @@ impl Deparser<'_, '_> {
         let using = if j.is_natural {
             self.nested.as_deref()?.natural_using(j)?
         } else {
-            ast::names(&j.using_clause)
+            ast::using(j)
         };
         if !using.is_empty() {
             *rel += 1 + usize::from(j.join_using_alias.is_some());
@@ -2791,15 +2847,16 @@ impl Deparser<'_, '_> {
         Some(())
     }
 
-    /// The column names of scope relation `rel` (a FROM subquery's, after its aliases).
-    fn rel_columns(&mut self, rel: usize) -> Option<Vec<String>> {
+    /// The column names of scope relation `rel` (a FROM subquery's, after its aliases); `printed`: as they are printed, each once.
+    fn rel_columns(&mut self, rel: usize, printed: bool) -> Option<Vec<String>> {
         let mut out = None;
         self.nested.as_deref_mut()?.binder(&mut |b| {
             out = b.scope().rels.get(rel).map(|r| {
                 r.cols
                     .iter()
-                    .filter(|c| !c.hidden)
-                    .map(|c| c.name.clone())
+                    .zip(printed_names(r))
+                    .filter(|(c, _)| !c.hidden)
+                    .map(|(c, name)| if printed { name } else { c.shown_name() })
                     .collect()
             });
         });

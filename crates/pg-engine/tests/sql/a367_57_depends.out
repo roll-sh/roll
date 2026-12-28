@@ -1,0 +1,595 @@
+> create schema q57d
+-- CREATE SCHEMA
+
+> set search_path = q57d
+-- SET
+
+> create domain d1 as int
+-- CREATE DOMAIN
+
+> create type d1r as range (subtype = d1)
+-- CREATE TYPE
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create type ir as range (subtype = int)
+-- CREATE TYPE
+
+> create table r(a int, c d1, x ir, check (not isempty(ir(a, a + 5))))
+-- CREATE TABLE
+
+> create view v1 as select d1r(c, c) as z from r
+-- CREATE VIEW
+
+> create view v2 as select ir(a, 1) as z from r
+-- CREATE VIEW
+
+> create view v3 as select x.n from json_table('[{"m": "sad", "n": 7}]', '$[*]' columns (m mood path '$.m', n int path '$.n')) x
+-- CREATE VIEW
+
+> create view v4 as select x.n from xmltable('/a' passing '<a/>' columns m mood path 'b', n int path 'c') x
+-- CREATE VIEW
+
+> create view v5 as select ir_1 from (select int4multirange(int4range(1,2)) ir_1) s
+-- CREATE VIEW
+
+> create view v6 as select irs from (select ir_multirange(ir(1,2)) irs) s
+-- CREATE VIEW
+
+> create function ci(int, int) returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> create operator class ico for type int using btree as function 1 btint4cmp(int, int), operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >
+-- CREATE OPERATOR CLASS
+
+> create table k(a int, b text)
+-- CREATE TABLE
+
+> create unique index ki on k (a ico)
+-- CREATE INDEX
+
+> create function f() returns void language sql begin atomic insert into k values (1) on conflict (a ico) do nothing; end
+-- CREATE FUNCTION
+
+> create rule kr as on delete to r do also insert into k values (1) on conflict (a ico) do nothing
+-- CREATE RULE
+
+> create or replace view dep as select distinct pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype t from pg_depend where refobjid > 16384
+-- CREATE VIEW
+
+> drop operator class ico using btree
+ERROR 2BP01: cannot drop operator class ico for access method btree because other objects depend on it
+DETAIL: index ki depends on operator class ico for access method btree
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type mood
+ERROR 2BP01: cannot drop type mood because other objects depend on it
+DETAIL: view v3 depends on type mood
+DETAIL: view v4 depends on type mood
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type ir
+ERROR 2BP01: cannot drop type ir because other objects depend on it
+DETAIL: constraint r_a_check on table r depends on function ir(integer,integer)
+DETAIL: view v2 depends on function ir(integer,integer)
+DETAIL: view v6 depends on function ir_multirange(ir)
+DETAIL: column x of table r depends on type ir
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop domain d1
+ERROR 2BP01: cannot drop type d1 because other objects depend on it
+DETAIL: type d1r depends on type d1
+DETAIL: column c of table r depends on type d1
+DETAIL: view v1 depends on column c of table r
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop type mood cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view v3
+DETAIL: drop cascades to view v4
+-- DROP TYPE
+
+> select viewname from pg_views where schemaname = 'q57d' order by 1
+viewname:name
+dep
+v1
+v2
+v5
+v6
+-- SELECT 5
+
+> drop type ir cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to constraint r_a_check on table r
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to view v6
+DETAIL: drop cascades to column x of table r
+-- DROP TYPE
+
+> select viewname from pg_views where schemaname = 'q57d' order by 1
+viewname:name
+dep
+v1
+v5
+-- SELECT 3
+
+> drop operator class ico using btree cascade
+NOTICE 00000: drop cascades to index ki
+-- DROP OPERATOR CLASS
+
+> drop schema q57d cascade
+NOTICE 00000: drop cascades to 10 other objects
+DETAIL: drop cascades to type d1
+DETAIL: drop cascades to type d1r
+DETAIL: drop cascades to table r
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to view v5
+DETAIL: drop cascades to function ci(integer,integer)
+DETAIL: drop cascades to operator family ico for access method btree
+DETAIL: drop cascades to table k
+DETAIL: drop cascades to function f()
+DETAIL: drop cascades to view dep
+-- DROP SCHEMA
+
+> create schema q57d
+-- CREATE SCHEMA
+
+> set search_path = q57d
+-- SET
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create type pr as (a int, b text)
+-- CREATE TYPE
+
+> create domain dd as text collate "C"
+-- CREATE DOMAIN
+
+> create collation cc (locale = 'C')
+-- CREATE COLLATION
+
+> create table t(id int, m mood, p pr, d dd, ms mood[], v text)
+-- CREATE TABLE
+
+> create function rf(int, int) returns bool language sql immutable as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create operator <<< (function = rf, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function rc(int, int) returns int language sql immutable as 'select $1 - $2'
+-- CREATE FUNCTION
+
+> create operator class ocl for type int using btree as operator 1 <<<, operator 3 =, function 1 rc(int, int)
+-- CREATE OPERATOR CLASS
+
+> create function rec(text) returns setof record language sql as 'select 1, null::q57d.mood'
+-- CREATE FUNCTION
+
+> create view a1 as select null::mood as x1
+-- CREATE VIEW
+
+> create view a2 as select null::mood[] is null as x1
+-- CREATE VIEW
+
+> create view a3 as select (p).a from t
+-- CREATE VIEW
+
+> create view a4 as select row(1, 'x')::pr is null as x1
+-- CREATE VIEW
+
+> create view a5 as select r.a from rec('x') r(a int, b mood)
+-- CREATE VIEW
+
+> create view a6 as select id from t order by id using <<<
+-- CREATE VIEW
+
+> create view a7 as select id, rank() over (order by id using <<<) from t
+-- CREATE VIEW
+
+> create view a8 as select v collate cc as v from t
+-- CREATE VIEW
+
+> create view a9 as select count(*) from t group by v collate cc
+-- CREATE VIEW
+
+> create view b1 as with recursive w(a) as (select 1 union all select a from w) cycle a set mk to 'ok'::mood default 'sad'::mood using path select a from w
+ERROR 42601: syntax error at or near "::" (at 101)
+
+> create view b2 as select json_value('"ok"', '$' returning mood) is null as x1
+-- CREATE VIEW
+
+> create view b3 as select json_query('"ok"', '$' returning mood) is null as x1
+-- CREATE VIEW
+
+> create view b4 as select (json_populate_record(null::pr, '{}')).a
+-- CREATE VIEW
+
+> create view b5 as select m::text::dd is null as x1 from t
+-- CREATE VIEW
+
+> create view b6 as select 'q57d.t'::regclass is null as x1
+-- CREATE VIEW
+
+> create view b7 as select array[m, 'sad'] is null as x1 from t
+-- CREATE VIEW
+
+> create view b8 as select d from t where d = 'x'
+-- CREATE VIEW
+
+> create view b9 as select distinct on (m) id from t order by m
+-- CREATE VIEW
+
+> create view c1 as select m from t union select m from t
+-- CREATE VIEW
+
+> create view c2 as select '(1,x)'::pr is null as x1
+-- CREATE VIEW
+
+> create view c3 as select t is null as x1 from t
+-- CREATE VIEW
+
+> create view c4 as select x.* from t, lateral (select t.*) x
+-- CREATE VIEW
+
+> create view c5 as select x.a from unnest(array[row(1,'x')::pr]) x
+-- CREATE VIEW
+
+> create view c6 as select (array[p])[1].b from t
+-- CREATE VIEW
+
+> create view c7 as select xmlserialize(content '<a/>' as text)::dd is null as x1
+-- CREATE VIEW
+
+> create view c8 as select json_object('a': m returning jsonb) is null as x1 from t
+-- CREATE VIEW
+
+> create view c9 as select x.j from json_table('[]', '$[*]' columns (j dd path '$', nested path '$.x' columns (k mood[] path '$'))) x
+-- CREATE VIEW
+
+> create function g(mood) returns int language sql return (select count(*) from t where m = $1 and v collate cc < 'x')
+-- CREATE FUNCTION
+
+> create table u(a mood default 'ok', b int check (b <<< 5), c text check (c collate cc > 'x'), e text generated always as (null::mood::text) stored)
+-- CREATE TABLE
+
+> create index ui on u ((c collate cc), (b + 1) ocl) where a is distinct from 'ok'
+-- CREATE INDEX
+
+> create rule ru as on insert to u where new.a = 'sad' do also update t set m = new.a, d = 'z'
+-- CREATE RULE
+
+> create or replace view dep as select distinct pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype t from pg_depend where refobjid > 16384
+-- CREATE VIEW
+
+> select * from dep where o !~ '^(type|schema|toast|index pg_toast)' and r !~ '^schema' and o !~ 'view dep' order by 1, 2, 3
+o:text | r:text | t:char
+column a of table u | type mood | n
+column d of table t | type dd | n
+column d of view b8 | type dd | n
+column d of view c4 | type dd | n
+column j of view c9 | type dd | n
+column m of table t | type mood | n
+column m of view c1 | type mood | n
+column m of view c4 | type mood | n
+column ms of table t | type mood[] | n
+column ms of view c4 | type mood[] | n
+column p of table t | type pr | n
+column p of view c4 | type pr | n
+column v of view a8 | collation cc | n
+column x1 of view a1 | type mood | n
+composite type pr | type pr | i
+constraint u_b_check on table u | column b of table u | a
+constraint u_b_check on table u | column b of table u | n
+constraint u_b_check on table u | operator <<<(integer,integer) | n
+constraint u_c_check on table u | collation cc | n
+constraint u_c_check on table u | column c of table u | a
+constraint u_c_check on table u | column c of table u | n
+default value for column a of table u | column a of table u | a
+default value for column a of table u | type mood | n
+default value for column e of table u | column e of table u | i
+default value for column e of table u | type mood | n
+function 1 (integer, integer) of operator family ocl for access method btree: rc(integer,integer) | function rc(integer,integer) | n
+function 1 (integer, integer) of operator family ocl for access method btree: rc(integer,integer) | operator class ocl for access method btree | i
+function g(mood) | collation cc | n
+function g(mood) | column m of table t | n
+function g(mood) | column v of table t | n
+function g(mood) | type mood | n
+index ui | collation cc | n
+index ui | column a of table u | a
+index ui | column b of table u | a
+index ui | column c of table u | a
+index ui | operator class ocl for access method btree | n
+index ui | type mood | n
+operator 1 (integer, integer) of operator family ocl for access method btree: <<<(integer,integer) | operator <<<(integer,integer) | n
+operator 1 (integer, integer) of operator family ocl for access method btree: <<<(integer,integer) | operator class ocl for access method btree | i
+operator 3 (integer, integer) of operator family ocl for access method btree: =(integer,integer) | operator class ocl for access method btree | i
+operator <<<(integer,integer) | function rf(integer,integer) | n
+operator class ocl for access method btree | operator family ocl for access method btree | a
+rule _RETURN on view a1 | type mood | n
+rule _RETURN on view a1 | view a1 | i
+rule _RETURN on view a2 | type mood[] | n
+rule _RETURN on view a2 | view a2 | i
+rule _RETURN on view a3 | column a of composite type pr | n
+rule _RETURN on view a3 | column p of table t | n
+rule _RETURN on view a3 | view a3 | i
+rule _RETURN on view a4 | type pr | n
+rule _RETURN on view a4 | view a4 | i
+rule _RETURN on view a5 | function rec(text) | n
+rule _RETURN on view a5 | type mood | n
+rule _RETURN on view a5 | view a5 | i
+rule _RETURN on view a6 | column id of table t | n
+rule _RETURN on view a6 | operator <<<(integer,integer) | n
+rule _RETURN on view a6 | view a6 | i
+rule _RETURN on view a7 | column id of table t | n
+rule _RETURN on view a7 | operator <<<(integer,integer) | n
+rule _RETURN on view a7 | view a7 | i
+rule _RETURN on view a8 | collation cc | n
+rule _RETURN on view a8 | column v of table t | n
+rule _RETURN on view a8 | view a8 | i
+rule _RETURN on view a9 | collation cc | n
+rule _RETURN on view a9 | column v of table t | n
+rule _RETURN on view a9 | view a9 | i
+rule _RETURN on view b2 | view b2 | i
+rule _RETURN on view b3 | view b3 | i
+rule _RETURN on view b4 | column a of composite type pr | n
+rule _RETURN on view b4 | type pr | n
+rule _RETURN on view b4 | view b4 | i
+rule _RETURN on view b5 | column m of table t | n
+rule _RETURN on view b5 | type dd | n
+rule _RETURN on view b5 | view b5 | i
+rule _RETURN on view b6 | table t | n
+rule _RETURN on view b6 | view b6 | i
+rule _RETURN on view b7 | column m of table t | n
+rule _RETURN on view b7 | type mood | n
+rule _RETURN on view b7 | view b7 | i
+rule _RETURN on view b8 | column d of table t | n
+rule _RETURN on view b8 | view b8 | i
+rule _RETURN on view b9 | column id of table t | n
+rule _RETURN on view b9 | column m of table t | n
+rule _RETURN on view b9 | view b9 | i
+rule _RETURN on view c1 | column m of table t | n
+rule _RETURN on view c1 | view c1 | i
+rule _RETURN on view c2 | type pr | n
+rule _RETURN on view c2 | view c2 | i
+rule _RETURN on view c3 | table t | n
+rule _RETURN on view c3 | view c3 | i
+rule _RETURN on view c4 | column d of table t | n
+rule _RETURN on view c4 | column id of table t | n
+rule _RETURN on view c4 | column m of table t | n
+rule _RETURN on view c4 | column ms of table t | n
+rule _RETURN on view c4 | column p of table t | n
+rule _RETURN on view c4 | column v of table t | n
+rule _RETURN on view c4 | view c4 | i
+rule _RETURN on view c5 | column a of composite type pr | n
+rule _RETURN on view c5 | type pr | n
+rule _RETURN on view c5 | view c5 | i
+rule _RETURN on view c6 | column b of composite type pr | n
+rule _RETURN on view c6 | column p of table t | n
+rule _RETURN on view c6 | view c6 | i
+rule _RETURN on view c7 | type dd | n
+rule _RETURN on view c7 | view c7 | i
+rule _RETURN on view c8 | column m of table t | n
+rule _RETURN on view c8 | view c8 | i
+rule _RETURN on view c9 | type dd | n
+rule _RETURN on view c9 | type mood[] | n
+rule _RETURN on view c9 | view c9 | i
+rule ru on table u | column a of table u | n
+rule ru on table u | column d of table t | n
+rule ru on table u | column m of table t | n
+rule ru on table u | table u | a
+rule ru on table u | type dd | n
+rule ru on table u | type mood | n
+-- SELECT 116
+
+> drop schema q57d cascade
+NOTICE 00000: drop cascades to 39 other objects
+DETAIL: drop cascades to type mood
+DETAIL: drop cascades to type pr
+DETAIL: drop cascades to type dd
+DETAIL: drop cascades to collation cc
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to function rf(integer,integer)
+DETAIL: drop cascades to operator <<<(integer,integer)
+DETAIL: drop cascades to function rc(integer,integer)
+DETAIL: drop cascades to operator family ocl for access method btree
+DETAIL: drop cascades to function rec(text)
+DETAIL: drop cascades to view a1
+DETAIL: drop cascades to view a2
+DETAIL: drop cascades to view a3
+DETAIL: drop cascades to view a4
+DETAIL: drop cascades to view a5
+DETAIL: drop cascades to view a6
+DETAIL: drop cascades to view a7
+DETAIL: drop cascades to view a8
+DETAIL: drop cascades to view a9
+DETAIL: drop cascades to view b2
+DETAIL: drop cascades to view b3
+DETAIL: drop cascades to view b4
+DETAIL: drop cascades to view b5
+DETAIL: drop cascades to view b6
+DETAIL: drop cascades to view b7
+DETAIL: drop cascades to view b8
+DETAIL: drop cascades to view b9
+DETAIL: drop cascades to view c1
+DETAIL: drop cascades to view c2
+DETAIL: drop cascades to view c3
+DETAIL: drop cascades to view c4
+DETAIL: drop cascades to view c5
+DETAIL: drop cascades to view c6
+DETAIL: drop cascades to view c7
+DETAIL: drop cascades to view c8
+DETAIL: drop cascades to view c9
+DETAIL: drop cascades to function g(mood)
+DETAIL: drop cascades to table u
+DETAIL: drop cascades to view dep
+-- DROP SCHEMA
+
+> create schema q57d
+-- CREATE SCHEMA
+
+> set search_path = q57d
+-- SET
+
+> create type mood as enum ('sad', 'ok')
+-- CREATE TYPE
+
+> create domain dd as text collate "C"
+-- CREATE DOMAIN
+
+> create type pr as (a int, b text)
+-- CREATE TYPE
+
+> create collation cc (locale = 'C')
+-- CREATE COLLATION
+
+> create table t(a int, b text, c pr, check (b collate cc > 'x'), check ((c).a > 0), check (a > 0 and a < 9), check (t is not null), check (tableoid > 0), check (a > 0 and tableoid > 0), check (array[a, 1] = array[2]), check (b between 'a' and 'z'), check (coalesce(a, 1) > 0), check (1 > 0), check (case when a > 1 then true end), check (b is json), check (extract(epoch from b::timestamp) > 0 or a > 1))
+-- CREATE TABLE
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by conname
+conname:name | pg_get_constraintdef:text
+t_a_check | CHECK (((a > 0) AND (a < 9)))
+t_a_check1 | CHECK ((ARRAY[a, 1] = ARRAY[2]))
+t_a_check2 | CHECK ((COALESCE(a, 1) > 0))
+t_a_check3 | CHECK (
+CASE
+    WHEN (a > 1) THEN true
+    ELSE NULL::boolean
+END)
+t_b_check | CHECK (((b COLLATE cc) > 'x'::text))
+t_b_check1 | CHECK (((b >= 'a'::text) AND (b <= 'z'::text)))
+t_b_check2 | CHECK ((b IS JSON))
+t_c_check | CHECK (((c).a > 0))
+t_check | CHECK ((t.* IS NOT NULL))
+t_check1 | CHECK (((a > 0) AND (tableoid > (0)::oid)))
+t_check2 | CHECK ((1 > 0))
+t_check3 | CHECK (((EXTRACT(epoch FROM (b)::timestamp without time zone) > (0)::numeric) OR (a > 1)))
+t_tableoid_check | CHECK ((tableoid > (0)::oid))
+-- SELECT 13
+
+> create view v1 as select x.a from json_to_record('{}') x(a int, m mood)
+-- CREATE VIEW
+
+> create view v2 as select x.a from json_to_recordset('[]') x(a int, m dd)
+-- CREATE VIEW
+
+> create table u(d dd, m mood)
+-- CREATE TABLE
+
+> create rule r1 as on delete to u do also insert into u(d) values ('x')
+-- CREATE RULE
+
+> create rule r2 as on delete to u do also insert into u(d) select old.d
+-- CREATE RULE
+
+> create rule r3 as on delete to u do also update u set d = d
+-- CREATE RULE
+
+> create rule r4 as on delete to u do also insert into u values (default, 'ok')
+-- CREATE RULE
+
+> create rule r5 as on delete to u do also (update u set (d, m) = (select 'x', null))
+ERROR 42804: column "m" is of type mood but expression is of type text (at 78)
+HINT: You will need to rewrite or cast the expression.
+
+> select pg_describe_object(classid, objid, objsubid) o, pg_describe_object(refclassid, refobjid, refobjsubid) r, deptype t from pg_depend where refobjid > 16384 and classid = 'pg_rewrite'::regclass order by 1, 2, 3
+o:text | r:text | t:char
+rule _RETURN on view v1 | type mood | n
+rule _RETURN on view v1 | view v1 | i
+rule _RETURN on view v2 | type dd | n
+rule _RETURN on view v2 | view v2 | i
+rule r1 on table u | column d of table u | n
+rule r1 on table u | table u | a
+rule r1 on table u | type dd | n
+rule r2 on table u | column d of table u | n
+rule r2 on table u | table u | a
+rule r3 on table u | column d of table u | n
+rule r3 on table u | table u | a
+rule r4 on table u | column d of table u | n
+rule r4 on table u | column m of table u | n
+rule r4 on table u | table u | a
+rule r4 on table u | type mood | n
+-- SELECT 15
+
+> drop schema q57d cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to type mood
+DETAIL: drop cascades to type dd
+DETAIL: drop cascades to type pr
+DETAIL: drop cascades to collation cc
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to table u
+-- DROP SCHEMA
+
+> create schema q57d
+-- CREATE SCHEMA
+
+> set search_path = q57d
+-- SET
+
+> create function rf(int, int) returns bool language sql immutable as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create operator <<< (function = rf, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function rc(int, int) returns int language sql immutable as 'select $1 - $2'
+-- CREATE FUNCTION
+
+> create operator class ocl for type int using btree as operator 1 <<<, operator 3 =, function 1 rc(int, int)
+-- CREATE OPERATOR CLASS
+
+> select amopstrategy, amopopr::regoperator from pg_amop where amopopr::regoperator::text ~ '<<<\(int'
+amopstrategy:int2 | amopopr:2204
+1 | <<<(integer,integer)
+-- SELECT 1
+
+> select 1 from (values (1), (2)) v(id) order by id using <<<
+?column?:int4
+1
+1
+-- SELECT 2
+
+> create operator >>> (function = int4gt, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create operator class ocl2 for type int using btree as operator 1 <<<, operator 3 =, operator 5 >>>, function 1 rc(int, int)
+-- CREATE OPERATOR CLASS
+
+> select 1 from (values (1), (2)) v(id) order by id using <<<
+?column?:int4
+1
+1
+-- SELECT 2
+
+> create view vv as select id from (values (1), (2)) v(id) order by id using <<<
+-- CREATE VIEW
+
+> drop operator class ocl2 using btree
+-- DROP OPERATOR CLASS
+
+> select id from (values (1), (2)) v(id) order by id using <<<
+id:int4
+1
+2
+-- SELECT 2
+
+> create view v8 as select id from (values (1), (2)) v(id) order by id using <<<
+-- CREATE VIEW
+
+> select * from vv
+id:int4
+1
+2
+-- SELECT 2
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema q57d cascade
+-- DROP SCHEMA
+

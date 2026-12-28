@@ -523,7 +523,8 @@ pub(crate) fn note_dropped(cat: &Catalog, targets: &[(Addr, u16)]) {
                 .tables
                 .values()
                 .find(|t| t.columns.iter().any(|c| c.def_oid == oid && (c.default.is_some() || c.generated.is_some())))
-                .map(|t| t.oid),
+                .map(|t| t.oid)
+                .or_else(|| cat.views.values().find(|v| v.default_oids.contains(&oid)).map(|v| v.oid)),
             CONSTRAINT => cat
                 .tables
                 .values()

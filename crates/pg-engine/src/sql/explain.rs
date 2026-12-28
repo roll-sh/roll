@@ -830,6 +830,8 @@ impl Built {
 }
 
 struct Builder<'c, 'a> {
+    /// What a stored definition means is decided before it is planned: what is looked up here is not in it.
+    _open: crate::catalog::seal::Seal,
     ctx: &'c ExecCtx<'a>,
     o: &'c Options,
     /// More than one relation in the statement: upper expressions qualify columns.
@@ -4806,6 +4808,11 @@ fn uncollated(k: &str) -> String {
     k.strip_suffix(" COLLATE \"C\"").unwrap_or(k).to_string()
 }
 
+/// A collation as EXPLAIN names it (show_sortorder_options' get_collation_name): without a schema.
+fn coll_name(id: &str) -> String {
+    quote_ident(&crate::types::collation::label(id))
+}
+
 /// The equalities of the joins under `n`, at its query level (`ExNode::eq_names`).
 fn level_eqs(n: &ExNode, out: &mut Vec<(String, String)>) {
     out.extend(n.eq_names.iter().cloned());
@@ -4863,7 +4870,7 @@ fn sort_suffix(k: &SortKey) -> String {
         .and_then(|op| op.coll.as_ref())
         .filter(|_| !default_coll)
     {
-        let _ = write!(s, " COLLATE {}", crate::catalog::quote_ident(&coll.name));
+        let _ = write!(s, " COLLATE {}", coll_name(&coll.name));
         if k.desc {
             s.push_str(" DESC");
         }
@@ -5199,7 +5206,7 @@ impl Builder<'_, '_> {
         match key_collation(input, &e).filter(|n| n != own) {
             Some(n) => {
                 let base = presorted_name(k);
-                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+                format!("{base} COLLATE {}{}", coll_name(&n), &k[base.len()..])
             }
             None => k.to_string(),
         }
@@ -5219,7 +5226,7 @@ impl Builder<'_, '_> {
         match crate::sql::binder::optimize::arms_collation(arms, col).filter(|n| n != own) {
             Some(n) => {
                 let base = presorted_name(k);
-                format!("{base} COLLATE {}{}", quote_ident(&n), &k[base.len()..])
+                format!("{base} COLLATE {}{}", coll_name(&n), &k[base.len()..])
             }
             None => k.to_string(),
         }
@@ -5563,7 +5570,7 @@ impl Builder<'_, '_> {
                                 && items.iter().any(|i| !matches!(i, Expr::Const(..))) =>
                         {
                             let arr = Expr::Array(items, t.clone());
-                            match crate::sql::expr::eval(&arr, &[], ctx) {
+                            match crate::sql::expr::eval_now(&arr, &[], ctx) {
                                 Ok(v) => Expr::Const(v, t),
                                 Err(_) => arr,
                             }
@@ -7768,7 +7775,7 @@ impl Builder<'_, '_> {
                         let scan = match e {
                             Expr::Col(..) => continue,
                             Expr::Collate(x, coll, _) if matches!(**x, Expr::Col(..)) => {
-                                format!("{} COLLATE {}", self.show(x, &jcols, Cx::Upper), quote_ident(coll))
+                                format!("{} COLLATE {}", self.show(x, &jcols, Cx::Upper), coll_name(coll))
                             }
                             e if !e.columns().is_empty() => self.pick(&internal[i], Cx::Upper),
                             _ => continue,
@@ -8593,7 +8600,7 @@ impl Builder<'_, '_> {
                                 DataType::Name => coll != "C",
                                 _ => coll != "default",
                             };
-                            let coll = if shown { format!(" COLLATE {}", quote_ident(coll)) } else { String::new() };
+                            let coll = if shown { format!(" COLLATE {}", coll_name(coll)) } else { String::new() };
                             return t + &coll + &dirs;
                         }
                         // (A member's sort over a scan computing a UNION ALL arm's values:
@@ -8673,7 +8680,7 @@ impl Builder<'_, '_> {
                             (coll != own).then_some(coll)
                         });
                         let t = match declared {
-                            Some(n) => format!("{t} COLLATE {}", quote_ident(&n)),
+                            Some(n) => format!("{t} COLLATE {}", coll_name(&n)),
                             None => t,
                         };
                         t + &sort_suffix(k)
@@ -9712,7 +9719,7 @@ impl Builder<'_, '_> {
                                 if let Some((ty, coll)) = relabeled {
                                     let base = presorted_name(k);
                                     let bare = base.strip_prefix('(').and_then(|x| x.strip_suffix(')')).filter(|x| balanced(x)).unwrap_or(&base);
-                                    format!("(({bare})::{ty}) COLLATE {}{}", quote_ident(&coll), &k[base.len()..])
+                                    format!("(({bare})::{ty}) COLLATE {}{}", coll_name(&coll), &k[base.len()..])
                                 } else if derived {
                                     let base = presorted_name(k);
                                     format!("{base} COLLATE \"C\"{}", &k[base.len()..])
@@ -14288,7 +14295,7 @@ impl Builder<'_, '_> {
                         };
                         let own = if matches!(k.expr.ty(), DataType::Name) { "C" } else { "default" };
                         let coll = match coll {
-                            Some(c) if c != own => format!(" COLLATE {}", quote_ident(c)),
+                            Some(c) if c != own => format!(" COLLATE {}", coll_name(c)),
                             _ => String::new(),
                         };
                         shown + &coll + &sort_suffix(k)
@@ -15496,7 +15503,7 @@ impl Builder<'_, '_> {
             let scan = match g {
                 Expr::Col(..) => continue,
                 Expr::Collate(e, coll, _) if matches!(**e, Expr::Col(..)) => {
-                    format!("{} COLLATE {}", self.show(e, &c.exported, Cx::Upper), quote_ident(coll))
+                    format!("{} COLLATE {}", self.show(e, &c.exported, Cx::Upper), coll_name(coll))
                 }
                 g if c.node.is_scan() && !g.columns().is_empty() => self.show(g, &c.exported, Cx::Upper),
                 _ => continue,
@@ -15828,7 +15835,7 @@ impl Builder<'_, '_> {
                         let coll = if e.ty().collatable() && !sfx.contains(" USING ") && !sfx.contains(" COLLATE ") {
                             key_collation(input, e)
                                 .filter(|n| *n != if e.ty() == DataType::Name { "C" } else { "default" })
-                                .map_or_else(String::new, |n| format!(" COLLATE {}", quote_ident(&n)))
+                                .map_or_else(String::new, |n| format!(" COLLATE {}", coll_name(&n)))
                         } else {
                             String::new()
                         };
@@ -16462,7 +16469,7 @@ impl Builder<'_, '_> {
                 .map(|(i, g)| match named.iter().find(|n| n.0 == i) {
                     Some((_, sfx)) => sfx.clone(),
                     None => match group_key_collation(input, g) {
-                        Some(n) => format!(" COLLATE {}", crate::catalog::quote_ident(&n)),
+                        Some(n) => format!(" COLLATE {}", coll_name(&n)),
                         None => String::new(),
                     },
                 })
@@ -17011,7 +17018,7 @@ impl Builder<'_, '_> {
                 .zip(&part)
                 .map(|(k, p)| match &k.expr {
                     Expr::Collate(x, n, -1) if matches!(&**x, Expr::Col(..)) => {
-                        format!("{p} COLLATE {}{}", quote_ident(n), sort_suffix(k))
+                        format!("{p} COLLATE {}{}", coll_name(n), sort_suffix(k))
                     }
                     _ => p.clone() + &sort_suffix(k),
                 })
@@ -18534,7 +18541,7 @@ impl Builder<'_, '_> {
                         || (matches!(kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Anti)
                             && own_coll(&a[0], cols).as_deref() != d.coll.as_ref().map(|c| c.name.as_str()))) =>
             {
-                let t = t.strip_suffix(&format!(" COLLATE {}", d.coll.as_ref().map_or("", |c| c.name.as_str()))).unwrap_or(&t).to_string();
+                let t = t.strip_suffix(&format!(" COLLATE {}", d.coll.as_ref().map_or_else(String::new, |c| coll_name(&c.name)))).unwrap_or(&t).to_string();
                 format!("({t})::{}", type_name(&a[0].ty()))
             }
             _ => t,
@@ -21640,6 +21647,7 @@ fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Optio
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o,
         prefix: true,
@@ -22330,6 +22338,7 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
         // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
         let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(p) };
         let mut b = Builder {
+            _open: crate::catalog::seal::seal(false),
             ctx,
             o: &o,
             prefix: true,
@@ -22438,6 +22447,7 @@ pub fn set_group_estimates(
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(input) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -22651,6 +22661,7 @@ pub fn agg_redundant_keys(
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(input) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -22748,6 +22759,7 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -22964,6 +22976,7 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o: &o,
         prefix: true,
@@ -24634,6 +24647,7 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
     // (Asked only of a plan with a Subquery Scan to show: a walk of the whole plan.)
     let as_they_are = if shown.is_empty() { Default::default() } else { read_as_they_are(plan) };
     let mut b = Builder {
+        _open: crate::catalog::seal::seal(false),
         ctx,
         o,
         // (An inheritance tree's parent is a range table entry besides its members.)
