@@ -1,0 +1,30 @@
+-- A base type that moves, is renamed or altered: columns keep their type modifiers. Needs a reference with pgvector
+-- 0.8.7 installed.
+create schema a375pv;
+create extension vector;
+create type a375pv_c as (v vector(3));
+create domain a375pv_d as vector(3);
+create table a375pv_t (v vector(3), h halfvec(2)[], w vector, c a375pv_c, d a375pv_d);
+insert into a375pv_t values ('[1,2,3]', '{"[1,2]"}', '[1]', row('[1,2,3]'), '[1,2,3]');
+create index on a375pv_t using hnsw (v vector_l2_ops);
+create view a375pv_v as select v, v <-> '[1,2,4]' as far from a375pv_t;
+alter extension vector set schema a375pv;
+select relname, attname, format_type(atttypid, atttypmod) from pg_attribute a join pg_class c on c.oid = attrelid where relname like 'a375pv\__' and attnum > 0 order by 1, attnum;
+select format_type(typbasetype, typtypmod) from pg_type where typname = 'a375pv_d';
+insert into a375pv_t (v) values ('[1,2]');
+insert into a375pv_t (h) values ('{"[1,2,3]"}');
+insert into a375pv_t (c) values (row('[1,2]'));
+insert into a375pv_t (d) values ('[1,2]');
+insert into a375pv_t (v, w) values ('[4,5,6]', '[1,2]');
+alter type a375pv.vector rename to vec;
+insert into a375pv_t (v) values ('[1,2]');
+alter type a375pv.vec set (storage = extended);
+insert into a375pv_t (v) values ('[1,2]');
+select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'a375pv_t'::regclass and attnum > 0 order by attnum;
+select * from a375pv_v order by far;
+select v from a375pv_t order by v operator(a375pv.<->) '[4,5,5]' limit 1;
+set client_min_messages = warning;
+drop extension vector cascade;
+drop table a375pv_t;
+drop type a375pv_c;
+drop schema a375pv;
