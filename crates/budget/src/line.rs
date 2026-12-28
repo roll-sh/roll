@@ -104,11 +104,11 @@ impl Line {
             let l = self.0.lock();
             (l.middle.iter().filter(|m| m.waits).map(|m| m.has).sum::<usize>(), l.queue.iter().map(|q| q.text).sum::<usize>())
         };
-        let could = r.all.min(room.could_have(statements.saturating_sub(r.text + middle + texts))).saturating_sub(r.in_use);
-        let could = could - could / 8;
+        let but_an_eighth = |n: usize| n - n / 8;
+        let could = but_an_eighth(r.all.min(room.could_have(statements.saturating_sub(r.text + middle + texts))).saturating_sub(r.in_use));
         // Less wouldn't do, probably: rather wait until others are gone than get stuck in the middle with it. (Those who wait
         // already keep their texts.)
-        let could = if could / 2 >= r.wanted { could } else { r.all.saturating_sub(r.in_use + texts) };
+        let could = if could / 2 >= r.wanted { could } else { but_an_eighth(r.all.saturating_sub(r.in_use + texts)) };
         let most = could.min(room.of_database().0 / 4 * 3);
         let n = if r.again { most } else { r.wanted.saturating_mul(2).max(LEAST).min(most) };
         if n > r.wanted {
@@ -417,6 +417,9 @@ mod tests {
         let asks = |wanted, again, in_use| line.asks(Refused { wanted: wanted * MB, text: 0, again, all: 96 * MB, in_use }, &room, 0) / MB;
         assert_eq!([asks(0, false, 0), asks(5, false, 0), asks(50, false, 0), asks(5, true, 0), asks(80, true, 0)], [2, 10, 72, 72, 82]);
         assert_eq!(asks(5, true, 40 * MB), 49);
+        // Sessions keep 36 of the 96: neither all of the rest, nor less than it was refused.
+        let beside_sessions = |wanted| line.asks(Refused { wanted: wanted * MB, text: 0, again: true, all: 60 * MB, in_use: 0 }, &room, 0) / MB;
+        assert_eq!([beside_sessions(20), beside_sessions(40), beside_sessions(55)], [52, 52, 57]);
         // 256 of the node are open to who holds much, and others have 203.
         others.must_grow(203 * MB);
         assert_eq!([asks(5, true, 0), asks(26, true, 0), asks(40, true, 0)], [46, 72, 72]);

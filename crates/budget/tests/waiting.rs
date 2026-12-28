@@ -115,7 +115,7 @@ struct Case {
     name: &'static str,
     others: (usize, f64),
     says: &'static [(Kind, usize, usize)],
-    /// In use by others all the while, in the first database.
+    /// Held by no statement all the while, in the first database: a compiled trigger in use, or what sessions keep.
     spare: usize,
     /// Each connection says it again and again for so many seconds.
     again: f64,
@@ -293,6 +293,8 @@ const CASES: &[Case] = &[
     case("ten databases with two of two lists and two of 150,000 each", NONE, &[(MID, 10, 2), (list(150.0), 10, 2)], 38.5, 25.0),
     Case { name: "20 whose trigger is compiled and in use", others: NONE, says: &[(COMPILED, 1, 20)], spare: 24, again: 0.0, least: 20.0, within: 2.0 },
     Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, says: &[(list(60.0), 1, 10)], spare: 24, again: 0.0, least: 10.0, within: 5.0 },
+    Case { name: "sessions keep 36 MB: 8 lists of 100,000", others: NONE, says: &[(list(100.0), 1, 8)], spare: 36, again: 0.0, least: 7.9, within: 7.0 },
+    Case { name: "again and again, sessions keep 36 MB: 8 lists of 100,000", others: NONE, says: &[(list(100.0), 1, 8)], spare: 36, again: 40.0, least: 74.0, within: 8.0 },
     // What everybody at one moment doesn't show: whether somebody is left standing while others come and go. (The first of
     // these is worse on a server than here: there about half of the lists are refused, whatever the order in the queue, as the
     // quick ones take all room that comes free.)
