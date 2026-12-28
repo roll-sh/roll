@@ -176,6 +176,22 @@ pub enum Change {
 ///
 /// Awaiting `rows` is the back-pressure: the engine makes no more rows until it returns.
 /// An `Err` from any call stops the statement (the client is gone) and is returned as it is.
+/// Whether what a statement read is stored ([`Sink::rows_of`]).
+#[derive(Clone, Copy)]
+pub struct Sure<'a>(pub(crate) &'a kv_store::Tx);
+
+impl Sure<'_> {
+    /// Asks nobody: nearly always yes.
+    pub fn is(&self) -> bool {
+        self.0.is_certain()
+    }
+
+    /// 1053 if it will never be known.
+    pub async fn wait(&self) -> Result<()> {
+        self.0.certain().await.map_err(crate::error::from_store)
+    }
+}
+
 #[async_trait]
 pub trait Sink: Send {
     async fn columns(&mut self, columns: &[Column]) -> Result<()>;
@@ -184,6 +200,13 @@ pub trait Sink: Send {
     /// with [`Column::ty`] is its text. Strings are already in the character set
     /// [`Column::collation`] names, and a TIMESTAMP is a `Value::DateTime` in the session's zone.
     async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
+
+    /// The same of a statement that is a transaction by itself. Its locks may come from commits that storage doesn't have
+    /// yet, and so may its rows: a sink that lets any of them go before the statement is over waits for
+    /// [`Sure::wait`] first. (The default is for one that doesn't.)
+    async fn rows_of(&mut self, rows: &[Vec<Value>], _sure: Sure<'_>) -> Result<()> {
+        self.rows(rows).await
+    }
 
     async fn done(&mut self, done: &Done) -> Result<()>;
 

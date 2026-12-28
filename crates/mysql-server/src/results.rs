@@ -116,6 +116,11 @@ impl<'c> Results<'c> {
         self.out.beside = bytes;
     }
 
+    /// Whether [`Results::room`] lets rows go now, which the client has before the statement is over.
+    pub fn goes(&self) -> bool {
+        self.cursor.is_none() && self.out.packets.out.len() >= SEND_AT
+    }
+
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
     pub async fn room(&mut self) -> Result<(), Gone> {
         if let Some(stash) = &mut self.cursor {

@@ -1,7 +1,7 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
 use crate::walk::{Deep, deep, roomy, owning};
-use crate::api::{Change, Column, ColumnFlags, Done, Sink};
+use crate::api::{Change, Column, ColumnFlags, Done, Sink, Sure};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
 use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings, PREPARE};
@@ -848,7 +848,7 @@ impl Session {
         let results = self.vars.results();
         let columns = columns(&plan, results);
         let mut inner = self.inside(env, false);
-        let nested = self.programs.nested.is_some();
+        let (nested, alone) = (self.programs.nested.is_some(), self.ends_itself());
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
@@ -858,7 +858,7 @@ impl Session {
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
         let start = begun(tx, nested);
-        let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink)).await;
+        let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, alone, sink)).await;
         let out = undone(tx, start, out);
         self.outside(inner);
         out
@@ -1200,10 +1200,15 @@ impl Session {
         self.engine.db.counter(id).await.map_err(from_store)
     }
 
+    /// Each statement is a transaction by itself.
+    fn ends_itself(&self) -> bool {
+        !self.transaction.begun && self.vars.on("autocommit")
+    }
+
     /// A statement is over: by itself it's a transaction. A deadlock (1213) and a store that is
     /// gone (1053) ended the one there was.
     pub(crate) async fn statement_ended<T>(&mut self, out: &Result<T>) -> Result<()> {
-        let alone = !self.transaction.begun && self.vars.on("autocommit");
+        let alone = self.ends_itself();
         match out {
             Ok(_) if alone => return self.commit().await,
             Err(e) if alone || matches!(e.code, 1213 | 1053 | 4031) => return self.roll_back().await,
@@ -1418,8 +1423,9 @@ struct Window {
     count_all: bool,
 }
 
-/// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.
-async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, sink: &mut dyn Sink) -> Result<u64> {
+/// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are. `alone`: its transaction
+/// ends with it.
+async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, alone: bool, sink: &mut dyn Sink) -> Result<u64> {
     let mut run = Run::new(plan);
     let (mut met, mut sent) = (0, 0);
     let mut begun = false;
@@ -1452,7 +1458,8 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
             }
         }
         cx.killer.place().rest();
-        cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
+        let sends = if alone { sink.rows_of(&rows, Sure(cx.tx)) } else { sink.rows(&rows) };
+        cx.killer.guard(std::pin::pin!(sends)).await??;
     }
     if !begun {
         cx.killer.place().no_way_back();
