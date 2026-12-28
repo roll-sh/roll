@@ -135,8 +135,10 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// composite, an array or a range (`Collation::enumeration`), bpchar values inside one without
 /// their trailing spaces (`Collation::blank_trimmed`), the strings of a range inside one under
 /// its subtype's collation, jsonb in jsonb_cmp's order (`put_jsonb`), and an array's dimensions
-/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key).
-pub const INDEX_KEY_FORMAT: u32 = 5;
+/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key);
+/// 6 keys nothing otherwise, but what an expression or a predicate compares inside it compares
+/// under the collation PostgreSQL derives (a simple CASE's operand, a SQL function's parameters).
+pub const INDEX_KEY_FORMAT: u32 = 6;
 
 thread_local! {
     /// Store tables with a primary key the way builds before storage format 1
