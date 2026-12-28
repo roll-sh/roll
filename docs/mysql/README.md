@@ -645,6 +645,10 @@ number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one typ
 `UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open
 the table a second time there. Without the inner sub-select both do it.
 
+**A change that looks for a DECIMAL among texts** (`UPDATE k ... WHERE EXISTS (SELECT 1 FROM r WHERE r.n = k.x)`, `k.x` a TEXT that holds
+a word in some row) is done here. MySQL's answer depends on its plan: it refuses with 1366 where it keeps the sub-select in a temporary
+table, and changes the same rows as here where it doesn't.
+
 ### What a function may take
 
 A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in

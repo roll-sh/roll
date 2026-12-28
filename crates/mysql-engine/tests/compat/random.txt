@@ -41,6 +41,13 @@ Known, and left as they are (whoever finds them again needn't report them):
   - ts IN (0, 20240301) and ts BETWEEN 0 AND 20300101 of a TIMESTAMP: 0 is before all days there; here all of them are numbers then, and
     nothing is found. ts > 20400101 finds every row there in a query, and none here.
   - UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ... SET k.v = s.x: 1093 there, done here with the right values.
+  - EXISTS and IN that compare a DECIMAL with a TEXT that holds a word, in a change (WHERE EXISTS (SELECT 1 FROM r WHERE r.n = k.x)): done here.
+    There it hangs on the plan: 1366 where MySQL keeps the sub-select in a temporary table, and the same rows changed as here where it doesn't.
+  - DELETE ... WHERE v IN (SELECT i / 3 ...): the digits that are shown count here (0.3333). MySQL itself does either: all digits on a small table
+    without an index, the shown ones on a large table or with one.
+  - Dates and times written into numbers, in a change: DATE into INT and BIT(40), DATE and TIME into YEAR, IF, IFNULL, COALESCE, LEAST and GREATEST
+    of dates or times into a number, MAX of a SET into INT: refused there (1264, 1265, 1366, 1406), stored here as what they are.
+  - A quotient that a cursor fetches into a variable: 7.3333 there, 7.333333333 here, as with SELECT ... INTO on both.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
