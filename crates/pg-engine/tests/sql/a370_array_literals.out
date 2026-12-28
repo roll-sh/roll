@@ -1,0 +1,286 @@
+> create schema a370_al
+-- CREATE SCHEMA
+
+> set search_path = a370_al
+-- SET
+
+> create table t (v varchar(2)[], c char(4)[], n numeric(4,1)[], b bit(3)[])
+-- CREATE TABLE
+
+> insert into t values ('{aa}', '{aa}', '{1.5}', '{101}')
+-- INSERT 0 1
+
+> select array_append(v, 'qqqq'), array_prepend('qqqq', v), array_replace(v, 'aa', 'qqqq'), array_cat(v, '{qqqq}'), v || 'qqqq'::varchar, v || '{qqqq}' from t
+array_append:varchar[] | array_prepend:varchar[] | array_replace:varchar[] | array_cat:varchar[] | ?column?:varchar[] | ?column?:varchar[]
+{aa,qqqq} | {qqqq,aa} | {qqqq} | {aa,qqqq} | {aa,qqqq} | {aa,qqqq}
+-- SELECT 1
+
+> select array_append(c, 'q'), array_prepend('q', c), array_replace(c, 'aa', 'q'), array_cat(c, '{q}'), array_position(c, 'aa'), array_remove(c, 'aa') from t
+array_append:bpchar[] | array_prepend:bpchar[] | array_replace:bpchar[] | array_cat:bpchar[] | array_position:int4 | array_remove:bpchar[]
+{"aa  ",q} | {q,"aa  "} | {q} | {"aa  ",q} | 1 | {}
+-- SELECT 1
+
+> select octet_length((array_append(c, 'q'))[2]), octet_length((array_append(c, 'q'))[1]) from t
+octet_length:int4 | octet_length:int4
+1 | 4
+-- SELECT 1
+
+> select array_append(n, 2.55), array_replace(n, 1.5, 2.55), array_cat(n, '{2.55}') from t
+array_append:numeric[] | array_replace:numeric[] | array_cat:numeric[]
+{1.5,2.55} | {2.55} | {1.5,2.55}
+-- SELECT 1
+
+> select array_append(b, '1111'), array_prepend('1', b), array_replace(b, '101', '1') from t
+array_append:1561 | array_prepend:1561 | array_replace:1561
+{101,1111} | {1,101} | {1}
+-- SELECT 1
+
+> create view w as select array_append(v, 'qqqq') a, array_cat(c, '{q}') b, array_append(n, 1) c from t
+-- CREATE VIEW
+
+> select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'w'::regclass and attnum > 0 order by attnum
+attname:name | format_type:text
+a | character varying[]
+b | bpchar[]
+c | numeric[]
+-- SELECT 3
+
+> select * from w
+a:varchar[] | b:bpchar[] | c:numeric[]
+{aa,qqqq} | {"aa  ",q} | {1.5,1}
+-- SELECT 1
+
+> select pg_get_viewdef('w')
+pg_get_viewdef:text
+ SELECT array_append(v, 'qqqq'::character varying) AS a,
+    array_cat(c, '{q}'::bpchar[]) AS b,
+    array_append(n, (1)::numeric) AS c
+   FROM t;
+-- SELECT 1
+
+> create table t2 as select array_append(v, 'qqqq') a, array_append(c, 'q') b from t
+-- SELECT 1
+
+> select * from t2
+a:varchar[] | b:bpchar[]
+{aa,qqqq} | {"aa  ",q}
+-- SELECT 1
+
+> select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't2'::regclass and attnum > 0 order by attnum
+attname:name | format_type:text
+a | character varying[]
+b | bpchar[]
+-- SELECT 2
+
+> update t set v = array_append(v, 'qqqq')
+ERROR 22001: value too long for type character varying(2)
+
+> update t set v = array_append(v, 'q'), c = array_append(c, 'q')
+-- UPDATE 1
+
+> select v, c, octet_length(c[2]) from t
+v:varchar[] | c:bpchar[] | octet_length:int4
+{aa,q} | {"aa  ","q   "} | 4
+-- SELECT 1
+
+> create function f(anycompatiblearray, anycompatible) returns anycompatiblearray language sql as $$ select $1 || $2 $$
+-- CREATE FUNCTION
+
+> select f(v, 'qqqq'), f(c, 'q'), f(n, 2.55) from t
+f:varchar[] | f:bpchar[] | f:numeric[]
+{aa,q,qqqq} | {"aa  ","q   ",q} | {1.5,2.55}
+-- SELECT 1
+
+> create function g(anycompatible, anycompatible) returns anycompatible language sql as $$ select $2 $$
+-- CREATE FUNCTION
+
+> select g('a'::varchar(1), 'bbb'), g('a'::char(3), 'b') || '|', g(1.5::numeric(3,1), 2.555)
+g:varchar | ?column?:text | g:numeric
+bbb | b| | 2.555
+-- SELECT 1
+
+> create function h(anyelement, anyelement) returns anyelement language sql as $$ select $2 $$
+-- CREATE FUNCTION
+
+> create function k(anyarray, anyelement) returns anyelement language sql as $$ select $2 $$
+-- CREATE FUNCTION
+
+> select h('a'::varchar(1), 'bbb'), h('a'::char(3), 'b') || '|', h(1.5::numeric(3,1), 2.555), k(v, 'qqqq'), octet_length(k(c, 'q')) from t
+h:varchar | ?column?:text | h:numeric | k:varchar | octet_length:int4
+bbb | b| | 2.555 | qqqq | 1
+-- SELECT 1
+
+> create function hp(anycompatible, anycompatible) returns anycompatible language plpgsql as $$ begin return $2; end $$
+-- CREATE FUNCTION
+
+> select hp('a'::varchar(1), 'bbb'), hp('a'::char(3), 'b') || '|'
+hp:varchar | ?column?:text
+bbb | b|
+-- SELECT 1
+
+> select width_bucket('b'::char(3), array['a','b','c']::char(3)[]), width_bucket(2.55, array[1.5, 2.5]::numeric(4,1)[])
+width_bucket:int4 | width_bucket:int4
+2 | 2
+-- SELECT 1
+
+> create domain dn as numeric(4,1)
+-- CREATE DOMAIN
+
+> create domain dv as varchar(2)
+-- CREATE DOMAIN
+
+> create domain dc as char(4)
+-- CREATE DOMAIN
+
+> create domain dt as timestamp(0)
+-- CREATE DOMAIN
+
+> create domain db as bit(3)
+-- CREATE DOMAIN
+
+> create table d (n dn[], v dv[], c dc[], t dt[], b db[], n1 dn, c1 dc)
+-- CREATE TABLE
+
+> insert into d values ('{1.5}', '{aa}', '{aa}', '{2020-01-01 00:00:01}', '{101}', 1.5, 'x')
+-- INSERT 0 1
+
+> select array_append(n, '2.55')::text, array_prepend('2.55', n)::text, (n || '{2.55}')::text, array_position(n, '1.54'), array_remove(n, '1.54')::text, array_replace(n, '1.54', '2.55')::text from d
+array_append:text | array_prepend:text | text:text | array_position:int4 | array_remove:text | array_replace:text
+{1.5,2.6} | {2.6,1.5} | {1.5,2.6} | 1 | {} | {2.6}
+-- SELECT 1
+
+> select array_append(n, 2.55), array_append(n, 2.55::dn), array_append(n, n1), array_cat(n, array[2.55]) from d
+array_append:numeric[] | array_append:user | array_append:user | array_cat:numeric[]
+{1.5,2.55} | {1.5,2.6} | {1.5,1.5} | {1.5,2.55}
+-- SELECT 1
+
+> select array_append(v, 'qqqq') from d
+ERROR 22001: value too long for type character varying(2)
+
+> select v || 'qqqq'::varchar from d
+?column?:varchar[]
+{aa,qqqq}
+-- SELECT 1
+
+> select array_append(b, '1111') from d
+ERROR 22026: bit string length 4 does not match type bit(3)
+
+> select array_append(c, 'q')::text, octet_length((array_append(c, 'q'))[2]), array_append(t, '2020-01-01 00:00:01.7')::text from d
+array_append:text | octet_length:int4 | array_append:text
+{"aa  ","q   "} | 4 | {"2020-01-01 00:00:01","2020-01-01 00:00:02"}
+-- SELECT 1
+
+> select g(n1, '2.55'), h(n1, '2.55'), g(c1, 'q') || '|', h(c1, 'q') || '|', k(n, '2.55') from d
+g:numeric | h:numeric | ?column?:text | ?column?:text | k:numeric
+2.6 | 2.6 | q| | q| | 2.6
+-- SELECT 1
+
+> select f(n, '2.55')::text from d
+f:text
+{1.5,2.6}
+-- SELECT 1
+
+> select g(n1, 2.55), g(n1, 2.55::numeric) from d
+g:numeric | g:numeric
+2.55 | 2.55
+-- SELECT 1
+
+> create domain da as varchar(2)[]
+-- CREATE DOMAIN
+
+> create table e (a da)
+-- CREATE TABLE
+
+> insert into e values ('{aa}')
+-- INSERT 0 1
+
+> select array_append(a, 'qqqq') from e
+array_append:varchar[]
+{aa,qqqq}
+-- SELECT 1
+
+> create table cc (c char(4))
+-- CREATE TABLE
+
+> insert into cc values ('ab')
+-- INSERT 0 1
+
+> create table x2 as select g(c, c) a, hp(c, c) c from cc
+-- SELECT 1
+
+> select attname, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'x2'::regclass and attnum > 0 order by attnum
+attname:name | format_type:text
+a | character(4)
+c | bpchar
+-- SELECT 2
+
+> create table l (v varchar(2), va varchar(2)[], c char(4))
+-- CREATE TABLE
+
+> insert into l values ('a', '{aa}', 'ab')
+-- INSERT 0 1
+
+> create function b1(anycompatiblearray) returns anycompatiblearray language sql as $$ select array_append($1, '7777') $$
+-- CREATE FUNCTION
+
+> create function b2(anyelement) returns anyarray language sql as $$ select array_append(array[$1], '7777') $$
+-- CREATE FUNCTION
+
+> select b1(va), b2(v) from l
+b1:varchar[] | b2:varchar[]
+{aa,7777} | {a,7777}
+-- SELECT 1
+
+> select b1(array['aa']::dv[])::text
+ERROR 22001: value too long for type character varying(2)
+CONTEXT: SQL function "b1" during inlining
+
+> select b1(n)::text from (select '{1.5}'::numeric(2,1)[] n) q
+b1:text
+{1.5,7777}
+-- SELECT 1
+
+> select b1(n)::text from (select '{1.5}'::dn[] n) q
+ERROR 22003: numeric field overflow
+DETAIL: A field with precision 4, scale 1 must round to an absolute value less than 10^3.
+CONTEXT: SQL function "b1" during inlining
+
+> create function vf(anyelement, variadic anyarray) returns anyarray language sql as $$ select $1 || $2 $$
+-- CREATE FUNCTION
+
+> create function vg(anycompatible, variadic anycompatiblearray) returns anycompatiblearray language sql as $$ select $1 || $2 $$
+-- CREATE FUNCTION
+
+> select vf('a'::varchar(2), 'qqqq', 'r'), vg('a'::varchar(2), 'qqqq', 'r')
+vf:varchar[] | vg:varchar[]
+{a,qqqq,r} | {a,qqqq,r}
+-- SELECT 1
+
+> select vf('a'::dv, 'qqqq', 'r')::text
+ERROR 22001: value too long for type character varying(2)
+
+> select vf('a'::dv, 'q', 'r')::text
+vf:text
+{a,q,r}
+-- SELECT 1
+
+> select vg('a'::dv, 'qqqq')::text
+ERROR 22001: value too long for type character varying(2)
+
+> create function vp(anyelement, variadic anyarray) returns anyarray language plpgsql as $$ begin return $1 || $2; end $$
+-- CREATE FUNCTION
+
+> select vp('a'::dv, 'qqqq')::text
+ERROR 22001: value too long for type character varying(2)
+
+> select vp(v, 'qqqq')::text, vf(v, variadic va), vf(v, 'qqqq') from l
+vp:text | vf:varchar[] | vf:varchar[]
+{a,qqqq} | {a,aa} | {a,qqqq}
+-- SELECT 1
+
+> set client_min_messages = error
+-- SET
+
+> drop schema a370_al cascade
+-- DROP SCHEMA
+

@@ -2647,6 +2647,15 @@ impl Binder<'_, '_> {
     /// The built-in operator `op` over `l` and `r`, where no user's is meant (`user_operator`
     /// found none): `resolve_binop`, a stored definition's from its table.
     fn builtin_op(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
+        let types = [l.ty(), r.ty()];
+        let res = self.builtin_op_of(schema, op, l, r, loc)?;
+        Ok(match self.one_domain(&res.def.args, &[l, r], &types, true) {
+            true => res,
+            false => res.of_no_length(&types),
+        })
+    }
+
+    fn builtin_op_of(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
         let (lt, rt) = (l.ty(), r.ty());
         // (Composite values: record_eq and its like, for every such type. No question.)
         let row = |t: &DataType| matches!(t, DataType::Row(_) | DataType::Record);
@@ -6312,7 +6321,8 @@ impl Binder<'_, '_> {
         }
         .map_err(|e| with_pos(self.call_error(e, &args), loc));
         let res = match res {
-            Ok(res) => res,
+            Ok(res) if self.one_domain(&res.def.args, &args.iter().collect::<Vec<_>>(), &types, true) => res,
+            Ok(res) => res.of_no_length(&types),
             Err(e) => {
                 if let (Some(ask), super::decisions::Mode::Record(_)) = (ask, &self.mode) {
                     self.write_down(ask, super::decisions::Answer::Nothing)?;
@@ -7434,7 +7444,7 @@ impl Binder<'_, '_> {
                 .collect();
             let strict = f.strict;
             let written: Vec<DataType> = args.iter().map(Expr::ty).collect();
-            let f = resolve_polymorphic(f, &params, &args, &written)?;
+            let f = resolve_polymorphic(f, &params, &args, &written, [true; 2])?;
             let mut coerced = Vec::with_capacity(args.len());
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
@@ -8562,6 +8572,9 @@ impl Binder<'_, '_> {
             Vec<Option<Expr>>,
             Vec<DataType>,
         )> = None;
+        // (Per family of polymorphic parameters, anyelement's and anycompatible's: whether its arguments are of one domain, which is a
+        // type with its length.)
+        let mut one = None;
         if arg_names.iter().all(Option::is_none) {
             let defs: Vec<Arc<FuncDef>> = cands
                 .iter()
@@ -8601,6 +8614,23 @@ impl Binder<'_, '_> {
                 // (A built-in of pg_catalog's matches best: it's the caller's to bind.)
                 Ok(Some(r)) if nuser < defs.len() && !r.def.name.is_empty() => return Ok(None),
                 Ok(Some(r)) => {
+                    // (Each argument as it is written, before those of a VARIADIC parameter are one array.)
+                    let given: Vec<&Expr> = args.iter().collect();
+                    let ps = func::params_for(&r.def, types.len()).unwrap_or_default();
+                    let same = [false, true].map(|compatible| self.one_domain(&ps, &given, &types, compatible));
+                    one = Some(same);
+                    let mut r = if same[1] { r } else { r.of_no_length(&types) };
+                    if same[0] {
+                        let of = ps.iter().zip(&types).filter(|(p, t)| p.is_polymorphic() && !func::is_compatible(p) && **t != DataType::Unknown);
+                        let of = of.clone().find_map(|(p, t)| if *p == DataType::AnyArray { t.elem().cloned() } else { Some(t.clone()) });
+                        for (t, p) in r.arg_types.iter_mut().zip(&ps) {
+                            match (p, &of) {
+                                (DataType::AnyElement | DataType::AnyNonArray | DataType::AnyEnum, Some(of)) => *t = of.clone(),
+                                (DataType::AnyArray, Some(of)) => *t = DataType::array_of(of.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
                     let fdef = cands.iter().find(|c| c.oid == r.def.oid).cloned().unwrap();
                     let n = params(&fdef).len();
                     let mut arg_types = r.arg_types;
@@ -8780,6 +8810,13 @@ impl Binder<'_, '_> {
         } else {
             (0..ps.len()).map(|i| fdef.arg_domain(i)).collect()
         };
+        let one = one.unwrap_or_else(|| {
+            // (Named arguments.)
+            let (types, given): (Vec<DataType>, Vec<&Expr>) =
+                ps.iter().zip(&slots).filter_map(|(p, s)| s.as_ref().map(|e| (p.1.clone(), e))).unzip();
+            let written: Vec<DataType> = given.iter().map(|e| e.ty()).collect();
+            [false, true].map(|compatible| self.one_domain(&types, &given, &written, compatible))
+        });
         let mut out = Vec::with_capacity(ps.len());
         // The arguments' own types (unknown literals don't resolve polymorphic types).
         let mut written = Vec::with_capacity(ps.len());
@@ -8806,7 +8843,11 @@ impl Binder<'_, '_> {
                 }
             };
             written.push(e.ty());
-            let t = arg_types.get(i).unwrap_or(&p.1).clone();
+            let mut t = arg_types.get(i).unwrap_or(&p.1).clone();
+            // (An argument of the type is what it is, its length too: `CREATE TABLE .. AS SELECT f(c)` of a body that is `$1`.)
+            if func::is_compatible(&p.1) && !one[1] {
+                t = if e.ty().same_base(&t) { e.ty() } else { t.without_typmod() };
+            }
             // Where a positional argument was written, for coercion errors.
             let at = if arg_names.iter().all(Option::is_none) {
                 arg_nodes.get(i).map_or(-1, super::ast::location)
@@ -8842,7 +8883,7 @@ impl Binder<'_, '_> {
             };
             out.push(e);
         }
-        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
+        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written, one)?, out)))
     }
 
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable
@@ -9005,6 +9046,13 @@ impl Binder<'_, '_> {
                 .map(|((n, _), a)| (n.clone(), a.ty()))
                 .collect(),
         );
+        // (By the function as it is declared: here its polymorphic parameters have the arguments' types already.)
+        if let Some(f) = self.cat.functions.get(&fdef.oid)
+            && f.args.iter().any(|a| a.1.is_polymorphic())
+        {
+            let domain = |(a, e): (&(Option<String>, DataType), &Expr)| if a.1.is_polymorphic() { self.declared_domain(e) } else { None };
+            lvl.fn_arg_domains = f.args.iter().zip(args).map(domain).collect();
+        }
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
         self.fn_levels.push(self.levels.len() - 1);
@@ -9971,6 +10019,9 @@ impl Binder<'_, '_> {
                     cols[0].ty = ty.clone();
                     Expr::Row(vec![e], ty)
                 }
+                // (coerce_type leaves a value of the type as it is, a char(4) that a function returning char gives too: a table made
+                // from the call has the length.)
+                DataType::Bpchar(-1) if col.same_base(&ret) => e,
                 _ => b.coerce_result(e, &ret, "result")?,
             };
             if let Some(d) = fdef.ret_domain {
@@ -10536,6 +10587,9 @@ fn resolve_polymorphic(
     params: &[(Option<String>, DataType, Option<crate::catalog::Def>)],
     args: &[Expr],
     written: &[DataType],
+    // (Of the anyelement family, then anycompatible: whether the arguments are of one domain, `Binder::one_domain`. Else what they
+    // stand for has no length: `f(v, 'long')` over a varchar(2) isn't cut to it.)
+    one_domain: [bool; 2],
 ) -> Result<Arc<crate::catalog::Function>> {
     use DataType as D;
     use crate::types::range::{RangeType, builtin_for_subtype};
@@ -10562,7 +10616,10 @@ fn resolve_polymorphic(
             D::AnyCompatibleMultirange => (family2, compat_mrng) = (true, true),
             _ => continue,
         }
-        let t = a.ty();
+        let t = match one_domain[func::is_compatible(&p.1) as usize] {
+            true => a.ty(),
+            false => a.ty().without_typmod(),
+        };
         if matches!(t, D::Unknown) || matches!(written.get(i), Some(D::Unknown)) {
             continue;
         }

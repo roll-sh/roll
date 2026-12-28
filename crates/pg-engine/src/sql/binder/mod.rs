@@ -726,6 +726,8 @@ pub(crate) struct Level {
     pub barrier: bool,
     /// A SQL function body: its arguments (name, type), read as this level's params.
     pub fn_args: Option<Vec<(Option<String>, DataType)>>,
+    /// Its polymorphic parameters' domains: what they stand for in this call is the argument's type, a domain too.
+    pub fn_arg_domains: Vec<Option<u32>>,
     /// PL/pgSQL variables' collations and declared domains, by argument index.
     pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
@@ -829,6 +831,7 @@ impl Level {
             clause: Clause::Other,
             barrier: false,
             fn_args: None,
+            fn_arg_domains: Vec::new(),
             pl_vars: Vec::new(),
             fn_name: String::new(),
             fn_quals: Vec::new(),
@@ -3414,6 +3417,39 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
         }
         None
+    }
+
+    /// Whether the arguments of the polymorphic parameters among `params`, of the `anycompatible` family (`compatible`) or the
+    /// `anyelement` one, are all of one domain (an array's: its elements), literals aside: what they stand for is that domain then,
+    /// with its length, and else a type of no length. `written`: the arguments' types before anything was coerced.
+    pub(crate) fn one_domain(&self, params: &[DataType], args: &[&Expr], written: &[DataType], compatible: bool) -> bool {
+        let mut one = None;
+        for (i, a) in args.iter().enumerate() {
+            let Some(p) = params.get(i).or(params.last()) else { return false };
+            if !p.is_polymorphic() || crate::sql::func::is_compatible(p) != compatible || matches!(written.get(i), None | Some(DataType::Unknown)) {
+                continue;
+            }
+            // (Or what a polymorphic parameter in a SQL function's body stands for.)
+            let level = |up: usize| self.levels.len().checked_sub(up).and_then(|l| self.levels.get(l));
+            let d = match a {
+                Expr::Outer(up, i, _) if let Some(d) = level(*up).and_then(|l| l.fn_arg_domains.get(*i)) => *d,
+                a => self.declared_domain(a),
+            };
+            let d = match p {
+                DataType::AnyArray | DataType::AnyCompatibleArray => d
+                    .and_then(|d| match self.cat.domain_type(d)? {
+                        (_, true) => Some(d),
+                        (x, false) => self.cat.domain_array_base(x),
+                    })
+                    .and_then(|a| self.cat.domain_type(a).map(|(x, _)| x.oid)),
+                _ => d,
+            };
+            if d.is_none() || one.is_some_and(|o| Some(o) != d) {
+                return false;
+            }
+            one = d;
+        }
+        one.is_some()
     }
 
     /// The domain (or array-of-domain) type a polymorphic built-in's result is declared as
