@@ -1185,6 +1185,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) cte_refs: Option<std::collections::HashMap<String, usize>>,
     /// The privileges a SQL function run by the executor needs (`in_sql_fn`).
     pub fn_perms: Option<perms::Perms>,
+    /// What failed to fold in the body bound last (`in_sql_fn`), for its plan (`sql_fn_plan`).
+    pub(crate) fn_folds: Option<Vec<(Expr, crate::error::Error)>>,
+    /// A body bound again for a call: what failed to fold in it before (`Plan::Context::folds`). A call among it isn't run twice.
+    pub(crate) known_folds: Option<std::sync::Arc<Vec<(Expr, crate::error::Error)>>>,
     /// Collecting dependencies (pg_depend): (catalog, oid) of the user types values were
     /// coerced to and the user operators applied. Views referenced along the way don't
     /// contribute (nor their relations and functions).
@@ -1455,6 +1459,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             bodies: Vec::new(),
             cte_refs: None,
             fn_perms: None,
+            fn_folds: None,
+            known_folds: None,
             deps: None,
             rowtype_deps: Vec::new(),
             view_rowtypes: None,
@@ -4413,11 +4419,11 @@ impl Coll {
 
 /// The error a function's statement fails with as it is planned, when the function is called: `plan` was made with the calling
 /// statement, which doesn't look into it (`fold::first_error`). None too: nothing in it is a constant left to fold.
-pub(crate) fn planning_error(plan: &std::sync::Arc<Plan>, ctx: &ExecCtx) -> Option<Error> {
-    if !fold::const_params(plan) {
+pub(crate) fn planning_error(plan: &std::sync::Arc<Plan>, folds: &[(Expr, Error)], ctx: &ExecCtx) -> Option<Error> {
+    if folds.is_empty() && !fold::const_params(plan) {
         return None;
     }
-    fold::first_error(&settled(plan), &[], ctx)
+    fold::first_error(&settled(plan), folds, ctx)
 }
 
 /// A statement's plan with the constants its empty relations keep for their readers settled

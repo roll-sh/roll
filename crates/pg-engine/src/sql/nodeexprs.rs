@@ -143,7 +143,7 @@ macro_rules! node_walker {
                 | Plan::With { ctes: _, body: _, names: _ }
                 | Plan::Append { inputs: _, inh: _, alias: _, pw: _, tree: _ }
                 | Plan::SetOp { kind: _, all: _, left: _, right: _, nondet: _, sub: _, turned: _, tree: _ }
-                | Plan::Context { input: _, frame: _, perms: _, volatile: _, scan: _, custom: _, definer: _ }
+                | Plan::Context { input: _, frame: _, perms: _, volatile: _, scan: _, custom: _, definer: _, folds: _ }
                 | Plan::LockRows { input: _, marks: _, width: _ }
                 | Plan::Foreign(_) => {}
                 Plan::Empty { ncols: _, cols: _, info } => {
