@@ -331,7 +331,7 @@ fn may_move_for(code: &Code, by: &str) -> impl Fn(&str) -> bool {
 
 // ── routes ──
 
-fn manage_url(code: &Code, b: &Binding) -> Option<String> {
+pub(crate) fn manage_url(code: &Code, b: &Binding) -> Option<String> {
     let hub = code.github_hub()?;
     Some(match b.account_type.as_deref() {
         Some("Organization") => format!("{}/organizations/{}/settings/installations/{}", hub.config.web_base, b.account, b.installation_id),
