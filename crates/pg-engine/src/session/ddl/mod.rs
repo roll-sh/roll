@@ -299,22 +299,16 @@ pub fn ctas_rel_exists(ctx: &ExecCtx, s: &pb::CreateTableAsStmt) -> Result<bool>
     let Some(rv) = s.into.as_ref().and_then(|i| i.rel.as_ref()) else {
         return Ok(false);
     };
-    let mut d = Ddl::new(ctx, "");
-    let (schema, name) = d.create_target(rv)?;
-    if !d.cat.name_taken(schema, &name) {
-        return Ok(false);
+    let d = Ddl::new(ctx, "");
+    // (The query was analyzed before: what is wrong with it comes first.)
+    if let Some(q) = s.query.as_deref().filter(|q| !matches!(inner(q), Some(NodeEnum::ExecuteStmt(_))))
+        && !matches!(ctx.unheard(|| d.target_exists(rv, true)), Ok(false))
+    {
+        let mut b = d.binder();
+        b.unplanned = true;
+        b.bind_statement(q).map(drop).or_else(|e| if e.code == code::UNDEFINED_PARAMETER { Ok(()) } else { Err(e) })?;
     }
-    if !s.if_not_exists {
-        return Err(Error::new(
-            code::DUPLICATE_TABLE,
-            format!("relation \"{name}\" already exists"),
-        ));
-    }
-    d.notice_code(
-        code::DUPLICATE_TABLE,
-        format!("relation \"{name}\" already exists, skipping"),
-    );
-    Ok(true)
+    d.target_exists(rv, s.if_not_exists)
 }
 
 /// PROC_IN_SAFE_IC for the transaction that took it (a concurrent build's on plain columns), or
@@ -1742,6 +1736,26 @@ impl<'c, 'a> Ddl<'c, 'a> {
             return Ok(t.oid);
         }
         self.cat.creation_schema(self.search_path())
+    }
+
+    /// CreateTableAsRelExists: whether CREATE TABLE AS's target is there already; an error, or a notice `if_not_exists`. (Nobody's
+    /// right to make one is asked yet.)
+    fn target_exists(&self, rv: &pb::RangeVar, if_not_exists: bool) -> Result<bool> {
+        let schema = match rv.schemaname.as_str() {
+            _ if rv.relpersistence == "t" => self.cat.schema_unchecked("pg_temp").map(|s| s.oid),
+            "pg_temp" => self.cat.schema_unchecked("pg_temp").map(|s| s.oid),
+            "" => Some(self.cat.creation_schema(self.search_path())?),
+            named => Some(self.schema_named(named)?),
+        };
+        let name = crate::catalog::truncate_ident(&rv.relname);
+        if !schema.is_some_and(|s| self.cat.name_taken(s, &name)) {
+            return Ok(false);
+        }
+        if !if_not_exists {
+            return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
+        }
+        self.notice_code(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists, skipping"));
+        Ok(true)
     }
 
     /// Schema and name for a new relation. Temporary relations go to the session's schema.

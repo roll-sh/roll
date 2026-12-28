@@ -1937,6 +1937,10 @@ impl Session {
                 let Some(NodeEnum::ExecuteStmt(es)) = c.query.as_deref().and_then(inner) else {
                     unreachable!()
                 };
+                // (CreateTableAsRelExists comes before anything of the EXECUTE.)
+                if self.with_ctx(&[], |ctx| ddl::ctas_rel_exists(ctx, c))? {
+                    return done(QueryResult::command("CREATE TABLE AS"));
+                }
                 let (prep, values) = self.prepared_args(es)?;
                 if !prep.is_query()
                     || !matches!(prep.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_)))
