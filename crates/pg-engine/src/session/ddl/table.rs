@@ -7808,7 +7808,7 @@ impl Ddl<'_, '_> {
         let on = |c: &Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if ref_columns.contains(&idx));
         others.extend(self.cat.referencing_fks(t.oid).into_iter().filter(|(_, c)| on(c)).map(|(t, _)| t.oid));
         let mut seen = HashSet::from([t.oid]);
-        for o in others {
+        for &o in &others {
             let parted = self.cat.tables.get(&o).is_some_and(|t| t.partkey.is_some());
             for o in if parted { self.cat.inheritors(o) } else { vec![o] } {
                 if seen.insert(o) {
@@ -7817,7 +7817,9 @@ impl Ddl<'_, '_> {
             }
         }
         // (What others did to one that was waited for.)
-        self.refresh_catalog()
+        self.refresh_catalog()?;
+        // (dropconstraint_internal, of the partitions whose copies of the key go with it.)
+        others.into_iter().filter(|o| *o != t.oid).try_for_each(|o| self.inheritors_not_in_use(o, "ALTER TABLE"))
     }
 
     fn retyped(&mut self, old: &Table, columns: &[usize]) {
@@ -9706,9 +9708,10 @@ impl Ddl<'_, '_> {
                 Some(NodeEnum::ColumnDef(d)) if column(t, &d.colname).is_none() => walk(&|k| column(k, &d.colname).is_none()),
                 _ => Vec::new(),
             },
+            // (A column of the partition key can't go: that is said first.)
             A::AtDropColumn => match column(t, &c.name) {
-                Some(_) => walk(&|k| column(k, &c.name).is_some_and(|i| k.columns[i].inhcount == 1 && !k.columns[i].islocal)),
-                None => Vec::new(),
+                Some(i) if !self.partkey_uses(t, i) => walk(&|k| column(k, &c.name).is_some_and(|i| k.columns[i].inhcount == 1 && !k.columns[i].islocal)),
+                _ => Vec::new(),
             },
             // (ATExecSetNotNull looks for the constraint first, set_attnotnull asks: a child that has one isn't asked.)
             A::AtSetNotNull => {
@@ -9757,6 +9760,17 @@ impl Ddl<'_, '_> {
                 code::OBJECT_IN_USE,
                 format!("cannot {stmt} \"{name}\" because it has pending trigger events"),
             ));
+        }
+        Ok(())
+    }
+
+    /// `not_in_use` of all under table `oid`, which a command goes on to. A check of a row there that waits for COMMIT has the
+    /// row as it was: a rewrite would lose it.
+    pub(super) fn inheritors_not_in_use(&self, oid: u32, stmt: &str) -> Result<()> {
+        for o in self.cat.inheritors(oid).into_iter().skip(1) {
+            if let Some(x) = self.cat.table(o) {
+                self.not_in_use(o, stmt, &x.name)?;
+            }
         }
         Ok(())
     }
@@ -9826,7 +9840,6 @@ impl Ddl<'_, '_> {
             };
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
-                // (CheckAlterTableIsSafe of each.)
                 let mine = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
                 let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
                 if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
