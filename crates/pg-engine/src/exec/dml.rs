@@ -7899,9 +7899,11 @@ impl DeleteNode {
     /// Whether nothing the statement runs before it ends can read the deleted rows' index
     /// entries through the transaction's writes (its own snapshot doesn't see them): no
     /// BEFORE ROW trigger, RETURNING or anything volatile, so they can wait for its end
-    /// (`Txn::defer_entry_delete`).
+    /// (`Txn::defer_entry_delete`). And it is the statement's only part that writes: beside another (a WITH's, a
+    /// rule's) it may meet a row that one has updated, which stays (heap_delete's TM_SelfModified).
     fn defers_entries(plan: &DeletePlan, ctx: &ExecCtx) -> bool {
         !plan.view
+            && !ctx.after_running.get()
             && plan.returning.is_empty()
             && !trigger::any(&plan.triggers, true, true, tt::DELETE, ctx)
             && plan.members.iter().all(|m| !trigger::any(&m.triggers, true, true, tt::DELETE, ctx))

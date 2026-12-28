@@ -1325,14 +1325,14 @@ sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRol
   Machines; the machine's settings (one section: role, colour, tags, Temporary); every machine
   picker grouped by role (presets in order, custom roles by name, then Other; no headings when no
   machine has one); the new-sandbox popup (role, colour, Temporary, folded under one line);
-  `roll agent machine list|set` (`--role`, `--color`, `--tag`, `--no-tags`, `--expires 24h|3d|<time>`,
+  `roll agent machine list|set` (`--role`, `--color`, `--tag`, `--no-tags`, `--expires 30m|24h|3d|<time>`,
   `--keep`).
-- **Temporary** (`temporary`, a `MachineLifetime`: `{"idle_hours": N}`, deleted N hours after it
+- **Temporary** (`temporary`, a `MachineLifetime`: `{"idle_minutes": N}`, below; `{"idle_hours": N}`, deleted N hours after it
   was last used, or `{"at": ms}`): the record carries `{lifetime, expires_at, waiting?}`, and the
   card counts down quietly with one-click Keep (`temporary: null`). "Used" is a command sent to it,
   marked at most once a minute, or one that runs on it from outside ("Running commands"). The owner
   gets a notice a day before when it lives two days or more, else an hour before, and none at all for
-  one that lives an hour or two (a one-time run's); at the end a sandbox is
+  one that lives an hour or two (a one-time run's) or goes when it's idle; at the end a sandbox is
   deleted as Remove does, and the person's own
   machine is only unlinked (its token revoked; nothing on its disk is touched). A sandbox that
   hosts the gateway or runs threads waits instead and says why (`waiting`, and a notice once per
@@ -1341,6 +1341,13 @@ sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRol
   which claims each step in a write (`store::claim_expiry`: warned once per end, waited once per
   reason, expired once, recorded in the row) and only then acts, so a restart or a takeover never
   repeats or skips one. Once expired, the lifetime can't be changed (409).
+- **Gone when it's idle** (`{"idle_minutes": N}`, 1 to 1440; sandboxes only, as roll can't tell when a
+  person's own machine is idle). It's deleted at the moment it would have gone to sleep: N is its idle
+  window, by the rules of "Sleep and wake", so a thread at work, a running command or terminal output
+  keeps it however long that takes. Going to sleep ends its lifetime (`store::idled`) and the sweep
+  deletes it, after the look at unpushed work. While it's up the sweep leaves it alone, and
+  `expires_at` only says when it would go. Stopped by hand, it has its N minutes from then. The
+  dashboard's new temporary sandboxes start with 30.
 - **Work that isn't pushed keeps it** (`sandbox/unpushed.rs`). Before a sandbox past its end is
   deleted, roll wakes it, looks in the repositories in its home for changed files, commits no remote
   has and stashes, and puts it back to sleep at once. With any, it stays asleep: `waiting` and a
@@ -2065,7 +2072,8 @@ It never reads or logs a command's output or a file.
   names, and deletes it. When the command fails, the sandbox is stopped and kept for its hour, to
   look inside. If the caller vanishes at any point, the sandbox still goes by itself.
 - **An agent's sandbox is temporary unless a person wants it kept.** `roll sandbox create` and
-  `agents_create_sandbox` make one that's deleted once nobody has used it for 7 days (`--keep`, `keep`);
+  `agents_create_sandbox` make one that's deleted once nobody has used it for 3 days (`--keep`, `keep`), or after 30 idle
+  minutes (`--temporary`, `temporary`);
   their answers say when it sleeps and when it goes.
 
 **Sleep and wake** (`sandbox/wake.rs`). Compute is billed per running hour, so a sandbox runs only

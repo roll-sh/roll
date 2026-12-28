@@ -36,6 +36,11 @@ impl Raw {
         self.s.write_all(&m).unwrap();
     }
 
+    /// Whole messages in one write.
+    pub fn send_raw(&mut self, messages: &[u8]) {
+        self.s.write_all(messages).unwrap();
+    }
+
     pub fn query(&mut self, sql: &str) -> Vec<String> {
         self.send(b'Q', format!("{sql}\0").as_bytes());
         self.read()

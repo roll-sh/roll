@@ -28,7 +28,7 @@ struct Script {
 
 /// (`lo` has USAGE on the schemas, `cr` CREATE on them and the database besides; `ow` owns the objects; `mem`
 /// is a member of `ow`, `noi` one WITH INHERIT FALSE; `so` owns the schema they are in.)
-const OBJECTS: Script = Script { name: "object_rights", logins: &["lo", "cr", "ow", "mem", "noi", "so"], others: &["nw", "su"] };
+const OBJECTS: Script = Script { name: "object_rights", logins: &["lo", "cr", "ow", "mem", "noi", "so"], others: &["nw", "su", "xo"] };
 
 /// (All but `r_out` are members of the owners. Of the new ones: `r_mem` of all, `r_lim` of `r_n1` and `r_n3`,
 /// `r_nos` WITH SET FALSE, `r_noi` WITH INHERIT FALSE.)

@@ -5830,6 +5830,56 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// create_scan_plan's order_qual_clauses, for the level's scans whose filter has a sub-select beside another condition: by what its
+    /// plan costs. (The binder orders the others as it adds them, `order_restrictions`, where a sub-select is only dear. A scan
+    /// under row security keeps that order, `order_scan_quals`.)
+    fn order_scans(&self, plan: &mut Plan) {
+        use crate::sql::binder::optimize as opt;
+        fn mixed(s: &ScanPlan) -> bool {
+            let Some(Expr::And(parts)) = &s.filter else { return false };
+            let mut sub = false;
+            s.filter.iter().for_each(|f| f.walk(&mut |x| sub |= matches!(x, Expr::Subquery(q) if q.call.is_none())));
+            sub && parts.len() > 1
+        }
+        fn wants(p: &Plan) -> bool {
+            match p {
+                Plan::Scan(s) => mixed(s),
+                // (A level of its own, planned before.)
+                Plan::Barrier { .. } => false,
+                _ => crate::sql::explain::plan_inputs(p).into_iter().any(|c| wants(c)),
+            }
+        }
+        fn go(p: &mut Plan, order: &dyn Fn(&ScanPlan) -> Option<Expr>) {
+            match p {
+                Plan::Scan(s) => {
+                    if let Some(f) = order(s) {
+                        s.filter = Some(f);
+                    }
+                }
+                Plan::Barrier { .. } => {}
+                _ => {
+                    for c in crate::sql::explain::plan_inputs_mut(p) {
+                        if wants(c) {
+                            go(Arc::make_mut(c), order);
+                        }
+                    }
+                }
+            }
+        }
+        if !wants(plan) {
+            return;
+        }
+        let secured = opt::level_secured(plan);
+        go(plan, &|s| {
+            if !mixed(s) {
+                return None;
+            }
+            let mut parts = Vec::new();
+            opt::conjuncts(s.filter.clone()?, &mut parts);
+            Some(Expr::And(opt::order_scan_quals(parts, Vec::new(), s.secured.is_some(), secured, self.ctx)))
+        });
+    }
+
     /// A filter's quals in the order they are checked (order_qual_clauses).
     fn order_filter(&self, input: &Plan, pred: &mut Expr) {
         if matches!(pred, Expr::And(_)) {
@@ -8237,6 +8287,7 @@ fn plan_level_ordered(
     }
     p.push_pw_targets(plan);
     p.minmax_aggs(plan);
+    p.order_scans(plan);
     rowmarks::hoist(plan);
     crate::sql::binder::optimize::subplan_classes(&p.cat, plan);
     // A sub-select output a projection reads twice: a copy per place, each run apart
