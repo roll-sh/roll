@@ -1181,7 +1181,7 @@ on roll.
 GET  /v1/code/owners/{owner}/ci/actions/repos?q= → {repos: RepoActions[], accounts: {installation_id, account, organisation: bool, on: bool}[],
                                    without: number /* read, with no GitHub Actions */, more: number /* older ones not read: q finds them */,
                                    unavailable_because: string | null}
-                                   those who may write in the owner (not agent tokens: 403; 404 to others). The 100
+                                   those who may write in the owner (404 to others, agent tokens too). The 100
                                    pushed to last whose name has `q`, of its GitHub organisations; nothing is changed
 POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo} → RepoActions   turns it on for the organisation if it wasn't (those who
                                    manage the owner), and opens a pull request on GitHub that changes the jobs' `runs-on` lines

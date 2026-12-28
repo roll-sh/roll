@@ -400,8 +400,8 @@ async fn every_repo_route_follows_the_auth_matrix() {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/runners", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/actions", None, token).await, want, "{who}");
     }
-    // Its repositories on GitHub are for those who may write here; an agent moves none of them.
-    for (who, token, list, one) in [("owner", acme, OK, NOT_FOUND), ("agent", agent, FORBIDDEN, FORBIDDEN), ("another owner", other, NOT_FOUND, NOT_FOUND), ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED)] {
+    // Its repositories on GitHub are for those who may write here, and nobody else learns of them.
+    for (who, token, list, one) in [("owner", acme, OK, NOT_FOUND), ("agent", agent, NOT_FOUND, NOT_FOUND), ("another owner", other, NOT_FOUND, NOT_FOUND), ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED)] {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/actions/repos", None, token).await, list, "{who}");
         assert_eq!(call(a, "POST", "/v1/code/owners/acme/ci/actions/repos/acme/app", None, token).await, one, "{who}");
     }
