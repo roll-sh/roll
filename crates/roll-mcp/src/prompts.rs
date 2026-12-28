@@ -60,6 +60,11 @@ pub const FRONTED: &[&str] = &[
     "agents_create_thread",
     "agents_claim_work",
     "agents_publish_thread",
+    "agents_list_sandboxes",
+    "agents_create_sandbox",
+    "agents_run_sandbox_command",
+    "agents_read_sandbox_run",
+    "agents_delete_sandbox",
     "code_save_to_profile",
 ];
 
@@ -108,6 +113,30 @@ const PROMPTS: &[Prompt] = &[
              much, no expiry or unused); and if you have code_list_work, broken-main items on my \
              repos. Answer as three short groups, act now, soon and worth knowing, each item one line \
              naming the tool call that shows it. Change nothing."
+                .into()
+        },
+    },
+    // Its skill is a file of its own (`skills/use-sandboxes.md`), with the CLI's way too.
+    Prompt {
+        name: "use_sandboxes",
+        title: "Run a build, tests or anything heavy on a sandbox",
+        asks: "run my build or tests somewhere else, not on my computer, a temporary machine, a one-time or throwaway sandbox, run code I don't trust",
+        description: "Run commands on a Linux machine of roll's instead of the user's computer, once or for a whole task, and leave none behind.",
+        args: &[],
+        needs: &["agents_list_sandboxes", "agents_create_sandbox", "agents_run_sandbox_command", "agents_read_sandbox_run", "agents_delete_sandbox"],
+        text: |_| {
+            "Do this work on a roll sandbox, a Linux machine of its own, instead of my computer. \
+             agents_list_sandboxes first: the sizes and prices, and whether there's one you made for \
+             this task already (never use or delete one you didn't make). Else agents_create_sandbox \
+             with the default size and a name that says what it's for: temporary true for one sitting \
+             (deleted after 30 idle minutes), without it for a task you'll come back to (it sleeps when \
+             idle, and is deleted after 3 days unused), keep only when I asked for one that stays. Use \
+             one sandbox for the whole task, not one for each command. Clone the code there, then \
+             agents_run_sandbox_command; one that takes longer goes on by itself: follow it with \
+             agents_read_sandbox_run, never start it twice. Exit code 137 is most often too little \
+             memory (a larger size, or fewer jobs), 124 its time limit. Push or bring back what's worth \
+             keeping, then agents_delete_sandbox as soon as the work is done, whether or not it \
+             worked. End with the result, and the name of any sandbox you left and why."
                 .into()
         },
     },
