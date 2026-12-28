@@ -43,6 +43,10 @@ What `mysql-control` decides:
   ([mysql-users.md](../databases/mysql-users.md)).
 - **Passwords are roll's own**, 170 random bits. Only `SHA256(SHA256(password))` is kept, what
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
+- **A login that finds the catalog or the database out of reach** gets 1105 with SQLSTATE 08S01 and "try again". Connector/J
+  goes on to its next server then (with HY000 its `loadbalance` gave the error to the application in 13 to 18 of 30 connections);
+  mysql2, Go's driver and HikariCP do the same with either. A session that can't wake gets HY000 and keeps its connection.
+  HikariCP throws that away all the same, as after any 1105.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
 - **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
