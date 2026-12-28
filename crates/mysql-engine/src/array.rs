@@ -85,6 +85,10 @@ impl Elements {
                 return Err(invalid());
             }
             let Value::Decimal(d) = d else { return Err(invalid()) };
+            // (A number past every integer is a double in a document.)
+            if let (Json::Double(_), true) = (j, d.to_i128().is_none_or(|n| u64::try_from(n).is_err() && i64::try_from(n).is_err())) {
+                return Err(Error::new(3904, format!("Out of range JSON value for CAST for functional index '{}'.", self.index)));
+            }
             let n = d.to_i128().ok_or_else(outside)?;
             return match self.ty.unsigned {
                 true => u64::try_from(n).map(Json::UInt),
