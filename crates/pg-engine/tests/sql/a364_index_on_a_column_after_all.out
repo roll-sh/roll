@@ -117,3 +117,50 @@ id:int4 | v:text
 > DROP FUNCTION same(int), same_box(box)
 -- DROP FUNCTION
 
+> CREATE TABLE kv (k varchar, n int, c varchar(5))
+-- CREATE TABLE
+
+> INSERT INTO kv SELECT 'k' || g, g, 'c' || g % 1000 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE UNIQUE INDEX kv_k ON kv ((k::varchar))
+-- CREATE INDEX
+
+> CREATE INDEX kv_n ON kv ((n::int))
+-- CREATE INDEX
+
+> CREATE INDEX kv_c ON kv ((c::varchar(5)), ((n)::int4))
+-- CREATE INDEX
+
+> VACUUM ANALYZE kv
+-- VACUUM
+
+> SELECT k FROM kv WHERE k = 'k7'
+k:varchar
+k7
+-- SELECT 1
+
+> SELECT n FROM kv WHERE n = 7
+n:int4
+7
+-- SELECT 1
+
+> SELECT c, n FROM kv WHERE c = 'c7' ORDER BY n
+c:varchar | n:int4
+c7 | 7
+c7 | 1007
+-- SELECT 2
+
+> SELECT count(k), max(n) FROM kv WHERE n < 100
+count:int8 | max:int4
+99 | 99
+-- SELECT 1
+
+> SELECT count(*) FROM kv a JOIN kv b ON a.k = b.k WHERE a.n < 10
+count:int8
+9
+-- SELECT 1
+
+> DROP TABLE kv
+-- DROP TABLE
+
