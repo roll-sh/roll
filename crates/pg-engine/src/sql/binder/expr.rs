@@ -2780,6 +2780,13 @@ impl Binder<'_, '_> {
         Expr::Call(def, args, ty)
     }
 
+    /// Whether strings of type `ty` under collation `name` are told apart by something else than their bytes: a nondeterministic
+    /// collation, varchar's made default class.
+    pub(crate) fn tells_apart(&self, name: &str, ty: &DataType) -> bool {
+        use crate::types::collation;
+        collation::by_name(&self.cat, name).is_some_and(|k| !k.deterministic) || collation::by_varchar_class(&self.cat, Some(name), ty).is_some()
+    }
+
     /// A grouping key (GROUP BY, DISTINCT) that derives a nondeterministic collation carries
     /// it as a COLLATE, so grouping finds the values it deems equal equal.
     pub(crate) fn nondeterministic_key(&self, e: &Expr) -> Expr {
@@ -2787,10 +2794,7 @@ impl Binder<'_, '_> {
             return e.clone();
         }
         match self.collation_of(e) {
-            Ok(super::Coll::Implicit(c))
-                if crate::types::collation::by_name(&self.cat, &c)
-                    .is_some_and(|k| !k.deterministic) =>
-            {
+            Ok(super::Coll::Implicit(c)) if self.tells_apart(&c, &e.ty()) => {
                 Expr::Collate(Box::new(e.clone()), c, -1)
             }
             _ => e.clone(),
@@ -2820,7 +2824,8 @@ impl Binder<'_, '_> {
         match self.collation_of(e) {
             Ok(super::Coll::Implicit(c))
                 if crate::types::collation::by_name(&self.cat, &c)
-                    .is_some_and(|k| !k.bytewise()) =>
+                    .is_some_and(|k| !k.bytewise())
+                    || self.tells_apart(&c, &e.ty()) =>
             {
                 Expr::Collate(Box::new(e.clone()), c, -1)
             }
@@ -2916,6 +2921,14 @@ impl Binder<'_, '_> {
                 Ok(c) => coll = c,
                 Err(_) => return def,
             }
+        }
+        // (varchars in an array compare by a made default class of varchar.)
+        if !self.deparse
+            && def.args.iter().any(|t| matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray | DataType::Array(_)))
+            && let super::Coll::Implicit(c) | super::Coll::Explicit(c, _) = &coll
+            && let Some(k) = args.iter().map(Expr::ty).filter(|t| matches!(t, DataType::Array(_))).find_map(|t| crate::types::collation::by_varchar_class(&self.cat, Some(c), &t))
+        {
+            return Arc::new(FuncDef { coll: Some(k), ..(*def).clone() });
         }
         // (bpchar values in an array compare without their trailing spaces, under any. Not an
         // element's own operator over one, `= ANY`: it trims its operands itself.)
@@ -6355,7 +6368,7 @@ impl Binder<'_, '_> {
             .collect();
         sigs.extend(user_sigs.iter().cloned());
         let ordered_set = f.agg_within_group;
-        let (direct, args, order_by): (Vec<Expr>, Vec<Expr>, Vec<SortKey>) = if ordered_set {
+        let (direct, args, mut order_by): (Vec<Expr>, Vec<Expr>, Vec<SortKey>) = if ordered_set {
             let direct = f
                 .args
                 .iter()
@@ -6528,23 +6541,33 @@ impl Binder<'_, '_> {
                 }
             }
         }
+        // findTargetlistEntrySQL99 strips implicit coercions from the arguments.
+        fn strip(mut e: &Expr) -> &Expr {
+            while let Expr::Cast(inner, _, _, false) | Expr::Relabel(inner, _) = e {
+                e = inner;
+            }
+            e
+        }
+        // (An ORDER BY that says an argument sorts it as the aggregate takes it: `string_agg(v, ',' ORDER BY v)` as text, whatever
+        // class orders v's own type.)
+        if !ordered_set && !self.deparse && !self.cat.opclasses.is_empty() {
+            for (k, s) in order_by.iter_mut().zip(&f.agg_order) {
+                let (true, Some(NodeEnum::SortBy(sb))) = (self.cat.sorts_by_class(&k.expr.ty()), inner(s)) else { continue };
+                if let Some(a) = a2.iter().find(|a| a.ty() != k.expr.ty() && strip(a).same_query_as(&k.expr)) {
+                    *k = self.sort_key_for(a.clone(), sb)?;
+                }
+            }
+        }
         if f.agg_distinct && !order_by.is_empty() {
             for (i, k) in order_by.iter().enumerate() {
                 let at = match f.agg_order.get(i).and_then(inner) {
                     Some(NodeEnum::SortBy(sb)) => sb.node.as_deref().map_or(loc, ast::location),
                     _ => loc,
                 };
-                // findTargetlistEntrySQL99 strips implicit coercions from the arguments.
-                fn strip(mut e: &Expr) -> &Expr {
-                    while let Expr::Cast(inner, _, _, false) = e {
-                        e = inner;
-                    }
-                    e
-                }
                 let explicit_cast = matches!(&k.expr, Expr::Cast(_, _, _, true));
                 if !a2.iter().any(|a| {
                     let s = strip(a);
-                    s.same_query_as(&k.expr) && (!explicit_cast || matches!(s, Expr::Cast(_, _, _, true)))
+                    (a.same_query_as(&k.expr) || s.same_query_as(&k.expr)) && (!explicit_cast || matches!(s, Expr::Cast(_, _, _, true)))
                 }) {
                     return Err(with_pos(
                         Error::new(
@@ -6616,6 +6639,8 @@ impl Binder<'_, '_> {
             Some(t) if matches!(name, "min" | "max") && t.collatable() && !self.deparse => {
                 match a2.first().map(|a| self.collation_of(a)).transpose()? {
                     Some(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) => {
+                        // (varchar has no max of its own: text's, whatever class it has.)
+                        let t = if matches!(t, DataType::Varchar(_)) { &DataType::Text } else { t };
                         match crate::exec::agg::string_order(&self.cat, Some(&c), t) {
                             Some(coll) => {
                                 let lt = resolve_binop("<", t, t)?.def;
@@ -7155,7 +7180,12 @@ impl Binder<'_, '_> {
                 super::Coll::Implicit(c) | super::Coll::Explicit(c, _)
                     if using.is_none() && !self.deparse =>
                 {
-                    if let Some(coll) = crate::exec::agg::string_order(&self.cat, Some(&c), &ty) {
+                    // (varchar's `<` is text's, whatever its default class is.)
+                    let of = match (dir, &ty) {
+                        (pb::SortByDir::SortbyUsing, DataType::Varchar(_)) => &DataType::Text,
+                        _ => &ty,
+                    };
+                    if let Some(coll) = crate::exec::agg::string_order(&self.cat, Some(&c), of) {
                         let lt = resolve_binop("<", &ty, &ty)?.def;
                         using = Some(Arc::new(FuncDef {
                             coll: Some(coll),

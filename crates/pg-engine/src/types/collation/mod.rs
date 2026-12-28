@@ -282,6 +282,14 @@ impl Collation {
         Some(Arc::new(Collation { oid: f.wrapping_mul(0x9E37_79B1) | 0x8000_0000, deterministic: false, ..(*c).clone() }))
     }
 
+    /// `of_class` of varchar's class, its function called under the collation named `name`.
+    fn of_string_class(f: u32, name: Option<&str>) -> Option<Arc<Collation>> {
+        let Some(name) = name.filter(|n| *n != "default") else { return Collation::of_class(f) };
+        let c = crate::catalog::partition::comparator_under(f, name, 0)?;
+        let of_name = name.bytes().fold(f.wrapping_mul(0x9E37_79B1), |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        Some(Arc::new(Collation { oid: of_name | 0x8000_0000, deterministic: false, ..(*c).clone() }))
+    }
+
     /// Of an array whose elements a function compares (`of_class`).
     fn of_elements(self: Arc<Collation>) -> Arc<Collation> {
         Arc::new(Collation {
@@ -801,6 +809,21 @@ pub fn for_sort(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> O
     }
 }
 
+/// How strings of type `ty` are sorted and told apart where varchar has a made default btree class, `ty` varchar or an array of it:
+/// by the class's function, under the collation named `name`. varchar is the one string type without a class of its own that is the
+/// default (it sorts as text), so the one that can be given one. Its operators stay text's, and so does `max`.
+pub fn by_varchar_class(cat: &crate::catalog::Catalog, name: Option<&str>, ty: &crate::types::DataType) -> Option<Arc<Collation>> {
+    use crate::types::DataType as T;
+    if cat.opclasses.is_empty() {
+        return None;
+    }
+    match ty {
+        T::Varchar(_) => Collation::of_string_class(cat.type_made_order(ty)?, name),
+        T::Array(e) => Some(by_varchar_class(cat, name, e)?.of_elements()),
+        _ => None,
+    }
+}
+
 /// Whether `ty` is citext, or an array of it.
 pub fn citext(ty: &crate::types::DataType) -> bool {
     match ty {
@@ -853,8 +876,11 @@ fn for_inside(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth:
                 .enumerate()
                 .map(|(i, (_, fty))| {
                     if fty.collatable() {
-                        let c = by_name(cat, field_collation(cat, rt, i).as_deref().unwrap_or("default"))?;
-                        for_strings(c, fty)
+                        let name = field_collation(cat, rt, i);
+                        if made && let Some(c) = by_varchar_class(cat, name.as_deref(), fty) {
+                            return Some(c);
+                        }
+                        for_strings(by_name(cat, name.as_deref().unwrap_or("default"))?, fty)
                     } else {
                         for_type_at(cat, fty, depth + 1, made)
                     }
@@ -862,7 +888,7 @@ fn for_inside(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth:
                 .collect();
             Collation::record(fields)
         }
-        T::Array(e) if e.collatable() => for_strings(default_for(cat), ty),
+        T::Array(e) if e.collatable() => by_varchar_class(cat, None, ty).filter(|_| made).or_else(|| for_strings(default_for(cat), ty)),
         T::Array(e) => {
             let c = for_type_at(cat, e, depth + 1, made)?;
             Some(if crate::catalog::partition::comparator_fn(&c).is_some() { c.of_elements() } else { c })
