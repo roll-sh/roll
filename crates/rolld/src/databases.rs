@@ -78,6 +78,11 @@ const MYSQL_LEAST: usize = 32 << 20;
 /// A node of 8 GB, as its kernel counts it: on less, the parts of a few accounts are most of what there is.
 const LEAST_MB: u64 = 7_000;
 
+/// Whether this node is too small for either: where nobody names them they're left out then (`Products::released`).
+pub fn small(anyway: bool) -> bool {
+    !anyway && crate::supervise::total_memory_mb().is_some_and(|mb| mb < LEAST_MB)
+}
+
 fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
     match memory_mb {
         Some(mb) if mb < LEAST_MB && !anyway => anyhow::bail!("roll sqlite and roll mysql need a node with 8 GB of memory; this one has {mb} MB. ROLL_DATABASES_ON_SMALL_NODES=true (--databases-on-small-nodes) starts them anyway, for trying them out"),
