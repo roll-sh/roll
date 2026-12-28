@@ -534,7 +534,7 @@ impl Client {
                 sleep(MS * self.rng.gen_range(0..200)).await;
                 let again: Vec<(u32, u64, i64)> = self.soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
                 assert_eq!(first.rows, again, "a transaction's snapshot changed");
-                if !locks {
+                if !locks || std::env::var_os("AT_ONCE").is_some() {
                     self.db.reads.lock().unwrap().push(first);
                     return self.soon("COMMIT", c.query_drop("COMMIT")).await;
                 }
