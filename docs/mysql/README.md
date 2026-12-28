@@ -498,13 +498,14 @@ one on x86-64, most of them with working time counted too). Measurements of the 
 4% fewer in one measurement, whose runs differed by more than that.
 
 Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
-customer's join takes 1.05 to 1.1 times as long as its fair share of two processors would let it, beside six such customers and
-beside thirty (x86-64 and arm64, medians of six runs).
+customer's join takes 1.05 to 1.12 times as long as its fair share of two processors would let it, beside six such customers
+and beside thirty (x86-64 and arm64, medians of six runs; the node held to two processors, as the fleet's nodes have, and its
+clients on two others).
 
-**Before larger nodes:** with four processors it doesn't come to its share. The same join had 0.32 of a processor beside six
-such customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is. The fleet's nodes have two. Why isn't known: that a
-statement gives back its place after each 5 ms, and somebody's long piece has it then, isn't it, or not alone (the branch
-`feat/mysql-cores-keep` lets it keep the place, and changed nothing).
+**Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
+customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
+the node. Where everybody only sleeps in their places, so that processors play no part, a statement has about 0.8 of its share
+with two, four and eight places.
 
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
