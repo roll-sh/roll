@@ -1954,7 +1954,7 @@ impl Engine {
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
         // (Strings and bpchar values an expression makes changed with formats 2 to 4.)
-        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) {
+        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || Self::recollated(&cat, from) {
             return false;
         }
         let rekeyed = |ty: &T| crate::types::collation::rekeyed(&cat, ty) || matches!(ty, T::Record | T::Unknown);
@@ -2017,7 +2017,7 @@ impl Engine {
                 continue;
             }
             let computed = ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)));
-            if (from < 5 && computed) || Self::rekeyed(cat, &t, ix, from) {
+            if (from < 5 && computed) || (computed && Self::recollated(cat, from)) || Self::rekeyed(cat, &t, ix, from) {
                 out.push((
                     format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name)),
                     ix.oid,
@@ -2025,6 +2025,57 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Whether expressions kept their value under one collation before the upgrade from format `from` and have another now
+    /// (format 6: a simple CASE's comparisons, a SQL function's parameters), as far as the catalog says it: one that isn't
+    /// the bytes' own is in use somewhere, the database's default, a column's, a domain's, or named in a function.
+    fn recollated(cat: &Catalog, from: u32) -> bool {
+        let other = |c: &Option<String>| c.as_deref().is_some_and(|c| !matches!(c, "C" | "POSIX" | "ucs_basic" | "default"));
+        let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
+        from < 6
+            && (cat.db_locale.as_ref().is_some_and(|d| !d.collation.bytewise())
+                || !cat.collations.is_empty()
+                || cat.tables.values().any(|t| {
+                    t.columns.iter().any(|c| other(&c.collation) || c.generated.as_deref().is_some_and(named))
+                })
+                || cat.domains.values().any(|d| other(&d.collation))
+                || cat.composites.values().any(|c| !c.collations.is_empty())
+                || cat.functions.values().any(|f| named(&f.body))
+                || cat.indexes.values().any(|ix| {
+                    ix.predicate.as_deref().is_some_and(named)
+                        || ix.columns.iter().any(|c| matches!(&c.key, crate::catalog::IndexKey::Expr(e) if named(e)))
+                }))
+    }
+
+    /// Stored generated columns whose own expression compares under a collation as `recollated` ones do now (a simple CASE,
+    /// width_bucket, a call of a SQL function): named in a warning. Their values stay as they are, right or not: a value may be old
+    /// on purpose (a function it was computed by was replaced since, a setting it read was another), as PostgreSQL keeps it.
+    fn warn_of_generated(db: &Database, from: u32) {
+        use pg_query::NodeEnum as N;
+        let cat = db.catalog();
+        if !Self::recollated(&cat, from) {
+            return;
+        }
+        let compares = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
+            Some(N::CaseExpr(c)) => c.arg.is_some(),
+            Some(N::FuncCall(c)) => crate::sql::binder::ast::names(&c.funcname)
+                .last()
+                .is_some_and(|f| f == "width_bucket" || cat.functions_named(f).any(|f| f.language == "sql")),
+            _ => false,
+        };
+        let asks = |e: &str| match crate::sql::scs::quietly(|| crate::sql::parse::parse(&format!("SELECT {e}"))) {
+            Ok(s) => s.iter().filter_map(|r| r.stmt.as_deref()).any(|n| crate::sql::nodewalk::any(n, &mut |n| compares(n))),
+            Err(_) => false,
+        };
+        for t in cat.tables.values().filter(|t| t.partkey.is_none() && !cat.schema_name(t.schema).starts_with("pg_temp")) {
+            let stored = t.columns.iter().filter(|c| !c.dropped && !c.virtual_gen && c.generated.as_deref().is_some_and(asks));
+            let columns: Vec<&str> = stored.map(|c| c.name.as_str()).collect();
+            if !columns.is_empty() {
+                let name = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+                warn!(database = %db.name, table = %name, columns = ?columns, "stored generated columns are left as they are: builds before may have computed them by comparing strings under another collation than their expressions do now. Rows written from now on have the new values; ALTER TABLE .. ALTER COLUMN .. SET EXPRESSION with the same expression computes the others again");
+            }
+        }
     }
 
     /// The partitioned tables whose key index key format 5 changed the order of: it isn't as
@@ -2158,7 +2209,8 @@ impl Engine {
         let mut names = Self::reencoded_indexes(&cat, from);
         // (An upgrade that ended half way: what it made valid since its first commit, which made
         // all of them INVALID, has the new keys.)
-        if cat.catalog_format >= crate::catalog::persist::CATALOG_FORMAT {
+        // (Catalog format 6 is the upgrade to index key format 5's: a database that has that one hasn't begun this.)
+        if cat.catalog_format >= crate::catalog::persist::CATALOG_FORMAT || (cat.catalog_format == 6 && from < 5) {
             names.retain(|(_, oid)| cat.index(*oid).is_some_and(|ix| !ix.valid));
         }
         self.refuse_prepared(db)?;
@@ -2247,6 +2299,7 @@ impl Engine {
         if from < 5 {
             self.check_partition_order(db)?;
         }
+        Self::warn_of_generated(db, from);
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
     }
 
@@ -2450,7 +2503,11 @@ impl Engine {
     #[doc(hidden)]
     pub fn set_index_key_format_for_test(&self, dbname: &str, format: u32) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
-        Self::set_index_key_format(&self.open_db(&entry)?, format)
+        let db = self.open_db(&entry)?;
+        if format == 5 {
+            Self::change_catalog(&db, "the catalog format before", |c| c.catalog_format = 6)?;
+        }
+        Self::set_index_key_format(&db, format)
     }
 
     /// Testing: index `index` as the upgrade to format 4 left one over rows its new keys found equal:
