@@ -170,12 +170,13 @@ impl<'a> Writer<'a> {
         let mut unseen = false;
         if self.rows.indexes.len() > 1 && self.tx.snapshot_at().is_some() {
             let (was, _held) = self.rows.pieces(old, &self.budget)?;
-            // The snapshot's is about as large.
+            // (The store counts it while it reads. After that nobody would.)
+            let seen = self.tx.get(key).await.map_err(from_store)?;
             let mut held = Charge::new(&self.budget);
-            if was.size() >= LARGE {
-                held.add(was.size())?;
+            if let Some(seen) = &seen && seen.len() >= LARGE {
+                held.add(seen.len())?;
             }
-            unseen = self.tx.get(key).await.map_err(from_store)?.is_none_or(|seen| !was.are(&seen));
+            unseen = seen.is_none_or(|seen| !was.are(&seen));
         }
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {

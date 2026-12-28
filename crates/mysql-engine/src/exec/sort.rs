@@ -1,7 +1,7 @@
 //! ORDER BY: in memory, or as sorted runs on disk that are merged.
 
 use super::BATCH;
-use super::spill::{Run, RunReader, Writer};
+use super::spill::{Run, RunReader, Writer, failed};
 use super::work::{Budget, Charge, row_size};
 use crate::plan::Order;
 use mysql_types::compare::order;
@@ -69,11 +69,12 @@ impl Sorter {
             if self.charge.is_full() {
                 self.write_run().await?;
                 if self.runs.len() == RUNS {
-                    let mut all = Merge::new(std::mem::take(&mut self.runs), by.len()).await?;
+                    let mut all = Merge::new(std::mem::take(&mut self.runs)).await?;
                     let mut one = Writer::new(&self.charge.budget).await?;
                     let mut left = self.keep;
-                    while left > 0 && let Some((key, row)) = all.next(by).await? {
-                        one.push(&[&key, &row]).await?;
+                    while left > 0 && let Some((key, row, _counted)) = all.next(by).await? {
+                        one.push(&[&key]).await?;
+                        one.push(&[&row]).await?;
                         left -= 1;
                     }
                     self.runs.push(one.finish().await?);
@@ -100,7 +101,8 @@ impl Sorter {
     async fn write_run(&mut self) -> Result<()> {
         let mut w = Writer::new(&self.charge.budget).await?;
         for (k, r) in self.rows.drain(..) {
-            w.push(&[&k, &r]).await?;
+            w.push(&[&k]).await?;
+            w.push(&[&r]).await?;
         }
         self.runs.push(w.finish().await?);
         self.charge.clear();
@@ -113,14 +115,14 @@ impl Sorter {
             return Ok(Sorted::Here(self.rows.into_iter(), self.charge));
         }
         self.write_run().await?;
-        Ok(Sorted::Merge(Merge::new(self.runs, by.len()).await?, self.keep))
+        Ok(Sorted::Merge(Merge::new(self.runs).await?, self.keep, Vec::new()))
     }
 }
 
 pub enum Sorted {
     Here(std::vec::IntoIter<(Row, Row)>, #[allow(dead_code)] Charge),
-    /// How many are still wanted.
-    Merge(Merge, usize),
+    /// How many are still wanted, and what counts the large ones that were given last.
+    Merge(Merge, usize, Vec<Counted>),
 }
 
 impl Sorted {
@@ -133,10 +135,13 @@ impl Sorted {
         let mut out = Vec::new();
         match self {
             Sorted::Here(rows, _) => out.extend(rows.by_ref().take(BATCH)),
-            Sorted::Merge(m, left) => {
+            Sorted::Merge(m, left, counted) => {
+                // Whoever asks for more has done with what they got.
+                counted.clear();
                 let mut bytes = 0;
                 while out.len() < BATCH && bytes < super::BATCH_BYTES && *left > 0 {
-                    let Some((key, row)) = m.next(by).await? else { break };
+                    let Some((key, row, its)) = m.next(by).await? else { break };
+                    counted.push(its);
                     *left -= 1;
                     bytes += row_size(&row);
                     out.push((key, row));
@@ -147,37 +152,47 @@ impl Sorted {
     }
 }
 
-/// Runs in the order they were made, each with the row it is at.
+/// What counts a key and its row, where they are large.
+type Counted = [Option<Charge>; 2];
+
+/// Runs in the order they were made, each with the key it is at. In a run each key is followed by its row, which is read
+/// when it is its turn: so one large row is in memory, and not one of each run.
 pub struct Merge {
-    runs: Vec<(RunReader, Row)>,
-    keys: usize,
+    runs: Vec<(RunReader, Row, Option<Charge>)>,
+    /// The run whose row was given last. Its next key isn't read yet: the row would count no longer.
+    given: Option<usize>,
 }
 
 impl Merge {
-    async fn new(runs: Vec<Run>, keys: usize) -> Result<Merge> {
+    async fn new(runs: Vec<Run>) -> Result<Merge> {
         let mut out = Vec::with_capacity(runs.len());
         for r in runs {
             let mut reader = r.read();
-            if let Some(row) = reader.next().await? {
-                out.push((reader, row));
+            if let Some(key) = reader.next().await? {
+                let counted = reader.handed();
+                out.push((reader, key, counted));
             }
         }
-        Ok(Merge { runs: out, keys })
+        Ok(Merge { runs: out, given: None })
     }
 
-    async fn next(&mut self, by: &[Order]) -> Result<Option<(Row, Row)>> {
+    async fn next(&mut self, by: &[Order]) -> Result<Option<(Row, Row, Counted)>> {
+        if let Some(n) = self.given.take() {
+            let (reader, key, counted) = &mut self.runs[n];
+            match reader.next().await? {
+                Some(next) => (*key, *counted) = (next, reader.handed()),
+                None => drop(self.runs.remove(n)),
+            }
+        }
         let mut least = 0;
         for n in 1..self.runs.len() {
             if compare(&self.runs[n].1, &self.runs[least].1, by).is_lt() {
                 least = n;
             }
         }
-        let Some((reader, at)) = self.runs.get_mut(least) else { return Ok(None) };
-        let mut key = match reader.next().await? {
-            Some(row) => std::mem::replace(at, row),
-            None => self.runs.remove(least).1,
-        };
-        let row = key.split_off(self.keys);
-        Ok(Some((key, row)))
+        let Some((reader, key, counted)) = self.runs.get_mut(least) else { return Ok(None) };
+        let row = reader.next().await?.ok_or_else(|| failed("a key without its row"))?;
+        self.given = Some(least);
+        Ok(Some((std::mem::take(key), row, [counted.take(), reader.handed()])))
     }
 }

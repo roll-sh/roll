@@ -363,6 +363,11 @@ async fn large_rows_at_once(n: &Node) {
         // Beside what the database may have: what the store packs for a commit.
         assert!(mb < (SHARE as isize >> 20) + 45, "{mb} MB: {what}");
     }
+    // Sorted they are a run each on disk, and together twice what the database may have: a merge has the keys of all
+    // and one row.
+    let (said, mb, _) = cost(&mut s, "SELECT CAST(SUM(LENGTH(b)) AS UNSIGNED) FROM (SELECT b FROM docs ORDER BY LEFT(b, 4) DESC, id LIMIT 9) x").await;
+    assert_eq!(said, "188743689\n");
+    assert!(mb < SHARE as isize >> 20, "{mb} MB");
 }
 
 /// Each fits by itself and all of them together don't: every one is answered, and a change is made once. What

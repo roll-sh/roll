@@ -119,7 +119,7 @@ fn take(b: &mut &[u8], whole: Option<&Bytes>) -> Option<Value> {
     })
 }
 
-fn failed(e: impl std::fmt::Display) -> Error {
+pub(super) fn failed(e: impl std::fmt::Display) -> Error {
     Error::new(3, format!("Error writing or reading temporary rows: {e}"))
 }
 
@@ -146,6 +146,13 @@ impl Writer {
     /// A row in parts, one after the other.
     pub async fn push(&mut self, parts: &[&[Value]]) -> Result<()> {
         let (from, mut apart) = (self.buffer.len(), Apart::new());
+        // A large document is made once more, for the file.
+        let large = |v: &&Value| matches!(v, Value::Json(j) if j.heap_size() >= CHUNK);
+        let made: usize = parts.iter().copied().flatten().filter(large).map(Value::heap_size).sum();
+        let mut held = Charge::new(&self.disk.budget);
+        if made > 0 {
+            held.add(made)?;
+        }
         self.buffer.extend_from_slice(&[0; 4]);
         parts.iter().copied().flatten().for_each(|v| put_large(v, &mut self.buffer, &mut apart));
         let n = self.buffer.len() - from - 4 + apart.iter().map(|a| a.1.len()).sum::<usize>();
@@ -208,6 +215,10 @@ pub struct RunReader {
 }
 
 impl RunReader {
+    /// What counts the row it gave last, if that is large: whoever keeps the row longer keeps this too.
+    pub fn handed(&mut self) -> Option<Charge> {
+        self.held.take()
+    }
 
     /// The next row; `None` at the end. Whoever asks for it has done with the one before.
     pub async fn next(&mut self) -> Result<Option<Row>> {
