@@ -1745,7 +1745,8 @@ fn run_routine(
         return Ok(vec![
             it.out_slots
                 .iter()
-                .map(|&s| it.vars[s].value.clone())
+                .map(|&s| &it.vars[s].value)
+                .map(|v| if it.never_set(v) { Value::Null } else { v.clone() })
                 .collect(),
         ]);
     }
@@ -1759,6 +1760,9 @@ fn run_routine(
         ));
     }
     let mut v = it.ret_val.take().unwrap_or(Value::Null);
+    if it.never_set(&v) {
+        v = Value::Null;
+    }
     if let Some(from) = it.ret_ty.take()
         && !v.is_null()
         && (from != f.ret.without_typmod() || matches!(&f.ret, DataType::Row(r) if r.oid == 0))
@@ -2819,7 +2823,7 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// cached_plan_cost of `plan` run with the variables' current values.
     fn plan_cost(&self, plan: &Arc<Plan>, custom: bool) -> f64 {
-        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
         let cx = self.cx();
         cx.with_outer(Rc::new(values), || Ok(crate::session::plan_cost_estimate(&cx, plan, 0, custom)))
             .unwrap_or_default()
@@ -3027,7 +3031,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .vars
                 .iter()
                 .map(|v| {
-                    let c = Expr::Const(v.value.clone(), v.ty.clone());
+                    let c = Expr::Const(self.passed(&v.value), v.ty.clone());
                     // (A Const with the variable's collation, as the Param it replaces.)
                     let c = match &v.coll {
                         Some(coll) if v.ty.collatable() => Expr::Collate(
@@ -3097,7 +3101,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         self.check_read_only(c)?;
         crate::sql::binder::perms::check(perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
         let cx = self.cx();
         let child = cx.child(&[]);
         // auto_explain.log_nested_statements: the plan of a query run through SPI. Only an
@@ -3684,7 +3688,11 @@ impl<'c, 'a> Interp<'c, 'a> {
         Ok(())
     }
 
-    /// Cast a value at run time (assignment rules).
+    /// A variable's value as a statement or an expression gets it: in a trigger, one that was never set is NULL.
+    fn passed(&self, v: &Value) -> Value {
+        if self.ret == DataType::Trigger && self.never_set(v) { Value::Null } else { v.clone() }
+    }
+
     fn never_set(&self, v: &Value) -> bool {
         matches!(v, Value::Record(r) if self.unset.values().any(|u| Arc::ptr_eq(u, r)))
     }
@@ -5213,7 +5221,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             return self.spi("SQL statement", &e.text, 0, |_| Err(crate::session::cmdtag::not_allowed("CALL")));
         }
         crate::sql::binder::perms::check(&b.perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
         let cx = self.cx();
         let child = cx.child(&[]);
         let r = child.with_outer(Rc::new(values), || {
@@ -5549,7 +5557,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             unreachable!()
         };
         crate::sql::binder::perms::check(perms, &self.cx())?;
-        let values: Vec<Value> = self.vars.iter().map(|v| v.value.clone()).collect();
+        let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
         let lazy = crate::session::cursor::Lazy::new(
             &self.cx(),
             run,

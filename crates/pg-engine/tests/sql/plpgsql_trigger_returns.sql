@@ -115,6 +115,28 @@ BEGIN
   END LOOP;
 END $$;
 DELETE FROM trg_plain;
+-- Nor is it a row for a function that returns it, or in an expression.
+CREATE TABLE trg_u (id int, old text, name text);
+ALTER TABLE trg_u DROP COLUMN old;
+CREATE TABLE trg_w (id int, name text);
+DO $$
+DECLARE t text; o text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['trg_u', 'trg_w'] LOOP
+    EXECUTE format('INSERT INTO %s VALUES (1, ''keep me''), (2, ''me too'')', t);
+    EXECUTE format('CREATE FUNCTION trg_pick(x %1$s) RETURNS %1$s LANGUAGE plpgsql AS $f$ DECLARE v %1$s; BEGIN IF x.id = 1 THEN v := x; END IF; RETURN v; END $f$', t);
+    CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN trg_pick(NEW); END $f$;
+    EXECUTE format('CREATE TRIGGER t BEFORE UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION trg_f()', t);
+    EXECUTE format('UPDATE %s SET name = name || ''!''', t);
+    EXECUTE format('CREATE FUNCTION trg_g() RETURNS trigger LANGUAGE plpgsql AS $f$ DECLARE v %s; BEGIN IF NEW.id = 3 THEN v := NEW; v.name := ''override''; END IF; RETURN coalesce(v, NEW); END $f$', t);
+    EXECUTE format('CREATE TRIGGER i BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION trg_g()', t);
+    EXECUTE format('INSERT INTO %s VALUES (3, ''a''), (4, ''b'')', t);
+    EXECUTE format('SELECT string_agg(x::text, '' '' ORDER BY id) FROM %s x', t) INTO o;
+    RAISE NOTICE '%: %', t, o;
+    EXECUTE format('DROP TABLE %s CASCADE', t);
+    DROP FUNCTION trg_f(), trg_g();
+  END LOOP;
+END $$;
 -- An AFTER trigger's row is looked at too, a statement's trigger's is not.
 CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('x'::text, 5); END $$;
 CREATE TRIGGER t AFTER INSERT ON trg_plain FOR EACH ROW EXECUTE FUNCTION trg_f();
