@@ -40,6 +40,8 @@ impl All {
 }
 
 struct Held {
+    /// The database of the transaction that has it: in that one's manager it is the transaction's own.
+    of: u32,
     /// Its owner in the other databases' managers. (A transaction's id is its database's own.)
     owner: u64,
     key: Vec<u8>,
@@ -93,10 +95,11 @@ impl Held {
 }
 
 impl SharedLocks {
-    fn hold(self: &Arc<Self>, key: &[u8], mode: LockMode, proc: u64, depth: usize) -> SharedHold {
+    fn hold(self: &Arc<Self>, of: u32, key: &[u8], mode: LockMode, proc: u64, depth: usize) -> SharedHold {
         // (Neither a transaction's id nor a session's owner, which has the highest bit.)
         let owner = 1 << 62 | self.next.fetch_add(1, Ordering::Relaxed);
         let held = Arc::new(Held {
+            of,
             owner,
             key: key.to_vec(),
             mode,
@@ -120,7 +123,7 @@ impl SharedLocks {
             txn.lock(key, mode, WaitPolicy::Block, &what)?;
             return Ok(());
         }
-        let hold = self.hold(key, mode, txn.lock_proc(), txn.depth());
+        let hold = self.hold(txn.db.oid, key, mode, txn.lock_proc(), txn.depth());
         let (h, me) = (&hold.held, txn.db.clone());
         let mut own = false;
         // In one database `db`, waiting or only if it is free: whether it is held now.
@@ -129,7 +132,12 @@ impl SharedLocks {
                 *own = txn.lock(key, mode, policy, &what)?;
                 return Ok(*own);
             }
-            let got = db.locks.acquire(key, h.owner, txn.lock_proc(), mode, &txn.waits(policy), &what)?;
+            // (Were it closed by a failed sync, whom this waits for may be a transaction prepared there, which somebody
+            // has to log in to finish.)
+            *db.waited_from.lock() += 1;
+            let got = db.locks.acquire(key, h.owner, txn.lock_proc(), mode, &txn.waits(policy), &what);
+            *db.waited_from.lock() -= 1;
+            let got = got?;
             if got {
                 h.dbs.lock().push(Arc::downgrade(db));
             }
@@ -177,7 +185,7 @@ impl SharedLocks {
     pub fn opened(self: &Arc<Self>, db: &Arc<Database>, publish: impl FnOnce()) {
         let _ = db.locks.across.set(Arc::downgrade(self));
         let mut all = self.all.lock();
-        for h in all.held.iter().filter(|h| h.whole.load(Ordering::Acquire)) {
+        for h in all.held.iter().filter(|h| h.of != db.oid && h.whole.load(Ordering::Acquire)) {
             h.take_now(db);
         }
         all.dbs.push(Arc::downgrade(db));
@@ -190,7 +198,7 @@ impl SharedLocks {
         let others: Vec<_> = self.all.lock().dbs().into_iter().filter(|d| d.oid != db.oid).collect();
         keys.filter(|(k, m)| strong(*m) && locks::is_shared_object(k))
             .map(|(k, m)| {
-                let hold = self.hold(&k, m, 0, 0);
+                let hold = self.hold(db.oid, &k, m, 0, 0);
                 hold.prepared();
                 others.iter().for_each(|d| hold.held.take_now(d));
                 hold.held.whole.store(true, Ordering::Release);
