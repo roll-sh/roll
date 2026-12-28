@@ -5,3 +5,4 @@ types/words_by_length, query/orphans | a word in a TEXT or a VARCHAR of more tha
 types/json | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so
 types/year_and_texts | a YEAR beside a text or a date column in a change is refused where MySQL does it (y = '2024-01-01', y = d); a constant YEAR beside a date finds wrong rows
 types/greatest_of_dates | GREATEST and LEAST of a date and a constant that is no date, or a number: wrong values and rows, also in UPDATE
+types/refused_changes | changes that MySQL ends with 1292 and ours makes: a choice between a date column and what is no date, NULLIF, GREATEST/LEAST, a text read as a time, and a constant that no row gets to

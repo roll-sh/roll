@@ -1,0 +1,141 @@
+>>> 07ab6169 s1 CREATE TABLE a (id INT PRIMARY KEY, i INT, f DOUBLE, n DECIMAL(6,2), d DATE, t DATETIME, h TIME, y Y
+  ok 0
+>>> f6121531 s1 INSERT INTO a VALUES (1, 2, 2, 2, '2024-02-29', '2024-02-29 10:00:00', '00:00:02', 2024, '10:00:00',
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9444dc03 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> bb7761b2 s1 UPDATE a SET z = z + 1 WHERE IFNULL(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> ddfc273e s1 UPDATE a SET z = z + 1 WHERE IF(d IS NULL, 'x', d) = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> 9218df7b s1 UPDATE a SET z = z + 1 WHERE CASE WHEN d IS NULL THEN 'x' ELSE d END = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> 85b4d0b3 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, '') = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 2
+>>> c4ae50a8 s1 UPDATE a SET z = z + 1 WHERE IFNULL(d, '') = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 2
+>>> ba2348e0 s1 UPDATE a SET z = z + 1 WHERE IF(d IS NULL, '', d) = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 2
+>>> 8d9bddc5 s1 UPDATE a SET z = z + 1 WHERE CASE WHEN d IS NULL THEN '' ELSE d END = d
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 2
+>>> e59f66db s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 0) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 2
+>>> dd64f252 s1 UPDATE a SET z = z + 1 WHERE IFNULL(d, 0) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 2
+>>> 6de2f3de s1 UPDATE a SET z = z + 1 WHERE IF(d IS NULL, 0, d) = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 2
+>>> fc52510b s1 UPDATE a SET z = z + 1 WHERE CASE WHEN d IS NULL THEN 0 ELSE d END = d
+  error 1292 22007 Incorrect date value: '0' for column 'd' at row 2
+>>> ececa9bc s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, '2024-02-30') = d
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 2
+>>> 87452e9f s1 UPDATE a SET z = z + 1 WHERE IFNULL(d, '2024-02-30') = d
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 2
+>>> c298e5dd s1 UPDATE a SET z = z + 1 WHERE IF(d IS NULL, '2024-02-30', d) = d
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 2
+>>> 7806f7ae s1 UPDATE a SET z = z + 1 WHERE CASE WHEN d IS NULL THEN '2024-02-30' ELSE d END = d
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 2
+>>> 1cd47183 s1 UPDATE a SET z = z + 1 WHERE COALESCE(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 2
+>>> d75af772 s1 UPDATE a SET z = z + 1 WHERE IFNULL(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 2
+>>> d95ff9ee s1 UPDATE a SET z = z + 1 WHERE IF(t IS NULL, 'x', t) = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 2
+>>> 0165386b s1 UPDATE a SET z = z + 1 WHERE CASE WHEN t IS NULL THEN 'x' ELSE t END = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 2
+>>> e753e3d3 s1 UPDATE a SET z = z + 1 WHERE COALESCE(t, '') = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 2
+>>> 1b314f68 s1 UPDATE a SET z = z + 1 WHERE IFNULL(t, '') = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 2
+>>> b5370570 s1 UPDATE a SET z = z + 1 WHERE IF(t IS NULL, '', t) = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 2
+>>> c3f37c15 s1 UPDATE a SET z = z + 1 WHERE CASE WHEN t IS NULL THEN '' ELSE t END = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 2
+>>> fc8468fb s1 UPDATE a SET z = z + 1 WHERE COALESCE(t, 0) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 2
+>>> 84715612 s1 UPDATE a SET z = z + 1 WHERE IFNULL(t, 0) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 2
+>>> c4be698e s1 UPDATE a SET z = z + 1 WHERE IF(t IS NULL, 0, t) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 2
+>>> 34973cfb s1 UPDATE a SET z = z + 1 WHERE CASE WHEN t IS NULL THEN 0 ELSE t END = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 2
+>>> 89a7fadc s1 UPDATE a SET z = z + 1 WHERE COALESCE(t, '2024-02-30') = t
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+>>> 1908b35f s1 UPDATE a SET z = z + 1 WHERE IFNULL(t, '2024-02-30') = t
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+>>> df407e4d s1 UPDATE a SET z = z + 1 WHERE IF(t IS NULL, '2024-02-30', t) = t
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+>>> 560bac9e s1 UPDATE a SET z = z + 1 WHERE CASE WHEN t IS NULL THEN '2024-02-30' ELSE t END = t
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 2
+>>> 88c6fd10 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') = '2024-02-29'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d3655f27 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, '2024-01-01') = d
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 66f0fffd s1 UPDATE a SET z = z + 1 WHERE NULLIF(d, 90) = d
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> ba663586 s1 UPDATE a SET z = z + 1 WHERE NULLIF(d, 'x') = d
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> ede3101d s1 UPDATE a SET z = z + 1 WHERE NULLIF(t, 90) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 6491ad66 s1 UPDATE a SET z = z + 1 WHERE NULLIF(t, 'x') = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 7f456ebd s1 UPDATE a SET z = z + 1 WHERE NULLIF(h, 90) = h
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> 891cc236 s1 UPDATE a SET z = z + 1 WHERE NULLIF(h, 'x') = h
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> fe12c6c7 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, 0) = t
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 1
+>>> fcad6467 s1 UPDATE a SET z = z + 1 WHERE GREATEST(t, '') = t
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 601aa991 s1 UPDATE a SET z = z + 1 WHERE LEAST('x', t) = t
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> a925f512 s1 UPDATE a SET z = z + 1 WHERE LEAST(90, t) = t
+  error 1292 22007 Incorrect datetime value: '90' for column 't' at row 1
+>>> 4e355e14 s1 UPDATE a SET z = z + 1 WHERE LEAST('2024-02-30', t) = t
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> 1e98b770 s1 UPDATE a SET z = z + 1 WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 1758c381 s1 UPDATE a SET z = z + 1 WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 39452545 s1 UPDATE a SET z = z + 1 WHERE id = 1 AND TIME_TO_SEC(s) > 0
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 805e0aa0 s1 UPDATE a SET z = TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 9b31fbcb s1 UPDATE a SET s = IF(id = 1, '00:00:02', 'x')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 37070025 s1 UPDATE a SET z = z + 1 WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9c5bd27a s1 UPDATE a SET z = z + 1 WHERE h = s
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 35599700 s1 UPDATE a SET z = z + 1 WHERE h IN ('', 2)
+  error 1292 22007 Truncated incorrect time value: ''
+>>> a5918a18 s1 UPDATE a SET z = z + 1 WHERE h IN ('x', 2)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> a2230a1c s1 UPDATE a SET z = z + 1 WHERE h NOT IN ('', 5)
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 7da46473 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND y = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bfa496a3 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND i = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 442300c9 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND f IN ('x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 8a78b208 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND n BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> c22432a6 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND 'x' + 0 = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 971cc277 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a6d22f12 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND ABS('x') = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 264db751 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND CAST('x' AS SIGNED) = 1
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> dc5e6319 s1 UPDATE a SET z = z + 1 WHERE id = 1 OR id = 99 AND i NOT IN (0, '2024-01-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 6
+  2 | 0
+  rows 2
+>>> 18fea8da s1 DROP TABLE a
+  ok 0
