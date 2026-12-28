@@ -33,7 +33,7 @@ export function columnsOf({ nodes, edges }: Graph): string[][] {
       const used = edges.filter((e) => e[0] === n.id).map((e) => rank.get(e[1])!);
       if (used.length) rank.set(n.id, Math.max(rank.get(n.id)!, Math.min(...used) - 1));
     }
-  for (const n of nodes) if (last && n.kind !== "service" && n.kind !== "repo" && !edges.some((e) => e.includes(n.id))) rank.set(n.id, last);
+  for (const n of nodes) if (last && n.kind !== "service" && n.kind !== "repo" && n.kind !== "ci" && !edges.some((e) => e.includes(n.id))) rank.set(n.id, last);
   let columns = Array.from({ length: last + 1 }, (_, level) => nodes.filter((n) => rank.get(n.id) === level).map((n) => n.id));
 
   const at = (order: string[][]) => new Map(order.flatMap((ids, x) => ids.map((id, i) => [id, { x, y: i - (ids.length - 1) / 2 }] as const)));

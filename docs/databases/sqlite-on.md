@@ -35,6 +35,8 @@ already end uploads and write under the whole bucket.
 | The stack's parameters of today are written down: the way back needs them | `aws cloudformation describe-stacks --region us-east-1 --stack-name roll-cloud --query 'Stacks[0].Parameters'` |
 | So are the bucket's rules | `aws s3api get-bucket-lifecycle-configuration --bucket <bucket>` |
 | Nothing else waits in the template | the change set of step 1 shows it |
+| There are three nodes on three instances, and no canary: the update of step 1 needs a further instance for each node | `deploy/cloud/deploy.sh status`, and the instances as in step 1's checks |
+| The account may run eight such instances at once (16 vCPUs), beside whatever else runs in it | `aws service-quotas get-service-quota --region us-east-1 --service-code ec2 --quota-code L-1216C47A --query Quota.Value` |
 
 **The trial's whole promise rests on one of these: every node knows `ROLL_SQLITE_TRIAL`.** A single older one would give roll sqlite to
 everybody who reaches it. Twenty answers can all be one node's, so count the nodes that answered:
@@ -55,8 +57,16 @@ Then pause deploys, and let one that runs finish: `gh workflow disable deploy.ym
 ## 1. The bucket's rule, and larger nodes
 
 One stack update. `NodeMemory` makes the nodes move: a task that asks for 6 GB fits no instance of today, so for each
-one the capacity provider starts a larger instance, and the old one goes once it's empty. `MaxInstances` must leave room for that
-(at least `MaxNodes + 2`).
+one the capacity provider starts a larger instance, and the old one goes once it's empty.
+
+**How it goes, without a gap.** The service keeps all its nodes and adds one at a time (`MinimumHealthyPercent` 100, `MaximumPercent` 134). So three times: a
+larger instance starts, a node on it becomes healthy, and only then an old one stops: the load balancer takes it out, it hands its leases
+over and ends. For clients it's what a replaced task always was: connections to that node end, and they connect again.
+
+**`MaxInstances=8`, twice `MaxNodes`, or it can stand still.** An ordinary replacement reuses the instance that the one before left. Here none
+fits, and while a task waits for an instance [ECS only ever adds some](https://aws.amazon.com/blogs/containers/deep-dive-on-amazon-ecs-cluster-auto-scaling/):
+the empty old ones stay until the last node has moved. That's six with three nodes, and eight if a fourth is added meanwhile. With a
+`MaxInstances` of six the last node would wait for an instance that can't come, and the update with it.
 
 ```sh
 update() {
@@ -65,14 +75,20 @@ update() {
     --s3-bucket roll-cloud-templates-<account> --s3-prefix roll-cloud \
     --parameter-overrides ImageTag=$(deploy/cloud/deploy.sh current) "$@"
 }
-LARGE="InstanceType=t4g.large InstanceType2=m6g.large InstanceType3=m7g.large NodeMemory=6144"
+LARGE="InstanceType=t4g.large InstanceType2=m6g.large InstanceType3=m7g.large NodeMemory=6144 MaxInstances=8"
 update $LARGE --no-execute-changeset      # prints the command that shows the change set
 update $LARGE
 ```
 
 **Read the change set before the second command.** Expected: `DataBucket` modified with `Replacement: False`, the Auto Scaling group,
-the node's task definition, the two services, and the templates of isolated work if their image is another. If it replaces or
-removes the bucket, the table, the key or the load balancer, stop.
+the node's task definition (`Replacement: True` is right there: it's a new revision), the two services, the launch template if AWS has a newer
+image for ECS (then the new instances have a newer kernel too), and the templates of isolated work if their image is another. **Whatever else it lists
+has waited in the template since the last update**, and is decided on before this. If it replaces or removes the bucket, the table, the key
+or the load balancer, stop.
+
+It's expected to take half an hour, and the empty old instances go about a quarter of an hour later. Neither was measured. If a new node doesn't become
+healthy, or one of the deploy's alarms goes off, ECS puts the task definition before back, and CloudFormation the rest.
+`aws cloudformation cancel-update-stack --region us-east-1 --stack-name roll-cloud` does the same by hand while it runs.
 
 Checks:
 
@@ -99,8 +115,21 @@ Checks:
 - **rolld's own look at 8 GB** reads the machine's memory, or the container's hard limit if that is less. The template sets none, so it sees
   the instance's. **Don't add one below 7,000 MB** (`Memory` in the task's container): rolld would refuse to start with roll sqlite.
 
-**Back:** `update` with the instance types and `NodeMemory` that were written down. The bucket's rule can stay: it touches nothing but
-unfinished uploads under `dblog/t/sqlite/`.
+**Back:** there's no hurry. Larger nodes run everything that the small ones did, and cost more: whatever goes wrong with roll sqlite is
+undone by `Sqlite=false` (step 3) alone. To have the small ones again, after that:
+
+1. `update` with the instance types and `NodeMemory` that were written down (leave `MaxInstances`).
+2. **That alone leaves most nodes where they are.** A smaller task fits a large instance, so only the first gets a new small one, and
+   the next go onto the large ones that have just become empty. Then replace the instances one after another; ECS moves each one's node first:
+
+   ```sh
+   aws autoscaling start-instance-refresh --region us-east-1 --auto-scaling-group-name <group> \
+     --preferences '{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 134, "ScaleInProtectedInstances": "Refresh"}'
+   ```
+
+   Without the last of them it waits for an hour and fails, for ECS protects every instance that has a node.
+
+The bucket's rule can stay: it touches nothing but unfinished uploads under `dblog/t/sqlite/`.
 
 ## 2. The DNS record
 
@@ -143,8 +172,7 @@ Checks, in this order:
 
    In the nodes' log: `edge: ordering a certificate`, then `edge: certificate installed`, with `set=databases`. If it isn't there after
    ten minutes, the log says why (`edge: certificate sync failed`). The other certificates aren't touched by that.
-3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, the Add menu doesn't show it, and
-   `/dashboard/sqlite` says that this roll doesn't run it.
+3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, neither the Add menu nor ⌘K shows it.
 4. As an admin, a database of our own, in a project that only admins are in:
 
    ```sh
@@ -192,14 +220,27 @@ read of its card in the project's events, and nobody else's work should hang on 
 1. Turn deploys on again: `gh workflow enable deploy.yml`. Watch the first one, with a client that writes to a database of ours
    once a second: it's a swap, with two rolld on one node, which roll sqlite has done on one machine and never on the fleet.
    Expected are seconds in which a write is refused or `uncertain`, no commit that was confirmed and is gone, and
-   every alarm OK.
+   every alarm OK. A statement that runs on keeps the old process there until its 30 s are over, and a WebSocket without
+   work is closed with 1001 by then at the latest.
 2. The two alarms of README.md, "What to watch", into `deploy/cloud/aws/roll-alerts.yaml`, and that stack updated.
 3. **The system database's connections.** Ten minutes without load, then ten with clients on a database of ours that read
    as fast as 50 requests a second, and ten at 200. For each: `deploy/cloud/deploy.sh diagnose 1` (each product's latency
    and slow routes), the reads' own p50 and p99, and on the system database
    `SELECT state, count(*) FROM pg_stat_activity GROUP BY state`. It's good when the other products' p99 is what it was without
    load. If it isn't, more connections come first, and step 5 waits. Then the same once during a swap.
-4. The nodes' memory and the bill of the bucket after a week.
+4. **On the first day: who gets the cores.** How long one owner's query takes beside another's long ones was measured on GitHub's
+   machines only (Linux 7.0), and the fleet's kernel may share differently. In a quiet hour, with eight databases in one account and one in
+   another (an admin's second organization):
+
+   ```sh
+   scripts/sqlite-fair.py a.txt b.txt     # each line: a database's http_url and a token of it; mode 0600, and delete both files afterwards
+   ```
+
+   It puts 32 long queries on the eight for about 20 seconds and writes nothing; ctrl-c ends it. That is load on nodes that everybody uses:
+   keep `deploy/cloud/deploy.sh diagnose 1` beside it, and stop if another product gets slower. A database is on one node, so with
+   eight some are most likely on the one that has B's. Write down its lines, the build and the nodes' `uname -r`. With the turns
+   that databases take on the cores (#3352) B's counting query is expected to take about twice as long as alone at most, and without them many times.
+5. The nodes' memory and the bill of the bucket after a week.
 
 **Back** is as in step 3, and touches nobody but us.
 
@@ -234,5 +275,9 @@ Afterwards:
 - `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
 - `rolld/tests/databases.rs`, `what_is_tried_out_is_there_for_admins_alone`: an admin, a person's session and a token of theirs
   with `*`, against a real rolld.
+- A handover from one rolld to the next with roll sqlite in use, on 2026-12-28 on one x86-64 machine: two real rolld in a cluster on Postgres and object storage,
+  and SIGUSR2 to the old one, as its supervisor sends it. Beside it some 24,000 requests and WebSockets through the other node, clients that send or read slowly
+  among them: none hung, what was committed was there, and the old one left no process of SQLite's behind. Not through `rolld supervise` itself.
+- How step 1 goes is from the template and AWS's own description, and wasn't tried.
 - **Not tried:** anything on AWS. No change set was made, and the stack's parameters of today weren't read (the sign-in had
   expired), so step 0 comes first. Neither were the certificate's order for these names, and a swap with roll sqlite on the fleet.

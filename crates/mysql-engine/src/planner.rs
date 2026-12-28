@@ -7,6 +7,7 @@
 use crate::catalog::{IndexKind, Table};
 use crate::exec::spill::Kept;
 use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Wait, Window};
+use crate::digits;
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
@@ -83,6 +84,8 @@ pub struct From {
     pub straight: bool,
     /// The session's time zone puts its clock back now and then.
     pub local: bool,
+    /// Its rows are changed: a calculated number is equal to a column's with all its digits, however they are joined.
+    pub exact: bool,
     /// Where to ask how much there is, for a read that locks.
     pub looks: Option<(Arc<Looks>, mysql_types::Env)>,
     pub joined: Joined,
@@ -112,7 +115,8 @@ impl Clone for Joined {
 #[derive(Clone)]
 pub enum Item {
     Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize>, partitions: Option<Chosen> },
-    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
+    /// `shown`: with the digits its columns show ([`crate::digits`]).
+    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool, shown: bool },
     Working { slots: Range<usize>, id: usize },
     /// Rows made already.
     Rows { slots: Range<usize>, rows: Arc<Kept> },
@@ -152,10 +156,11 @@ pub fn join(mut f: From) -> Planned {
     if f.filter.iter().any(never) {
         return Planned { node: Node { op: Op::Nothing, rows: 0.0, cost: 0.0 }, ordered: true };
     }
-    let conditions = std::mem::take(&mut f.filter);
+    let mut conditions = std::mem::take(&mut f.filter);
     let mut rejected = BTreeSet::new();
     conditions.iter().for_each(|c| rejects(c, &mut rejected));
-    let tree = simplify(&f, tree, &rejected);
+    let mut tree = simplify(&f, tree, &rejected);
+    digits::move_in(&mut f, &mut tree, &mut conditions);
     let order = std::mem::take(&mut f.order);
     let none = BTreeSet::new();
     if matches!(tree, Tree::Item(_)) {
@@ -285,14 +290,16 @@ fn implied(conditions: &mut Vec<Expr>) {
 /// `copies` is asked for room before an expression is copied, for so many nodes.
 pub fn merge(f: &mut From, kept: &BTreeSet<usize>, copies: &impl Fn(usize) -> Result<()>) -> Result<BTreeMap<usize, Expr>> {
     let mut out = BTreeMap::new();
+    // Of tables that show their digits: what a condition on one alone looks at.
+    let mut alone: Vec<(Range<usize>, BTreeMap<usize, Expr>)> = Vec::new();
     let Some(tree) = f.tree.take() else { return Ok(out) };
     let mut optional = BTreeSet::new();
     outer_items(&tree, false, &mut optional);
     let mut trees: BTreeMap<usize, Tree> = BTreeMap::new();
     for i in 0..f.items.len() {
-        let Item::Derived { slots, query, lateral: false } = &f.items[i] else { continue };
+        let Item::Derived { slots, query, lateral: false, shown } = &f.items[i] else { continue };
         let Some(plain) = query.plain.clone().filter(|p| f.items.len() + p.from.items.len() <= MAX_TABLES) else { continue };
-        let columns = slots.clone();
+        let (columns, shown) = (slots.clone(), *shown);
         // On the side that an outer join may leave out, a constant would be there all the same.
         let columns_alone = plain.exprs.iter().all(|e| matches!(e.kind, ExprKind::Slot(_)));
         if columns.clone().any(|s| kept.contains(&s)) || optional.contains(&i) && !(columns_alone && plain.from.filter.is_empty()) {
@@ -329,16 +336,28 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>, copies: &impl Fn(usize) -> Re
         trees.insert(i, placed(t, base, &moved));
         f.filter.extend(plain.from.filter.iter().map(&moved));
         copies(plain.exprs.iter().chain(&plain.from.filter).map(Expr::nodes).sum())?;
+        let slots = columns.clone();
+        let mut its = BTreeMap::new();
         for (s, e) in columns.zip(&plain.exprs) {
             let mut e = moved(e);
             e.nullable |= optional.contains(&i);
+            if shown {
+                its.insert(s, e.clone());
+                digits::as_shown(&mut e);
+            }
             out.insert(s, e);
+        }
+        if shown {
+            alone.push((slots.clone(), its));
         }
     }
     f.tree = Some(replace(tree, &mut trees));
     if !out.is_empty() {
         copies(growth(f.conditions(), &out))?;
-        f.filter.iter_mut().for_each(|e| put(e, &out));
+        for e in &mut f.filter {
+            let its = alone.iter().find(|(slots, its)| digits::is_about(e, slots, |n| its[&(slots.start + n)].ty.kind == mysql_types::Kind::Decimal));
+            put(e, its.map_or(&out, |(_, its)| its));
+        }
         if let Some(t) = &mut f.tree {
             put_in_tree(t, &out);
         }
@@ -440,7 +459,9 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
             As::Str(c) => to.ty.is_string() && to.ty.collation == c,
             _ => crate::exec::hashes(by, &a.ty, &to.ty),
         };
-        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same {
+        // (A table of the different values has them as they show.)
+        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { exprs, .. } if matches!(exprs[0].kind, ExprKind::Slot(_)));
+        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same || calculated {
             rest.push(c);
             continue;
         }
@@ -449,9 +470,9 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
         let rows = s.query.root.rows;
         let one = crate::typing::column(0, to.ty.clone(), to.nullable);
         // Its values, each once.
-        let node = distinct(project(derived(s.query.clone()), vec![one]), 1);
+        let node = distinct(project(derived(s.query.clone(), s.shown), vec![one]), 1);
         let q = Query::new(Node { rows, ..node }, 1, vec![to.clone()], Arc::from([]));
-        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false });
+        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false, shown: false });
         let right = crate::typing::column(slot, to.ty.clone(), to.nullable);
         let on = Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(right), by.clone()), ..c.clone() };
         tree = Tree::Join { left: Box::new(tree), right: Box::new(Tree::Item(f.items.len() - 1)), kind: Join::Inner, on: vec![on] };
@@ -460,10 +481,10 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
     f.tree = Some(tree);
 }
 
-fn derived(query: Arc<Query>) -> Node {
+fn derived(query: Arc<Query>, shown: bool) -> Node {
     let (rows, cost) = (query.root.rows, query.root.cost);
     let slots = 0..query.columns.len();
-    Node { op: Op::Derived { slots, query, lateral: false }, rows, cost }
+    Node { op: Op::Derived { slots, query, lateral: false, shown }, rows, cost }
 }
 
 /// A condition that holds for no row.
@@ -724,7 +745,7 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     let mut rest = stay.clone();
     let mut alone = Vec::new();
     for c in &inside {
-        match hash_key(c, known, right_slots) {
+        match hash_key(c, known, right_slots, f.exact) {
             Some(k) => keys.push(k),
             None if reads_only(c, right_slots) => alone.push(c.clone()),
             None => rest.push(c.clone()),
@@ -767,7 +788,7 @@ fn reads_whole(n: &Node) -> bool {
 
 /// `left = right` with a side of each, whose equality is the same as their hash keys' equality:
 /// both sides have one type, or compare as integers or as text of one collation.
-fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Option<HashKey> {
+fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>, exact: bool) -> Option<HashKey> {
     let ExprKind::Compare(op @ (Compare::Eq | Compare::NullSafeEq), a, b, by) = &c.kind else { return None };
     if !matches!(by.0.by, As::Int | As::Str(_)) && a.ty != b.ty {
         return None;
@@ -778,7 +799,8 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
         _ if side(b, known) && side(a, right) => (b, a),
         _ => return None,
     };
-    Some(HashKey { left: (**l).clone(), right: (**r).clone(), by: by.clone(), null_safe: *op == Compare::NullSafeEq })
+    let exact = exact && a.ty.kind == Kind::Decimal && b.ty.kind == Kind::Decimal;
+    Some(HashKey { left: (**l).clone(), right: (**r).clone(), by: by.clone(), null_safe: *op == Compare::NullSafeEq, exact })
 }
 
 /// It can be asked where its slots are first known: it changes nothing, and isn't asked anew for a
@@ -912,9 +934,9 @@ fn reads_only(e: &Expr, slots: &BTreeSet<usize>) -> bool {
 
 fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
     match &f.items[i] {
-        Item::Derived { slots, query, lateral } => {
+        Item::Derived { slots, query, lateral, shown } => {
             let (rows, cost) = (query.root.rows, query.root.cost);
-            filter(Node { op: Op::Derived { slots: slots.clone(), query: query.clone(), lateral: *lateral }, rows, cost }, conditions)
+            filter(Node { op: Op::Derived { slots: slots.clone(), query: query.clone(), lateral: *lateral, shown: *shown }, rows, cost }, conditions)
         }
         Item::Rows { slots, rows } => {
             let n = rows.len() as f64;
@@ -1423,10 +1445,10 @@ pub fn distinct(input: Node, columns: usize) -> Node {
     Node { op: Op::Distinct { input: Arc::new(input), columns }, rows, cost }
 }
 
-pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool) -> Node {
+pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool) -> Node {
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
-    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup }, rows, cost }
+    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup, shown }, rows, cost }
 }
 
 pub fn window(input: Node, windows: Vec<Window>) -> Node {

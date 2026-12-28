@@ -62,7 +62,7 @@ const SHOTS = {
     },
   },
   postgres: {
-    path: "/dashboard/databases",
+    path: "/dashboard/open/postgres/proj_main?place=sql",
     before: async (page) => {
       await page.locator("textarea").first().fill(ORDERS_SQL);
       await page.getByRole("button", { name: /^Run/ }).click();

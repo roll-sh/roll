@@ -1,8 +1,7 @@
 import { previewsApi } from "@/lib/previews-api";
 import { SqlConsole } from "../sql-console";
 
-/** SQL on a preview's Postgres branch from its sheet (Neon's SQL editor per branch): the
- * Databases page's console, run as the branch's own role on the preview's masked copy, writes
+/** SQL on a preview's Postgres branch from its sheet (Neon's SQL editor per branch), run as the branch's own role on the preview's masked copy, writes
  * and all. `resource` is `kind:parent`; `name` the parent's as the sheet shows it. */
 export function BranchSql({ previewId, resource, name }: { previewId: string; resource: string; name: string }) {
   return (

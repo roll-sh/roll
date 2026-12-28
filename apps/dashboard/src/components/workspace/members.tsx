@@ -70,7 +70,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 p-4">
+    <div className="flex w-full flex-col gap-4 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[18px] font-semibold tracking-[-0.04em]">Members</h1>

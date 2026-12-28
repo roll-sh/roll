@@ -89,7 +89,7 @@ export function GoalView({ owner, handle, work }: { owner: string; handle: strin
       </AppShell>
     );
   return (
-    <AppShell crumb={crumb} wide>
+    <AppShell crumb={crumb}>
       {g.status === "loading" || who.status === "loading" ? (
         <Rows n={5} />
       ) : g.status === "absent" ? (

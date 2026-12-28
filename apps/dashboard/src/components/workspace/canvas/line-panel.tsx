@@ -71,6 +71,8 @@ export function LinePanel({
         <dl>
           {from.kind === "repo" ? (
             <span>{to.name} is built from it</span>
+          ) : from.kind === "ci" ? (
+            <span>Its GitHub Actions run on roll</span>
           ) : linked ? (
             <>
               <span>{from.name} gets {to.name}'s address{vars?.length ? " as" : ""}</span>

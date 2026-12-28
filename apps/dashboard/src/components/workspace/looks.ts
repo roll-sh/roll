@@ -15,6 +15,7 @@ const readers: Partial<Record<ResourceKind, () => Promise<Reader>>> = {
   nosql: () => import("../resource/nosql/look"),
   repo: () => import("../resource/repo/look"),
   tasks: () => import("../resource/tasks/look"),
+  ci: () => import("../resource/ci/look"),
 };
 /** Each costs a read or more, so a canvas full of one kind doesn't ask for all. The rest say that nobody looked. */
 const most = 6;

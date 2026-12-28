@@ -104,6 +104,12 @@ every queue and its logs are local.
   pinged every 2 s from the side that opened it and dropped by either side after 8 s of silence
   (less than a lease), and what was in flight on it goes to the next owner
   (`an_owner_that_vanishes_without_a_word_holds_nothing_up`).
+- **One queue, one log.** A declaration claims the queue's row with a compare-and-set before it
+  opens a log, and a node that finds the row taken runs on the log it names. A node about to run a
+  queue asks the metadata which log that is, for 5 s at most; without an answer it opens the one it
+  knows if that's in use, and otherwise tries again. A row that was given another log runs on the one
+  it was served from last, by the objects' last-modified times (`crates/mq-cluster/src/naming.rs`);
+  after a bucket was copied or restored those say nothing about use.
 - **Queues that come and go.** A node that takes a lease for a queue of a vhost asleep here wakes
   the vhost. A deleted queue's owner gives its lease up for good (a new queue of that name has a
   new log); a queue that still exists keeps its lease record, because its log refuses epochs

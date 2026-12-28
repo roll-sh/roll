@@ -4,19 +4,26 @@
 //! Only `runs-on` lines are written, as text, so comments and layout stay. What comes out has to be
 //! the same workflow with nothing but those values changed, or the file is left alone. What stays
 //! where it is says why.
+//!
+//! The repository stays on GitHub: its workflows are read there and the pull request is made there,
+//! with the installation's token. It doesn't have to be on roll.
 
 use super::{SIZES, store};
 use crate::ci::bill::Refused;
 use crate::ci::starter::trigger;
-use crate::github::{bindings, link_of};
-use crate::model::{Change, RepoRow, Visibility};
-use crate::{Caller, Code, Error, Result, cs_id};
-use code_store::ChangesetId;
+use crate::github::bindings;
+use crate::model::Owner;
+use crate::{Caller, Code, Error, Result};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use code_github::GitHub;
 use serde_json::{Value, json};
 use serde_yaml_ng::Value as Yaml;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
+/// The most repositories read for one answer, newest push first, and in one request to GitHub.
+const MAX_REPOS: usize = 100;
+const AT_ONCE: usize = 25;
 /// The most workflow files read.
 const MAX_WORKFLOWS: usize = 100;
 /// The branch the pull request comes from: one at a time per repository.
@@ -235,65 +242,143 @@ fn body(p: &Plan) -> String {
 /// Why the button can't be pressed yet: a word for programs, and one for people.
 struct Needs(&'static str, String);
 
-/// Where a repository stands.
-struct Standing {
-    head: Option<ChangesetId>,
-    plan: Plan,
-    organisation: Option<bindings::Binding>,
-    on: bool,
-    needs: Option<Needs>,
+/// What roll reads of a repository, on GitHub: nothing of it is kept here.
+const FIELDS: &str = "fragment F on Repository { id nameWithOwner isPrivate defaultBranchRef { name target { oid } } \
+    ref(qualifiedName: \"refs/heads/roll/github-actions\") { id } \
+    pullRequests(headRefName: \"roll/github-actions\", states: OPEN, first: 5) { nodes { number url isCrossRepository } } \
+    object(expression: \"HEAD:.github/workflows\") { ... on Tree { entries { path object { ... on Blob { text isTruncated } } } } } }";
+
+/// A repository as GitHub has it now.
+struct Hosted {
+    node: String,
+    /// `owner/name`.
+    name: String,
+    private: bool,
+    /// Its default branch and that branch's commit; `None` while it's empty.
+    head: Option<(String, String)>,
+    /// roll's branch there, if an earlier pull request left it.
+    branch: Option<String>,
     /// Its pull request, while it's open.
-    change: Option<Change>,
+    pull: Option<(u64, String)>,
+    plan: Plan,
+}
+
+fn hosted_of(v: &Value) -> Option<Hosted> {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let (mut workflows, mut unread, mut more) = (BTreeMap::new(), Vec::new(), 0);
+    for e in v["object"]["entries"].as_array().into_iter().flatten() {
+        let Some(path) = e["path"].as_str().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) else { continue };
+        if workflows.len() == MAX_WORKFLOWS {
+            more += 1;
+            continue;
+        }
+        match e["object"]["text"].as_str().filter(|_| e["object"]["isTruncated"] != true) {
+            Some(t) => {
+                workflows.insert(path.to_string(), t.to_string());
+            }
+            None => unread.push(path.to_string()),
+        }
+    }
+    let mut plan = plan(&workflows);
+    plan.stays.extend(unread.into_iter().map(|workflow| Stays { workflow, job: None, why: "it's too large for roll to read".into() }));
+    if more > 0 {
+        plan.stays.push(Stays { workflow: ".github/workflows".into(), job: None, why: format!("roll changes {MAX_WORKFLOWS} workflows at a time: {more} are left for the next") });
+    }
+    let branch = &v["defaultBranchRef"];
+    Some(Hosted {
+        node: text(&v["id"])?,
+        name: text(&v["nameWithOwner"])?,
+        private: v["isPrivate"] == true,
+        head: text(&branch["name"]).zip(text(&branch["target"]["oid"])),
+        branch: text(&v["ref"]["id"]),
+        // A fork may have a branch of that name too.
+        pull: v["pullRequests"]["nodes"].as_array().into_iter().flatten().find(|p| p["isCrossRepository"] == false).and_then(|p| Some((p["number"].as_u64()?, text(&p["url"])?))),
+        plan,
+    })
+}
+
+/// Those repositories in one request; `None` when GitHub refuses it for one of them.
+async fn asked(client: &GitHub, installation: u64, names: &[String]) -> Result<Option<Vec<Hosted>>> {
+    let (mut takes, mut asks, mut variables) = (Vec::new(), Vec::new(), serde_json::Map::new());
+    for (i, (owner, name)) in names.iter().filter_map(|n| n.split_once('/')).enumerate() {
+        takes.push(format!("$o{i}: String!, $n{i}: String!"));
+        asks.push(format!("r{i}: repository(owner: $o{i}, name: $n{i}) {{ ...F }}"));
+        variables.insert(format!("o{i}"), json!(owner));
+        variables.insert(format!("n{i}"), json!(name));
+    }
+    let query = format!("query({}) {{ {} }} {FIELDS}", takes.join(", "), asks.join(" "));
+    match client.graphql(installation, &query, Value::Object(variables)).await {
+        Ok(v) => Ok(Some((0..names.len()).filter_map(|i| hosted_of(&v[format!("r{i}")])).collect())),
+        Err(e) if e.status() == Some(422) => Ok(None),
+        Err(e) => Err(bindings::gh_error(e)),
+    }
+}
+
+/// Those repositories; the ones GitHub doesn't show (gone since they were listed) are left out.
+async fn hosted(client: &GitHub, installation: u64, names: &[String]) -> Result<Vec<Hosted>> {
+    if let Some(all) = asked(client, installation, names).await? {
+        return Ok(all);
+    }
+    let mut out = Vec::new();
+    if names.len() > 1 {
+        for n in names {
+            out.extend(asked(client, installation, std::slice::from_ref(n)).await?.unwrap_or_default());
+        }
+    }
+    Ok(out)
+}
+
+/// GitHub's no to a write, in its own words.
+fn refused(e: code_github::Error) -> Error {
+    match e.status() {
+        Some(403 | 404 | 409 | 422) => Error::Conflict(format!("GitHub refused the pull request: {e}")),
+        _ => bindings::gh_error(e),
+    }
+}
+
+/// A connected GitHub account, as everything in it stands.
+struct Account {
+    binding: bindings::Binding,
+    /// Its `runs-on: roll` jobs run on roll.
+    on: bool,
+    /// What keeps every private repository of it from moving.
+    needs: Option<Needs>,
+}
+
+impl Account {
+    fn needs(&self, h: &Hosted) -> Option<(&'static str, &str)> {
+        const FREE: &str = "GitHub runs a public repository's jobs for free, and keeps them off an organisation's shared runners";
+        match &self.needs {
+            Some(Needs(k, why)) if matches!(*k, "machines" | "organisation") => Some((*k, why.as_str())),
+            _ if !h.private => Some(("public", FREE)),
+            // Nothing to move, and what's here runs: nothing is needed.
+            _ if h.plan.moves.is_empty() && (self.on || h.plan.here == 0) => None,
+            needs => needs.as_ref().map(|Needs(k, why)| (*k, why.as_str())),
+        }
+    }
 }
 
 impl Code {
-    async fn standing(&self, r: &RepoRow, caller: &Caller) -> Result<Standing> {
-        let head = self.head(r)?;
-        let mut workflows = BTreeMap::new();
-        let mut more = 0;
-        if let Some(head) = &head {
-            let paths = self.workflow_paths(r, head)?;
-            more = paths.len().saturating_sub(MAX_WORKFLOWS);
-            for path in paths.into_iter().take(MAX_WORKFLOWS) {
-                if let Some(text) = self.small_text(r, head, &path).await? {
-                    workflows.insert(path, text);
-                }
-            }
-        }
-        let mut plan = plan(&workflows);
-        if more > 0 {
-            plan.stays.push(Stays { workflow: ".github/workflows".into(), job: None, why: format!("roll changes {MAX_WORKFLOWS} workflows at a time: {more} are left for the next") });
-        }
-        let link = link_of(r).filter(|l| l.connected);
-        let organisation = match &link {
-            Some(l) => bindings::of_owner(self, &r.owner_id)?.into_iter().find(|b| b.installation_id == l.installation_id),
-            None => None,
-        };
-        let on = match &organisation {
-            Some(b) if self.actions_missing().is_none() => store::on_of_owner(self.db.sql(), &r.owner_id)?.iter().any(|o| o.installation == b.installation_id && !o.going),
-            _ => false,
-        };
-        let change = self.db.change_by_branch(&r.id, BRANCH)?;
-        let public = link.as_ref().and_then(|l| l.private).map_or(r.visibility == Visibility::Public, |private| !private);
-        let needs = match &organisation {
-            _ if self.actions_missing().is_some() => self.actions_missing().map(|why| Needs("machines", why.into())),
-            None => Some(Needs("github", format!("connect {} to the GitHub organisation {} is in", r.owner, r.full_name()))),
-            Some(b) if b.account_type.as_deref() == Some("User") => Some(Needs("organisation", format!("{} is a personal account on GitHub, and GitHub lets only organisations share runners between their repositories", b.account))),
-            Some(_) if public => Some(Needs("public", "GitHub runs a public repository's jobs for free, and keeps them off an organisation's shared runners".into())),
-            Some(_) if plan.moves.is_empty() => None,
-            Some(b) => match self.lacks(b.installation_id).await {
-                lacks if !lacks.is_empty() => Some(Needs("permission", format!("roll's GitHub App needs {} on {}: GitHub asks an owner of it to approve that", lacks.join(" and "), b.account))),
-                _ if !on && !Code::manages(caller, &r.owner_id) => Some(Needs("manager", format!("someone who manages {} turns GitHub Actions on first: its jobs are on their bill", r.owner))),
-                _ => self.ci_refused(&r.owner_id).map(|why| {
+    async fn actions_account(&self, o: &Owner, binding: bindings::Binding, caller: &Caller) -> Result<Account> {
+        let on = self.actions_missing().is_none() && store::on_of_owner(self.db.sql(), &o.id)?.iter().any(|x| x.installation == binding.installation_id && !x.going);
+        let needs = if let Some(why) = self.actions_missing() {
+            Some(Needs("machines", why.into()))
+        } else if binding.account_type.as_deref() == Some("User") {
+            Some(Needs("organisation", format!("{} is a personal account on GitHub, and GitHub lets only organisations share runners between their repositories", binding.account)))
+        } else {
+            match self.lacks(binding.installation_id).await {
+                lacks if !lacks.is_empty() => Some(Needs("permission", format!("roll's GitHub App needs {} on {}: GitHub asks an owner of it to approve that", lacks.join(" and "), binding.account))),
+                _ if !on && !Code::manages(caller, &o.id) => Some(Needs("manager", format!("someone who manages {} turns GitHub Actions on first: its jobs are on their bill", o.name))),
+                _ => self.ci_refused(&o.id).map(|why| {
                     let what = match why {
                         Refused::Minutes => "free CI minutes are used up",
                         Refused::SpendCap => "spend cap is reached",
                     };
-                    Needs("minutes", format!("{}'s {what} this month, so the jobs would only wait here", r.owner))
+                    Needs("minutes", format!("{}'s {what} this month, so the jobs would only wait here", o.name))
                 }),
-            },
+            }
         };
-        Ok(Standing { head, plan, organisation, on, needs, change })
+        Ok(Account { binding, on, needs })
     }
 
     /// The permissions roll's App needs for this and doesn't have there, as GitHub's pages call them.
@@ -309,66 +394,134 @@ impl Code {
         }
     }
 
-    fn standing_view(&self, r: &RepoRow, s: &Standing) -> Value {
+    fn repo_actions_view(&self, a: &Account, h: &Hosted) -> Value {
         let price = |label: &str| SIZES.iter().find(|(l, _)| *l == label).map(|(_, v)| (*v, roll_billing::ci::price(i64::from(*v) * 1000, 60_000)));
+        let needs = a.needs(h);
         json!({
-            "repo": r.full_name(),
-            "base": s.head.as_ref().map(cs_id),
-            "account": s.organisation.as_ref().map(|b| &b.account),
-            "on": s.on,
-            "needs": s.needs.as_ref().map(|n| n.0),
-            "needs_because": s.needs.as_ref().map(|n| &n.1),
-            "approve_url": s.needs.as_ref().filter(|n| n.0 == "permission").and(s.organisation.as_ref()).and_then(|b| bindings::manage_url(self, b)),
-            "moves": s.plan.moves.iter().map(|m| {
+            "repo": h.name,
+            "account": a.binding.account,
+            "private": h.private,
+            "on": a.on,
+            "needs": needs.map(|n| n.0),
+            "needs_because": needs.map(|n| n.1),
+            "approve_url": needs.filter(|n| n.0 == "permission").and_then(|_| bindings::manage_url(self, &a.binding)),
+            "moves": h.plan.moves.iter().map(|m| {
                 let (vcpus, nanos) = price(m.to).unzip();
                 json!({ "workflow": m.workflow, "job": m.job, "line": m.line, "from": m.from, "to": m.to, "vcpus": vcpus,
                         "memory_gb": vcpus.map(|v| v * crate::ci_runners::hosted::GB_PER_VCPU), "nanos_per_minute": nanos, "tried": m.tried })
             }).collect::<Vec<_>>(),
-            "stays": s.plan.stays.iter().map(|k| json!({ "workflow": k.workflow, "job": k.job, "why": k.why })).collect::<Vec<_>>(),
-            "here": s.plan.here,
-            "change": s.change.as_ref().map(|c| json!({ "number": c.number, "github_url": c.github_url })),
+            "stays": h.plan.stays.iter().map(|k| json!({ "workflow": k.workflow, "job": k.job, "why": k.why })).collect::<Vec<_>>(),
+            "here": h.plan.here,
+            "pull": h.pull.as_ref().map(|(number, url)| json!({ "number": number, "url": url })),
         })
     }
 
-    /// `GET /v1/code/repos/{owner}/{repo}/ci/actions`.
-    pub(super) async fn actions_of_repo(&self, r: &RepoRow, caller: &Caller) -> Result<Value> {
-        let s = self.standing(r, caller).await?;
-        Ok(self.standing_view(r, &s))
+    /// `GET /v1/code/owners/{owner}/ci/actions/repos?q=`: the repositories its GitHub organisations have,
+    /// read there, newest push first. None of them has to be on roll.
+    pub(super) async fn actions_repos(&self, o: &Owner, caller: &Caller, q: Option<&str>) -> Result<Value> {
+        let q = q.map(|q| q.trim().to_ascii_lowercase()).filter(|q| !q.is_empty());
+        let (mut accounts, mut found) = (Vec::new(), Vec::new());
+        for b in bindings::of_owner(self, &o.id)? {
+            let a = self.actions_account(o, b, caller).await?;
+            if let Some(hub) = self.github_hub().filter(|_| a.binding.account_type.as_deref() != Some("User")) {
+                match hub.client.installation_repositories(a.binding.installation_id).await {
+                    Ok(repos) => {
+                        let of = accounts.len();
+                        let wanted = repos.into_iter().filter(|r| !r.archived && q.as_ref().is_none_or(|q| r.full_name.to_ascii_lowercase().contains(q.as_str())));
+                        found.extend(wanted.map(|r| (std::cmp::Reverse(r.pushed_at_unix()), of, r.full_name)));
+                    }
+                    // Suspended or gone: nothing from it.
+                    Err(e) if matches!(e.status(), Some(401 | 403 | 404)) => {}
+                    Err(e) => return Err(bindings::gh_error(e)),
+                }
+            }
+            accounts.push(a);
+        }
+        found.sort();
+        let more = found.len().saturating_sub(MAX_REPOS);
+        found.truncate(MAX_REPOS);
+        let mut rows: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(hub) = self.github_hub() {
+            let mut asks = Vec::new();
+            for (of, a) in accounts.iter().enumerate() {
+                let names: Vec<String> = found.iter().filter(|f| f.1 == of).map(|f| f.2.clone()).collect();
+                asks.extend(names.chunks(AT_ONCE).map(|names| (a, names.to_vec())).collect::<Vec<_>>());
+            }
+            let read = asks.iter().map(|(a, names)| async move { hosted(&hub.client, a.binding.installation_id, names).await.map(|h| (*a, h)) });
+            for (a, all) in futures::future::try_join_all(read).await? {
+                for h in all.iter().filter(|h| h.plan.here > 0 || !h.plan.moves.is_empty() || !h.plan.stays.is_empty()) {
+                    rows.insert(h.name.to_ascii_lowercase(), self.repo_actions_view(a, h));
+                }
+            }
+        }
+        let repos: Vec<Value> = found.iter().filter_map(|f| rows.remove(&f.2.to_ascii_lowercase())).collect();
+        Ok(json!({
+            "unavailable_because": self.actions_missing(),
+            "accounts": accounts.iter().map(|a| json!({
+                "installation_id": a.binding.installation_id, "account": a.binding.account,
+                "organisation": a.binding.account_type.as_deref() != Some("User"), "on": a.on,
+            })).collect::<Vec<_>>(),
+            // Repositories read that have no GitHub Actions.
+            "without": found.len() - repos.len(),
+            // Older ones not read: `q` finds them.
+            "more": more,
+            "repos": repos,
+        }))
     }
 
-    /// `POST /v1/code/repos/{owner}/{repo}/ci/actions`: turned on for the organisation when it wasn't, and the
-    /// pull request opened on GitHub, where its jobs run. Asked again, it's the same pull request.
-    pub(super) async fn move_actions(self: &Arc<Self>, r: &RepoRow, caller: &Caller) -> Result<Value> {
-        let mut s = self.standing(r, caller).await?;
-        match s.needs.take() {
-            Some(Needs("machines", why)) => return Err(Error::Unavailable(why)),
-            Some(Needs("manager", why)) => return Err(Error::Forbidden(why)),
-            Some(Needs(_, why)) => return Err(Error::Conflict(why)),
+    /// `POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}`: turned on for the organisation when it
+    /// wasn't, and the pull request opened on GitHub, where its jobs run. Asked again, it's the same one.
+    pub(super) async fn move_actions(&self, o: &Owner, caller: &Caller, account: &str, repo: &str) -> Result<Value> {
+        let hub = self.github_hub().ok_or_else(|| Error::NotFound("GitHub (roll's App isn't configured)".into()))?;
+        let missing = || Error::NotFound(format!("{account}/{repo} in {}'s GitHub", o.name));
+        let b = bindings::of_owner(self, &o.id)?.into_iter().find(|b| b.account.eq_ignore_ascii_case(account)).ok_or_else(missing)?;
+        let installation = b.installation_id;
+        let mut a = self.actions_account(o, b, caller).await?;
+        let mut h = hosted(&hub.client, installation, &[format!("{account}/{repo}")]).await?.pop().ok_or_else(missing)?;
+        if h.pull.is_some() && a.on {
+            return Ok(self.repo_actions_view(&a, &h));
+        }
+        match a.needs(&h) {
+            Some(("machines", why)) => return Err(Error::Unavailable(why.into())),
+            Some(("manager", why)) => return Err(Error::Forbidden(why.into())),
+            Some((_, why)) => return Err(Error::Conflict(why.into())),
+            None if h.plan.moves.is_empty() && (a.on || h.plan.here == 0) => {
+                return Err(Error::Conflict(if h.plan.here > 0 { "its jobs run on roll already".into() } else { "roll found no GitHub Actions job it can run".into() }));
+            }
             None => {}
         }
-        let (Some(organisation), Some(head)) = (&s.organisation, &s.head) else { return Err(Error::Conflict("nothing to move".into())) };
-        if s.change.as_ref().is_some_and(|c| c.github_url.is_some()) {
-            return Ok(self.standing_view(r, &s));
+        if !a.on {
+            super::api::turn_on(self, &o.id, &a.binding, caller)?;
+            a.on = true;
         }
-        if s.plan.moves.is_empty() {
-            return Err(Error::Conflict(if s.plan.here > 0 { "its jobs run on roll already".into() } else { "roll found no GitHub Actions job it can run".into() }));
-        }
-        if !s.on {
-            super::api::turn_on(self, &r.owner_id, organisation, caller)?;
-            s.on = true;
-        }
-        let text = body(&s.plan);
-        let change = match s.change.take() {
-            // Made before, when GitHub didn't take it.
-            Some(c) => c,
-            None => {
-                let files: serde_json::Map<String, Value> = s.plan.files.iter().map(|(p, t)| (p.clone(), json!({ "content": t }))).collect();
-                self.create_change(r, caller, &json!({ "title": TITLE, "message": TITLE, "body": text, "base": cs_id(head), "files": files }), Some(BRANCH)).await?
-            }
+        // Someone wrote the lines by hand, or the pull request was there already: on is all it took.
+        let Some((base, oid)) = h.head.as_ref().filter(|_| h.pull.is_none() && !h.plan.moves.is_empty()) else {
+            return Ok(self.repo_actions_view(&a, &h));
         };
-        crate::github::pulls::open(self, r, &change, &change.title, &change.body, false).await.map_err(|(transient, why)| if transient { Error::Unavailable(why) } else { Error::Conflict(why) })?;
-        s.change = Some(self.change_or_404(&change.id)?);
-        Ok(self.standing_view(r, &s))
+        // roll's own branch, from the default branch as it is now.
+        let (query, variables) = match &h.branch {
+            Some(id) => ("mutation($id: ID!, $oid: GitObjectID!) { updateRef(input: {refId: $id, oid: $oid, force: true}) { ref { id } } }", json!({ "id": id, "oid": oid })),
+            None => (
+                "mutation($repo: ID!, $name: String!, $oid: GitObjectID!) { createRef(input: {repositoryId: $repo, name: $name, oid: $oid}) { ref { id } } }",
+                json!({ "repo": h.node, "name": format!("refs/heads/{BRANCH}"), "oid": oid }),
+            ),
+        };
+        hub.client.graphql(installation, query, variables).await.map_err(refused)?;
+        let files: Vec<Value> = h.plan.files.iter().map(|(path, text)| json!({ "path": path, "contents": STANDARD.encode(text) })).collect();
+        let commit = json!({ "input": {
+            "branch": { "repositoryNameWithOwner": h.name, "branchName": BRANCH },
+            "message": { "headline": TITLE },
+            "expectedHeadOid": oid,
+            "fileChanges": { "additions": files },
+        } });
+        hub.client.graphql(installation, "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }", commit).await.map_err(refused)?;
+        let (owner, name) = h.name.split_once('/').ok_or_else(missing)?;
+        let pr = hub.client.create_pull_request(installation, owner, name, TITLE, BRANCH, base, &body(&h.plan), false).await.map_err(refused)?;
+        let url = pr.html_url.clone().unwrap_or_else(|| format!("{}/{}/pull/{}", hub.config.web_base, h.name, pr.number));
+        let by = super::api::by(caller);
+        self.db.write(|c| crate::bots::audit(c, &o.id, None, &by, "ci.actions_moved", &json!({ "repo": h.name, "pull": pr.number })))?;
+        h.pull = Some((pr.number, url));
+        Ok(self.repo_actions_view(&a, &h))
     }
 }
 

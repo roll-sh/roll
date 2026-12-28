@@ -13,7 +13,8 @@ import { useAction } from "../code/shared";
 import { Portrait } from "../repo/avatar";
 import { LoadFailed } from "../loading";
 import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
-import { Card, SpendBreakdown, SpendCap, ThisMonth } from "./billing-month";
+import { Card, SpendCap, ThisMonth } from "./billing-month";
+import { SpendBreakdown, SpendDays } from "./billing-spend";
 import { useMachineNames } from "./machine-names";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
@@ -185,14 +186,15 @@ function Ready({
         </p>
       )}
       {!internal && <States summary={summary} now={now} manages={manages} onPortal={portal} />}
-      <div className="grid items-start gap-3 lg:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-8">
+      <div className="grid items-start gap-x-16 gap-y-12 lg:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-12 lg:col-span-8">
           <ThisMonth summary={summary} now={now} />
+          <SpendDays owner={owner} account={summary.account} />
           {manages ? (
             <>
               {currentError ? (
-                <Card title="Spend">
-                  <LoadFailed what="This month's spend" error={currentError} onRetry={readAgain} className="mx-4 mb-4" />
+                <Card title="Where it went">
+                  <LoadFailed what="This month's spend" error={currentError} onRetry={readAgain} />
                 </Card>
               ) : (
                 <SpendBreakdown statement={current} names={names} />
@@ -200,12 +202,12 @@ function Ready({
               <Statements statements={past} failed={pastFailed} onRetry={readAgain} names={names} />
             </>
           ) : (
-            <p className="rounded-xl border border-line px-4 py-3 text-[12.5px] text-muted">
+            <p className="text-[13px] text-muted">
               {name}&apos;s owners and admins see where the money goes and its statements, and change its plan and cap.
             </p>
           )}
         </div>
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-4">
+        <div className="flex min-w-0 flex-col gap-12 lg:col-span-4">
           {internal ? (
             <InternalPlanCard summary={summary} />
           ) : (
@@ -218,7 +220,7 @@ function Ready({
       </div>
       <ErrorNote error={error} />
       {!internal && (
-        <div className="mt-3">
+        <div className="mt-12">
           <ComparePlans plans={plans.plans} summary={summary} manages={manages} busy={busy} onCheckout={checkout} onPortal={portal} />
         </div>
       )}
@@ -230,12 +232,12 @@ function Ready({
 function Frame({ title, lead, who, aside, children }: { title: string; lead?: string; who?: React.ReactNode; aside?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div className="mx-auto w-full">
-      <header className="mb-5 flex flex-wrap items-end gap-x-4 gap-y-2">
+      <header className="mb-8 flex flex-wrap items-end gap-x-4 gap-y-2">
         <div className="flex min-w-0 flex-1 items-center gap-3">
           {who}
           <div className="min-w-0">
-            <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.045em]">{title}</h1>
-            {lead && <p className="text-[13px] text-muted">{lead}</p>}
+            <h1 className="text-[22px] leading-[1.3] font-semibold tracking-[-0.035em]">{title}</h1>
+            {lead && <p className="mt-1 text-[13.5px] text-muted">{lead}</p>}
           </div>
         </div>
         {aside}
@@ -250,10 +252,10 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
   const limits = plan ? planRows([plan]).filter((r) => ["Free while asleep", "Machines awake", "Machines", "Largest shared", "Largest VM", "Largest disk"].includes(r.label)) : [];
   return (
     <Card title="Plan" aside={summary.custom ? "terms set by roll" : summary.subscribed ? "via Stripe" : undefined}>
-      <div className="px-4 pb-4">
+      <div>
         <div className="flex items-baseline justify-between gap-3">
-          <span className="text-[20px] font-semibold tracking-[-0.04em]">{summary.plan_name}</span>
-          <span className="font-mono text-[13px] text-muted tabular-nums">{summary.plan === "enterprise" ? "per contract" : `${formatUsd(summary.price_usd)} / mo`}</span>
+          <span className="text-[20px] font-[560] tracking-[-0.035em]">{summary.plan_name}</span>
+          <span className="text-[13.5px] text-muted tabular-nums">{summary.plan === "enterprise" ? "per contract" : `${formatUsd(summary.price_usd)} / mo`}</span>
         </div>
         <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
           {summary.plan === "free"
@@ -261,15 +263,15 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
             : `Includes ${formatUsd(summary.included_usd)} of usage on any product each month, then list price up to your spend cap.`}
         </p>
         {limits.length > 0 && (
-          <dl className="mt-3 space-y-1.5 border-t border-line pt-3 text-[12.5px]">
+          <dl className="mt-4 space-y-2 border-t border-line pt-4 text-[13px]">
             <div className="flex justify-between gap-3">
               <dt className="text-muted">{summary.ci.free_minutes > 0 ? "Free CI minutes used" : "CI minutes used"}</dt>
-              <dd className="font-mono text-[12px] tabular-nums">{ciMinutes(summary)}</dd>
+              <dd className="tabular-nums">{ciMinutes(summary)}</dd>
             </div>
             {limits.map((r) => (
               <div key={r.label} className="flex justify-between gap-3">
                 <dt className="text-muted">{r.label}</dt>
-                <dd className="font-mono text-[12px] tabular-nums">{r.values[0]}</dd>
+                <dd className="tabular-nums">{r.values[0]}</dd>
               </div>
             ))}
           </dl>
@@ -296,10 +298,10 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
 function InternalPlanCard({ summary }: { summary: BillingSummary }) {
   return (
     <Card title="Plan" aside={summary.internal ? INTERNAL_WHY[summary.internal] : undefined}>
-      <div className="px-4 pb-4">
+      <div>
         <div className="flex items-baseline justify-between gap-3">
-          <span className="text-[20px] font-semibold tracking-[-0.04em]">{planLabel(summary)}</span>
-          <span className="font-mono text-[13px] text-muted tabular-nums">{formatUsd("0")} / mo</span>
+          <span className="text-[20px] font-[560] tracking-[-0.035em]">{planLabel(summary)}</span>
+          <span className="text-[13.5px] text-muted tabular-nums">{formatUsd("0")} / mo</span>
         </div>
         <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
           roll&apos;s own: never charged, no spend cap and no plan limits. Usage is still counted at list price, so you can see what it would cost.

@@ -34,7 +34,7 @@ const SECTIONS = ["bots", "projects"] as const;
  * places, with the way back over them. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
  */
-export function Sidebar({ inside = null }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode }) {
+export function Sidebar({ inside = null, slim = false }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode; /** Beside a public page, where it can show only its icons (sheet/side.tsx): search has a row. */ slim?: boolean }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
   const reorder = useReorder((ids) => arrange("sections", ids));
@@ -67,11 +67,20 @@ export function Sidebar({ inside = null }: { /** What's opened, whose places it 
             <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard" || pathname === "/dashboard/explore"}>
               Home
             </SideLink>
+            {slim && (
+              <button type="button" onClick={(e) => openPalette(e.currentTarget)} aria-label="Search or ask" className={`sheet-search w-full text-left ${navRow(false).replace("flex ", "")}`}>
+                <Slot>
+                  <Search className="size-4" />
+                </Slot>
+                Search
+                <kbd className="ml-auto font-mono text-[11px] text-subtle">⌘K</kbd>
+              </button>
+            )}
             <InboxLink active={pathname === "/dashboard/inbox"} />
             <AgentsLink open={viewFromPath(pathname) !== null} />
           </nav>
           {/* Its two sections, in the order the viewer drags them into. */}
-          <div {...reorder.list} className="mt-6 flex flex-col gap-5">
+          <div {...reorder.list} data-sections className="mt-6 flex flex-col gap-5">
             {sections.map((id) => (
               <div key={id} data-row={id} className="empty:hidden">
                 {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}

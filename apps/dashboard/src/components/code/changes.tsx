@@ -1209,7 +1209,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
               {p.postgres && (
                 <li className="flex items-center gap-2">
                   <Database className="size-3.5 text-subtle" />
-                  <Link href="/dashboard/databases" className="font-mono hover:text-fg">
+                  <Link href={openHref(`postgres:${p.postgres.project_id}`, { branch: p.postgres.branch_id })} className="font-mono hover:text-fg">
                     {p.postgres.branch_id}
                   </Link>
                   <span className="text-subtle">Postgres branch</span>

@@ -198,14 +198,16 @@ impl Stream {
     /// A connection to run something on now, and the bounds of that.
     async fn ready(&mut self, cfg: &Config) -> Result<(&mut Conn, Bounds), Failure> {
         let now = Instant::now();
-        let mut until = self.until.min(now + cfg.statement_time);
+        let mut last = self.until;
         if let Some(since) = self.writing {
             // (Also within one request: others wait for the lock.)
             if now >= since + cfg.writer_time {
                 self.expire();
             }
-            until = until.min(since + cfg.writer_time);
+            last = last.min(since + cfg.writer_time);
         }
+        // (What it stands still for others' turns isn't its own time, but it is the request's, and the write lock's.)
+        let until = last.min(now + cfg.statement_time);
         if let Some(why) = &self.dead {
             return Err(why.clone());
         }
@@ -229,7 +231,9 @@ impl Stream {
         let bounds = Bounds { read_only: self.caller.read_only, time_ms: until.saturating_duration_since(now).as_millis() as u64, answer_bytes: self.room as u64, truncate: false };
         // (What it runs may take the write lock at once.)
         self.last_used = now;
-        Ok((self.conn.as_mut().expect("just set"), bounds))
+        let conn = self.conn.as_mut().expect("just set");
+        conn.may_wait(last - until);
+        Ok((conn, bounds))
     }
 
     /// After each statement, however it ended.

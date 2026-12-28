@@ -242,11 +242,11 @@ export function ProjectLogs({ project }: { project: WorkspaceProject }) {
 
 /**
  * A project tab about services, before there are any: what will show here, and the first step. Laid
- * out as the project's other tabs are (Members, Previews): its name as the heading in a centred column.
+ * out as the project's other tabs are (Members, Previews): its name as the heading, across the whole page.
  */
 export function NoServices({ project, title, children }: { project: WorkspaceProject; title: string; children: ReactNode }) {
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 p-4">
+    <div className="flex w-full flex-col gap-4 p-4">
       <h1 className="text-[18px] font-semibold tracking-[-0.04em]">{title}</h1>
       <div className={`${panel} arrive flex max-w-xl flex-col items-start gap-2 p-5`}>
         <p className="text-[13.5px] font-medium text-fg">No services yet</p>
