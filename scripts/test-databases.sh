@@ -13,7 +13,7 @@ source scripts/lib/gate.sh
 product=${1:-}
 case "$product" in
   sqlite) CRATES=(budget tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
-  mysql) CRATES=(budget tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
+  mysql) CRATES=(budget thread-heap tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
   *) echo "usage: scripts/test-databases.sh sqlite|mysql [--force]" >&2; exit 2 ;;
 esac
 shift
