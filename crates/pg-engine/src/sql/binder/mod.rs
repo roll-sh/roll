@@ -1188,7 +1188,7 @@ pub struct Binder<'b, 'a> {
     /// What failed to fold in the body bound last (`in_sql_fn`), for its plan (`sql_fn_plan`).
     pub(crate) fn_folds: Option<Vec<(Expr, crate::error::Error)>>,
     /// A body bound again for a call: what failed to fold in it before (`Plan::Context::folds`). A call among it isn't run twice.
-    pub(crate) known_folds: Option<std::sync::Arc<Vec<(Expr, crate::error::Error)>>>,
+    pub(crate) known_folds: Vec<(Expr, crate::error::Error)>,
     /// Collecting dependencies (pg_depend): (catalog, oid) of the user types values were
     /// coerced to and the user operators applied. Views referenced along the way don't
     /// contribute (nor their relations and functions).
@@ -1460,7 +1460,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cte_refs: None,
             fn_perms: None,
             fn_folds: None,
-            known_folds: None,
+            known_folds: Vec::new(),
             deps: None,
             rowtype_deps: Vec::new(),
             view_rowtypes: None,
