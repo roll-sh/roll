@@ -1,0 +1,296 @@
+> create table prw(id int, a int, b text)
+-- CREATE TABLE
+
+> insert into prw values (1, 5, 'x')
+-- INSERT 0 1
+
+> create type prc as (x int, y text)
+-- CREATE TYPE
+
+> create table pru(c prc)
+-- CREATE TABLE
+
+> insert into pru values ('(1,a)')
+-- INSERT 0 1
+
+> prepare p1 as select row(prw) from prw
+-- PREPARE
+
+> prepare p2 as select prw from prw
+-- PREPARE
+
+> prepare p3 as select * from prw
+-- PREPARE
+
+> prepare p4 as select row(prw.*) from prw
+-- PREPARE
+
+> prepare p5 as select array_agg(prw) from prw
+-- PREPARE
+
+> prepare p6 as select (select prw) from prw
+-- PREPARE
+
+> prepare p7 as select row_to_json(prw) from prw
+-- PREPARE
+
+> prepare q1 as select c from pru
+-- PREPARE
+
+> prepare q2 as select row(c) from pru
+-- PREPARE
+
+> execute p1
+row:record
+("(1,5,x)")
+-- SELECT 1
+
+> execute p2
+prw:user
+(1,5,x)
+-- SELECT 1
+
+> execute p3
+id:int4 | a:int4 | b:text
+1 | 5 | x
+-- SELECT 1
+
+> execute p4
+row:record
+(1,5,x)
+-- SELECT 1
+
+> execute p5
+array_agg:user
+{"(1,5,x)"}
+-- SELECT 1
+
+> execute p6
+prw:user
+(1,5,x)
+-- SELECT 1
+
+> execute p7
+row_to_json:json
+{"id":1,"a":5,"b":"x"}
+-- SELECT 1
+
+> execute q1
+c:user
+(1,a)
+-- SELECT 1
+
+> execute q2
+row:record
+("(1,a)")
+-- SELECT 1
+
+> alter table prw rename a to a2
+-- ALTER TABLE
+
+> execute p1
+row:record
+("(1,5,x)")
+-- SELECT 1
+
+> execute p2
+prw:user
+(1,5,x)
+-- SELECT 1
+
+> execute p3
+ERROR 0A000: cached plan must not change result type
+
+> execute p4
+row:record
+(1,5,x)
+-- SELECT 1
+
+> execute p5
+array_agg:user
+{"(1,5,x)"}
+-- SELECT 1
+
+> execute p6
+prw:user
+(1,5,x)
+-- SELECT 1
+
+> execute p7
+row_to_json:json
+{"id":1,"a2":5,"b":"x"}
+-- SELECT 1
+
+> alter table prw add c int default 7
+-- ALTER TABLE
+
+> execute p1
+row:record
+("(1,5,x,7)")
+-- SELECT 1
+
+> execute p2
+prw:user
+(1,5,x,7)
+-- SELECT 1
+
+> execute p3
+ERROR 0A000: cached plan must not change result type
+
+> execute p4
+row:record
+(1,5,x,7)
+-- SELECT 1
+
+> execute p5
+array_agg:user
+{"(1,5,x,7)"}
+-- SELECT 1
+
+> execute p6
+prw:user
+(1,5,x,7)
+-- SELECT 1
+
+> execute p7
+row_to_json:json
+{"id":1,"a2":5,"b":"x","c":7}
+-- SELECT 1
+
+> create index on prw(id)
+-- CREATE INDEX
+
+> execute p1
+row:record
+("(1,5,x,7)")
+-- SELECT 1
+
+> execute p2
+prw:user
+(1,5,x,7)
+-- SELECT 1
+
+> execute p5
+array_agg:user
+{"(1,5,x,7)"}
+-- SELECT 1
+
+> alter table prw alter a2 type bigint
+-- ALTER TABLE
+
+> execute p1
+row:record
+("(1,5,x,7)")
+-- SELECT 1
+
+> execute p2
+prw:user
+(1,5,x,7)
+-- SELECT 1
+
+> execute p3
+ERROR 0A000: cached plan must not change result type
+
+> execute p4
+row:record
+(1,5,x,7)
+-- SELECT 1
+
+> execute p5
+array_agg:user
+{"(1,5,x,7)"}
+-- SELECT 1
+
+> execute p6
+prw:user
+(1,5,x,7)
+-- SELECT 1
+
+> execute p7
+row_to_json:json
+{"id":1,"a2":5,"b":"x","c":7}
+-- SELECT 1
+
+> alter table prw drop c
+-- ALTER TABLE
+
+> execute p1
+row:record
+("(1,5,x)")
+-- SELECT 1
+
+> execute p2
+prw:user
+(1,5,x)
+-- SELECT 1
+
+> execute p3
+ERROR 0A000: cached plan must not change result type
+
+> execute p5
+array_agg:user
+{"(1,5,x)"}
+-- SELECT 1
+
+> execute p7
+row_to_json:json
+{"id":1,"a2":5,"b":"x"}
+-- SELECT 1
+
+> alter type prc add attribute z int
+-- ALTER TYPE
+
+> execute q1
+c:user
+(1,a,)
+-- SELECT 1
+
+> execute q2
+row:record
+("(1,a,)")
+-- SELECT 1
+
+> alter type prc rename attribute x to w
+-- ALTER TYPE
+
+> execute q1
+c:user
+(1,a,)
+-- SELECT 1
+
+> execute q2
+row:record
+("(1,a,)")
+-- SELECT 1
+
+> create table prv(m numeric(6,2))
+-- CREATE TABLE
+
+> prepare p8 as select m from prv
+-- PREPARE
+
+> execute p8
+m:numeric
+-- SELECT 0
+
+> alter table prv alter m type numeric(8,2)
+-- ALTER TABLE
+
+> execute p8
+ERROR 0A000: cached plan must not change result type
+
+> alter table prv alter m type text
+-- ALTER TABLE
+
+> execute p8
+ERROR 0A000: cached plan must not change result type
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop table prw, pru, prv
+-- DROP TABLE
+
+> drop type prc
+-- DROP TYPE
+
