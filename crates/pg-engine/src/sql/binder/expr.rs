@@ -8998,7 +8998,7 @@ impl Binder<'_, '_> {
             || !fdef.config.is_empty()
             || (fdef.security_definer && !by_statement && self.owner_path_differs(fdef))
             || (fdef.language == "sql" && crate::sql::parse::body_runs_by_statement(fdef))
-            || (!by_statement && crate::sql::parse::void_query(fdef))
+            || (!by_statement && crate::sql::parse::void_query(fdef, &self.cat))
             || (!by_statement && fdef.language == "sql" && self.body_writes_ruled_table(fdef))
             || (fdef.language == "sql" && !inline && self.bodies.contains(&fdef.oid))
         {
@@ -10088,7 +10088,7 @@ impl Binder<'_, '_> {
             });
         };
         // (Run when called, it says itself where it is.)
-        if crate::sql::parse::body_runs_by_statement(f) || crate::sql::parse::void_query(f) || self.body_writes_ruled_table(f) {
+        if crate::sql::parse::body_runs_by_statement(f) || crate::sql::parse::void_query(f, &self.cat) || self.body_writes_ruled_table(f) {
             return None;
         }
         let body = stmts.first().and_then(|s| s.stmt.as_deref());
