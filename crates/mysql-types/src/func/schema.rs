@@ -184,7 +184,7 @@ impl<'a> Validator<'a> {
 
     /// (The deepest document needs more than a function is given: a megabyte unoptimised.)
     fn apply(&mut self, schema: &'a Json, value: &Json, depth: usize) -> Checked {
-        stacker::maybe_grow(256 << 10, 2 << 20, || self.apply_here(schema, value, depth))
+        crate::on_stack(256 << 10, 2 << 20, || self.apply_here(schema, value, depth))
     }
 
     fn apply_here(&mut self, schema: &'a Json, value: &Json, depth: usize) -> Checked {

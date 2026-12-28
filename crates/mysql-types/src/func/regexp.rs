@@ -46,7 +46,7 @@ const FAR: usize = 32 << 20;
 /// crate takes up to 250 levels, each of them some 18 KB of its frames, unoptimised.
 pub(super) fn roomy<T>(pattern: &str, f: impl FnOnce() -> T) -> T {
     let least = (128 << 10) + pattern.len().min(250) * if cfg!(debug_assertions) { 36 << 10 } else { 12 << 10 };
-    stacker::maybe_grow(least, least + (64 << 10), f)
+    crate::on_stack(least, least + (64 << 10), f)
 }
 
 /// About how many places a pattern has.

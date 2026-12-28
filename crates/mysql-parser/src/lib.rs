@@ -107,17 +107,19 @@ pub fn rows(sql: &Bytes, mode: &Mode, most: usize, room: Room<'_>) -> Result<(Ve
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left: levels are
 /// bounded ([`Mode::max_depth`]), but what is left of a worker's 2 MiB when we are called isn't known.
+#[track_caller]
 fn deeper<T>(f: impl FnOnce() -> T) -> T {
     // Twice what is taken until the next level asks, unoptimised. The most isn't what one parses with (some 60 KB): a level
     // that fails drops what it had made, as high as a tree can be.
     const LEFT: usize = 512 << 10;
     // Tests see to that (`ROLL_STACK=tight`): every level gets the half, and whoever takes more ends there.
     #[cfg(debug_assertions)]
-    if *TIGHT {
-        return stacker::grow(LEFT / 2, f);
+    if let Some(mode) = watched::MODE.as_deref() {
+        return watched::stack(mode, std::panic::Location::caller(), LEFT, 4 << 20, f);
     }
     stacker::maybe_grow(LEFT, 4 << 20, f)
 }
 
 #[cfg(debug_assertions)]
-static TIGHT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("ROLL_STACK").is_some_and(|v| v == "tight"));
+#[path = "../../mysql-engine/src/measured.rs"]
+mod watched;

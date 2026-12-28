@@ -48,3 +48,16 @@ pub use types::{Kind, Type};
 pub use value::{Row, Value};
 pub use work::{Host, Work};
 pub use zone::Zone;
+
+#[cfg(debug_assertions)]
+#[path = "../../mysql-engine/src/measured.rs"]
+mod watched;
+
+#[track_caller]
+pub(crate) fn on_stack<T>(least: usize, more: usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(debug_assertions)]
+    if let Some(mode) = watched::MODE.as_deref() {
+        return watched::stack(mode, std::panic::Location::caller(), least, more, f);
+    }
+    stacker::maybe_grow(least, more, f)
+}

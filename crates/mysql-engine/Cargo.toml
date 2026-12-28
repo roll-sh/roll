@@ -26,6 +26,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 mysql-proto = { path = "../mysql-proto" }
 mysql-server = { path = "../mysql-server" }
 pg-storage = { path = "../pg-storage" }

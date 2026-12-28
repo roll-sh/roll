@@ -66,7 +66,7 @@ async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<S
     // What could be made can be used, however high it is.
     let mut made = false;
     for (sql, works) in statements {
-        if std::env::var_os("ROLL_STACK").is_some() {
+        if true {
             // What was running when the process ended is what one wants to know.
             eprintln!("{of}: {}", sql.chars().take(90).collect::<String>());
         }
@@ -90,6 +90,9 @@ async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<S
 }
 
 async fn all(cases: Vec<(String, Vec<(String, bool)>)>) {
+    if std::env::var_os("LIST").is_some() { for c in &cases { println!("CASE {}", c.0); } return }
+    let only = std::env::var("ONLY").ok();
+    let cases: Vec<_> = cases.into_iter().filter(|c| only.as_ref().is_none_or(|o| *o == c.0)).collect();
     let s = std::sync::Arc::new(Server::start().await);
     s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT); INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'); CREATE TABLE k (id INT PRIMARY KEY, n INT); INSERT INTO k VALUES (1, 1)").await;
     let mut tasks = tokio::task::JoinSet::new();
@@ -108,8 +111,11 @@ async fn all(cases: Vec<(String, Vec<(String, bool)>)>) {
     assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn expressions() {
+#[test]
+fn expressions() {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(say_where).build().unwrap().block_on(async { tokio::spawn(expressions_()).await.unwrap() })
+}
+async fn expressions_() {
     let mut cases = Vec::new();
     for (i, (open, close)) in EXPRESSIONS.iter().enumerate() {
         for (j, depth) in depths(|n| format!("SELECT {}", around(open, "1", close, n))).into_iter().enumerate() {
@@ -125,8 +131,11 @@ async fn expressions() {
     all(cases).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn queries_and_programs() {
+#[test]
+fn queries_and_programs() {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(say_where).build().unwrap().block_on(async { tokio::spawn(queries_and_programs_()).await.unwrap() })
+}
+async fn queries_and_programs_() {
     let mut cases = Vec::new();
     for (i, (open, close)) in QUERIES.iter().enumerate() {
         // (More than 63 are too many for the binder, also where the parser takes them.)
@@ -172,8 +181,11 @@ async fn queries_and_programs() {
 }
 
 /// Definitions that name each other: the text of each is short.
-#[tokio::test(flavor = "multi_thread")]
-async fn definitions_of_definitions() {
+#[test]
+fn definitions_of_definitions() {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(say_where).build().unwrap().block_on(async { tokio::spawn(definitions_of_definitions_()).await.unwrap() })
+}
+async fn definitions_of_definitions_() {
     let mut views = vec![("CREATE VIEW x0 AS SELECT id, n FROM t".to_string(), true)];
     let mut merged = vec![("CREATE VIEW u0 AS SELECT id, n FROM t; CREATE VIEW o0 AS SELECT id FROM t".to_string(), true)];
     // Each names the one before three times: as one expression the last would have 3^26 parts.
@@ -267,5 +279,33 @@ async fn nothing_doubles_with_each_level() {
         late.join().unwrap();
         println!("{:.1?} {}", began.elapsed(), sql.chars().take(60).collect::<String>());
         assert!(!said.starts_with("1317"), "{sql}");
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn on_overflow(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    unsafe extern "C" {
+        fn _Unwind_Backtrace(f: extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> i32, arg: *mut libc::c_void) -> i32;
+        fn _Unwind_GetIP(c: *mut libc::c_void) -> usize;
+        fn _Unwind_GetCFA(c: *mut libc::c_void) -> usize;
+    }
+    extern "C" fn one(c: *mut libc::c_void, _: *mut libc::c_void) -> i32 {
+        unsafe { eprintln!("F {:x} {:x}", _Unwind_GetIP(c), _Unwind_GetCFA(c)) };
+        0
+    }
+    eprintln!("AT {:x}", on_overflow as *const () as usize);
+    unsafe { _Unwind_Backtrace(one, std::ptr::null_mut()); libc::_exit(3) }
+}
+
+fn say_where() {
+    unsafe {
+        let size = 64 << 20;
+        let at = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        let alt = libc::stack_t { ss_sp: at, ss_flags: 0, ss_size: size };
+        assert_eq!(libc::sigaltstack(&alt, std::ptr::null_mut()), 0);
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = on_overflow as *const () as usize;
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        for s in [libc::SIGSEGV, libc::SIGBUS] { libc::sigaction(s, &a, std::ptr::null_mut()); }
     }
 }

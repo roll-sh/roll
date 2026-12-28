@@ -25,54 +25,8 @@ fn stack_at<T>(_at: &'static Location<'static>, least: usize, more: usize, f: im
 }
 
 #[cfg(debug_assertions)]
-mod watched {
-    use std::collections::HashMap;
-    use std::panic::Location;
-    use std::sync::{LazyLock, Mutex};
-
-    pub static MODE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("ROLL_STACK").ok().filter(|m| m == "tight" || m == "measure"));
-    /// Who asked: how often, and the most that was taken.
-    type Known = HashMap<&'static Location<'static>, (usize, usize)>;
-    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
-    /// So much right below isn't looked at: the frames of what looks are there.
-    const NEAR: usize = 16 << 10;
-    const PAINT: u8 = 0xa5;
-
-    pub fn stack<T>(mode: &str, at: &'static Location<'static>, least: usize, more: usize, f: impl FnOnce() -> T) -> T {
-        if mode == "tight" {
-            return stacker::grow(least / 2, f);
-        }
-        let times = {
-            let mut known = KNOWN.lock().unwrap();
-            let k = known.entry(at).or_default();
-            k.0 += 1;
-            k.0
-        };
-        // Each has a stack of its own: what is taken there is taken by this step alone.
-        stacker::grow(more, || {
-            if times > 40 && times % 512 != 0 {
-                return f();
-            }
-            let here = 0u8;
-            let top = std::ptr::from_ref(&here).cast_mut().wrapping_sub(NEAR);
-            let bottom = top.wrapping_sub(least);
-            // SAFETY: below this frame, and those of the calls here, is nothing yet, and `more` is more than `least`.
-            unsafe { std::ptr::write_bytes(bottom, PAINT, least) };
-            let out = f();
-            // SAFETY: the same bytes, whoever wrote to them has returned.
-            let below = unsafe { std::slice::from_raw_parts(bottom, least) };
-            let left = below.chunks(1024).take_while(|c| c.iter().all(|b| *b == PAINT)).count() * 1024;
-            let took = NEAR + least - left.min(least);
-            let mut known = KNOWN.lock().unwrap();
-            let k = known.entry(at).or_default();
-            if took > least / 2 && took > k.1 + (8 << 10) {
-                k.1 = took;
-                eprintln!("ROLL_STACK {} KB of {} KB: {at}", took >> 10, least >> 10);
-            }
-            out
-        })
-    }
-}
+#[path = "measured.rs"]
+mod watched;
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left. A tree is at
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
