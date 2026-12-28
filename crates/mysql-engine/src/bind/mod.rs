@@ -351,6 +351,11 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Of a value that was sent: said each time it is, whatever was said of the text when it was prepared.
+    fn note_sent(&mut self, at: ast::Span, code: u16, message: String) {
+        self.notes.insert(at.start, (code, message.into()));
+    }
+
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
         Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, stored: false, described: BTreeMap::new(), first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }

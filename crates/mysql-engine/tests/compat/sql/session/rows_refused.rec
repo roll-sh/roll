@@ -1,0 +1,92 @@
+>>> a0545a56 s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, d DATE, ti TIME, m VARCHAR(20))
+  ok 0
+>>> e4ff8e36 s1 INSERT INTO t VALUES (1,1,1,'2024-01-01','10:00:00',''),(2,2,2,'2024-01-02','11:00:00',''),(3,NULL,3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f2ba5f83 s1 SET @x = 'abc', @one = 1, @two = 2, @day = '2024-01-01', @none = '2024-13-45'
+  ok 0
+>>> b3d94109 s1 PREPARE s FROM 'UPDATE t SET m = ''x'' WHERE (a, b) IN ((1, ?), (2, ?))'
+  ok 0 Statement prepared
+>>> efec35a0 s1 EXECUTE s USING @x, @two
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> 7700716a s1 EXECUTE s USING @one, @x
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> 54a1ea14 s1 EXECUTE s USING @one, @two
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 1aab31d5 s1 PREPARE s FROM 'UPDATE t SET m = ''y'' WHERE (a, b) IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 780072fd s1 EXECUTE s USING @one, @x
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> e0098957 s1 PREPARE s FROM 'UPDATE t SET m = ''y'' WHERE (a, d) IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 6f0a0a4a s1 EXECUTE s USING @day, @none
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> f99f264a s1 EXECUTE s USING @none, @day
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> 57fc9630 s1 EXECUTE s USING @x, @day
+  error 1292 22007 Incorrect datetime value: 'abc'
+>>> 65103b92 s1 EXECUTE s USING @day, @day
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7ff614e5 s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE (a + 0, d) IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 700a0bdd s1 EXECUTE s USING @day, @none
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> fa9f27dd s1 EXECUTE s USING @none, @day
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> c2788301 s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE (a + RAND() * 0, d) IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 6d0a0724 s1 EXECUTE s USING @day, @none
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> f79f2324 s1 EXECUTE s USING @none, @day
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> 7ad537fb s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE (a + RAND() * 0, b) IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 75006e44 s1 EXECUTE s USING @one, @x
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> bf421f00 s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE (a, d) = (7, ?)'
+  ok 0 Statement prepared
+>>> 70b975bc s1 EXECUTE s USING @none
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> 240cee6d s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE (a, d) <> (1, ?)'
+  ok 0 Statement prepared
+>>> 71b9774f s1 EXECUTE s USING @none
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> fedc53ee s1 PREPARE s FROM 'DELETE FROM t WHERE (a, ti) NOT IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 982a38b2 s1 EXECUTE s USING @none, @none
+  error 1292 22007 Truncated incorrect time value: '2024-13-45'
+>>> 03da059a s1 PREPARE s FROM 'DELETE FROM t WHERE a = 7 AND d = ?'
+  ok 0 Statement prepared
+>>> 72b978e2 s1 EXECUTE s USING @none
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> 0ac7213f s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE a + RAND() * 0 BETWEEN 1 AND ?'
+  ok 0 Statement prepared
+>>> 740d27da s1 EXECUTE s USING @x
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> c581365e s1 PREPARE s FROM 'UPDATE t SET m = ''z'' WHERE a + RAND() * 0 BETWEEN ? AND 0'
+  ok 0 Statement prepared
+>>> 750d296d s1 EXECUTE s USING @x
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> baf40419 s1 UPDATE t SET m = 'l' WHERE (a, d) IN ((1, '2024-01-01'), (7, '2024-13-45'))
+  error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 1
+>>> 73588a37 s1 UPDATE t SET m = 'l' WHERE (a, b) IN ((1, 1), (7, 'abc'))
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> 309dcd28 s1 UPDATE t SET m = 'l' WHERE (a + RAND() * 0, b) IN ((1, 1), (7, 'abc'))
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> 170eb1a4 s1 UPDATE t SET m = 'l' WHERE a + RAND() * 0 BETWEEN 5 AND 'abc'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 1c11ed6e s1 SELECT id, m FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# m var_string(80) charset 255 from test.t
+  = id | m
+  1 | y
+  2 | x
+  3 | 
+  rows 3
+>>> b40e6cc2 s1 PREPARE s FROM 'SELECT id FROM t WHERE (a, d) IN ((1, ?), (7, ?))'
+  ok 0 Statement prepared
+>>> 6e0a08b7 s1 EXECUTE s USING @day, @none
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-13-45'

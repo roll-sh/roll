@@ -775,6 +775,8 @@ async fn a_constant_beside_a_column_of_years_is_a_year() {
     // One that was computed is a number.
     assert_eq!(c.run("SELECT MAX(y) = 2001, MAX(y) = 1 FROM t WHERE y < 2002; SELECT y FROM t GROUP BY y HAVING MAX(y) = 1; SELECT y FROM t GROUP BY y HAVING y = 1").await, "1|0\n2001");
     assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
+    // A change takes one that is sent as the number it is.
+    assert_eq!(c.run("PREPARE p FROM 'DELETE FROM t WHERE y = ?'; EXECUTE p USING @a").await.lines().last(), Some("ok 0"));
 }
 
 /// What is computed with a quotient has the digits it doesn't show; a row that is kept hasn't.
@@ -2282,7 +2284,7 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     for (at, with, theirs) in [
         ("b = 9007199254740992e0", "", "6"), ("n = 9007199254740992e0", "", "6"), ("u = 9007199254740992e0", "", "6"), ("d = 9007199254740992e0", "", "6"), ("b > 9007199254740992e0", "", "5"), ("n > 9007199254740992e0", "", "5"), ("n < 9007199254740993e0", "", "1 7"), ("d > 9007199254740992e0", "", "5"),
         ("n IN (9007199254740992e0, 1)", "", "1 6"), ("d IN (9007199254740992e0, 1)", "", "1 6"), ("n BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("d BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("n + 0 = 9007199254740992e0", "", "5 6"), ("n <=> 9007199254740992e0", "", "6"), ("d = 0.1e0", "", "8"),
-        ("n = @r", "", "5 6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
+        ("n = @r", "", "6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
         ("dt <=> ?", "@x", ""), ("NOT dt <=> ?", "@x", "1 5 6 7 8"), ("NOT dt = ?", "@x", ""), ("dt <> ?", "@x", ""), ("dt IN (?, '2024-01-01')", "@x", "1"), ("da <=> ?", "@x", ""), ("ti <=> ?", "@x", ""), ("NOT ti <=> ?", "@x", "1 5 6 7 8"), ("ti = ?", "@x", ""), ("ti > ?", "@x", ""), ("dt <=> ?", "@nothing", "6 8"),
         ("dt = NULL", "", ""), ("dt <=> NULL", "", "6 8"), ("b <=> NULL", "", "8"),
     ] {
@@ -2307,13 +2309,61 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
         }
     }
     // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
-    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = ''").await;
-    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2")] {
-        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = '', @nought = 0, @bare = '0'").await;
+    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2"), ("d > ?", "@nought", "1 2 3"), ("s > ?", "@nought", "1 2 3"), ("d >= ? AND d <= '2024-01-15'", "@nought", "2"), ("d BETWEEN ? AND '2024-01-15'", "@nought", "2"), ("d > ?", "@bare", "")] {
+        let said = c.run(&format!("PREPARE p FROM \"SELECT id FROM k WHERE {at} ORDER BY id\"; EXECUTE p USING {with}")).await;
         let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
         if ours != theirs {
             wrong += &format!("{at} {with}: {said}, not {theirs}\n");
         }
+    }
+    // Beside a time a number that is none is NULL, a text is what it begins with, and a change takes neither.
+    c.run("CREATE TABLE h (id INT PRIMARY KEY, ti TIME, KEY (ti)); INSERT INTO h VALUES (1, '00:00:01'), (2, '00:00:02'), (3, '23:00:00'), (4, NULL), (5, '00:00:00'), (6, '00:20:24'); SET @day = '2024-01-02', @iday = 20240102, @big = 9007199254740993, @i90 = 90, @i2 = 2, @d2 = 2.5, @m = -1").await;
+    for (at, with, theirs, deletes) in [
+        ("ti = ?", "@day", "6", ""), ("ti <> ?", "@day", "1 2 3 5", ""), ("ti <> ?", "@iday", "", ""), ("ti <> ?", "@big", "", ""), ("ti > ?", "@i90", "", ""), ("ti NOT IN (?, 1)", "@iday", "", ""), ("ti IN (?, 1)", "@big", "1", ""), ("ti BETWEEN ? AND 230000", "@day", "3 6", ""), ("NOT ti <=> ?", "@iday", "1 2 3 4 5 6", ""),
+        ("ti <> ?", "@i2", "1 3 5 6", "ok 4"), ("ti <> ?", "@d2", "1 2 3 5 6", "ok 5"), ("ti > ?", "@m", "1 2 3 5 6", "ok 5"), ("ti NOT IN (?, 1)", "@i2", "3 5 6", "ok 3"),
+    ] {
+        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM h WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        let gone = c.run(&format!("BEGIN; PREPARE p FROM 'DELETE FROM h WHERE {at}'; EXECUTE p USING {with}")).await;
+        c.run("ROLLBACK").await;
+        let right = if deletes.is_empty() { gone.lines().last().is_some_and(|l| l.starts_with("1292 ")) } else { gone.ends_with(deletes) };
+        if ours != theirs || !right {
+            wrong += &format!("{at} {with}: {said}, not {theirs}; {gone}\n");
+        }
+    }
+    // What is wrong with a value is said each time it is sent.
+    c.run("PREPARE p FROM 'SELECT id FROM k WHERE id = ?'").await;
+    for _ in 0..2 {
+        let said = c.run("EXECUTE p USING @x; SHOW WARNINGS").await;
+        if !said.contains("1292|Truncated incorrect INTEGER value: 'x'") {
+            wrong += &format!("a warning: {said}\n");
+        }
+    }
+    // A change ends when a row gets to a date, a time or bits that are none, and not before; at once for what is no number.
+    c.run("CREATE TABLE q (id INT PRIMARY KEY, n INT, d DATE, ti TIME, b BIT(8), k INT); INSERT INTO q VALUES (1, 1, '2024-01-01', '00:00:01', 1, 0), (2, 5, '2024-02-29', '10:00:00', 5, 0); CREATE TABLE qe LIKE q; CREATE TABLE qk LIKE q; ALTER TABLE qk ADD KEY (d), ADD KEY (ti); INSERT INTO qk SELECT * FROM q").await;
+    for column in ["d", "ti", "b", "n"] {
+        for (at, rows, empty) in [
+            ("{c} = ?", false, true), ("{c} <> ?", false, true), ("id = 9 AND {c} <> ?", true, true), ("{c} <> ? AND id = 9", true, true), ("id = 1 OR {c} <> ?", false, true), ("id > 0 OR {c} <> ?", true, true), ("IF(id > 0, 1, {c} <> ?)", true, true), ("{c} NOT BETWEEN '2024-01-01' AND ?", false, true),
+        ] {
+            if column != "d" && at.contains("BETWEEN") {
+                continue;
+            }
+            for (table, passes) in [("q", rows), ("qk", rows), ("qe", empty)] {
+                let sql = format!("UPDATE {table} SET k = k WHERE {}", at.replace("{c}", column));
+                let said = c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING @x")).await;
+                if said.lines().last().is_some_and(|l| l.starts_with("1292 ")) != (column == "n" || !passes) {
+                    wrong += &format!("{sql}: {said}\n");
+                }
+            }
+        }
+    }
+    if !c.run("PREPARE p FROM \"UPDATE q SET k = k WHERE d IN ('2024-01-01', ?)\"; EXECUTE p USING @x").await.lines().last().is_some_and(|l| l.starts_with("1292 ")) {
+        wrong += "a list that has the row's date and one that is none\n";
+    }
+    // One too small for a decimal isn't 0.
+    if c.run("SET @tiny = 1e-320; PREPARE p FROM 'SELECT 1 FROM k WHERE id - 1 = ? OR id = ?'; EXECUTE p USING @tiny, @tiny").await.contains('1') {
+        wrong += "1e-320 is 0\n";
     }
     // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
     c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;
@@ -2327,6 +2377,20 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     let time = c.run("PREPARE p FROM 'SELECT id FROM t WHERE ti = ?'; EXECUTE p USING @two").await;
     if !time.lines().any(|l| l == "8") {
         wrong += &format!("ti = '2abc': {time}\n");
+    }
+    // Past 17 digits a double's shortest text is another number: one that is written, or in a variable, is its own value, and
+    // one that is sent is that text's, as there. What no column can hold equals nothing.
+    c.run("CREATE TABLE g (id INT PRIMARY KEY, b BIGINT, KEY (b), u BIGINT UNSIGNED, KEY (u), f DECIMAL(30,0)); INSERT INTO g VALUES (1, 1234567890123456768, 9223372036854775808, 1234567890123456768), (2, 1234567890123456800, 18446744073709551615, 1234567890123456800), (3, 1234567890123456769, 9223372036854775809, 1234567890123456769), (4, 9223372036854775807, 1, 9223372036854775807), (5, -9223372036854775808, 0, 5); SET @id = 1234567890123456768e0, @p63 = 9223372036854775808e0, @p64 = 18446744073709551616e0").await;
+    for (at, with, theirs) in [
+        ("b = 1234567890123456768e0", "", "1"), ("b > 1234567890123456768e0", "", "2 3 4"), ("b <= 1234567890123456768e0", "", "1 5"), ("b = @id", "", "1"), ("b = ?", "@id", "2"), ("b > ?", "@id", "4"), ("b IN (?, 5)", "@id", "1"), ("b BETWEEN ? AND ?", "@id, @id", "1"), ("b + 0 = ?", "@id", "1 2 3"), ("(b, id) IN ((?, 1), (?, 2))", "@id, @id", "1"), ("b = 9223372036854775808e0", "", ""), ("b <= 9223372036854775808e0", "", "1 2 3 4 5"), ("b = -9223372036854775808e0", "", "5"),
+        ("u = 9223372036854775808e0", "", "1"), ("u > 9223372036854775808e0", "", "2 3"), ("u = @p63", "", "1"), ("u = 18446744073709551616e0", "", ""), ("u = @p64", "", ""), ("u = ?", "@p64", ""), ("u <= ?", "@p64", "1 2 3 4 5"), ("u > ?", "@p63", "2"), ("f = 1234567890123456768e0", "", "2"), ("f > 1234567890123456768e0", "", "4"),
+    ] {
+        let sql = format!("SELECT id FROM g WHERE {at} ORDER BY id");
+        let said = if with.is_empty() { c.run(&sql).await } else { c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
     }
     // A date among other things beside a text is the text it is.
     c.run("CREATE TABLE v (id INT PRIMARY KEY, v VARCHAR(30)); INSERT INTO v VALUES (1, '1'), (2, '2024-01-02'), (3, '2024-01-02 00:00:00'), (4, '20240102'), (6, 'x'), (7, NULL), (8, '2024-1-2'); SET @d = TIMESTAMP'2024-01-02 00:00:00', @a = DATE'2024-01-02'").await;
@@ -2372,7 +2436,7 @@ async fn a_chosen_enum_is_its_position_beside_a_number() {
 /// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order
 /// asked for: 8.4.13 goes by the index of the queue. (Its SELECT ... FOR UPDATE goes in order there, and waits.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_doesnt_wait_for_a_job_of_another_queue() {
+async fn a_worker_doesnt_wait_for_a_job_of_another_queue() {
     let s = Server::start().await;
     let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
     let mut wrong = String::new();
@@ -2386,6 +2450,19 @@ async fn a_change_doesnt_wait_for_a_job_of_another_queue() {
                 if !said.ends_with("ok 1") {
                     wrong += &format!("one of {of}, {level}: {sql}: {said}\n");
                 }
+            }
+        }
+        c.run("ROLLBACK; DROP TABLE j").await;
+    }
+    // Nor does a query of a small table; with 2,000 rows it does there, by some indexes.
+    for key in ["KEY (q, state, at)", "KEY (q, state)", "KEY (q)", "KEY (q), KEY (at)"] {
+        c.run(&format!("CREATE TABLE j (id INT PRIMARY KEY, q VARCHAR(9), state VARCHAR(9), at INT, {key}); INSERT INTO j SELECT n, IF(n % 2 = 1, 'a', 'b'), 'new', n FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 21) SELECT n FROM s) d; ANALYZE TABLE j")).await;
+        c.run("BEGIN; SELECT id FROM j WHERE id = 1 FOR UPDATE").await;
+        for level in ["REPEATABLE READ", "READ COMMITTED"] {
+            let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE")).await;
+            other.run("ROLLBACK").await;
+            if said.lines().last() != Some("2") {
+                wrong += &format!("{key}, {level}: {said}\n");
             }
         }
         c.run("ROLLBACK; DROP TABLE j").await;

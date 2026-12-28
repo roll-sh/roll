@@ -75,6 +75,15 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
+- **A client that closes its connection** while its statement runs ends that, as KILL would: it is rolled back, and what was
+  committed before stays. MySQL goes on computing for it, with its locks, until somebody uses KILL. Here the statement's own
+  task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
+  other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
+  next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
+  taken for one that left; if it has sent more ahead than the sockets take, it isn't noticed either when it does leave, until
+  that is read, because its end waits behind it (a reset is noticed). One that closes only its sending half is: MySQL would still send it the answer.
+  (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
+  as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
   let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
   its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
@@ -545,8 +554,36 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
-in both. A change that compares a text column with a date (`DELETE … WHERE v = ?` with a date) goes through here; MySQL
-refuses it with 1292 when any row it reads has a text that is no date. The rows found are the same.
+in both.
+
+**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with:
+a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
+stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
+BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
+doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it.
+That isn't copied.
+
+**What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
+changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
+operator value` isn't among them, whether the value is written, a variable or sent. Of 4,955 changes at random over such
+columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
+
+| Condition | MySQL refuses because |
+| --- | --- |
+| `ti IN (1e0, 0x32, da, f)`, `dt IN (dt, en, vb)`, `vb NOT IN (en, ts)`, `v IN (v, '25:61:00')` with a date's type on the left: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
+| `o.i NOT IN (o.ts, o.u, t.v, …)` | a text in the list is no number |
+| `i = da` between an integer and a DATE column, in a join, a list or a subquery (`u IN (SELECT da …)`) | the integer is no date |
+| `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
+| `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
+| `NULLIF(da, 2) <> v` | 2 is no date |
+| `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
+| a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
+| `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
+
+Queries over the same mixtures answer with other rows in 50 of 2,400 at random: a text or an ENUM column beside a date
+column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), and `i IN (SELECT da …)`. Compare columns of
+one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
+`tests/compat/sql/review`, and listed in `pending.txt`.
 
 ### What a function may take
 

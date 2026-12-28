@@ -1,0 +1,106 @@
+>>> 28b406d2 s1 CREATE TABLE k (id INT PRIMARY KEY, b BIGINT, n DECIMAL(8,2), f DOUBLE, s VARCHAR(9), y YEAR, z INT 
+  ok 0
+>>> ddbfb312 s1 INSERT INTO k VALUES (2, 2, 2, 2, '2', 2002, 0), (50, 50, 50, 50, '50', 2050, 0), (51, 51, 51, 51, '
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 1d2594a6 s1 SELECT id FROM k WHERE id = 0x32
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> 2751982c s1 SELECT id FROM k WHERE id = x'32'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> 9927548a s1 SELECT id FROM k WHERE id = 0b110010
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> 2331a959 s1 SELECT id FROM k WHERE b = 0x32
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> 1534dcaf s1 SELECT id FROM k WHERE b >= 0x32 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  51
+  rows 2
+>>> b5ca8f79 s1 SELECT id FROM k WHERE b IN (0x32, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> 443c5bc5 s1 SELECT id FROM k WHERE b BETWEEN 0x02 AND 0x32 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  50
+  rows 2
+>>> 27923be0 s1 SELECT id FROM k WHERE b = x'' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> 9726e278 s1 SELECT id FROM k WHERE b = (SELECT 0x32)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> f400e2e5 s1 SELECT id FROM k WHERE n = 0x32
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> a0dfa0cd s1 SELECT id FROM k WHERE f = 0x32
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> 30cf8c66 s1 SELECT id FROM k WHERE y = 0x32
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  50
+  rows 1
+>>> b2909f04 s1 SELECT id FROM k WHERE s = 0x32
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  rows 1
+>>> 5838fd1c s1 SELECT id FROM k WHERE id = _binary x'32'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  rows 1
+>>> ae43915f s1 SELECT id FROM k WHERE id = CONCAT(0x32)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  rows 1
+>>> 6110dd5a s1 SELECT id = 0x32, id + 0x32, CASE id WHEN 0x32 THEN 'yes' ELSE 'no' END FROM k ORDER BY id
+# id = 0x32 longlong(1) charset 63 not_null binary
+# id + 0x32 longlong(11) charset 63 not_null unsigned binary
+# CASE id WHEN 0x32 THEN 'yes' ELSE 'no' END var_string(12,31) charset 255 not_null
+  = id = 0x32 | id + 0x32 | CASE id WHEN 0x32 THEN 'yes' ELSE 'no' END
+  0 | 50 | no
+  0 | 52 | no
+  1 | 100 | yes
+  0 | 101 | no
+  rows 4
+>>> 60d0ade2 s1 UPDATE k SET z = 1 WHERE id = 0x32
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1e2c2685 s1 UPDATE k SET z = 0x32 WHERE id = 51
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 51fbf363 s1 DELETE FROM k WHERE b = 0x32
+  ok 1
+>>> 784b4e80 s1 SELECT id, z FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# z long(11) charset 63 from test.k
+  = id | z
+  0 | 0
+  2 | 0
+  51 | 50
+  rows 3
+>>> 43fb10cc s1 DROP TABLE k
+  ok 0

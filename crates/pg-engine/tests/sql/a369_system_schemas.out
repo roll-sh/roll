@@ -1,0 +1,259 @@
+> create role a369sy_u
+-- CREATE ROLE
+
+> create role a369sy_g
+-- CREATE ROLE
+
+> create role a369sy_m
+-- CREATE ROLE
+
+> grant a369sy_g to a369sy_m
+-- GRANT ROLE
+
+> create table a369sy_t (a int)
+-- CREATE TABLE
+
+> insert into a369sy_t values (1)
+-- INSERT 0 1
+
+> grant select on a369sy_t to public
+-- GRANT
+
+> create view a369sy_iv as select table_name from information_schema.tables where table_name = 'a369sy_t'
+-- CREATE VIEW
+
+> create view a369sy_cv as select relname from pg_catalog.pg_class where relname = 'a369sy_t'
+-- CREATE VIEW
+
+> grant select on a369sy_iv, a369sy_cv to public
+-- GRANT
+
+> create function a369sy_f() returns bigint language sql as 'select count(*) from information_schema.tables where false'
+-- CREATE FUNCTION
+
+> create function a369sy_d() returns bigint language sql security definer as 'select count(*) from information_schema.tables where false'
+-- CREATE FUNCTION
+
+> select nspname, nspacl from pg_namespace where nspname in ('information_schema', 'pg_catalog') order by 1
+nspname:name | nspacl:1034
+information_schema | {postgres=UC/postgres,=U/postgres}
+pg_catalog | {postgres=UC/postgres,=U/postgres}
+-- SELECT 2
+
+> grant usage on schema information_schema to a369sy_g
+-- GRANT
+
+> select nspname, nspacl from pg_namespace where nspname in ('information_schema', 'pg_catalog') order by 1
+nspname:name | nspacl:1034
+information_schema | {postgres=UC/postgres,=U/postgres,a369sy_g=U/postgres}
+pg_catalog | {postgres=UC/postgres,=U/postgres}
+-- SELECT 2
+
+> set role a369sy_u
+-- SET
+
+> select count(*) >= 0 as ok from information_schema.tables
+ok:bool
+t
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke usage on schema information_schema from public
+-- REVOKE
+
+> select nspname, nspacl from pg_namespace where nspname in ('information_schema', 'pg_catalog') order by 1
+nspname:name | nspacl:1034
+information_schema | {postgres=UC/postgres,a369sy_g=U/postgres}
+pg_catalog | {postgres=UC/postgres,=U/postgres}
+-- SELECT 2
+
+> set role a369sy_u
+-- SET
+
+> select count(*) >= 0 as ok from information_schema.tables
+ERROR 42501: permission denied for schema information_schema (at 33)
+
+> select 1::information_schema.cardinal_number
+ERROR 42501: permission denied for schema information_schema (at 11)
+
+> select 'information_schema.tables'::regclass
+ERROR 42501: permission denied for schema information_schema (at 8)
+
+> select to_regclass('information_schema.tables')
+ERROR 42501: permission denied for schema information_schema
+
+> select information_schema._pg_truetypid(null, null)
+ERROR 42501: permission denied for schema information_schema (at 8)
+
+> select has_schema_privilege('information_schema', 'usage'), has_table_privilege('a369sy_iv', 'select')
+has_schema_privilege:bool | has_table_privilege:bool
+f | t
+-- SELECT 1
+
+> select * from a369sy_iv
+table_name:name
+a369sy_t
+-- SELECT 1
+
+> select a369sy_f()
+ERROR 42501: permission denied for schema information_schema
+QUERY: select count(*) from information_schema.tables where false (at 22)
+CONTEXT: SQL function "a369sy_f" during inlining
+
+> select a369sy_d()
+a369sy_d:int8
+0
+-- SELECT 1
+
+> set search_path = information_schema, public
+-- SET
+
+> select count(*) >= 0 as ok from tables
+ERROR 42P01: relation "tables" does not exist (at 33)
+
+> select 1::cardinal_number
+ERROR 42704: type "cardinal_number" does not exist (at 11)
+
+> reset search_path
+-- RESET
+
+> prepare a369sy_q as select count(*) >= 0 as ok from information_schema.schemata
+ERROR 42501: permission denied for schema information_schema (at 53)
+
+> set role a369sy_m
+-- SET
+
+> select count(*) >= 0 as ok from information_schema.tables
+ok:bool
+t
+-- SELECT 1
+
+> prepare a369sy_p as select count(*) >= 0 as ok from information_schema.schemata
+-- PREPARE
+
+> execute a369sy_p
+ok:bool
+t
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke usage on schema information_schema from a369sy_g
+-- REVOKE
+
+> set role a369sy_m
+-- SET
+
+> select count(*) >= 0 as ok from information_schema.tables
+ERROR 42501: permission denied for schema information_schema (at 33)
+
+> reset role
+-- RESET
+
+> grant usage on schema information_schema to public
+-- GRANT
+
+> set role a369sy_u
+-- SET
+
+> select count(*) >= 0 as ok from information_schema.tables
+ok:bool
+t
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke usage on schema pg_catalog from public
+-- REVOKE
+
+> set role a369sy_u
+-- SET
+
+> select a from a369sy_t
+a:int4
+1
+-- SELECT 1
+
+> select pg_catalog.abs(1)
+ERROR 42501: permission denied for schema pg_catalog (at 8)
+
+> select abs(-1), 1 + 1 as two, 1::int4 as one
+abs:int4 | two:int4 | one:int4
+1 | 2 | 1
+-- SELECT 1
+
+> select 1::pg_catalog.int4
+ERROR 42501: permission denied for schema pg_catalog (at 11)
+
+> select 1::int
+ERROR 42501: permission denied for schema pg_catalog (at 11)
+
+> select 1 operator(pg_catalog.+) 1
+ERROR 42501: permission denied for schema pg_catalog (at 10)
+
+> select extract(year from date '2020-01-01')
+ERROR 42501: permission denied for schema pg_catalog (at 8)
+
+> select count(*) >= 0 as ok from pg_catalog.pg_class
+ERROR 42501: permission denied for schema pg_catalog (at 33)
+
+> select count(*) > 0 as ok from pg_class
+ok:bool
+t
+-- SELECT 1
+
+> select 'pg_class'::regclass, has_schema_privilege('pg_catalog', 'usage')
+regclass:regclass | has_schema_privilege:bool
+pg_class | f
+-- SELECT 1
+
+> select 'a' collate pg_catalog."C"
+ERROR 42501: permission denied for schema pg_catalog (at 12)
+
+> select * from a369sy_cv
+relname:name
+a369sy_t
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> grant usage on schema pg_catalog to public
+-- GRANT
+
+> set role a369sy_u
+-- SET
+
+> select pg_catalog.abs(-1), 1::int
+abs:int4 | int4:int4
+1 | 1
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select nspname, nspacl from pg_namespace where nspname in ('information_schema', 'pg_catalog') order by 1
+nspname:name | nspacl:1034
+information_schema | {postgres=UC/postgres,=U/postgres}
+pg_catalog | {postgres=UC/postgres,=U/postgres}
+-- SELECT 2
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop view a369sy_iv, a369sy_cv
+-- DROP VIEW
+
+> drop table a369sy_t
+-- DROP TABLE
+
+> drop function a369sy_f(), a369sy_d()
+-- DROP FUNCTION
+
+> drop role a369sy_u, a369sy_m, a369sy_g
+-- DROP ROLE
+

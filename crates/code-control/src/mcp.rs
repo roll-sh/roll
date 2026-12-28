@@ -774,7 +774,9 @@ pub fn tools() -> &'static [Value] {
 }
 
 /// Hours unused after which a sandbox a tool made is deleted, unless it says otherwise.
-const TEMPORARY_HOURS: u32 = 7 * 24;
+const UNUSED_HOURS: u32 = 3 * 24;
+/// Idle minutes after which a temporary one is.
+const TEMPORARY_MINUTES: u32 = 30;
 /// How long the sandbox tools wait for a command's end, and how much of its output they answer,
 /// unless they're told.
 const RUN_WAIT_S: u64 = 30;
@@ -1775,7 +1777,7 @@ fn every_tool() -> Vec<Value> {
             false,
         ),
         tool("list_agent_sandboxes", "List sandboxes", "The owner's sandboxes (machines roll runs for agents): each one's status, size, machine, price an hour (running and stopped), when it sleeps (idle_minutes) and when it's deleted unless used again (expires_at; null: kept), the sizes there are with theirs, and how many an owner may have.", json!({ "owner": owner.clone() }), &["owner"], true),
-        tool("create_agent_sandbox", "Create a sandbox", "Create and start a billable machine for builds, tests or an agent, with run_agent_sandbox_command to use it. Use list_agent_sandboxes for sizes and rates, and one you already made if it still fits. It sleeps by itself when nothing goes on, wakes for the next command, and is deleted once nobody has used it for 7 days. Delete it yourself with delete_agent_sandbox as soon as its work is done; pass keep only when the person asked for one that stays. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "name": s("Machine name: what it's for"), "size": s("Offered size name"), "keep": json!({ "type": "boolean", "description": "Never delete it by itself: only when the person asked for one that stays" }), "delete_after_hours": json!({ "type": "integer", "minimum": 1, "maximum": 8784, "description": "Delete it once nobody has used it this long (default 168, 7 days; 1 for one-time work)" }), "idle_minutes": json!({ "type": "integer", "minimum": 1, "maximum": 1440, "description": "Minutes with nothing going on until it sleeps (default 30; 5 for one-time work)" }) }), &["owner", "size"], false),
+        tool("create_agent_sandbox", "Create a sandbox", "Create and start a billable machine for builds, tests or an agent, with run_agent_sandbox_command to use it. Use list_agent_sandboxes for sizes and rates, and one you already made if it still fits. It sleeps by itself when nothing goes on, wakes for the next command, and is deleted once nobody has used it for 3 days. Pass temporary for work done in one sitting: it's deleted after 30 idle minutes instead of sleeping. Delete it yourself with delete_agent_sandbox as soon as its work is done; pass keep only when the person asked for one that stays. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "name": s("Machine name: what it's for"), "size": s("Offered size name"), "temporary": json!({ "type": "boolean", "description": "Delete it once nothing has gone on there for idle_minutes (default 30), instead of putting it to sleep" }), "keep": json!({ "type": "boolean", "description": "Never delete it by itself: only when the person asked for one that stays" }), "delete_after_hours": json!({ "type": "integer", "minimum": 1, "maximum": 8784, "description": "Delete it once nobody has used it this long (default 72, 3 days)" }), "idle_minutes": json!({ "type": "integer", "minimum": 1, "maximum": 1440, "description": "Minutes with nothing going on until it sleeps, or a temporary one is deleted (default 30)" }) }), &["owner", "size"], false),
         tool("start_agent_sandbox", "Start a sandbox", "Start the sandbox at its running rate. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("stop_agent_sandbox", "Stop a sandbox", "Interrupt running work and stop running charges. Storage may still cost money. A command starts it again. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("update_agent_sandbox", "Update a sandbox image", "Apply the current image, discarding processes or the sleep checkpoint. Keeps files and size. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
@@ -3197,16 +3199,21 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             if str_arg(args, "size").is_none() {
                 return Err(fail("Choose a size from list_agent_sandboxes."));
             }
-            let mut body = body_of(args, &["owner", "keep", "delete_after_hours"]);
+            let mut body = body_of(args, &["owner", "keep", "delete_after_hours", "temporary"]);
             if body.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size" | "idle_minutes"))) {
-                return Err(fail("Use only owner, name, size, keep, delete_after_hours and idle_minutes to create a sandbox."));
+                return Err(fail("Use only owner, name, size, temporary, keep, delete_after_hours and idle_minutes to create a sandbox."));
             }
             // What an agent makes goes by itself: an agent that forgets one, or ends before it
             // can clean up, leaves nothing behind.
-            match (args.get("keep").and_then(Value::as_bool), args.get("delete_after_hours").filter(|h| !h.is_null())) {
-                (Some(true), Some(_)) => return Err(fail("keep and delete_after_hours can't go together.")),
-                (Some(true), None) => {}
-                (_, hours) => body["temporary"] = json!({ "idle_hours": hours.unwrap_or(&json!(TEMPORARY_HOURS)) }),
+            let set = |k: &str| args.get(k).and_then(Value::as_bool) == Some(true);
+            match (set("temporary"), set("keep"), args.get("delete_after_hours").filter(|h| !h.is_null())) {
+                (true, false, None) => {
+                    let minutes = body.as_object_mut().and_then(|b| b.remove("idle_minutes")).filter(|m| !m.is_null());
+                    body["temporary"] = json!({ "idle_minutes": minutes.unwrap_or(json!(TEMPORARY_MINUTES)) });
+                }
+                (false, true, None) => {}
+                (false, false, hours) => body["temporary"] = json!({ "idle_hours": hours.unwrap_or(&json!(UNUSED_HOURS)) }),
+                _ => return Err(fail("Choose one of temporary, keep and delete_after_hours.")),
             }
             pass(c.post(&format!("/v1/code/agents/{}/sandboxes", seg(owner)), body).await)
         }

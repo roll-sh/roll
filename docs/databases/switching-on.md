@@ -7,9 +7,22 @@ them (README.md). None of it is done by the merge itself.
 
 Once a project has a card of kind `sqlite` or `mysql`, an older rolld can't read that project: it doesn't
 know the kind, and **fails the whole list of projects**, not only that one. So a rollback goes no further
-back than the first release that knows both kinds. Have that release on every node, and settled, before the
+back than the first release that knows both kinds, which is #3313's. Have that release on every node, and settled, before the
 products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its cards stay, its routes answer
 404.)
+
+- **Before a rollback behind #3313 both of these answer 0**, in the system database's `workspace` schema:
+
+  ```sql
+  SELECT count(*) FROM resources WHERE kind IN ('sqlite', 'mysql');
+  SELECT count(*) FROM deleted_resources WHERE kind IN ('sqlite', 'mysql');
+  ```
+
+  A row in the first breaks everybody's list of projects there. One in the second only breaks bringing back that deleted project.
+- **Both stay 0 until the day the products are named**: a server refuses such cards while a product is off
+  (`Workspace::not_yet`), by every way in.
+- From #3313 on a server leaves out a card of a kind it doesn't know, and everybody's list still answers. So the next new kind
+  doesn't have this problem.
 
 ## The template and the port
 

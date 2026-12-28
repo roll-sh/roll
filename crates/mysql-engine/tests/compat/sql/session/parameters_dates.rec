@@ -63,6 +63,38 @@
   1
   2
   rows 2
+>>> 4a9577f7 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  3
+  rows 2
+>>> 888bbb9e s1 SELECT id FROM k WHERE d >= ? AND d <= ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  3
+  rows 2
+>>> 84995e80 s1 SELECT id FROM k WHERE d > ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  rows 3
+>>> bb2b8fd0 s1 SELECT id FROM k WHERE t > ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  rows 3
+>>> 88311c85 s1 SELECT id FROM k WHERE d >= ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  rows 2
 >>> e6524640 s1 UPDATE k SET id = id + 10 WHERE d <=> ?
   error 1292 22007 Incorrect datetime value: ''
 >>> 7e6b6fd4 s1 SELECT id FROM k ORDER BY id

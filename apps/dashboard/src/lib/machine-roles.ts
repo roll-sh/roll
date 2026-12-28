@@ -149,16 +149,20 @@ export function matchesFilter(m: Pick<Machine, "appearance">, f: MachineFilter):
 /** The lifetimes the sheet and the new-sandbox popup offer. */
 export const IDLE_CHOICES = [1, 4, 24, 72, 168] as const;
 export const DEFAULT_LIFETIME: MachineLifetime = { idle_hours: 24 };
+/** A sandbox that goes as soon as it's idle: what a new temporary one starts with. */
+export const WHEN_IDLE = { idle_minutes: 30 } as const;
 
 export function lifetimeLabel(l: MachineLifetime): string {
   if ("at" in l) return `Delete at ${new Date(l.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
+  if ("idle_minutes" in l) return `Delete after ${l.idle_minutes} idle minutes`;
   const h = l.idle_hours;
   return `Delete ${h % 24 === 0 && h >= 48 ? `${h / 24} days` : h === 1 ? "an hour" : `${h} hours`} after last used`;
 }
 
-/** The card's quiet countdown: "goes in 3 h", "goes in 12 min", "waiting: …". */
-export function countdown(t: { expires_at: Millis; waiting?: string }, now: Millis): string {
+/** The card's quiet countdown: "goes in 3 h", "goes in 12 min", "goes after 30 idle min", "waiting: …". */
+export function countdown(t: { lifetime?: MachineLifetime; expires_at: Millis; waiting?: string }, now: Millis): string {
   if (t.waiting) return `waiting: ${t.waiting}`;
+  if (t.lifetime && "idle_minutes" in t.lifetime) return `goes after ${t.lifetime.idle_minutes} idle min`;
   const left = t.expires_at - now;
   if (left <= 0) return "going now";
   const min = Math.ceil(left / 60_000);

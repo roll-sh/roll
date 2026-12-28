@@ -340,8 +340,8 @@ async fn a_state_whose_answer_was_lost_doesnt_cost_what_it_let_go_of() {
     a_merge_whose_answer_is_lost(true).await;
 }
 
-/// Another state waits for its turn behind that one, of a flush or of a transaction too large for memory, and is stored after
-/// the database was given up. The parent's table is deleted in between.
+/// Another state waits for its turn behind that one, of a flush or of a transaction too large for memory. The database is
+/// given up, and it isn't stored any more. The parent's table is deleted in between.
 async fn a_state_that_waited(large: bool) {
     let mut p = Play::new(true).await;
     let db = p.two.open("mysql/b").await.unwrap();
@@ -391,7 +391,7 @@ async fn a_state_that_waited(large: bool) {
     p.way.heard_again();
     let waited = waits.await.unwrap();
     let _ = more.await.unwrap();
-    assert!(number().await > lost, "the state that waited isn't stored: {waited:?}");
+    assert!(matches!(waited, Err(Error::Gone(_))) && number().await == lost, "the state that waited is stored: {waited:?}");
     let (db, gave_up) = p.go_on(db).await;
     println!("large {large}: opened again: {gave_up}; the state that waited: {waited:?}; it names {:?}", p.named().await);
     assert!(!p.named().await.contains(&first), "it names what the one before let go of");

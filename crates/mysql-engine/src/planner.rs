@@ -6,7 +6,7 @@
 
 use crate::catalog::{IndexKind, Table};
 use crate::exec::spill::Kept;
-use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
+use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Wait, Window};
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
@@ -786,7 +786,7 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
 /// and then whether one value of the column at most equals it. (Beside a double an integer is one too, and past 2^53
 /// several are the same one.)
 fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
-    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
+    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) || other.any(&mut |e| matches!(e.kind, ExprKind::Refused(_))) {
         return None;
     }
     // Nothing equals it, whatever is compared, or what is NULL.
@@ -904,10 +904,13 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             let narrow = choices.iter().any(|c| !full(c));
             let (query, lets_go) = f.looks.as_ref().map_or((false, false), |(looks, _)| (looks.query, looks.lets_go));
             let asked = choices.iter().filter(|c| !c.stops).map(|c| c.reads).reduce(f64::min).unwrap_or(f64::MAX);
+            // Passing a row that somebody else has locked is a wait, for a job of another queue perhaps, but not with SKIP
+            // LOCKED. The server risks it too where the other way has many rows; where they are few, neither does.
+            let passes = lock.is_some_and(|l| l.wait == Wait::Skip) || asked >= 100.0;
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
                 (Some(l), Some(about)) => {
                     let worst = (c.reads - about.min(c.reads) + l).min(c.reads);
-                    match query {
+                    match query && passes {
                         // It takes time to pass rows, but no locks: as long as that isn't much more than the other way.
                         true if lets_go && worst <= 3.0 * asked => l.min(worst),
                         // Where it is about the same at worst, it is mostly less.

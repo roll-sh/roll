@@ -904,3 +904,332 @@ comment on language plpgsql is 'x'
     lo cr ow mem noi so: 42501 must be owner of language plpgsql
 comment on subscription nono is 'x'
     lo cr ow mem noi so: 42704 subscription "nono" does not exist
+alter extension hstore add table sc.t
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER EXTENSION
+alter extension hstore add foreign table sc.ft
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: ALTER EXTENSION
+alter extension hstore add view sc.v
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: ALTER EXTENSION
+alter extension hstore add materialized view sc.mv
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: ALTER EXTENSION
+alter extension hstore add sequence sc.sq
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.ty
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.en
+    lo cr noi so: 42501 must be owner of type sc.en
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.rg
+    lo cr noi so: 42501 must be owner of type sc.rg
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.bt
+    lo cr noi so: 42501 must be owner of type sc.bt
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.sh
+    lo cr noi so: 42501 must be owner of type sc.sh
+    ow mem: ALTER EXTENSION
+alter extension hstore add type sc.dm
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER EXTENSION
+alter extension hstore add domain sc.dm
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER EXTENSION
+alter extension hstore add function sc.f()
+    lo cr noi so: 42501 must be owner of function sc.f
+    ow mem: ALTER EXTENSION
+alter extension hstore add procedure sc.pr()
+    lo cr noi so: 42501 must be owner of procedure sc.pr
+    ow mem: ALTER EXTENSION
+alter extension hstore add routine sc.f()
+    lo cr noi so: 42501 must be owner of routine sc.f
+    ow mem: ALTER EXTENSION
+alter extension hstore add routine sc.pr()
+    lo cr noi so: 42501 must be owner of routine sc.pr
+    ow mem: ALTER EXTENSION
+alter extension hstore add aggregate sc.agg(int)
+    lo cr noi so: 42501 must be owner of aggregate sc.agg
+    ow mem: ALTER EXTENSION
+alter extension hstore add function sc.agg(int)
+    lo cr noi so: 42501 must be owner of function sc.agg
+    ow mem: ALTER EXTENSION
+alter extension hstore add operator sc.===(int, int)
+    lo cr noi so: 42501 must be owner of operator sc.===
+    ow mem: ALTER EXTENSION
+alter extension hstore add operator family sc.of using btree
+    lo cr noi so: 42501 must be owner of operator family btree.sc.of
+    ow mem: ALTER EXTENSION
+alter extension hstore add operator class sc.oc using btree
+    lo cr noi so: 42501 must be owner of operator class btree.sc.oc
+    ow mem: ALTER EXTENSION
+alter extension hstore add collation sc.co
+    lo cr noi so: 42501 must be owner of collation sc.co
+    ow mem: ALTER EXTENSION
+alter extension hstore add conversion sc.cv
+    lo cr noi so: 42501 must be owner of conversion sc.cv
+    ow mem: ALTER EXTENSION
+alter extension hstore add text search dictionary sc.di
+    lo cr noi so: 42501 must be owner of text search dictionary sc.di
+    ow mem: ALTER EXTENSION
+alter extension hstore add text search configuration sc.cf
+    lo cr noi so: 42501 must be owner of text search configuration sc.cf
+    ow mem: ALTER EXTENSION
+alter extension hstore add text search parser sc.pa
+    lo cr ow mem noi so: 42501 must be superuser
+alter extension hstore add text search template sc.tt
+    lo cr ow mem noi so: 42501 must be superuser
+alter extension hstore add schema s1
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: ALTER EXTENSION
+alter extension hstore add schema sc
+    lo cr ow mem noi: 42501 must be owner of schema sc
+    so: ALTER EXTENSION
+alter extension hstore add schema public
+    lo cr ow mem noi so: 42501 must be owner of schema public
+alter extension hstore add foreign data wrapper fd
+    lo cr ow mem noi so: 42501 must be owner of foreign-data wrapper fd
+alter extension hstore add server se
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: ALTER EXTENSION
+alter extension hstore add language la
+    lo cr noi so: 42501 must be owner of language la
+    ow mem: ALTER EXTENSION
+alter extension hstore add event trigger et
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+alter extension hstore add access method am
+    lo cr ow mem noi so: 42501 must be superuser
+alter extension hstore add cast (sc.en as int)
+    lo cr noi so: 42501 must be owner of type sc.en or type integer
+    ow mem: ALTER EXTENSION
+alter extension hstore add transform for sc.ty language plpgsql
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: ALTER EXTENSION
+alter extension hstore add view sc.t
+    lo cr ow mem noi so: 42809 "t" is not a view
+alter extension hstore add table sc.v
+    lo cr ow mem noi so: 42809 "v" is not a table
+alter extension hstore add sequence sc.t
+    lo cr ow mem noi so: 42809 "t" is not a sequence
+alter extension hstore add table sc.nope
+    lo cr ow mem noi so: 42P01 relation "sc.nope" does not exist
+alter extension hstore add view sc.nope
+    lo cr ow mem noi so: 42P01 relation "sc.nope" does not exist
+alter extension hstore add function sc.nope()
+    lo cr ow mem noi so: 42883 function sc.nope() does not exist
+alter extension hstore add type sc.nope
+    lo cr ow mem noi so: 42704 type "sc.nope" does not exist
+alter extension hstore add operator sc.=!=(int, int)
+    lo cr ow mem noi so: 42883 operator does not exist: integer sc.=!= integer
+alter extension hstore add cast (sc.dm as int)
+    lo cr ow mem noi so: 42704 cast from type sc.dm to type integer does not exist
+alter extension hstore add table pg_catalog.pg_class
+    lo cr ow mem noi so: 42501 must be owner of table pg_class
+alter extension hstore add function pg_catalog.now()
+    lo cr ow mem noi so: 42501 must be owner of function pg_catalog.now
+alter extension hstore add type int4
+    lo cr ow mem noi so: 42501 must be owner of type integer
+alter extension hstore add type int4[]
+    lo cr ow mem noi so: 42501 must be owner of type integer
+alter extension hstore add domain sc.en
+    lo cr ow mem noi so: 42809 "sc.en" is not a domain
+alter extension hstore add view pg_catalog.pg_roles
+    lo cr ow mem noi so: 42501 must be owner of view pg_roles
+alter extension hstore add schema pg_catalog
+    lo cr ow mem noi so: 42501 must be owner of schema pg_catalog
+alter extension hstore add language plpgsql
+    lo cr ow mem noi so: 42501 must be owner of language plpgsql
+alter extension hstore add collation "C"
+    lo cr ow mem noi so: 42501 must be owner of collation C
+alter extension hstore add index sc.ix
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add extension plpgsql
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add publication pu
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add database db1
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add role nw
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add tablespace pg_default
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add subscription nono
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop table sc.t
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: 55000 table sc.t is not a member of extension "hstore"
+alter extension hstore drop foreign table sc.ft
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: 55000 foreign table sc.ft is not a member of extension "hstore"
+alter extension hstore drop view sc.v
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: 55000 view sc.v is not a member of extension "hstore"
+alter extension hstore drop materialized view sc.mv
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: 55000 materialized view sc.mv is not a member of extension "hstore"
+alter extension hstore drop sequence sc.sq
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: 55000 sequence sc.sq is not a member of extension "hstore"
+alter extension hstore drop type sc.ty
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: 55000 type sc.ty is not a member of extension "hstore"
+alter extension hstore drop type sc.en
+    lo cr noi so: 42501 must be owner of type sc.en
+    ow mem: 55000 type sc.en is not a member of extension "hstore"
+alter extension hstore drop type sc.rg
+    lo cr noi so: 42501 must be owner of type sc.rg
+    ow mem: 55000 type sc.rg is not a member of extension "hstore"
+alter extension hstore drop type sc.bt
+    lo cr noi so: 42501 must be owner of type sc.bt
+    ow mem: 55000 type sc.bt is not a member of extension "hstore"
+alter extension hstore drop type sc.sh
+    lo cr noi so: 42501 must be owner of type sc.sh
+    ow mem: 55000 type sc.sh is not a member of extension "hstore"
+alter extension hstore drop type sc.dm
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: 55000 type sc.dm is not a member of extension "hstore"
+alter extension hstore drop domain sc.dm
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: 55000 type sc.dm is not a member of extension "hstore"
+alter extension hstore drop function sc.f()
+    lo cr noi so: 42501 must be owner of function sc.f
+    ow mem: 55000 function sc.f() is not a member of extension "hstore"
+alter extension hstore drop procedure sc.pr()
+    lo cr noi so: 42501 must be owner of procedure sc.pr
+    ow mem: 55000 function sc.pr() is not a member of extension "hstore"
+alter extension hstore drop routine sc.f()
+    lo cr noi so: 42501 must be owner of routine sc.f
+    ow mem: 55000 function sc.f() is not a member of extension "hstore"
+alter extension hstore drop routine sc.pr()
+    lo cr noi so: 42501 must be owner of routine sc.pr
+    ow mem: 55000 function sc.pr() is not a member of extension "hstore"
+alter extension hstore drop aggregate sc.agg(int)
+    lo cr noi so: 42501 must be owner of aggregate sc.agg
+    ow mem: 55000 function sc.agg(integer) is not a member of extension "hstore"
+alter extension hstore drop function sc.agg(int)
+    lo cr noi so: 42501 must be owner of function sc.agg
+    ow mem: 55000 function sc.agg(integer) is not a member of extension "hstore"
+alter extension hstore drop operator sc.===(int, int)
+    lo cr noi so: 42501 must be owner of operator sc.===
+    ow mem: 55000 operator sc.===(integer,integer) is not a member of extension "hstore"
+alter extension hstore drop operator family sc.of using btree
+    lo cr noi so: 42501 must be owner of operator family btree.sc.of
+    ow mem: 55000 operator family sc.of for access method btree is not a member of extension "hstore"
+alter extension hstore drop operator class sc.oc using btree
+    lo cr noi so: 42501 must be owner of operator class btree.sc.oc
+    ow mem: 55000 operator class sc.oc for access method btree is not a member of extension "hstore"
+alter extension hstore drop collation sc.co
+    lo cr noi so: 42501 must be owner of collation sc.co
+    ow mem: 55000 collation sc.co is not a member of extension "hstore"
+alter extension hstore drop conversion sc.cv
+    lo cr noi so: 42501 must be owner of conversion sc.cv
+    ow mem: 55000 conversion sc.cv is not a member of extension "hstore"
+alter extension hstore drop text search dictionary sc.di
+    lo cr noi so: 42501 must be owner of text search dictionary sc.di
+    ow mem: 55000 text search dictionary sc.di is not a member of extension "hstore"
+alter extension hstore drop text search configuration sc.cf
+    lo cr noi so: 42501 must be owner of text search configuration sc.cf
+    ow mem: 55000 text search configuration sc.cf is not a member of extension "hstore"
+alter extension hstore drop text search parser sc.pa
+    lo cr ow mem noi so: 42501 must be superuser
+alter extension hstore drop text search template sc.tt
+    lo cr ow mem noi so: 42501 must be superuser
+alter extension hstore drop schema s1
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: 55000 schema s1 is not a member of extension "hstore"
+alter extension hstore drop schema sc
+    lo cr ow mem noi: 42501 must be owner of schema sc
+    so: 55000 schema sc is not a member of extension "hstore"
+alter extension hstore drop schema public
+    lo cr ow mem noi so: 42501 must be owner of schema public
+alter extension hstore drop foreign data wrapper fd
+    lo cr ow mem noi so: 42501 must be owner of foreign-data wrapper fd
+alter extension hstore drop server se
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: 55000 server se is not a member of extension "hstore"
+alter extension hstore drop language la
+    lo cr noi so: 42501 must be owner of language la
+    ow mem: 55000 language la is not a member of extension "hstore"
+alter extension hstore drop event trigger et
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+alter extension hstore drop access method am
+    lo cr ow mem noi so: 42501 must be superuser
+alter extension hstore drop cast (sc.en as int)
+    lo cr noi so: 42501 must be owner of type sc.en or type integer
+    ow mem: 55000 cast from sc.en to integer is not a member of extension "hstore"
+alter extension hstore drop transform for sc.ty language plpgsql
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: 55000 transform for sc.ty language plpgsql is not a member of extension "hstore"
+alter extension hstore drop view sc.t
+    lo cr ow mem noi so: 42809 "t" is not a view
+alter extension hstore drop table sc.v
+    lo cr ow mem noi so: 42809 "v" is not a table
+alter extension hstore drop sequence sc.t
+    lo cr ow mem noi so: 42809 "t" is not a sequence
+alter extension hstore drop table sc.nope
+    lo cr ow mem noi so: 42P01 relation "sc.nope" does not exist
+alter extension hstore drop view sc.nope
+    lo cr ow mem noi so: 42P01 relation "sc.nope" does not exist
+alter extension hstore drop function sc.nope()
+    lo cr ow mem noi so: 42883 function sc.nope() does not exist
+alter extension hstore drop type sc.nope
+    lo cr ow mem noi so: 42704 type "sc.nope" does not exist
+alter extension hstore drop operator sc.=!=(int, int)
+    lo cr ow mem noi so: 42883 operator does not exist: integer sc.=!= integer
+alter extension hstore drop cast (sc.dm as int)
+    lo cr ow mem noi so: 42704 cast from type sc.dm to type integer does not exist
+alter extension hstore drop table pg_catalog.pg_class
+    lo cr ow mem noi so: 42501 must be owner of table pg_class
+alter extension hstore drop function pg_catalog.now()
+    lo cr ow mem noi so: 42501 must be owner of function pg_catalog.now
+alter extension hstore drop type int4
+    lo cr ow mem noi so: 42501 must be owner of type integer
+alter extension hstore drop type int4[]
+    lo cr ow mem noi so: 42501 must be owner of type integer
+alter extension hstore drop domain sc.en
+    lo cr ow mem noi so: 42809 "sc.en" is not a domain
+alter extension hstore drop view pg_catalog.pg_roles
+    lo cr ow mem noi so: 42501 must be owner of view pg_roles
+alter extension hstore drop schema pg_catalog
+    lo cr ow mem noi so: 42501 must be owner of schema pg_catalog
+alter extension hstore drop language plpgsql
+    lo cr ow mem noi so: 42501 must be owner of language plpgsql
+alter extension hstore drop collation "C"
+    lo cr ow mem noi so: 42501 must be owner of collation C
+alter extension hstore drop index sc.ix
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop extension plpgsql
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop publication pu
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop database db1
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop role nw
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop tablespace pg_default
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore drop subscription nono
+    lo cr ow mem noi so: 42P17 cannot add an object of this type to an extension
+alter extension hstore add table sc.t; drop extension hstore; select count(*) from sc.t
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: 42P01 relation "sc.t" does not exist
+alter extension hstore drop type xs.hstore
+    lo cr ow mem noi so: 42501 must be owner of type xs.hstore
+alter extension hstore drop function xs.akeys(xs.hstore)
+    lo cr ow mem noi so: 42501 must be owner of function xs.akeys
+alter extension plpgsql add table sc.t
+    lo cr ow mem noi so: 42501 must be owner of extension plpgsql
+alter extension plpgsql drop language plpgsql
+    lo cr ow mem noi so: 42501 must be owner of extension plpgsql
+alter extension nope add table sc.t
+    lo cr ow mem noi so: 42704 extension "nope" does not exist
+create extension citext schema xs; alter extension citext add table sc.t
+    lo ow mem noi so: 42501 permission denied to create extension "citext"
+    cr: 42501 must be owner of table t
+create extension citext schema xs; alter extension citext drop type xs.citext
+    lo ow mem noi so: 42501 permission denied to create extension "citext"
+    cr: 42501 must be owner of type xs.citext

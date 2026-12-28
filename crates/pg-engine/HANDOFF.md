@@ -42313,6 +42313,22 @@ decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a 
   items without them, as `Binder::writing` does. The rights and policies of the table such an item names are asked for the role that runs it. Golden a365_with_writes, with its control: the same writes once the policy lets the rows through.
 Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
 
+## A row updated by one part of a statement isn't deleted by another (agent 365, cand/a365-53, 2026-12-27)
+
+`WITH q AS (DELETE FROM t) UPDATE t SET ..` lost the rows it had updated: the statement's own part runs first, and the DELETE of a WITH (or a rule's DO ALSO) then met their new versions. The row-by-row DELETE leaves a row the statement has changed
+already (heap_delete's TM_SelfModified, `self_modified`); the one that defers its index entries, and the batches over it, took itself for the only writer. It is that only where nothing else in the statement writes (`DeleteNode::defers_entries`, `ExecCtx::after_running`).
+Open: through a view with an INSTEAD rule the statement's WITH runs before the rule's action, in 18.6 after it: where both write one row, the other one wins (`WITH q AS (UPDATE b ..) DELETE FROM v WHERE ..`).
+Golden a365_with_order.
+
+## Views over views don't double what planning takes (agent 365, cand/a365-56, 2026-12-27)
+
+- **A chain of views, each with the one below in an IN sub-select, took twice the memory with every view**: 20 of them ended the process, whatever statement_timeout said. An estimated plan (`ExNode`) of a join, a set operation or a grouping has its
+  other paths beside it (`alt`, `partial`, `partials`, `presort`, `safe_alt`), each with all that is below it, and theirs. Once such a node is made, the other paths three nodes below it and deeper go (`ExNode::decided_below`): what is above them has chosen.
+  A new field of `ExNode` that holds a node belongs in there.
+- Open: CREATE VIEW plans the whole of a chain (18.6 only analyzes it): joins cost seconds from the 20th on, GROUP BY over a join 1.7 times as much with each; a timeout ends it. Older: EXPLAIN names an outer semi join's key of a chain of three `a_1` for `a_2`, and
+  doesn't show the Subquery Scan over a view's HashAggregate under a Hash.
+Golden a365_view_chains.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
@@ -50338,3 +50354,60 @@ Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`m
 
 `FROM t a1 JOIN w a2 ON a2.x = a1.x AND EXISTS (.. u z1 WHERE z1.id = a1.x) WHERE a2.x IN (SELECT z2.x FROM u z2 WHERE z2.id = 4 AND z2.x = 1)` was XX000 on a checked build: "an index-only scan of u gives column x". `JoinMeta::kept` counts a semi join's right side after its left; the group has
 it elsewhere, so z2.x was taken for z1.x and handed up by a scan that hasn't it. Nothing read it. Golden `a368_semi_kept_columns`.
+
+## A COPY's tag before its commit, a walsender's CopyDone, a golden that hung on a pause (agent 371, cand/a371-21, 2026-12-27)
+
+- **"COPY 2" and then the error**: `COPY d FROM stdin` (and `COPY (INSERT .. RETURNING) TO STDOUT`) sent its tag before the implicit transaction committed, so a deferred constraint's violation, a serialization failure or a commit
+  that couldn't be written came after the client had been told it went well. psql and libpq take the tag for the result. The last statement of a simple query commits first now (`server.rs`, `outcome(.., last)`), as every other
+  statement did. With the extended protocol the commit is Sync's, as in 18.6.
+- A walsender reads what its client sends while it makes a slot, to see one that has gone. It read on after the client's CopyDone and refused the next command; that one ends the reading now, and after a stream nothing is read there
+  at all (streamingDoneReceiving).
+- Golden a162_stats_dead counts rows of the transactions not flushed yet: a pause of a second flushed them. It flushes them itself now.
+- The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
+Golden a371_copy_commit; logical_apply's test of CopyDone.
+**GRANT and REVOKE on the system schemas** (a369-0y, 2026-12-27). On information_schema and pg_catalog both start from initdb's rights (`acl::initial_acl`):
+PUBLIC's USAGE stays until it is revoked, and a revoke takes effect. A database where USAGE on one of them was granted to a role before this has stored that
+schema's rights without PUBLIC's: GRANT USAGE .. TO PUBLIC puts them back (golden `a369_system_schemas`).
+
+## What another session committed while CREATE EXTENSION ran was the extension's (agent 375, cand/a375-1, 2026-12-27; DATA LOSS)
+
+**What was wrong.** One session's tables, functions, types, any object, were members of an extension (pg_depend deptype 'e') that another session created at the time. DROP EXTENSION dropped them, tables with their rows; DROP TABLE refused
+("extension hstore requires it"); and pg_dump left them out without a word, rows too, as it does an extension's members. 12 of 12 rounds of ~30 tables beside CREATE EXTENSION hstore, 195 tables lost by DROP EXTENSION; 18.6: 0.
+
+**Cause.** `run_script` took for a script statement's objects what the transaction's catalog had after it and not before (`member_candidates`, twice). That was right while the catalog of a transaction with DDL stood still. Since such a
+transaction takes in what others commit at every statement and lock (`Txn::follow`), their new objects are in the difference too. PostgreSQL has no difference to take: each object's creation records it (recordDependencyOnCurrentExtension).
+Now what is in `Txn::catalog_base` is left out: the committed catalog the transaction last took in, so all others made is in it and nothing this transaction made. Looked at only if it moved during the statement. ALTER EXTENSION ... UPDATE
+runs the same code. What an event trigger makes during a script statement is still the extension's, as in 18.6.
+A difference of two catalogs of one transaction isn't what the statement did: ask the base as well. `event_trigger::any_new` is another such difference (the object ddl_command_end names for kinds without a rule of their own): not seen to go
+wrong (CREATE TABLE AS, ALTER TABLE, CREATE INDEX that waited beside others' commits name what 18.6 does), and only a report.
+
+**Databases that have it already.** `tools/extension-members.sql`, in each database, reads catalogs only: members in another schema than the extension's, and those of kinds no bundled extension makes, each with the `ALTER EXTENSION .. DROP ..` that lets it go
+(18.6's own way; the object stays as it is). Before any DROP EXTENSION, and before trusting a dump made since the extension was created. A function, type, view or operator in the extension's own schema can't be told from
+the extension's: its head says how to compare with a new database (`-v all=1`). No rows for a database with every bundled extension, here and on 18.6. An upgrade doesn't repair by itself: what somebody added with ALTER EXTENSION ... ADD looks the same.
+ALTER EXTENSION ... ADD / DROP takes a collation, a server, a foreign-data wrapper and an event trigger now, and a base type's array type goes with it (`ExecAlterExtensionContentsRecurse`): without them not all could be let go.
+
+**Open, older.** Array types of enums, domains, ranges and composites, and tables' row types, aren't members here (18.6 records them): only a count of pg_depend shows it.
+Tests: `an_extension_has_only_what_its_script_made` (tests/ddl_merge.rs), isolation spec roll-create-extension, golden a375_extension_members.
+
+## `(expr).*` in a view is written back column by column (agent 368, cand/a368-40, 2026-12-27)
+
+`pg_get_viewdef` of `CREATE VIEW v AS SELECT (t).* FROM t`, `(b.c).*` of a composite column, `(f(1)).*` of a function that returns a row: one column, `SELECT c AS u`, and the names of those after it shifted, without an error, so pg_dump restored another view. (The view itself answered right: it is run from what was
+written.) `ruleutils::bind_select` had `*` and `rel.*` only. Rules and BEGIN ATOMIC bodies too. Golden `a368_row_star_stored` makes each view again from its text. **Open**: `INSERT INTO l VALUES ((new.c).*)` in a rule is refused, 42804.
+
+## ALTER EXTENSION ... ADD / DROP asks who owns the object (agent 375, cand/a375-2, 2026-12-27; RIGHTS, DATA LOSS)
+
+**What was wrong.** Only the extension's owner was asked for, not the object's (`check_object_ownership`), for relations, routines, types, operators, schemas, text search dictionaries and configurations; for a conversion its schema's owner was let through too. A
+trusted extension needs no more than CREATE on the database, and an extension's members go with it: so its owner could have another role's objects dropped, tables with their rows. 16 of the 21 kinds asked for; 18.6: 0.
+**Now** `member_address` gives each object with a `Checked` (rights.rs), without which the command has no `Done`: a kind that isn't asked for doesn't compile. It asks as COMMENT does (`object_right`, check_object_ownership there too). A relation is locked
+SHARE UPDATE EXCLUSIVE first and looked at after that, and has to be of the kind the command says ("t" is not a view). Kinds that can't be members are 42P17 before anything else is looked at, as in 18.6.
+To let go what an earlier build recorded (`tools/extension-members.sql`) takes the object's owner who owns the extension as well, or a superuser, as in 18.6.
+**What was taken that way before**: `tools/extension-members.sql` lists every member that is another role's than the extension's owner's (or the initial superuser's, whose a trusted extension's objects are), in whatever schema, with the statement that
+lets it go: run it before the extension's owner drops the extension. That also finds more of what CREATE EXTENSION took beside other sessions (above).
+On purpose not 18.6's: adding a built-in object, a table's row type or an array type is 0A000 (it was taken and forgotten at the next DDL), and so is adding to plpgsql, which a superuser could.
+Tests: tests/data/object_rights.sql, "alter extension: add, drop": every kind from six logins, recorded from 18.6. Golden a375_extension_owner (and that DROP EXTENSION doesn't reach
+what was refused).
+
+**A scan asks its cheaper sub-select first** (a373-14, 2026-12-27; wrong errors, and seconds for milliseconds): create_scan_plan sorts a scan's quals by cost (order_qual_clauses), and a sub-plan costs what its plan does. The binder sorts them as it adds them, before a sub-select is planned (`qual_cost`: each one 1000), so two sub-selects kept the order they were written in. `.. WHERE (dear sub-select dividing by zero) > 0 AND (cheap one) < 0` raised where 18.6 answers, and the other way round answered where it raises. `Planner::order_scans` sorts again once the level is planned, only scans whose filter has a sub-select beside another condition, with `optimize::order_scan_quals`: under row security the levels keep their order. One of the random slow queries (103.496): 0.03 s of CPU, before cancelled at 40 s of statement time. Golden `a373_scan_order`. **Open**: with a policy 18.6 numbers the user's sub-plans before the policy's, ours after.
+**A range type's own SUBTYPE_DIFF** (a369-0r, 2026-12-27). `RangeDef::subdiff_fn` keeps the function's oid (`subdiff_function`): ANALYZE runs that one and
+pg_range shows it. A type made before has a name only: a function of the type's owner or a superuser is taken for it if no second one could be meant, else
+its length statistics are made without one, as for a type that has none. Golden `a369_range_subdiff`. A function is never to be found by its name alone.

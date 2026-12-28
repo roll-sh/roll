@@ -1,0 +1,24 @@
+-- A hexadecimal or bit literal beside a number is a number: 0x32 is 50, not the text 2.
+CREATE TABLE k (id INT PRIMARY KEY, b BIGINT, n DECIMAL(8,2), f DOUBLE, s VARCHAR(9), y YEAR, z INT DEFAULT 0, KEY (b), KEY (n), KEY (s));
+INSERT INTO k VALUES (2, 2, 2, 2, '2', 2002, 0), (50, 50, 50, 50, '50', 2050, 0), (51, 51, 51, 51, '51', 2051, 0), (0, 0, 0, 0, '', 2000, 0);
+SELECT id FROM k WHERE id = 0x32;
+SELECT id FROM k WHERE id = x'32';
+SELECT id FROM k WHERE id = 0b110010;
+SELECT id FROM k WHERE b = 0x32;
+SELECT id FROM k WHERE b >= 0x32 ORDER BY id;
+SELECT id FROM k WHERE b IN (0x32, 7) ORDER BY id;
+SELECT id FROM k WHERE b BETWEEN 0x02 AND 0x32 ORDER BY id;
+SELECT id FROM k WHERE b = x'' ORDER BY id;
+SELECT id FROM k WHERE b = (SELECT 0x32);
+SELECT id FROM k WHERE n = 0x32;
+SELECT id FROM k WHERE f = 0x32;
+SELECT id FROM k WHERE y = 0x32;
+SELECT id FROM k WHERE s = 0x32;
+SELECT id FROM k WHERE id = _binary x'32';
+SELECT id FROM k WHERE id = CONCAT(0x32);
+SELECT id = 0x32, id + 0x32, CASE id WHEN 0x32 THEN 'yes' ELSE 'no' END FROM k ORDER BY id;
+UPDATE k SET z = 1 WHERE id = 0x32;
+UPDATE k SET z = 0x32 WHERE id = 51;
+DELETE FROM k WHERE b = 0x32;
+SELECT id, z FROM k ORDER BY id;
+DROP TABLE k;

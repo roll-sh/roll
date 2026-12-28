@@ -349,6 +349,11 @@ pub fn initial_acl(kind: ObjKind, oid: u32, owner: u32) -> Acl {
         ObjKind::Table if oid < super::FIRST_USER_OID => {
             builtin_rel_acl(oid).unwrap_or_else(|| default_acl(kind, owner))
         }
+        // initdb's GRANT USAGE ON SCHEMA .. TO PUBLIC.
+        ObjKind::Schema if oid == super::PG_CATALOG_OID || oid == super::INFORMATION_SCHEMA_OID => {
+            let own = AclItem { grantee: owner, grantor: owner, privs: kind.all(), goptions: 0 };
+            vec![own, AclItem { grantee: 0, grantor: owner, privs: USAGE, goptions: 0 }]
+        }
         _ => default_acl(kind, owner),
     }
 }
@@ -1095,25 +1100,6 @@ impl Catalog {
         }
         let acl = match self.acl(kind, oid, 0) {
             Some(a) => a.clone(),
-            // pg_catalog and information_schema: everyone may look things up.
-            None if kind == ObjKind::Schema
-                && (oid == super::PG_CATALOG_OID || oid == super::INFORMATION_SCHEMA_OID) =>
-            {
-                vec![
-                    AclItem {
-                        grantee: owner,
-                        grantor: owner,
-                        privs: USAGE | CREATE,
-                        goptions: 0,
-                    },
-                    AclItem {
-                        grantee: 0,
-                        grantor: owner,
-                        privs: USAGE,
-                        goptions: 0,
-                    },
-                ]
-            }
             None => initial_acl(kind, oid, owner),
         };
         let (mut p, g) = self.aclmask(&acl, role, owner, db_owner);
