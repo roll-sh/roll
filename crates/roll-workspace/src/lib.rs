@@ -627,7 +627,8 @@ impl Workspace {
     /// registered. The project, its canvas, members and homes are kept apart to be restored
     /// ([`Workspace::restore`]); its pending invites end.
     pub fn delete(&self, scope: Scope<'_>, id: &str, request: &axum::http::request::Parts) -> Result<()> {
-        let project = self.get(scope, id)?;
+        // (With what it doesn't show whoever asks: that goes with it, or keeps it.)
+        let project = Project { resources: self.get(Scope::All, id)?.resources, ..self.get(scope, id)? };
         // The homes and the canvas the products' hooks were asked about: what came meanwhile (a create
         // placed in the project between them and this write) wasn't, so the delete is refused, never
         // left with something that lost its owner to a project that's gone. The canvas counts too:
@@ -1264,5 +1265,15 @@ mod tests {
             assert_eq!(refs(seen), ["rd-1"]);
         }
         assert_eq!(refs(ws.get(Scope::All, &id).unwrap()).len(), 2);
+        // It doesn't keep a member's project either, and what is asked before a delete is told of it.
+        let told = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let t = told.clone();
+        ws.before_delete(Box::new(move |d| {
+            t.lock().unwrap().extend(d.project.resources.iter().map(|r| r.r#ref.clone()));
+            Ok(())
+        }));
+        ws.delete(member, &id, &axum::http::Request::new(()).into_parts().0).unwrap();
+        told.lock().unwrap().sort();
+        assert_eq!(*told.lock().unwrap(), ["rd-1", "sq-1"]);
     }
 }

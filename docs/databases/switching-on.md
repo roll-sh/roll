@@ -78,6 +78,10 @@ its tokens and an admin's session have all of it. To everybody else it's a produ
 - **MCP lists none of its tools** to them and doesn't speak of it, and the token builder doesn't offer it.
 - **No card**: a member can't put one in a project, and doesn't see one that an admin put there. A project's events still name it,
   so keep the trial's databases in projects that only admins are in.
+- **No link to one**: a member can't link an admin's database in roll secrets or to a service of roll apps, which would hand
+  them its credentials. A link that they made before a product went back to a trial goes on.
+- **A project with an admin's card** can be deleted by who may, as with any other card. A database that is at home there keeps it, and
+  the answer names it.
 - **The dashboard** shows it to admins only. `GET /v1/info`, which anyone can read, has it under `trial` and not among `products`.
 - A database's own token or password works for whoever has it: handing one out is the admin's choice.
 

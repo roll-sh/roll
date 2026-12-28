@@ -140,10 +140,16 @@ Checks, in this order:
   can't reach it until it's on again**, so with customers on it this is for an emergency only.
 - While it's off nothing is purged from the trash, collected or billed. That goes on when it's on again.
 - The certificate isn't renewed while it's off. It's ordered anew when it's on again.
+- **Going back to an older build: `update Sqlite=false` first, always, and only then the build.** A build from before this page
+  doesn't know `ROLL_SQLITE_TRIAL`. With `sqlite` still in `ROLL_PRODUCTS` it opens roll sqlite to everybody. That holds for
+  `deploy/cloud/deploy.sh rollback` too, for as long as the release before is such a build.
 - **Never go back to a build before #3313** once a project has a card of a database: that build can't read anybody's list of
   projects ([switching-on.md](switching-on.md), "No way back behind the merge").
 
 ## 4. The trial
+
+All databases of the trial are in **one project whose members are all roll's admins**. In a project with others, members still
+read of its card in the project's events, and nobody else's work should hang on a trial.
 
 1. Turn deploys on again: `gh workflow enable deploy.yml`. Watch the first one, with a client that writes to a database of ours
    once a second: it's a swap, with two rolld on one node, which roll sqlite has done on one machine and never on the fleet.

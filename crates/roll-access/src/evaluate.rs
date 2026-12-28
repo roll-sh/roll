@@ -923,7 +923,7 @@ fn tried_out(access: &Access, method: &str, route: &str, req: &Request) -> Optio
     }
     let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |o| o.0.path());
     let product = catalog::find(method, route, path)?.row.product;
-    access.config.trial.iter().any(|t| t == product).then(|| roll_auth::product_off(product))
+    access.tried_out(product).then(|| roll_auth::product_off(product))
 }
 
 /// A signed-in person's request (not an admin's) on a route their session may call: on a member
@@ -2770,6 +2770,8 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
         let mut lent_env: Option<String> = None;
         let (found, rule) = match catalog::link_target(&l.kind) {
             None => ((Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)), None),
+            // (Its credentials would open what is off to them.)
+            Some((product, _)) if person && access.tried_out(product) => ((Outcome::Deny, product, l.action, l.r#ref.clone()), None),
             // A bot's turn: what the product says the bot may do now (its access, its person's and
             // asker's rights, read on every request), never a list kept on its grant.
             Some((product, rkind)) if let (Some((bot, grant)), Some(f)) = (turn, access.resolvers.turn_reach.get(product).cloned()) => {

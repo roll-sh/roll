@@ -1315,6 +1315,18 @@ impl Access {
         basis.as_ref().map_err(String::clone)?.as_ref().map_or(Ok(false), |b| ws.trusts_on_read(project, b, kind, r#ref).map_err(|e| e.to_string()))
     }
 
+    /// Whether `product` is only tried out ([`Config::trial`]): to a person who isn't roll's admin it's off.
+    pub(crate) fn tried_out(&self, product: &str) -> bool {
+        self.config.trial.iter().any(|t| t == product)
+    }
+
+    /// Whether `product` is off to whom a grant acts for (`user`: `None`, the operator's): it's only tried out, and they aren't
+    /// roll's admin as they are now, or nobody can tell. Asked where a person sets up something new, never of what they set up
+    /// before: that goes on when a product goes back to being tried out. Blocking.
+    pub fn off_to(&self, product: &str, user: Option<&str>) -> bool {
+        self.tried_out(product) && user.is_some_and(|u| !self.people.get().and_then(|p| p.person_now(u).ok().flatten()).is_some_and(|p| p.admin))
+    }
+
     /// Whether person `user`, as they are now, may `action` `product`'s resource `id`: they can still
     /// sign in, and their grant (their memberships' rules and what they own of the product, or
     /// everything for an admin account) allows it, resolved as a person's request is. What a
