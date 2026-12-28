@@ -101,6 +101,12 @@ export interface CanvasShape {
    */
   access?: { cards: readonly string[]; near: (card: string) => readonly string[]; under?: boolean };
   /**
+   * Arranged by project: the machines the projects run on (`near`: a machine's projects), roots too, in a
+   * column of their own between the access cards and the projects, each level with its first one (`placeHosts`).
+   * The projects keep to one column then, so their lines cross no card.
+   */
+  hosts?: { cards: readonly string[]; near: (card: string) => readonly string[] };
+  /**
    * More machines than one column shows (`FLEET`): they wrap whatever lines run to the access cards
    * (the canvas draws those only on request then), and the ones with no projects are tiles,
    * filling columns as wide as `Wraps.tiles`.
@@ -587,16 +593,23 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   const blocks: Block[] = [];
   const idle: Block[] = [];
   const tiles: Block[] = [];
+  const hosts = new Map<string, Block>();
+  const hosted = new Set(shape.hosts?.cards);
   // A machine working on another's project keeps to the blocks: its line there needs the clear channel.
   const linked = new Set(shape.shared?.map((x) => x.from));
   for (const r of tree.roots) {
     if (!claim(r)) continue;
     const b = lane(r);
+    if (hosted.has(r)) {
+      hosts.set(r, b);
+      continue;
+    }
     // One with a terminal opened to full size under it isn't a tile: every column would be that wide.
     if (shape.fleet && !linked.has(r) && !shape.level(r) && b.w <= TILE_W) tiles.push(b);
     else (b.at.length > 1 ? blocks : idle).push(b);
   }
-  const per = wraps.roots > 0 ? wraps.roots : Infinity;
+  // Projects beside their machines are always one under the other, however it was planned.
+  const per = hosted.size ? (horizontal ? Infinity : 1) : wraps.roots > 0 ? wraps.roots : Infinity;
   across.set(ROOTS, tiles.length || per < blocks.length + (idle.length ? 1 : 0) ? "grid" : !horizontal);
   const all = { at: [] as [string, Point][], routes: [] as [string, Point[]][] };
   // What's taken so far (world px).
@@ -625,7 +638,16 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   const gapX = horizontal ? g.depth : g.root;
   const gapY = g.root / 2;
   const widest = wraps.flow ? wraps.flow + Math.max(0, ...tree.roots.map((r) => size(r).w)) + g.depth : Infinity;
-  for (const b of idle) {
+  // Arranged by project, the ones with nothing in them fill rows after the rest, as they do under a machine.
+  const bare = idle.filter((b) => shape.level(b.at[0][0]) === "items");
+  let row = { x: 0, y: Math.max(0, ...placed.map((r) => r.y + r.h + g.lane)), h: 0 };
+  const across0 = Math.max(wraps.flow ?? 0, ...placed.map((r) => r.x + r.w));
+  for (const b of bare) {
+    if (row.x > 0 && (hosted.size || row.x + b.w > across0 + 0.5)) row = { x: 0, y: row.y + row.h + g.cellY, h: 0 };
+    put(b, row.x, row.y);
+    row = { x: row.x + b.w + g.cellX, y: row.y, h: Math.max(row.h, b.h) };
+  }
+  for (const b of idle.filter((x) => !bare.includes(x))) {
     const spots: Point[] = placed.length ? placed.flatMap((r) => [{ x: r.x, y: r.y + r.h + gapY }, { x: r.x + r.w + gapX, y: r.y }]) : [{ x: 0, y: 0 }];
     const low = Math.max(0, ...placed.map((r) => r.y + r.h));
     if (placed.length) spots.push({ x: 0, y: low + gapY });
@@ -678,6 +700,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
     const tail = own.length > 4 ? own.slice(-3) : [end];
     out.routes.set(`${from}>${to}`, simplify([start, { x, y: start.y }, { x, y: tail[0].y }, ...tail]));
   }
+  if (shape.hosts) placeHosts(out.positions, size, hosts, shape.hosts.near, !!shape.access?.under);
   if (shape.access) placeAccess(out.positions, size, shape.access);
   return out;
 }
@@ -694,8 +717,9 @@ export const PORT_Y = (h: number) => Math.min(Math.max(h / 2, 52), h - 14);
  * left side, leftward into the access card's right side at its header's middle. The flow reads
  * left to right: where models come from, the machine, its projects and agents.
  */
-export function linkCurve(a: Point, sa: Size, b: Point, sb: Size): [Point, Point, Point, Point] {
-  const p0 = { x: a.x, y: a.y + PORT_Y(sa.h) };
+export function linkCurve(a: Point, sa: Size, b: Point, sb: Size, kind?: string): [Point, Point, Point, Point] {
+  // A project's line to its machine leaves its header, level with the machine's: straight where they line up.
+  const p0 = { x: a.x, y: a.y + (kind === "runs" ? ANCHOR : PORT_Y)(sa.h) };
   const p3 = { x: b.x + sb.w, y: b.y + ANCHOR(sb.h) };
   const d = Math.max(48, Math.abs(p3.x - p0.x) / 2);
   return [p0, { x: p0.x - d, y: p0.y }, { x: p3.x + d, y: p3.y }, p3];
@@ -735,6 +759,28 @@ export function nearCurve(c: readonly Point[], p: Point, steps = 32): { d: numbe
 export const ACCESS_GAP = 112;
 /** Between two access cards in their column. */
 const ACCESS_STACK = 24;
+
+/** The gap between the machines and the projects that run on them: room for their lines. */
+export const HOST_GAP = 96;
+
+/** The machines' column (`CanvasShape.hosts`), left of everything laid out: in the order of their projects, each level with its first one where there's room; the ones with none last. `under`: after everything. */
+function placeHosts(positions: Map<string, Point>, size: (key: string) => Size, blocks: ReadonlyMap<string, Block>, near: (card: string) => readonly string[], under: boolean): void {
+  if (!blocks.size) return;
+  const r = bounds(positions, size);
+  const w = Math.max(...[...blocks.values()].map((b) => b.w));
+  const rows = [...blocks].map(([key, b], i) => {
+    const ys = near(key).flatMap((k) => (positions.has(k) ? positions.get(k)!.y + ANCHOR(size(k).h) - ANCHOR(size(key).h) : []));
+    return { b, i, first: Math.min(...ys), mean: ys.length ? ys.reduce((s, y) => s + y, 0) / ys.length : Infinity };
+  });
+  rows.sort((p, q) => (p.mean === q.mean ? p.i - q.i : p.mean - q.mean));
+  const x = !r ? 0 : under ? r.x : r.x - HOST_GAP - w;
+  let y = !r ? 0 : under ? r.y + r.h + ACCESS_STACK * 2 : r.y;
+  for (const { b, first } of rows) {
+    if (!under && first !== Infinity) y = Math.max(y, first);
+    for (const [k, p] of b.at) positions.set(k, { x: x + p.x, y: y + p.y });
+    y += b.h + ACCESS_STACK;
+  }
+}
 
 /** The access column's order: the gateway, then the org's pool, then endpoints. */
 const accessRank = (key: string) => (key === "a:gateway" ? 0 : key === "a:pool" ? 1 : 2);
@@ -814,12 +860,12 @@ export function fitPlan(positions: ReadonlyMap<string, Point>, size: (key: strin
 export const READABLE = 0.75;
 /** …and frames all of it down to this rather than cut it off. */
 export const STRETCH = 0.55;
-/** …and frames part of it down to this to keep what matters in view (titles read, details hide). */
+/** …and frames part of it down to this to keep what matters in view (titles read). */
 export const BRIEF_ZOOM = 0.55;
-/** …and no further so no column is cut at the right (below it details turn to bars), 24 px in from each side. */
+/** …and no further so no column is cut at the right , 24 px in from each side. */
 const ACROSS_FLOOR = BRIEF_ZOOM;
 const ACROSS_PAD = 24;
-/** A phone's Fit pressed again stops here: two columns of titles, never bars. */
+/** A phone's Fit pressed again stops here: two columns of titles. */
 export const PHONE_LEAST = 0.55;
 /** …or less on a narrow one, so its two columns fit whole, but not below this. */
 const PHONE_FLOOR = 0.45;
@@ -890,7 +936,8 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   let most = 1;
   for (const [k, n] of tree.nodes) if (shape.level(k) === "items") most = Math.max(most, n.children.length);
   const phone = room.w < 640;
-  const machines = new Set(tree.roots).size;
+  const hosts = shape.hosts?.cards ?? [];
+  const machines = new Set(tree.roots).size - hosts.length;
   // What a fleet lays out as blocks: machines with projects, or with a terminal open to full size.
   const wide = (k: string): boolean => !!tree.nodes.get(k)?.children.some((c) => tree.nodes.has(c) && (size(c).w > TILE_W || wide(c)));
   const busy = tree.roots.filter((r) => shape.level(r) || wide(r)).length;
@@ -903,7 +950,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   const chain = tree.roots.some((r) => tree.nodes.get(r)?.children.filter((c) => tree.nodes.has(c)).length === 1);
   // How wide the projects may run: what the screen has left of the access cards and the machines at
   // each zoom Fit might use (Fit again: any).
-  const column = shape.access?.under ? 0 : Math.max(0, ...(shape.access?.cards.map((k) => size(k).w + ACCESS_GAP) ?? []));
+  const column = shape.access?.under ? 0 : Math.max(0, ...(shape.access?.cards.map((k) => size(k).w + ACCESS_GAP) ?? [])) + Math.max(0, ...hosts.map((k) => size(k).w + HOST_GAP));
   const machine = Math.max(0, ...tree.roots.map((r) => size(r).w));
   const zooms = room.stretch === 0 ? [1, 0.75, 0.6, 0.5, 0.4, 0.3, 0.2] : [1, 0.85, 0.75, 0.65, 0.6, 0.55];
   const several = tree.roots.some((r) => shape.level(r) === "lanes" && (tree.nodes.get(r)?.children.length ?? 0) > 1) || machines > 1;
@@ -915,7 +962,7 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
     const down = turn || shape.direction === "vertical";
     // Lines to the access column leave every machine leftward: machines in one column (growing
     // right) or one to a row (growing down), never beside another's projects.
-    const roots = ((shape.access?.cards.length && !shape.access.under && !shape.fleet) || shared) && machines > 1 ? [down ? 1 : 0] : any;
+    const roots = (hosts.length || (shape.access?.cards.length && !shape.access.under && !shape.fleet) || shared) && machines > 1 ? [down ? 1 : 0] : any;
     // Simplest first (a plain column), so a wrap that doesn't earn its keep loses the tie.
     const lines = [...new Set([0, ...LINES.filter((c, i) => c <= most || LINES[i - 1] < most)])].sort((a, b) => a - b);
     // Growing down, projects all side by side, listed, or 2–6 to a row (no more than a machine has).

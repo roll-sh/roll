@@ -973,3 +973,48 @@ fn an_extension_has_only_what_its_script_made() {
     drop(c);
     engine.shutdown();
 }
+
+/// A session's temporary objects go without the extension they are members of (PERFORM_DELETION_SKIP_EXTENSIONS): at its end,
+/// by DISCARD, and when they were left by a server that was killed. (A temporary table's row type took the extension along,
+/// and that the columns of its types in everybody's tables, without a word.) ON COMMIT DROP does take it, as in PostgreSQL.
+#[test]
+fn a_sessions_end_leaves_the_extension_its_temporary_objects_are_in() {
+    const KEPT: &str = "SELECT (SELECT count(*) FROM pg_extension WHERE extname = 'hstore'), (SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'keep'::regclass AND attnum > 0 AND NOT attisdropped), (SELECT count(*) FROM keep k WHERE k::text LIKE '(1,%1%')";
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    let fresh = |c: &mut PgClient| run(c, "DROP TABLE IF EXISTS keep; DROP EXTENSION IF EXISTS hstore CASCADE; CREATE EXTENSION hstore; CREATE TABLE keep(a int, h hstore); INSERT INTO keep VALUES (1, 'x=>1')");
+    let objects = [
+        ("CREATE TEMP TABLE tt(a int)", "TYPE pg_temp.tt"),
+        ("CREATE TEMP TABLE tt(a int)", "TABLE pg_temp.tt"),
+        ("CREATE TEMP VIEW tt AS SELECT 1 a", "TYPE pg_temp.tt"),
+        ("CREATE TEMP VIEW tt AS SELECT 1 a", "VIEW pg_temp.tt"),
+        ("CREATE TEMP SEQUENCE tt", "SEQUENCE pg_temp.tt"),
+        ("CREATE TYPE pg_temp.tt AS ENUM ('a')", "TYPE pg_temp.tt"),
+        ("CREATE FUNCTION pg_temp.tt() RETURNS int LANGUAGE sql AS 'SELECT 1'", "FUNCTION pg_temp.tt()"),
+    ];
+    for (make, member) in objects {
+        for end in ["DISCARD TEMP", "DISCARD ALL", ""] {
+            fresh(&mut c);
+            let mut b = srv.connect("postgres");
+            run(&mut b, &format!("{make}; ALTER EXTENSION hstore ADD {member}"));
+            // (What isn't temporary still needs its extension while one of these is there.)
+            assert!(ask(&mut b, "DROP FUNCTION akeys(hstore) CASCADE").contains("ERR 2BP01"));
+            if !end.is_empty() {
+                assert_eq!(ask(&mut b, end), "", "{end}, {member}");
+            }
+            drop(b);
+            let t0 = Instant::now();
+            while ask(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'tt'") != "0" {
+                assert!(t0.elapsed() < Duration::from_secs(30), "{end}, {member}: still there");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(ask(&mut c, KEPT), "1|a,h|1", "{end}, {member}");
+        }
+    }
+    fresh(&mut c);
+    run(&mut c, "BEGIN; CREATE TEMP TABLE tt(a int) ON COMMIT DROP; ALTER EXTENSION hstore ADD TYPE pg_temp.tt; COMMIT");
+    assert_eq!(ask(&mut c, KEPT), "0|a|0", "ON COMMIT DROP");
+    drop(c);
+    engine.shutdown();
+}

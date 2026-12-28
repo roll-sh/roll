@@ -60,12 +60,18 @@ fn number_len(s: &[u8]) -> usize {
     i
 }
 
-/// The double at the start of a text, and whether all of the text was read.
+/// The double at the start of a text, and whether that is all of the text. Of one that is too large for any it's the largest,
+/// and that isn't all of it.
 pub fn parse_real(b: &[u8]) -> (f64, bool) {
+    let (v, all) = parse_any_real(b);
+    if v.is_infinite() { (f64::MAX.copysign(v), false) } else { (v, all) }
+}
+
+/// The same, infinite where it is too large.
+fn parse_any_real(b: &[u8]) -> (f64, bool) {
     let s = b.trim_ascii_start();
     let n = number_len(s);
     let v = std::str::from_utf8(&s[..n]).ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
-    let v = if v.is_infinite() { f64::MAX.copysign(v) } else { v };
     (v, n > 0 && trim(&s[n..]).is_empty())
 }
 
@@ -111,7 +117,7 @@ pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
         Value::Bytes(b) if t.dated => return to_f64(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let (r, all) = parse_real(&ascii(b, t));
-            if !all && !b.is_empty() {
+            if !all && !b.is_empty() && !t.loose {
                 incorrect(env, "DOUBLE", b, t)?;
             }
             r
@@ -365,7 +371,7 @@ fn datetime_for(v: &Value, t: &Type, kind: &str, env: &mut Env) -> Result<Option
         Some((d, truncated)) => {
             if truncated {
                 let s = shown(&to_text(v, t, env), t);
-                env.warn(1292, format!("Truncated incorrect {kind} value: '{s}'"));
+                env.strict(1292, format!("Truncated incorrect {kind} value: '{s}'"))?;
             }
             Ok(Some(d))
         }
@@ -480,7 +486,7 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
             let c = Time(x.0.clamp(-MAX_TIME, MAX_TIME));
             if truncated || c != x {
                 let s = shown(&to_text(v, t, env), t);
-                env.warn(1292, format!("Truncated incorrect time value: '{s}'"));
+                env.strict(1292, format!("Truncated incorrect time value: '{s}'"))?;
             }
             Ok(Some(c))
         }
@@ -494,12 +500,20 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
     }
 }
 
+/// `2024-02-30 10:00:00`, by its looks.
+fn is_day_and_time(b: &[u8]) -> bool {
+    let b = b.trim_ascii();
+    b.iter().position(|c| *c == b' ').is_some_and(|at| at >= 6 && b[1..at].contains(&b'-') && b[at..].contains(&b':'))
+}
+
 fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
     match v {
         Value::Null => None,
         Value::UInt(_) if matches!(t.kind, Kind::Enum | Kind::Set) => temporal::parse_time(&ascii(&to_text(v, t, env), t)).map(|p| (p.value, p.truncated)),
         Value::Time(x) => Some((*x, false)),
         Value::DateTime(_) | Value::Timestamp(_) => Some((Time(local(v, env).time_part()), false)),
+        // (After a day that isn't there comes no time.)
+        Value::Bytes(b) if is_day_and_time(&ascii(b, t)) && temporal::parse_datetime(&ascii(b, t)).is_none_or(|p| !p.value.is_real() && !p.value.has_zero_part()) => None,
         Value::Bytes(b) => temporal::parse_time(&ascii(b, t)).map(|p| (p.value, p.truncated)),
         Value::Int(n) => temporal::time_of_number(*n).map(|x| (x, false)),
         Value::UInt(n) => temporal::time_of_number(*n as i64).map(|x| (x, false)),
@@ -658,7 +672,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             let year = year_of(n, text);
             if year.is_none() || !all {
                 let s = shown(env);
-                env.warn(1292, format!("Truncated incorrect YEAR value: '{s}'"));
+                env.strict(1292, format!("Truncated incorrect YEAR value: '{s}'"))?;
             }
             year.map_or(Value::Null, Value::UInt)
         }
@@ -825,6 +839,8 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
         let m = format!("Data truncated {}", at(env));
         env.strict(1265, m)
     };
+    // (Blanks after a number are nothing in a text, but bytes are bytes.)
+    let is_end = |b: &[u8]| if from.is_binary() { b.is_empty() } else { trim(b).is_empty() };
     let note = |env: &mut Env| {
         let m = format!("Data truncated {}", at(env));
         env.warnings.push(Level::Note, 1265, m);
@@ -847,7 +863,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                         let n = Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d));
                         let (lo, hi) = to.int_range();
                         // Out of range says more than what was cut off.
-                        if !trim(&s[len..]).is_empty() && (lo as i128..=hi as i128).contains(&n) {
+                        if !is_end(&s[len..]) && (lo as i128..=hi as i128).contains(&n) {
                             cut(env)?;
                         }
                         n
@@ -878,7 +894,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                         let m = format!("Incorrect integer value: '{}' {}", shown(b, from), at(env));
                         env.strict(1366, m)?;
                         zero = true;
-                    } else if !trim(&s[len..]).is_empty() {
+                    } else if !is_end(&s[len..]) {
                         cut(env)?;
                     }
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
@@ -920,11 +936,13 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
         Kind::Float | Kind::Double => {
             let mut r = match v {
                 Value::Bytes(b) => {
-                    let (r, all) = parse_real(&ascii(b, from));
-                    if !all {
+                    let (r, all) = parse_any_real(&ascii(b, from));
+                    if r.is_infinite() {
+                        range(env)?;
+                    } else if !all {
                         cut(env)?;
                     }
-                    r
+                    r.clamp(f64::MIN, f64::MAX)
                 }
                 Value::Json(_) => json_number(v, from, "DOUBLE", name, env)?,
                 _ => to_f64(v, from, env)?,

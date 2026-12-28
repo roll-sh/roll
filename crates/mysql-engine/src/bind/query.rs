@@ -253,7 +253,7 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
@@ -271,6 +271,7 @@ impl Binder<'_> {
 
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| b.truth(f))?;
+            self.types.constants_hold(&e)?;
             conjuncts(e, &mut from.filter);
         }
 
@@ -450,6 +451,7 @@ impl Binder<'_> {
         };
         let plain = (simple && alone && !self.rereads).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
+        self.block().indexed = simple && planner::is_indexed(&from, &exprs);
         self.may_look(&mut from);
         let planner::Planned { mut node, ordered } = planner::join(from);
         if first && ordered {

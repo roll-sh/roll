@@ -988,12 +988,30 @@ body {
     animation: none !important;
   }
 }
-/* Other companies' logos in the hero keep their own colours (at the user's request), Claude's too. */
+/* Other companies' logos keep their own colours everywhere (at the user's request), Claude's orange
+   too: drawn in by the marks themselves (`provider-marks.tsx`, `brand-icons.tsx`). A logo that's one
+   colour (OpenAI, Cursor, Grok, Copilot) is the text's: white in dark mode, black in light. */
 :root {
   --logo-claude: #d97757;
-  --logo-chatgpt: #10a37f;
-  --logo-gemini: #4285f4;
+  --logo-chatgpt: #10a37f; /* the marketing hero's */
+  --logo-gemini: #3186ff;
   --logo-meta: #0082fb;
+  --logo-kiro: #9046ff;
+  --logo-kiro-ghost: #fff;
+  --logo-kimi: #1783ff;
+  --logo-devin: #3969ca;
+  --logo-devin-2: #21c19a;
+  --logo-devin-3: #0294de;
+  --logo-google: #4285f4;
+  --logo-google-green: #34a853;
+  --logo-google-yellow: #fbbc05;
+  --logo-google-red: #ea4335;
+  --logo-slack: #e01e5a;
+  --logo-slack-blue: #36c5f0;
+  --logo-slack-green: #2eb67d;
+  --logo-slack-yellow: #ecb22e;
+  --logo-linear: #5e6ad2;
+  --logo-discord: #5865f2;
 }
 /* The hills before their canvas runs (scripts/marketing-shots/land.mjs): a pixel a cell, scaled up
    and cut into the same 2px dots. */
@@ -1675,80 +1693,8 @@ body {
   animation-play-state: paused !important;
 }
 
-/* Small (the canvas's `data-brief`, below 55 %): a card keeps its frame, its identity (tile, edge,
-   a header's tint, a project's status strip, a plan's box: `data-head`, `data-box`), its title and
-   its status marks (`data-mark`). Each other row is a bar as long as its text, in the row's own
-   colour (`data-line`: a failed line is a red bar), a row of chips is filled bars, each chip whole
-   (`data-chips`), and the rest goes whole:
-   buttons, inputs, radios, icons, lone dots, chip outlines. Hidden, never removed or resized: the
-   engine keeps the sizes measured at full detail. Text is never enlarged to compensate: Fit stops
-   at a zoom where cards read. */
-[data-brief] [data-card] [data-drag] * {
-  visibility: hidden;
-}
-[data-brief] [data-card] :is([data-title], [data-identity], [data-edge], [data-keep], [data-head], [data-box], [data-line], [data-mark], [data-chips] > *),
-[data-brief] [data-card] :is([data-title], [data-identity], [data-edge], [data-keep], [data-mark]) * {
-  visibility: visible;
-}
-/* The card tools still come on hover; far out (below) they'd be specks, and come back with the details. */
-[data-brief]:not([data-greek]) [data-card] :is([data-touch-tools], [data-touch-tools] *) {
-  visibility: visible;
-}
-/* The text goes but its colour stays for the bar (`currentColor`). */
-[data-brief] [data-card] :is([data-line], [data-chips] > *) {
-  -webkit-text-fill-color: transparent;
-}
-[data-brief] [data-card] [data-line] {
-  --bar: color-mix(in oklab, currentColor 42%, transparent);
-  width: fit-content;
-  max-width: 100%;
-  background: linear-gradient(var(--bar), var(--bar)) 0 50% / 100% 0.62em no-repeat;
-  -webkit-background-clip: border-box;
-  background-clip: border-box;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
-  border-radius: 999px;
-  animation: none;
-}
-/* A shimmering line's own colour is transparent (its gradient is the text). */
-[data-brief] [data-card] [data-line].shimmer {
-  --bar: color-mix(in oklab, var(--subtle) 60%, transparent);
-}
-
-[data-brief] [data-card] :is([data-line], [data-chips] > *) * {
-  visibility: hidden;
-}
-/* A chip: a filled bar its own width, a little heavier than a line's. */
-[data-brief] [data-card] [data-chips] > * {
-  border-color: transparent !important;
-  background: color-mix(in oklab, currentColor 30%, transparent) !important;
-  clip-path: inset(24% 0 round 3px);
-}
-
-/* Too small to read (`data-greek`, below 40 %): a card is its frame, its identity, its status marks
-   and its title as one quiet bar per line, as long as the line; rows and chips go too. */
-[data-greek] [data-card] :is([data-line], [data-chips] > *) {
-  visibility: hidden;
-}
-[data-greek] [data-card] :is([data-title], [data-title] *) {
-  color: transparent !important;
-  --bar: color-mix(in oklab, var(--fg) 22%, transparent);
-}
-/* A title that wraps: its text's own span carries the bar, cut per line (both engines). */
-[data-greek] [data-card] [data-bar] {
-  background: linear-gradient(var(--bar), var(--bar)) 0 50% / 100% 0.62em no-repeat;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
-  border-radius: 999px;
-}
-/* A one-line title: the bar is the element, as long as its text. */
-[data-greek] [data-card] [data-title]:not(:has([data-bar])) {
-  width: fit-content;
-  max-width: 100%;
-  background: linear-gradient(var(--bar), var(--bar)) 0 50% / 100% 0.62em no-repeat;
-  border-radius: 999px;
-}
-/* Small, a card is flat: no shadow (a toned one's frame already replaces it). Scaled this far
+/* Zoomed out, a card keeps everything on it (a sharp screen reads it well past where it looks small). Below 55 %
+   (the canvas's `data-brief`) it is flat: no shadow (a toned one's frame already replaces it). Scaled this far
    down, WebKit draws a card's small blurred shadow as a hard 1 px line a few px beside its
    straight right side (dark on white in light mode; seen at 43 % and below), and the shadow itself,
    a few px of blur at 5–8 %, is nothing you'd see at this size. */
@@ -1807,9 +1753,6 @@ body {
   }
   [data-greek] [data-card]:not([data-selected]) [data-drag]:is(:not([data-tone]), [data-tone="busy"]) {
     border-color: color-mix(in oklab, var(--fg) 38%, transparent);
-  }
-  [data-greek] [data-card] :is([data-title], [data-title] *) {
-    --bar: color-mix(in oklab, var(--fg) 28%, transparent);
   }
   /* What needs you outweighs those firmer grey frames: half-transparent accent and red on white
      read fainter than a plain card's frame far out. Solid there, nearly so below 55 %. */
@@ -1914,19 +1857,6 @@ body {
 [data-fleet] [data-card][data-aside] {
   opacity: 0.28;
 }
-/* Zoomed out, a machine's meters are what's left to read on it: thicker, as the identity edges are. */
-[data-brief] [data-card] [data-meter],
-[data-brief] [data-card] [data-meter] * {
-  visibility: visible;
-}
-[data-brief] [data-meter] {
-  scale: 1 2;
-  transform-origin: bottom;
-}
-[data-greek] [data-meter] {
-  scale: 1 5;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .fade-in,
   .chrome-in {
@@ -2225,6 +2155,15 @@ html[data-desktop="mac"][data-window="main"] [data-shell] {
   }
 }
 /* end marketing: header & hero */
+
+/* A sidebar's middle (`SideScroll`): it fades out over its last 20 px, and at the top once it has moved. */
+.side-scroll {
+  scrollbar-width: none;
+  mask-image: linear-gradient(to bottom, transparent, black var(--top, 0px), black calc(100% - 20px), transparent);
+}
+.side-scroll[data-scrolled] {
+  --top: 20px;
+}
 
 /* bots (docs/code/bots.md §10.4): what a summons, a glyph, a finished step and a number do when
    they change. 150–300 ms, ease-out or out-expo, nothing loops here (the busy glyph's turn and a

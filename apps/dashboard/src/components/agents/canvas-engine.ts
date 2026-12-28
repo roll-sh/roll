@@ -40,13 +40,15 @@ export interface SceneEdge {
 /**
  * A machine's connection to a way it reaches models (`lib/agents-access.ts`): a hairline curve
  * from the machine's port to the access card (`uses`), the accent and dashed only while it's on
- * its way or going (`pending`, `leaving`), red and dashed when it failed; a host's is dotted.
+ * its way or going (`pending`, `leaving`), red and dashed when it failed; a host's is dotted. Or a
+ * project's to the machine it runs on (`runs`), in the project's colour like its lines to its agents.
  */
 export interface SceneLink {
   key: string;
   from: string;
   to: string;
-  kind: "uses" | "hosts";
+  kind: "uses" | "hosts" | "runs";
+  tint?: string;
   state: "on" | "pending" | "leaving" | "failed";
 }
 
@@ -155,6 +157,8 @@ export class CanvasEngine {
   private links: readonly SceneLink[] = [];
   /** The link under the pointer (or the one being disconnected): drawn firmer. */
   private hoverLink: string | null = null;
+  /** The links of the card under the pointer: what it runs on and through, or what does on it. */
+  private litLinks: ReadonlySet<string> = new Set();
   /**
    * Edges to a card that left the graph: drawn where it was, fading out with it (`CARD_OUT`,
    * 160 ms ease-in), then dropped; they vanished at once while the card faded. `gone` is where
@@ -390,6 +394,13 @@ export class CanvasEngine {
   setHoverLink(key: string | null) {
     if (this.hoverLink === key) return;
     this.hoverLink = key;
+    this.kick();
+  }
+
+  /** Draw these links firmer: the ones of the card under the pointer. */
+  setLitLinks(keys: ReadonlySet<string>) {
+    if (!keys.size && !this.litLinks.size) return;
+    this.litLinks = keys;
     this.kick();
   }
 
@@ -906,15 +917,19 @@ export class CanvasEngine {
       const sa = this.shownSize.get(l.from) ?? this.size.get(l.from);
       const sb = this.shownSize.get(l.to) ?? this.size.get(l.to);
       if (!a || !b || !sa || !sb) continue;
-      const c = linkCurve(a, sa, b, sb).map(scr);
+      const c = linkCurve(a, sa, b, sb, l.kind).map(scr);
       const xs = c.map((p) => p.x);
       const ys = c.map((p) => p.y);
       if (Math.max(...xs) < -8 || Math.max(...ys) < -8 || Math.min(...xs) > this.w + 8 || Math.min(...ys) > this.h + 8) continue;
-      const hot = l.key === this.hoverLink;
+      const hot = l.key === this.hoverLink || this.litLinks.has(l.key);
       if (l.kind === "hosts") {
         ctx.strokeStyle = rgba(this.ink, hot ? 0.8 : 0.5);
         ctx.lineWidth = 1.25;
         ctx.setLineDash([1.5, 4]);
+      } else if (l.kind === "runs") {
+        ctx.strokeStyle = l.tint ? rgba(this.tint(l.tint), hot ? 1 : 0.5) : rgba(hot ? this.ink : this.line, 1);
+        ctx.lineWidth = hot ? 1.75 : 1.25;
+        ctx.setLineDash([]);
       } else {
         if (l.state === "on") {
           ctx.strokeStyle = hot ? rgba(this.ink, 0.8) : rgba(this.line, 1);

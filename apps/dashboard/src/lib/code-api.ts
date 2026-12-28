@@ -1250,6 +1250,29 @@ export interface ActionsOnRoll {
   cache_limit_bytes: number;
 }
 
+/** Which of a repo's GitHub Actions jobs can run on roll (`GET …/ci/actions`), and the pull request that moves them (`POST`). */
+export interface RepoActions {
+  repo: string;
+  base: string | null;
+  /** Its organisation on GitHub. */
+  account: string | null;
+  /** The organisation's `runs-on: roll` jobs run on roll. */
+  on: boolean;
+  /** What it still takes; null: the button works. */
+  needs: "machines" | "github" | "organisation" | "public" | "permission" | "manager" | "minutes" | null;
+  needs_because: string | null;
+  /** Where an owner of the organisation gives roll's App what it needs. */
+  approve_url: string | null;
+  /** `tried`: it runs on that pull request, not only once it's merged. */
+  moves: { workflow: string; job: string; line: number; from: string; to: string; vcpus: number; memory_gb: number; nanos_per_minute: number; tried: boolean }[];
+  /** `job` null: the whole file. */
+  stays: { workflow: string; job: string | null; why: string }[];
+  /** Jobs that say one of roll's sizes already. */
+  here: number;
+  /** The pull request, while it's open. */
+  change: { number: number; github_url: string | null } | null;
+}
+
 /** The runners a repo's checks go to (`GET …/ci/runners`). */
 export interface RepoRunners {
   repo: string;
@@ -2761,6 +2784,8 @@ export function createCodeApi(
     /** Those who manage the owner: what its CI runs cost in a month. */
     ownerCiUsage: (owner: string, month?: string) => call<CiUsage>("GET", `/v1/code/owners/${enc(owner)}/ci/usage${qs({ month })}`),
     /** Those who manage the owner: its GitHub Actions jobs on roll's machines. */
+    repoActions: (repo: string) => call<RepoActions>("GET", `${rp(repo)}/ci/actions`),
+    moveActions: (repo: string) => call<RepoActions>("POST", `${rp(repo)}/ci/actions`),
     ciActions: (owner: string) => call<ActionsOnRoll>("GET", `/v1/code/owners/${enc(owner)}/ci/actions`),
     /** Jobs that say `runs-on: roll` run on roll's machines, or stop doing so (managers of the owner). */
     setCiActions: (owner: string, on: boolean, installation_id: number) => call<ActionsOnRoll>("PUT", `/v1/code/owners/${enc(owner)}/ci/actions`, { on, installation_id }),

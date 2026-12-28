@@ -7,6 +7,7 @@ import { agentsSurface, resetAgentsSurface } from "@/lib/agents-surface";
 import { loadCurrentView, loadDoc } from "@/lib/agents-views";
 import { approval, mirrored, node, project, run, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
+import { MarkStateProvider } from "../mark-state";
 import { AgentsSurface } from "./agents-page";
 
 const busy = thread({ status: "running", active_run: "run_1", run_count: 1, activity: "Running `cargo test`", updated_at: Date.now() });
@@ -23,7 +24,7 @@ const entities = [
 
 function setup(services = fakeServices()) {
   const h = agentsHarness({ entities, follow: ["thr_1", "thr_2"] });
-  renderAgents(<AgentsSurface client={h.client} services={services} demo={false} chrome="dashboard" />, h);
+  renderAgents(<MarkStateProvider><AgentsSurface client={h.client} services={services} demo={false} chrome="window" /></MarkStateProvider>, h);
   return { h, services };
 }
 
@@ -101,7 +102,7 @@ describe("moving around the canvas from the keyboard", () => {
   const cardKey = () => (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("[data-card]")?.dataset.key;
   function start() {
     const h = agentsHarness({ entities: [...entities, ...web], follow: ["thr_1", "thr_2"] });
-    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />, h);
+    renderAgents(<MarkStateProvider><AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="window" /></MarkStateProvider>, h);
   }
 
   it("arrows go from card to card along the tree, Enter opens, Space goes to what's waiting", async () => {
@@ -109,16 +110,15 @@ describe("moving around the canvas from the keyboard", () => {
     card("Fix the flaky queue test")!.focus();
     await userEvent.keyboard("{ArrowLeft}");
     expect(cardKey()).toBe("p:prj_1");
+    // Further left, the machine it runs on.
     await userEvent.keyboard("{ArrowLeft}");
-    expect(cardKey()).toMatch(/^m:/);
-    await userEvent.keyboard("{ArrowRight}");
-    expect(cardKey()).toBe("p:prj_1");
-    await userEvent.keyboard("{ArrowDown}");
-    expect(cardKey()).toBe("p:prj_2");
-    // Enter on a project opens its settings beside the canvas.
+    expect(cardKey()).toBe("m:mch_1");
+    document.querySelector<HTMLElement>('[data-key="p:prj_2"]')!.focus();
+    // Enter on a project goes into it: the canvas with only what's its own.
     await userEvent.keyboard("{Enter}");
-    expect(agentsSurface.get().view).toEqual({ kind: "settings", target: "p:prj_2" });
-    resetAgentsSurface();
+    expect(agentsSurface.get().view).toEqual({ kind: "project", project: "prj_2" });
+    await act(() => userEvent.keyboard("{Escape}"));
+    expect(agentsSurface.get().view).toEqual({ kind: "canvas" });
     // Space on a card goes to the request waiting (its answer focused), wherever it is.
     card("Dark mode")!.focus();
     await userEvent.keyboard(" ");
@@ -133,7 +133,7 @@ describe("the display menu", () => {
   it("sets density and what's shown for the view, saved with it", async () => {
     const services = fakeServices();
     const h = agentsHarness({ entities: [...entities, mirrored("thread", thread({ id: "thr_q", title: "Docs pass" }), 8)], follow: ["thr_1", "thr_2"] });
-    renderAgents(<AgentsSurface client={h.client} services={services} demo={false} chrome="dashboard" />, h);
+    renderAgents(<MarkStateProvider><AgentsSurface client={h.client} services={services} demo={false} chrome="window" /></MarkStateProvider>, h);
     const canvas = screen.getByLabelText("Agents canvas");
     expect(canvas).toHaveAttribute("data-density", "comfortable");
     await userEvent.click(screen.getByRole("button", { name: "Display" }));
@@ -161,7 +161,7 @@ describe("loading the agents", () => {
         return { cursor: 0, machines: [], entities: [] };
       },
     });
-    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />, h);
+    renderAgents(<MarkStateProvider><AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="window" /></MarkStateProvider>, h);
     expect(await screen.findByText(/didn't let the saved token see acme's agents \(403\)/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Use another token" })).toBeInTheDocument();
     refuse = false;

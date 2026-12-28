@@ -4179,6 +4179,12 @@ right under the nav; the phone's drawer has it too)
     and the person's answer when that run resumes. An answer to a report appears once as the
     next message. A saved reply that never reached the bot can be copied and sent again.
     Approvals and choices of whose plan pays still need a decision on their own card.
+- **It knows the page it's asked beside** (the user's request). In the panel, a message goes with one
+  last line, `> Asked from [roll](/dashboard/agents/project/prj_…): a project on ada-mbp, acme/roll…`
+  (`lib/here.ts`; the page's own words through `useSayHere`, else its title). Over the composer it
+  says so ("Knows you're on roll"), and its ✕ leaves that page out. The chat shows the line as a
+  link under the words, never in them. Nothing goes from Home, from the bot's own page, or with an
+  answer to its question.
 - Open and shown (the tab visible), the chat is marked read (`POST …/chat/read`); the roster's
   count goes at once, since reading sends no event.
 - Its work elsewhere is one slim line under the header ("Working on #12 · PR #40", each a link to

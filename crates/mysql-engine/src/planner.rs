@@ -144,6 +144,7 @@ const SEEK: f64 = 4.0;
 const WHOLE: f64 = 2.0 * SEEK;
 
 pub fn join(mut f: From) -> Planned {
+    asks_for_days(&mut f);
     let Some(tree) = f.tree.take() else {
         let one = Node { op: Op::One, rows: 1.0, cost: 0.0 };
         return Planned { node: filter(one, f.filter), ordered: true };
@@ -425,7 +426,7 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
     let Some(mut tree) = f.tree.take() else { return };
     let mut rest = Vec::with_capacity(f.filter.len());
     for c in std::mem::take(&mut f.filter) {
-        let ExprKind::Quantified { op: Compare::Eq, all: false, left, query } = &c.kind else {
+        let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &c.kind else {
             rest.push(c);
             continue;
         };
@@ -828,6 +829,72 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
     same.then_some(true)
 }
 
+/// These are one column, for which an index can be asked.
+pub fn is_indexed(f: &From, exprs: &[Expr]) -> bool {
+    let [Expr { kind: ExprKind::Slot(slot), .. }] = exprs else { return false };
+    f.items.iter().any(|i| match i {
+        Item::Table { table, first_slot, hints, .. } => table.columns.get(slot.wrapping_sub(*first_slot)).is_some_and(|c| {
+            let first = |n: usize| table.parts(&table.indexes[n]).first().is_some_and(|p| p.column == c.id && p.prefix.is_none());
+            (0..table.indexes.len()).any(|n| usable(table, n, hints) && first(n))
+        }),
+        _ => false,
+    })
+}
+
+/// `day = integer` of two tables, where an index has the days: MySQL looks the integer up as a day, and one that is none ends a
+/// strict change, whichever row would have been found. (Without an index both are numbers, and nothing is wrong with either;
+/// nor where the days come first, on the left side of a LEFT JOIN.)
+fn asks_for_days(f: &mut From) {
+    let table_of: BTreeMap<usize, usize> = f.items.iter().enumerate().flat_map(|(n, i)| item_slots(i).map(move |s| (s, n))).collect();
+    let days: BTreeSet<usize> = f.items.iter().filter_map(|i| if let Item::Table { table, first_slot, hints, .. } = i { Some((table, *first_slot, hints)) } else { None })
+        .flat_map(|(table, first, hints)| {
+            let leads = |n: usize| usable(table, n, hints).then(|| table.parts(&table.indexes[n]).first().map(|p| p.column)).flatten();
+            let led: BTreeSet<u32> = (0..table.indexes.len()).filter_map(leads).collect();
+            let day = |c: &crate::catalog::Column| led.contains(&c.id) && matches!(&c.ty.kind[..], "date" | "datetime" | "timestamp" | "time");
+            table.columns.iter().enumerate().filter(|(_, c)| day(c)).map(|(n, _)| first + n).collect::<Vec<_>>()
+        })
+        .collect();
+    if days.is_empty() {
+        return;
+    }
+    // What each ON of a LEFT JOIN has on its left side.
+    fn lefts(t: &Tree, out: &mut Vec<(BTreeSet<usize>, usize)>) {
+        if let Tree::Join { left, right, kind, on } = t {
+            let (mut items, mut reads) = (Vec::new(), BTreeSet::new());
+            items_and_reads(left, &mut items, &mut reads);
+            let items = if *kind == Join::Left { items.into_iter().collect() } else { BTreeSet::new() };
+            out.push((items, on.len()));
+            crate::walk::deeper(|| lefts(left, out));
+            crate::walk::deeper(|| lefts(right, out));
+        }
+    }
+    let mut first = Vec::new();
+    f.tree.iter().for_each(|t| lefts(t, &mut first));
+    // In the order of `conditions_mut`: those of WHERE, and then each join's.
+    let of_where = f.filter.len();
+    let first: Vec<BTreeSet<usize>> = std::iter::repeat_n(BTreeSet::new(), of_where).chain(first.into_iter().flat_map(|(items, n)| std::iter::repeat_n(items, n))).collect();
+    for (c, first) in f.conditions_mut().into_iter().zip(first) {
+        if let ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, a, b, by) = &mut c.kind {
+            let is_day = |e: &Expr| matches!(e.kind, ExprKind::Slot(s) if days.contains(&s));
+            // (What is the same for every row is nothing that an index is asked for row by row.)
+            let varies = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Slot(_) | ExprKind::Outer(..)));
+            let is_number = |e: &Expr, day: &Expr| {
+                let here = day.slots().first().and_then(|s| table_of.get(s));
+                e.ty.is_integer() && varies(e) && !e.slots().iter().any(|s| table_of.get(s) == here) && !here.is_some_and(|i| first.contains(i))
+            };
+            by.0.key = [is_day(a) && is_number(b, a), is_day(b) && is_number(a, b)];
+        }
+    }
+}
+
+/// `number = text` for a text of another row: the rows of the number it says are looked up, 0 for one that says none, and
+/// then compared. So a strict change is refused by a text that is no number only where a row has that key, as in MySQL: what
+/// is in no table can be cleaned up.
+fn is_number_in_text(op: Compare, by: As, ty: &Type, other: &Expr) -> bool {
+    let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
+    op == Compare::Eq && by == As::Real && (whole || ty.is_real()) && other.ty.is_string() && !other.ty.literal_bits && !matches!(other.kind, ExprKind::Const(_) | ExprKind::Refused(_))
+}
+
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
         ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
@@ -954,7 +1021,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
 }
 
 /// An index a query may use: not invisible, not FULLTEXT, and as the hints say.
-fn usable(t: &Table, n: usize, hints: &[IndexHint]) -> bool {
+pub fn usable(t: &Table, n: usize, hints: &[IndexHint]) -> bool {
     let i = &t.indexes[n];
     if i.kind == IndexKind::FullText || i.invisible {
         return false;
@@ -1119,7 +1186,10 @@ impl Ask<'_> {
         let here = self.own.clone();
         let known = other.slots().iter().all(|s| self.known.contains(s) && !here.contains(s));
         let ty = if a.kind == slot { &a.ty } else { &b.ty };
-        let one = same_order(by.0.by, ty, other)?;
+        let one = match is_number_in_text(op, by.0.by, ty, other) {
+            true => false,
+            false => same_order(by.0.by, ty, other)?,
+        };
         (known && movable(other)).then_some((op, other, one))
     }
 
@@ -1133,6 +1203,8 @@ impl Ask<'_> {
         let (mut low, mut high) = (Bound::Unbounded, Bound::Unbounded);
         let mut several: Option<Vec<Expr>> = None;
         let mut like = None;
+        // The bounds are one value.
+        let mut equal = false;
         let position = |id: u32| self.table.columns.iter().position(|c| c.id == id);
         let parts = self.table.parts(i);
         let within = self.table.within(i);
@@ -1171,6 +1243,7 @@ impl Ask<'_> {
                 let bound = if matches!(op, Compare::Lt | Compare::Gt) && exact { Bound::Excluded(e.clone()) } else { Bound::Included(e.clone()) };
                 if op == Compare::Eq && matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded)) {
                     (low, high) = (bound.clone(), bound);
+                    equal = true;
                     continue;
                 }
                 let end = match op {
@@ -1240,7 +1313,12 @@ impl Ask<'_> {
             }
             None if whole_key(fixed) => Access::Points(vec![prefix]),
             None => {
-                if ranged {
+                if equal {
+                    found = match i.is_unique() && fixed + 1 == parts.len() {
+                        true => 1.0,
+                        false => self.table.distinct(i.id, fixed + 1 + within).map(|d| d / self.read.1).map_or(found * 0.1, |d| rows / d).max(1.0),
+                    };
+                } else if ranged {
                     bounded = Some(found);
                     let both = like.is_some() || !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded);
                     found = (found * if both { 0.1 } else { 0.3 }).max(1.0);

@@ -120,12 +120,19 @@ pub struct Comparator {
     constant: [bool; 2],
     /// That side isn't the same in every row. What is no date or time there ends a change (a constant was looked at before).
     varies: [bool; 2],
+    /// That side is a column of dates or times whose index is asked for the other, a number: one that says none ends a change.
+    pub key: [bool; 2],
+    /// That side is a query's one value: beside a number its text is the number it begins with, and ends no change.
+    pub query: [bool; 2],
 }
+
+/// (A long list has one for each value.)
+const _: () = assert!(size_of::<Comparator>() <= 104);
 
 impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
     pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
-        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()] }
+        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()], key: [false; 2], query: [false; 2] }
     }
 
     /// `x BETWEEN low AND high`: as the three are compared together. Numbers among texts make all of
@@ -168,13 +175,36 @@ impl Comparator {
             _ if t.is_string() || t.kind == Kind::Geometry => As::Str(t.collation),
             _ => As::Int,
         };
-        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2] }
+        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2], key: [false; 2], query: [false; 2] }
+    }
+
+    /// What the right side is read as, of one that is compared with a NULL: in a strict change it has to say that.
+    pub fn read_right(&self, b: &Value, env: &mut Env) -> Result<()> {
+        if b.is_null() {
+            return Ok(());
+        }
+        match self.by {
+            As::Real => cast::to_f64(b, &self.b, env).map(drop),
+            As::Decimal => cast::to_decimal(b, &self.b, env).map(drop),
+            As::DateTime => fitting(self.varies[1], env, |env| date_side(b, &self.b, self.a.kind, self.constant[1], env)).map(drop),
+            As::Time => fitting(self.varies[1], env, |env| cast::to_time(b, &self.b, env)).map(drop),
+            _ => Ok(()),
+        }
     }
 
     /// `None` when a side is NULL.
     pub fn compare(&self, a: &Value, b: &Value, env: &mut Env) -> Result<Option<Ordering>> {
+        if self.key != [false; 2] && env.writing && env.mode.strict {
+            let (number, its, column) = if self.key[0] { (b, &self.b, &self.a) } else { (a, &self.a, &self.b) };
+            says_a(column.kind, number, its, env)?;
+        }
         // The cases a scan is made of.
         match (a, b) {
+            // The left side is made a date before the other is looked at: what is none ends a change beside a NULL too.
+            (Value::Bytes(_) | Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_), Value::Null) if self.by == As::DateTime && env.writing => {
+                fitting(self.varies[0], env, |env| date_side(a, &self.a, self.b.kind, self.constant[0], env))?;
+                return Ok(None);
+            }
             (Value::Null, _) | (_, Value::Null) => return Ok(None),
             (Value::Int(x), Value::Int(y)) if self.by == As::Int => return Ok(Some(x.cmp(y))),
             (Value::UInt(x), Value::UInt(y)) if self.by == As::Int => return Ok(Some(x.cmp(y))),
@@ -194,7 +224,14 @@ impl Comparator {
             As::Int => cast::to_i128(a, &self.a, env)?.cmp(&cast::to_i128(b, &self.b, env)?),
             As::Decimal => cast::to_decimal(a, &self.a, env)?.cmp(&cast::to_decimal(b, &self.b, env)?),
             As::Real => {
-                let (x, y) = (cast::to_f64(a, &self.a, env)?, cast::to_f64(b, &self.b, env)?);
+                let mut read = |v: &Value, t: &Type, query: bool| {
+                    let writing = env.writing;
+                    env.writing = writing && !query;
+                    let x = cast::to_f64(v, t, env);
+                    env.writing = writing;
+                    x
+                };
+                let (x, y) = (read(a, &self.a, self.query[0])?, read(b, &self.b, self.query[1])?);
                 // (No column has a NaN, but a parameter can be one. It equals nothing.)
                 x.partial_cmp(&y).unwrap_or(Ordering::Greater)
             }
@@ -239,11 +276,13 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
         let (t, o) = if x.is_temporal() { (a, b) } else { (b, a) };
         // A constant beside a column is read as the column's type if it can be.
         let reads = |f: fn(&Value) -> bool| t.column && o.value.as_ref().is_some_and(f);
-        if o.ty.kind == Kind::Year && o.column {
+        if o.ty.kind == Kind::Year {
             return match t.ty.kind {
-                _ if t.value.is_some() => As::Year,
-                Kind::Time => As::Time,
-                _ => As::DateTime,
+                _ if t.value.is_some() && o.column => As::Year,
+                // (A time is the number of its digits.)
+                Kind::Time => As::Decimal,
+                _ if t.value.is_none() && (o.column || t.column) => As::DateTime,
+                _ => As::Decimal,
             };
         }
         if o.ty.is_numeric() {
@@ -284,14 +323,31 @@ fn fitting<T>(varies: bool, env: &mut Env, read: impl FnOnce(&mut Env) -> Result
     Ok(made)
 }
 
+/// An integer that is looked for among dates or times has to be one, in a strict change.
+fn says_a(kind: Kind, v: &Value, t: &Type, env: &mut Env) -> Result<()> {
+    if v.is_null() {
+        return Ok(());
+    }
+    // (A year is the number it is there.)
+    let t = if t.kind == Kind::Year { &Type::new(Kind::BigInt) } else { t };
+    let n = cast::to_i128(v, t, env)?;
+    let made = if kind == Kind::Time { i64::try_from(n).is_ok_and(|n| crate::temporal::time_of_number(n).is_some()) } else { crate::temporal::is_a_day(n) };
+    if made {
+        return Ok(());
+    }
+    let what = match kind {
+        Kind::Date => "date",
+        Kind::Time => "time",
+        _ => "datetime",
+    };
+    Err(Error::new(1292, format!("Incorrect {what} value: '{n}'")))
+}
+
 fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) -> Result<crate::temporal::DateTime> {
     match v {
         Value::DateTime(d) => Ok(*d),
         Value::Timestamp(x) => Ok(timestamp_local(*x, &env.zone)),
-        // A year is before all its days, and equals none. A strict change doesn't take one for a date.
-        Value::UInt(y) if t.kind == Kind::Year && *y > 0 && env.writing && env.mode.strict => {
-            Err(Error::new(1292, format!("Incorrect {} value: '{y}'", if other == Kind::Date { "date" } else { "datetime" })))
-        }
+        // A year is before all its days, and equals none.
         Value::UInt(y) if t.kind == Kind::Year => Ok(crate::temporal::DateTime { year: *y as u16, month: 0, day: 0, hour: 0, minute: 0, second: 0, micros: 0 }),
         _ => cast::to_datetime_checked(v, t, other, constant, env),
     }

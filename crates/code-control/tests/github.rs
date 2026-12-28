@@ -3,6 +3,8 @@
 //! go over the real smart HTTP protocol.
 
 mod common;
+#[path = "common/instances.rs"]
+mod instances;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -80,6 +82,8 @@ struct Mock {
     not_org_admin: std::sync::atomic::AtomicBool,
     /// The person's installations also include their own account's (`PERSONAL`) while set.
     personal_install: std::sync::atomic::AtomicBool,
+    /// What acme let the App do (`permissions`), when a test says.
+    permissions: Mutex<Option<Value>>,
 }
 
 /// An installation of the App on the person's own GitHub account (`ada-gh`, id 42).
@@ -93,9 +97,14 @@ fn installation_json(id: u64) -> Option<Value> {
     }
 }
 
-async fn app_installation(Path(id): Path<u64>) -> Response {
+async fn app_installation(State(m): S, Path(id): Path<u64>) -> Response {
     match installation_json(id) {
-        Some(v) => Json(v).into_response(),
+        Some(mut v) => {
+            if let Some(p) = m.permissions.lock().clone() {
+                v["permissions"] = p;
+            }
+            Json(v).into_response()
+        }
         None => (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response(),
     }
 }
@@ -4003,4 +4012,73 @@ async fn migration_binds_only_a_persons_own_installation_once() {
     assert_eq!(b.session("ada", "DELETE", "/v1/code/owners/ada/github/10", Value::Null).await.0, StatusCode::NO_CONTENT);
     assert_eq!(github::bindings::migrate(&a.code).unwrap(), 0);
     assert_eq!(b.count("SELECT COUNT(*) FROM github_bindings"), 0, "an unbind sticks");
+}
+
+/// GitHub Actions on roll for a repository, from one button (docs/code/ci-actions.md, "Turning it on"): what
+/// keeps it from working is said first, with nothing changed; then it's turned on for the organisation and a
+/// pull request is open on GitHub that changes `runs-on` lines and nothing else. Pressed again, it's that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_actions_move_to_roll_in_one_pull_request() {
+    use code_control::ci_runners::{actions::ActionsConfig, hosted::Backend};
+    const AT: &str = "/v1/code/repos/acme/app/ci/actions";
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let w = seed(home, &format!("{}/git/acme/app.git", g.base));
+    let ci = "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest # small\n    steps: [{ run: make test }]\n  mac:\n    runs-on: macos-15\n    steps: [{ run: make }]\n";
+    write(&w, ".github/workflows/ci.yml", ci);
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "ci"]);
+    git(home, &w, &["push", "-q", "origin", "main"]);
+    g.mock.private.store(true, Ordering::SeqCst);
+
+    let mut cfg = ActionsConfig::new(Backend::External(Arc::new(instances::Instances::default())), "https://api.roll.sh".into());
+    // What roll then sets up at GitHub is ci_actions.rs's.
+    cfg.tick = Duration::from_secs(3600);
+    let a = common::app_with(|c| c.ci_actions = Some(cfg));
+    enable(&a, &g, quiet_mirror());
+    connect(&a).await;
+    let owner = a.code.owner_or_404("acme").unwrap().id;
+    let bind = "INSERT INTO github_bindings (installation_id, owner_id, account, account_type, bound_by, bound_at) VALUES (?, ?, 'acme', 'Organization', 'admin', 1) ON CONFLICT (installation_id) DO NOTHING";
+    a.code.db.sql().execute(bind, code_sql::params![INSTALLATION as i64, owner]).unwrap();
+    let opened = || g.mock.calls.lock().iter().filter(|(m, p, _)| m == "POST" && p.ends_with("/pulls")).count();
+    let on = |v: Value| v["organisations"][0]["on"] == true;
+
+    // The App may push code there, and nothing of what this takes.
+    *g.mock.permissions.lock() = Some(json!({ "contents": "write", "workflows": "read" }));
+    let v = a.ok("GET", AT, None).await;
+    assert_eq!((&v["needs"], &v["on"]), (&json!("permission"), &json!(false)), "{v}");
+    assert!(v["needs_because"].as_str().unwrap().contains("Self-hosted runners and Workflows"), "{v}");
+    assert!(v["approve_url"].as_str().unwrap().ends_with("/organizations/acme/settings/installations/7"), "{v}");
+    assert_eq!(a.req("POST", AT, None, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(opened(), 0);
+    assert!(!on(a.ok("GET", "/v1/code/owners/acme/ci/actions", None).await));
+
+    // An owner of the organisation approved it.
+    *g.mock.permissions.lock() = Some(json!({ "organization_self_hosted_runners": "write", "workflows": "write" }));
+    let v = a.ok("GET", AT, None).await;
+    assert_eq!(v["needs"], Value::Null, "{v}");
+    assert_eq!(v["moves"].as_array().unwrap().len(), 1);
+    let m = &v["moves"][0];
+    assert_eq!((&m["job"], &m["line"], &m["from"], &m["to"], &m["nanos_per_minute"], &m["tried"]), (&json!("test"), &json!(4), &json!("ubuntu-latest"), &json!("roll"), &json!(1_200_000), &json!(true)));
+    assert_eq!(v["stays"][0]["job"], "mac");
+
+    // GitHub doesn't take the branch at first: pressed again, it goes on with the same change.
+    g.mock.fail_pushes.store(true, Ordering::SeqCst);
+    assert_eq!(a.req("POST", AT, None, None).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    g.mock.fail_pushes.store(false, Ordering::SeqCst);
+    let v = a.ok("POST", AT, None).await;
+    assert_eq!(v["on"], true);
+    assert!(v["change"]["github_url"].as_str().unwrap().starts_with("https://github.com/acme/app/pull/"), "{v}");
+    assert!(on(a.ok("GET", "/v1/code/owners/acme/ci/actions", None).await));
+    git(home, &w, &["fetch", "-q", "origin", "roll/github-actions"]);
+    assert_eq!(git(home, &w, &["show", "FETCH_HEAD:.github/workflows/ci.yml"]), ci.replace("ubuntu-latest", "roll"));
+    assert_eq!(git(home, &w, &["diff", "--name-only", "main", "FETCH_HEAD"]).trim(), ".github/workflows/ci.yml");
+    let again = a.ok("POST", AT, None).await;
+    assert_eq!((again["change"].clone(), opened()), (v["change"].clone(), 1));
+
+    // GitHub runs a public repository's jobs for free.
+    a.code.db.sql().execute("UPDATE changes SET state = 'closed' WHERE branch = 'roll/github-actions'", ()).unwrap();
+    a.code.db.sql().execute("UPDATE repos SET github = json_set(github, '$.private', json('false'))", ()).unwrap();
+    assert_eq!(a.ok("GET", AT, None).await["needs"], "public");
 }

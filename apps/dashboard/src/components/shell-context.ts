@@ -7,3 +7,6 @@ export const useInShell = () => useContext(InShell);
 
 /** The dashboard drawer button for a page with its own toolbar. */
 export const ShellMenu = createContext<ReactNode>(null);
+
+/** Closes that drawer: for what the page itself draws in it (the space's lists). */
+export const CloseShellMenu = createContext<() => void>(() => {});

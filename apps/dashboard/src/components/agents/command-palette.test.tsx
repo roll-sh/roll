@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { saidFrom } from "@/lib/here";
 import type { Command } from "@/lib/agents-api";
 import { setActiveClient } from "@/lib/agents-client";
 import { agentsPalette, resetPalette } from "@/lib/agents-palette";
@@ -91,8 +92,10 @@ describe("the agents' command palette", () => {
     await userEvent.keyboard("{Enter}");
     await waitFor(() => expect(agentsSurface.get().view).toEqual({ kind: "thread", thread: "thr_9" }));
     expect(creates(h)).toEqual([
-      { type: "thread.create", project: "prj_1", provider: "claude", model: "claude-opus-5-5", runtime_mode: "full_access", interaction_mode: "default", worktree: false, prompt: "Add dark mode to the settings page", orchestrator: true },
+      { type: "thread.create", project: "prj_1", provider: "claude", model: "claude-opus-5-5", runtime_mode: "full_access", interaction_mode: "default", worktree: false, title: "Add dark mode to the settings page", prompt: expect.any(String), orchestrator: true },
     ]);
+    // It's told what its project is: where it runs, its repository, and who's at work there.
+    expect(saidFrom(creates(h)[0]!.prompt!)).toEqual({ text: "Add dark mode to the settings page", from: { name: "roll", href: "/dashboard/agents/project/prj_1", what: expect.stringMatching(/^a project on ada-mbp, /) } });
     expect(localStorage.getItem("roll:agents:last-project")).toBe("prj_1");
   });
 
@@ -111,10 +114,10 @@ describe("the agents' command palette", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Command palette" }));
     await search(within(palette()).getByRole("combobox"), "go to settings");
-    expect(selected()).toHaveTextContent(/settings$/);
+    expect(selected()).toHaveTextContent(/^Settings/);
     await userEvent.keyboard("{Meta>}{Enter}{/Meta}");
     await waitFor(() => expect(creates(h)).toHaveLength(1));
-    expect(creates(h)[0]).toMatchObject({ prompt: "go to settings", orchestrator: true });
+    expect(creates(h)[0]).toMatchObject({ title: "go to settings", orchestrator: true });
   });
 
   it("offers Publish for the open conversation of a project with a repo (it was only in its More menu)", async () => {

@@ -70,7 +70,7 @@ function DiskFilling({ machine, disk }: { machine: Machine; disk: Gauge }) {
   const { full, action, says } = f;
   return (
     <div data-nodrag role="status" className="flex items-center justify-between gap-2 text-[11.5px]">
-      <span data-line className={`min-w-0 truncate ${full ? "text-danger" : "text-muted"}`}>
+      <span className={`min-w-0 truncate ${full ? "text-danger" : "text-muted"}`}>
         {says}
       </span>
       {!readOnly && action && (
@@ -96,7 +96,7 @@ export function DiskBar({ disk }: { disk: Gauge }) {
 
 function Bar({ value, tone, className }: { value: number; tone: string; className: string }) {
   return (
-    <div data-meter data-mark className={`overflow-hidden rounded-full bg-fg/10 ${className}`}>
+    <div className={`overflow-hidden rounded-full bg-fg/10 ${className}`}>
       <span className={`block h-full origin-left rounded-full transition-transform duration-700 ease-out motion-reduce:transition-none ${tone}`} style={{ transform: `scaleX(${value / 100})` }} />
     </div>
   );
@@ -106,8 +106,8 @@ function Meter({ label, value, title, busy = false, full = false, filling = fals
   return (
     <div title={title} className="min-w-0">
       <p className="flex items-baseline justify-between gap-1 text-[10.5px] leading-4 text-subtle">
-        <span data-line>{label}</span>
-        <span data-line className={`font-mono tabular-nums ${full ? "text-danger" : filling ? "text-accent" : "text-muted"}`}>{value === undefined ? "–" : `${value}%`}</span>
+        <span>{label}</span>
+        <span className={`font-mono tabular-nums ${full ? "text-danger" : filling ? "text-accent" : "text-muted"}`}>{value === undefined ? "–" : `${value}%`}</span>
       </p>
       <Bar value={value ?? 0} tone={full ? "bg-danger" : busy ? "bg-accent" : "bg-fg/35"} className="mt-0.5 h-[3px]" />
     </div>

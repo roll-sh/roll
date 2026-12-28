@@ -62,8 +62,8 @@ export interface Display {
   phoneDirection?: Direction;
   /** `compact`: smaller cards (the title, status and what it's doing) closer together; comfortable when absent. */
   density?: "compact";
-  /** `project`: projects are the anchors (no machine cards); by machine when absent. */
-  group?: "project";
+  /** What the canvas is arranged by: projects (no machine cards) when absent, or machines, then the projects on them. */
+  group?: "machine";
   /** What's left off the canvas: idle threads, terminals, projects without threads. */
   hide?: Hideable[];
   /** Projects pinned onto this view: they keep their card with nothing under it. */
@@ -93,6 +93,7 @@ export interface Sort {
   dir: "asc" | "desc";
 }
 
+export const byMachine = (d: Display): boolean => d.group === "machine";
 export const layoutOf = (d: Display): Layout => d.layout ?? "canvas";
 
 /** The display showing the view as the canvas, a list or a board (everything else kept). */
@@ -243,7 +244,7 @@ export function parseDisplay(v: unknown): Display {
   if (isDirection(v.direction)) out.direction = v.direction;
   if (isDirection(v.phoneDirection)) out.phoneDirection = v.phoneDirection;
   if (v.density === "compact") out.density = "compact";
-  if (v.group === "project") out.group = "project";
+  if (v.group === "machine") out.group = "machine";
   const hide = strings(v.hide, HIDEABLE.length).filter((h): h is Hideable => (HIDEABLE as readonly string[]).includes(h));
   if (hide.length) out.hide = hide;
   const keep = strings(v.keep, MAX_KEPT, 64);
@@ -272,13 +273,15 @@ export function keepProject(d: Display, project: string, on: boolean): Display {
 }
 
 /**
- * The graph as a display shows it: grouped by project (machine cards gone, projects the roots in
- * name order, a machine's own terminals with it), without terminals, without idle threads. An
+ * The graph as a display shows it: arranged by project (projects the roots in name order, machine
+ * cards gone but for the ones `keepMachine` names, which come last), without terminals, without
+ * idle threads. With no project to arrange by, by machine. An
  * idle thread stays while anything under it isn't (a running fork) or a card of it is pinned.
  */
-export function applyDisplay(graph: Graph, display: Display, opts: { idle: (thread: string) => boolean; keepProject?: (id: string) => boolean; name?: (key: string) => string }): Graph {
+export function applyDisplay(graph: Graph, display: Display, opts: { idle: (thread: string) => boolean; keepProject?: (id: string) => boolean; keepMachine?: (id: string) => boolean; name?: (key: string) => string }): Graph {
   const hide = new Set(display.hide ?? []);
-  if (!hide.size && display.group !== "project") return graph;
+  const loose = !byMachine(display) && [...graph.nodes.values()].some((n) => n.kind === "project");
+  if (!hide.size && !loose) return graph;
   const drop = new Set<string>();
   const dropTree = (k: string) => {
     drop.add(k);
@@ -299,30 +302,47 @@ export function applyDisplay(graph: Graph, display: Display, opts: { idle: (thre
     };
     for (const n of graph.nodes.values()) if (n.kind === "thread" && graph.nodes.get(n.parent ?? "")?.kind !== "thread") stays(n.key);
   }
-  if (hide.has("emptyProjects") && display.group !== "project") {
+  if (hide.has("emptyProjects")) {
     const kept = new Set(display.keep);
     for (const n of graph.nodes.values()) {
       if (n.kind === "project" && !kept.has(n.id) && !opts.keepProject?.(n.id) && n.children.every((c) => drop.has(c))) drop.add(n.key);
     }
   }
   let roots = graph.roots;
-  if (display.group === "project") {
+  const isProject = (k: string) => graph.nodes.get(k)?.kind === "project";
+  if (loose) {
     roots = [];
+    const last: string[] = [];
     for (const r of graph.roots) {
-      drop.add(r);
-      for (const c of graph.nodes.get(r)?.children ?? []) if (graph.nodes.get(c)?.kind === "project") roots.push(c);
-        else dropTree(c);
+      const keep = !!opts.keepMachine?.(r.slice(2));
+      if (keep) last.push(r);
+      else drop.add(r);
+      for (const c of graph.nodes.get(r)?.children ?? []) if (isProject(c)) roots.push(c);
+        else if (!keep) dropTree(c);
     }
     const name = opts.name ?? ((k: string) => k);
     roots = roots.map((k, i) => [k, i] as const).sort((a, b) => name(a[0]).localeCompare(name(b[0])) || a[1] - b[1]).map(([k]) => k);
+    roots.push(...last);
   }
   const nodes = new Map<string, GraphNode>();
   for (const n of graph.nodes.values()) {
     if (drop.has(n.key)) continue;
-    const parent = n.parent && !drop.has(n.parent) ? n.parent : null;
-    nodes.set(n.key, { ...n, parent, children: n.children.filter((c) => !drop.has(c)) });
+    const parent = n.parent && !drop.has(n.parent) && !(loose && n.kind === "project") ? n.parent : null;
+    nodes.set(n.key, { ...n, parent, children: n.children.filter((c) => !drop.has(c) && !(loose && isProject(c))) });
   }
-  return { roots: roots.filter((r) => nodes.has(r)), nodes, edges: graph.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to)) };
+  return { roots: roots.filter((r) => nodes.has(r)), nodes, edges: graph.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to) && !(loose && isProject(e.to))) };
+}
+
+/** The machines, each with its own commands and the projects on it (not their threads): those the filter picks, by name too. */
+export function machineCards(graph: Graph, data: Pick<AgentsData, "machines">, f: ViewFilter): Graph {
+  const q = f.text?.trim().toLowerCase();
+  const nodes = new Map<string, GraphNode>();
+  // The projects with work first.
+  const idle = (k: string) => (graph.nodes.get(k)?.kind === "project" && !graph.nodes.get(k)!.children.length ? 1 : 0);
+  for (const n of graph.nodes.values())
+    if (n.kind === "machine" && machinePicked(data, f, n.id) && (!q || data.machines.get(n.id)?.value.name.toLowerCase().includes(q))) nodes.set(n.key, { ...n, children: n.children.filter((c) => /^(terminal|project)$/.test(graph.nodes.get(c)?.kind ?? "")).sort((a, b) => idle(a) - idle(b)) });
+  for (const n of graph.nodes.values()) if ((n.kind === "terminal" || n.kind === "project") && n.parent && nodes.get(n.parent)?.kind === "machine") nodes.set(n.key, n.kind === "project" ? { ...n, children: [] } : n);
+  return { roots: graph.roots.filter((r) => nodes.has(r)), nodes, edges: graph.edges.filter((e) => nodes.has(e.from) && nodes.has(e.to)) };
 }
 
 /** Which way a view's tree grows on this screen: the owner's choice for it, else across on a wide screen and down on a phone. */
@@ -551,11 +571,11 @@ function botStatusMatches(row: TeamRow, status: StatusFilter, now: number): bool
 }
 
 /** Several bots can share a sandbox. Keep only the matching shortcuts on its card.
- * The list, board and project-only canvas have no machine cards to show bots on. */
+ * The list, the board and one project's canvas have no machine cards to show bots on. */
 export function botsInView(data: Pick<AgentsData, "machines">, bots: SandboxBots, f: ViewFilter, display: Display, now: number) {
   const byMachine = new Map<string, readonly TeamRow[]>();
   let count = 0;
-  if (layoutOf(display) !== "canvas" || display.group === "project" || f.projects?.length) return { byMachine, count };
+  if (layoutOf(display) !== "canvas" || f.projects?.length) return { byMachine, count };
   const q = f.text?.trim().toLowerCase();
   for (const [id, rows] of bots) {
     if (!machinePicked(data, f, id)) continue;
@@ -777,30 +797,6 @@ export function loadCurrentView(owner: string): string {
 
 export function saveCurrentView(owner: string, id: string) {
   write(CURRENT_KEY(owner), id === ALL ? null : id);
-}
-
-const ONLY_KEY = (owner: string) => `roll:agents:only:${owner}`;
-
-/** The project each view is focused on ("Focus on this project only"), on this device. */
-export function loadFocused(owner: string): Record<string, string> {
-  try {
-    const v = JSON.parse(read(ONLY_KEY(owner)) ?? "{}") as unknown;
-    if (!isObject(v)) return {};
-    const out: Record<string, string> = {};
-    for (const [view, project] of Object.entries(v).slice(0, MAX_VIEWS + 1)) if (typeof project === "string" && project.length <= 64) out[view] = project;
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-/** Focus a view on a project, or (`null`) on every project again; returns the new map. */
-export function setFocused(owner: string, all: Record<string, string>, view: string, project: string | null): Record<string, string> {
-  const next = { ...all };
-  if (project) next[view] = project;
-  else delete next[view];
-  write(ONLY_KEY(owner), Object.keys(next).length ? JSON.stringify(next) : null);
-  return next;
 }
 
 /** Where a view's frame (pan and zoom) is remembered on this device: All keeps the canvas's own. */

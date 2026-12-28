@@ -144,13 +144,14 @@ async fn what_is_dropped_or_not_named_yet_stays_for_the_quarantine() {
     let early = t.new_key("layer");
     log.objects().put(&early, bytes("x")).await.unwrap();
     assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
-    later(Duration::from_secs(300));
+    // (Less than half of it: `new_key`.)
+    later(Duration::from_secs(150));
     say(&t, "one").await;
     t.advance(state(1, &[&early])).await.unwrap();
     say(&t, "two").await;
     layer(&log, &t, 2).await;
     // Longer ago than the quarantine a pass saw that nobody needed it. But since then somebody did.
-    later(Duration::from_secs(200));
+    later(Duration::from_secs(300));
     log.collect_garbage().await.unwrap();
     assert!(log.objects().exists(&early).await.unwrap());
     for _ in 0..2 {
