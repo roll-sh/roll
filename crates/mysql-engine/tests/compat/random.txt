@@ -47,6 +47,10 @@ Known, and left as they are (whoever finds them again needn't report them):
     without an index, the shown ones on a large table or with one.
   - Dates and times written into numbers, in a change: DATE into INT and BIT(40), DATE and TIME into YEAR, IF, IFNULL, COALESCE, LEAST and GREATEST
     of dates or times into a number, MAX of a SET into INT: refused there (1264, 1265, 1366, 1406), stored here as what they are.
+  - Four more of these, in a change, refused there and stored here: '9999-12-31 23:59:59.999999' into a DATE by way of t + 0, CONCAT(t), NULLIF
+    or JSON (1441; here 9999-12-31, and straight from the column both refuse it); IF and LEAST of two TIMEs with other decimals into a DATE or
+    DATETIME (1292; here of today); a text '2024-02-29T10:00' into a TIME (1292; here 10:00:00); a DATETIME cast to JSON into a TIME (3156;
+    here its time of day).
   - A quotient that a cursor fetches into a variable: 7.3333 there, 7.333333333 here, as with SELECT ... INTO on both.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
