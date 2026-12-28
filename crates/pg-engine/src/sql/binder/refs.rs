@@ -79,7 +79,7 @@ pub struct RefLog {
     pub types: Vec<(i32, u32)>,
     /// reg* literals: (A_Const location, the catalog it names (pg_depend class), oid).
     pub literals: Vec<(i32, u32, u32)>,
-    /// User operators written without a schema: (A_Expr location, operator oid).
+    /// User operators: (A_Expr location, operator oid).
     pub opers: Vec<(i32, u32)>,
     /// User collations of COLLATE clauses: (CollateClause location, collation oid).
     pub colls: Vec<(i32, u32)>,

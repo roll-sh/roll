@@ -2139,16 +2139,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                         // A reg* literal of a stored definition names its object by oid.
                         if let Value::Oid(o) = &v
                             && loc >= 0
-                            && let Some(class) = match base {
-                                DataType::Regclass => Some(crate::catalog::depend::REL),
-                                DataType::Regproc | DataType::Regprocedure => {
-                                    Some(crate::catalog::depend::PROC)
-                                }
-                                DataType::Regtype => Some(crate::catalog::depend::TYPE),
-                                DataType::Regconfig => Some(crate::catalog::depend::TSCONFIG),
-                                DataType::Regdictionary => Some(crate::catalog::depend::TSDICT),
-                                _ => None,
-                            }
+                            && let Some(class) = reg_class_of(&base)
                             && let Some(log) = self.ref_log()
                         {
                             log.literals.push((loc, class, *o));

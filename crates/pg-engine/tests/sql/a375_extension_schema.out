@@ -19,7 +19,7 @@
 > create index on a375es_u using gin (h)
 -- CREATE INDEX
 
-> create view a375es_v as select h operator(a375es_a.->) 'x' as x, a375es_a.akeys(h) as k from a375es_u
+> create view a375es_v as select h, h operator(a375es_a.->) 'x' as x, a375es_a.akeys(h) as k from a375es_u
 -- CREATE VIEW
 
 > create function a375es_f(a375es_a.hstore) returns text language sql begin atomic select a375es_a.fetchval($1, 'x'); end
@@ -47,6 +47,9 @@
 -- CREATE CAST
 
 > alter extension hstore add table a375es_a.t
+-- ALTER EXTENSION
+
+> alter extension hstore add sequence a375es_a.t_i_seq
 -- ALTER EXTENSION
 
 > alter extension hstore add type a375es_a.en
@@ -99,10 +102,10 @@ h:user | g:text
 -- SELECT 3
 
 > select * from a375es_v order by x
-x:text | k:text[]
-1 | {x}
-1 | {x}
-2 | {x}
+h:user | x:text | k:text[]
+"x"=>"1" | 1 | {x}
+"x"=>"1" | 1 | {x}
+"x"=>"2" | 2 | {x}
 -- SELECT 3
 
 > select a375es_f('x=>7'), 'z=>1'::a375es_d
@@ -112,7 +115,8 @@ a375es_f:text | a375es_d:user
 
 > select pg_get_viewdef('a375es_v'::regclass)
 pg_get_viewdef:text
- SELECT (h OPERATOR(a375es_b.->) 'x'::text) AS x,
+ SELECT h,
+    (h OPERATOR(a375es_b.->) 'x'::text) AS x,
     a375es_b.akeys(h) AS k
    FROM a375es_u;
 -- SELECT 1
@@ -211,6 +215,7 @@ h | a375es_a.hs
 hs | a375es_a.hs[]
 h | a375es_a.hs
 g | text
+h | a375es_a.hs
 x | text
 k | text[]
 h | a375es_a.hs
@@ -218,7 +223,7 @@ hs | a375es_a.hs[]
 c | a375es_c
 r | a375es_r
 d | a375es_d
--- SELECT 11
+-- SELECT 12
 
 > select format_type(typbasetype, typtypmod), rngsubtype::regtype, aggtranstype::regtype, proargtypes::regtype[] from pg_type t, pg_range, pg_aggregate a join pg_proc p on p.oid = aggfnoid
 >   where t.oid = 'a375es_d'::regtype and rngtypid = 'a375es_r'::regtype and aggfnoid = 'a375es_g'::regproc
@@ -256,8 +261,46 @@ HINT: No operator matches the given name and argument types. You might need to a
 ERROR 42883: operator does not exist: a375es_a.hs = integer (at 55)
 HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
 
-> select '{"a=>1"}'::a375es_a.hs[], 'nonsense'::a375es_b.hstore
-ERROR 42704: type "a375es_b.hstore" does not exist (at 47)
+> select '{"a=>1"}'::a375es_a.hs[]
+hs:user
+{"\"a\"=>\"1\""}
+-- SELECT 1
+
+> set search_path = a375es_a, public
+-- SET
+
+> select h from a375es_w union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 37)
+
+> select hs from a375es_w union select 1
+ERROR 42804: UNION types hs[] and integer cannot be matched (at 38)
+
+> select (c).h from a375es_w union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 41)
+
+> select lower(r) from a375es_w union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 44)
+
+> select a375es_g(h) from a375es_w union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 47)
+
+> select coalesce(d, 1) from a375es_w
+ERROR 42804: COALESCE types hs and integer cannot be matched (at 20)
+
+> select (row('a=>1', null)::a375es_c).h union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 53)
+
+> select lower('[a=>1,b=>2]'::a375es_r) union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 52)
+
+> select coalesce('a=>1'::a375es_d, 1)
+ERROR 42804: COALESCE types hs and integer cannot be matched (at 35)
+
+> select h from a375es_v union select 1
+ERROR 42804: UNION types hs and integer cannot be matched (at 37)
+
+> reset search_path
+-- RESET
 
 > select pg_get_functiondef('a375es_f'::regproc)
 pg_get_functiondef:text
@@ -272,7 +315,8 @@ END
 
 > select pg_get_viewdef('a375es_v'::regclass)
 pg_get_viewdef:text
- SELECT (h OPERATOR(a375es_b.->) 'x'::text) AS x,
+ SELECT h,
+    (h OPERATOR(a375es_b.->) 'x'::text) AS x,
     a375es_b.akeys(h) AS k
    FROM a375es_u;
 -- SELECT 1

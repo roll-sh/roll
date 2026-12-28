@@ -490,7 +490,7 @@ impl Ddl<'_, '_> {
             .ok_or_else(|| coll::no_such_collation(parts))?;
         let may = self.may_rename(d.owner, Some(d.namespace), "collation", &d.name)?;
         self.collation_name_free(newname, d.namespace)?;
-        self.put_collation(CollationDef {
+        self.collation_called(CollationDef {
             name: newname.to_string(),
             ..d
         })?;
@@ -507,11 +507,18 @@ impl Ddl<'_, '_> {
             return Ok(Done::unchanged("ALTER COLLATION"));
         };
         self.collation_name_free(&d.name, ns)?;
-        self.put_collation(CollationDef {
+        self.collation_called(CollationDef {
             namespace: ns,
             ..d
         })?;
         Ok(may.done("ALTER COLLATION"))
+    }
+
+    /// Collation `d` by another name or in another schema, and what names it.
+    fn collation_called(&mut self, d: CollationDef) -> Result<()> {
+        let (before, oid) = (Arc::new(self.cat.clone()), d.oid);
+        self.put_collation(d)?;
+        self.follow_renames(&before, &[super::stored::Change::Collation(oid)])
     }
 
     fn put_collation(&mut self, d: CollationDef) -> Result<()> {

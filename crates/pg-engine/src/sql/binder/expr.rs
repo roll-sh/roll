@@ -370,7 +370,7 @@ impl Binder<'_, '_> {
                         c.location,
                     ));
                 };
-                if self.cat.collations.contains_key(&def.oid) && coll.len() == 1 {
+                if self.cat.collations.contains_key(&def.oid) {
                     self.note_coll_ref(c.location, def.oid);
                 }
                 // find_expr_references: a CollateExpr depends on its collation.
@@ -2510,9 +2510,7 @@ impl Binder<'_, '_> {
         {
             deps.push((2617, o.oid));
         }
-        if schema.is_none() {
-            self.note_oper_ref(loc, o.oid);
-        }
+        self.note_oper_ref(loc, o.oid);
         let mut args = Vec::new();
         for (a, t) in l.into_iter().chain([r]).zip(&res.arg_types) {
             args.push(self.coerce_implicit(a, t)?);
@@ -2532,7 +2530,7 @@ impl Binder<'_, '_> {
         } else {
             func::intern(&format!(
                 "OPERATOR({}.{})",
-                self.cat.schema_name(o.schema),
+                crate::catalog::quote_ident(self.cat.schema_name(o.schema)),
                 o.name
             ))
         };
