@@ -25,7 +25,7 @@ use parse::{
 use pg_query::NodeEnum;
 use pg_query::protobuf::Node;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -770,7 +770,7 @@ fn call_function_in(
         if f.language == "sql" {
             // Its statements run in the caller's context: their rows aren't the caller's.
             let processed = ctx.processed.get();
-            let r = call_sql(ctx, f, args);
+            let r = call_sql(ctx, f, args, None);
             ctx.processed.set(processed);
             return r;
         }
@@ -813,7 +813,7 @@ fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Ro
     if let Some(c) = &resynced {
         caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
     }
-    sql_result(ctx, f, (rows?, cols))
+    sql_result(ctx, f, rows?, &cols)
 }
 
 /// Run `run` with a function's SET clauses in effect (and a context seeing them); `run` gets
@@ -826,17 +826,56 @@ pub(crate) fn with_config<T>(
     if f.config.is_empty() {
         return run(ctx, f);
     }
-    let _g = ConfigGuard::enter(ctx, f)?;
-    let plain = Function {
-        config: Vec::new(),
-        ..f.clone()
-    };
-    let child = ctx.refreshed();
-    let r = run(&child, &plain);
-    ctx.notices
-        .borrow_mut()
-        .extend(child.notices.borrow_mut().drain(..));
+    // (What setting them takes is kept in the session from one call to the next; a call inside it makes its own. Not
+    // the function: copies of it that aren't quite it come here under its oid, CREATE FUNCTION's check of the body for one.)
+    let plain = Function { config: Vec::new(), ..f.clone() };
+    let catalog = ctx.catalog().version;
+    let found = ctx.sess.fn_sets.borrow_mut().remove(&f.oid).filter(|k| k.catalog == catalog && k.config == f.config);
+    let mut kept = found.unwrap_or_else(|| FnSets { catalog, config: f.config.clone(), sets: Sets::default() });
+    let r = kept.sets.with(ctx, f, &f.config, |ctx| run(ctx, &plain));
+    if f.oid != 0 {
+        let mut all = ctx.sess.fn_sets.borrow_mut();
+        // (A session keeps at most 256 functions'.)
+        if all.len() >= 256 {
+            all.clear();
+        }
+        all.insert(f.oid, kept);
+    }
     r
+}
+
+/// A function's SET clauses, as a session keeps them between its calls (`SessionState::fn_sets`).
+pub(crate) struct FnSets {
+    /// Under this version of the catalog.
+    catalog: u64,
+    config: Vec<String>,
+    sets: Sets,
+}
+
+/// SET clauses that were in effect for a call or a row, for the next one of the same user with the same rights (who may
+/// set them is checked as they are set).
+#[derive(Default)]
+struct Sets {
+    /// The user, who sets them (a SECURITY DEFINER function's owner), and the version of the catalog that has the rights.
+    of: (u32, u32, u64),
+    held: Option<crate::session::settings::HeldSets>,
+    fresh: Option<crate::exec::Fresh>,
+}
+
+impl Sets {
+    /// `run` with the SET clauses `config` of `f` in effect, and a context seeing them.
+    fn with<T>(&mut self, ctx: &ExecCtx, f: &Function, config: &[String], run: impl FnOnce(&ExecCtx) -> Result<T>) -> Result<T> {
+        let user = ctx.current_user();
+        let of = (user, if f.security_definer { f.owner } else { user }, ctx.rights_catalog().version);
+        if self.of != of {
+            *self = Sets { of, ..Sets::default() };
+        }
+        let _in_effect = SetsInEffect::enter(ctx, f, config, &mut self.held)?;
+        let child = ctx.refreshed_by(&mut self.fresh);
+        let r = run(&child);
+        ctx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
+        r
+    }
 }
 
 /// A function's SET clauses hold while it runs, at a GUC nest level of their own: then the
@@ -847,13 +886,14 @@ struct ConfigGuard<'a> {
 }
 
 impl<'a> ConfigGuard<'a> {
-    fn enter(ctx: &'a ExecCtx, f: &Function) -> Result<ConfigGuard<'a>> {
+    /// `config`: the SET clauses of `f`.
+    fn enter(ctx: &'a ExecCtx, f: &Function, config: &[String]) -> Result<ConfigGuard<'a>> {
         let level = ctx.sess.settings.borrow_mut().push_nest();
         let g = ConfigGuard {
             settings: &ctx.sess.settings,
             level,
         };
-        for c in &f.config {
+        for c in config {
             let (name, value) = c.split_once('=').unwrap_or((c, ""));
             let value = if name.eq_ignore_ascii_case("default_text_search_config") {
                 crate::catalog::tsearch::check_ts_config_setting(
@@ -1066,8 +1106,9 @@ fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<Ou
 }
 
 /// Run a SQL function's statements in order over `args`; the last one's rows are the result,
-/// shaped like `call_function`'s.
-fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+/// shaped like `call_function`'s. With `last_open`, a last one that is a SELECT which writes nothing
+/// is only begun, and put there.
+fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, mut last_open: Option<&mut Option<LastStatement>>) -> Result<Vec<Row>> {
     use crate::sql::binder::sql_fn_frame;
     let _d = DefinerGuard::enter(ctx, f);
     let stmts = crate::sql::parse::parse_body(f);
@@ -1116,6 +1157,8 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                         ) => {
                             let one = Function {
                                 body: text.clone(),
+                                // (By itself no statement gives a set of void: `body_runs_by_statement`.)
+                                returns_set: f.returns_set && f.ret != DataType::Void,
                                 ..f.clone()
                             };
                             let bind = |custom: bool| {
@@ -1150,8 +1193,10 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 return Err(crate::session::cmdtag::not_allowed(tag));
                             }
                             crate::sql::binder::perms::check(&b.perms, ctx)?;
+                            // (One row of a function that gives no set: lazyEval.)
+                            let first = final_stmt && !f.returns_set && f.ret != DataType::Void;
                             let run = || {
-                                ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, None))
+                                ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, first.then_some(1)))
                             };
                             // auto_explain.log_nested_statements: the statement's own executor
                             // run (an inlined call has none).
@@ -1164,6 +1209,41 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 let i = Rc::new(crate::exec::Instr::default());
                                 (ctx.instr.replace(Some(i.clone())), i)
                             });
+                            if final_stmt
+                                && let Some(slot) = last_open.as_deref_mut()
+                                && f.ret != DataType::Void
+                                && matches!(node.node, Some(NodeEnum::SelectStmt(_)))
+                                && !plan.modifies()
+                            {
+                                let started = std::time::Instant::now();
+                                let snap = if f.volatility == 'v' { ctx.fresh_snapshot() } else { ctx.cursor_snapshot() };
+                                let args = Rc::new(args.clone());
+                                let mut kept = None;
+                                let opened = ctx.in_run(&mut kept, || {
+                                    ctx.with_snapshot(snap.clone(), || ctx.with_outer(args.clone(), || crate::exec::nodes::open(&plan, ctx)))
+                                });
+                                let instr = ae_instr.map(|(outer, i)| {
+                                    *ctx.instr.borrow_mut() = outer;
+                                    i
+                                });
+                                *slot = Some(LastStatement {
+                                    node: opened?,
+                                    ahead: crate::sql::explain::plan_unobserved(&plan),
+                                    plan,
+                                    cols,
+                                    args,
+                                    snap,
+                                    run: kept,
+                                    frame: sql_fn_frame(f, at),
+                                    off: off as u32,
+                                    text: text.clone(),
+                                    rtes: b.hidden_rtes,
+                                    explain: ae.map(|a| (a, instr)),
+                                    spent: started.elapsed(),
+                                    rows: 0,
+                                });
+                                return Ok(Some(Vec::new()));
+                            }
                             // Each statement of a volatile function is a command of its own.
                             let started = std::time::Instant::now();
                             let rows = ctx.temp_cleanup.statement(|| {
@@ -1184,7 +1264,8 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             sql_fn_pgss(ctx, f, &text, rows.len() as u64, started);
                             if final_stmt {
                                 last = (rows, cols);
-                                return sql_result(ctx, f, std::mem::take(&mut last)).map(Some);
+                                let (rows, cols) = std::mem::take(&mut last);
+                                return sql_result(ctx, f, rows, &cols).map(Some);
                             }
                         }
                         Some(NodeEnum::TransactionStmt(t)) => {
@@ -1256,7 +1337,215 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
     }
     match result {
         Some(rows) => Ok(rows),
-        None => sql_result(caller, f, last),
+        None => sql_result(caller, f, last.0, &last.1),
+    }
+}
+
+/// The last statement of a SQL function that is running, a SELECT: each row computed when it
+/// is asked for (fmgr_sql's lazyEval).
+struct LastStatement {
+    node: crate::exec::BoxNode,
+    plan: Arc<Plan>,
+    cols: Vec<OutCol>,
+    args: Rc<Row>,
+    snap: Rc<crate::txn::Snap>,
+    /// What it keeps from one row to the next (`ExecCtx::in_run`).
+    run: Option<Box<crate::exec::Run>>,
+    frame: Frame,
+    /// Where it starts in the body.
+    off: u32,
+    text: String,
+    rtes: usize,
+    /// Its rows can be made ahead (`plan_unobserved`).
+    ahead: bool,
+    explain: Option<(crate::ext::auto_explain::Run, Option<Rc<crate::exec::Instr>>)>,
+    /// The time and the rows so far.
+    spent: std::time::Duration,
+    rows: u64,
+}
+
+impl LastStatement {
+    /// Its next `n` rows, fewer at its end, added to `out` as result rows of `f` (without its SET clauses, which are in
+    /// effect). Whether there may be more.
+    fn steps(&mut self, caller: &ExecCtx, f: &Function, n: usize, out: &mut VecDeque<Row>) -> Result<bool> {
+        let started = std::time::Instant::now();
+        let _d = DefinerGuard::enter(caller, f);
+        // (Names as they are now: it may be another command that asks for these rows.)
+        let resynced = (caller.path_stale() || caller.names_stale()).then(|| caller.resynced());
+        let ctx = resynced.as_ref().unwrap_or(caller);
+        let had = out.len();
+        let r = ctx.sess.framed(self.frame.clone(), |_| {
+            let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
+            let (node, args, cols) = (&mut self.node, &self.args, &self.cols);
+            let mut rows = || {
+                for _ in 0..n {
+                    let Some(r) = node.next(ctx)? else { return Ok(false) };
+                    out.extend(sql_result(ctx, f, vec![r], cols)?);
+                }
+                Ok(true)
+            };
+            ctx.in_run(&mut self.run, || ctx.with_snapshot(self.snap.clone(), || ctx.with_outer(args.clone(), &mut rows))).map_err(|mut e| {
+                if !e.stacked {
+                    e.position = e.position.map(|p| p + self.off);
+                }
+                e
+            })
+        });
+        self.spent += started.elapsed();
+        self.rows += (out.len() - had) as u64;
+        if let Ok(false) = &r {
+            let started = std::time::Instant::now().checked_sub(self.spent).unwrap_or(started);
+            if let Some((a, instr)) = &self.explain {
+                sql_fn_explain(ctx, f, a, &self.plan, self.rtes, &self.args, instr.as_deref(), started);
+            }
+            sql_fn_pgss(ctx, f, &self.text, self.rows, started);
+        }
+        if let Some(c) = &resynced {
+            caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
+        }
+        r
+    }
+}
+
+/// A call of a set-returning SQL function that runs statement by statement, in a select list:
+/// the statements before its last one run when it is made, the last one's rows as they are
+/// asked for.
+pub(crate) struct SqlSet {
+    /// The function without its SET clauses, and these.
+    func: Arc<Function>,
+    config: Vec<String>,
+    sets: Sets,
+    /// The rows made and not given yet: every one, where the last statement ran to its end.
+    rows: VecDeque<Row>,
+    /// What making the next one failed with.
+    late: Option<Error>,
+    last: Option<LastStatement>,
+    /// How many are made at a time.
+    batch: usize,
+    spent: std::time::Duration,
+}
+
+impl SqlSet {
+    pub(crate) fn start(ctx: &ExecCtx, func: &Arc<Function>, args: Vec<Value>) -> Result<SqlSet> {
+        let started = std::time::Instant::now();
+        let (config, func) = match func.config.is_empty() {
+            true => (Vec::new(), func.clone()),
+            false => {
+                let mut f = Function::clone(func);
+                (std::mem::take(&mut f.config), Arc::new(f))
+            }
+        };
+        let mut set = SqlSet { func, config, sets: Sets::default(), rows: VecDeque::new(), late: None, last: None, batch: 1, spent: Default::default() };
+        set.rows = set.part(ctx, |ctx, f, last| call_sql(ctx, f, args, Some(last)))?.into();
+        set.spent = started.elapsed();
+        if set.last.is_none() {
+            set.counted(ctx);
+        }
+        Ok(set)
+    }
+
+    pub(crate) fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if let Some(r) = self.rows.pop_front() {
+            return Ok(Some(r));
+        }
+        if let Some(e) = self.late.take() {
+            return Err(e);
+        }
+        if self.last.is_none() {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        let (n, mut rows) = (self.batch, std::mem::take(&mut self.rows));
+        let r = self.part(ctx, |ctx, f, last| last.as_mut().map_or(Ok(false), |l| l.steps(ctx, f, n, &mut rows)));
+        self.spent += started.elapsed();
+        self.rows = rows;
+        // (More at a time from one time to the next, where nothing can tell.)
+        if n > 1 || self.last.as_ref().is_some_and(|l| l.ahead) {
+            self.batch = (n * 2).min(64);
+        }
+        match r {
+            Ok(true) => {}
+            Ok(false) => {
+                self.last = None;
+                self.counted(ctx);
+            }
+            Err(e) => {
+                self.last = None;
+                // (That of a row nobody has asked for yet waits for it; a cancel, a timeout, want of memory or disk is the
+                // statement's.)
+                if self.rows.is_empty() || matches!(&e.code[..2], "57" | "53" | "58" | "XX") {
+                    return Err(e);
+                }
+                self.late = Some(e);
+            }
+        }
+        Ok(self.rows.pop_front())
+    }
+
+    /// pgstat_end_function_usage, once the set is at its end.
+    fn counted(&self, ctx: &ExecCtx) {
+        crate::exec::pgstat::count_function(ctx, self.func.oid, &self.func.language, self.spent.as_secs_f64() * 1000.0);
+    }
+}
+
+impl SqlSet {
+    /// `run` as a part of the call: with its SET clauses, and what its statements write not counted as the caller's.
+    fn part<T>(&mut self, ctx: &ExecCtx, run: impl FnOnce(&ExecCtx, &Function, &mut Option<LastStatement>) -> Result<T>) -> Result<T> {
+        let (func, last, sets) = (&self.func, &mut self.last, &mut self.sets);
+        let run = |ctx: &ExecCtx| {
+            let processed = ctx.processed.get();
+            let r = run(ctx, func, last);
+            ctx.processed.set(processed);
+            r
+        };
+        ctx.in_function(func.volatility != 'v', || {
+            if self.config.is_empty() {
+                return run(ctx);
+            }
+            sets.with(ctx, func, &self.config, run)
+        })
+    }
+}
+
+/// The SET clauses of a function in effect for a call, or while it makes a row: `ConfigGuard`'s, checked and set at the
+/// first, then put back.
+struct SetsInEffect<'a> {
+    settings: &'a RefCell<crate::session::settings::Settings>,
+    level: usize,
+    held: &'a mut Option<crate::session::settings::HeldSets>,
+}
+
+impl<'a> SetsInEffect<'a> {
+    fn enter(ctx: &'a ExecCtx, f: &Function, config: &[String], held: &'a mut Option<crate::session::settings::HeldSets>) -> Result<SetsInEffect<'a>> {
+        let settings = &ctx.sess.settings;
+        let again = held.as_mut().and_then(|h| settings.borrow_mut().enter_held(h));
+        let level = match again {
+            Some(level) => level,
+            None => {
+                let mut h = settings.borrow_mut().hold();
+                let g = ConfigGuard::enter(ctx, f, config)?;
+                let names = || config.iter().map(|c| c.split_once('=').map_or(c.as_str(), |(n, _)| n));
+                // (Who it runs as is asked again each time.)
+                *held = (!names().any(|n| crate::session::identity::Identity::named(n).is_some())).then(|| {
+                    settings.borrow().held(&mut h, names());
+                    h
+                });
+                let level = g.level;
+                std::mem::forget(g);
+                level
+            }
+        };
+        Ok(SetsInEffect { settings, level, held })
+    }
+}
+
+impl Drop for SetsInEffect<'_> {
+    fn drop(&mut self) {
+        let mut s = self.settings.borrow_mut();
+        match self.held {
+            Some(h) => s.leave_held(self.level, h),
+            None => s.pop_nest(self.level),
+        }
     }
 }
 
@@ -1332,6 +1621,7 @@ fn sql_fn_call(
     } else {
         let one = Function {
             body: format!("SELECT {}", texts.join(", ")),
+            returns_set: f.returns_set && f.ret != DataType::Void,
             ..f.clone()
         };
         let (plan, cols, _) = body_locked(ctx, |b| crate::sql::scs::quietly(|| b.bind_user_body(&one, consts)))?;
@@ -1428,20 +1718,22 @@ fn sql_result_plan(b: &mut Binder, f: &Function, plan: Arc<Plan>, cols: Vec<OutC
 fn sql_result(
     ctx: &ExecCtx,
     f: &Function,
-    (mut rows, cols): (Vec<Row>, Vec<OutCol>),
+    mut rows: Vec<Row>,
+    cols: &[OutCol],
 ) -> Result<Vec<Row>> {
     if !f.returns_set {
         rows.truncate(1);
     }
     if f.ret == DataType::Void {
-        return Ok(if f.returns_set { rows } else { vec![vec![Value::Null]] });
+        // (A SETOF void one gives no rows: none of its statements sets the result.)
+        return Ok(if f.returns_set { Vec::new() } else { vec![vec![Value::Null]] });
     }
     let ret = result_row(f);
     if rows.is_empty() && !f.returns_set {
         return Ok(vec![if ret.is_some() { Vec::new() } else { vec![Value::Null] }]);
     }
     if let Some(ret) = &ret
-        && returns_whole(ret, &cols)
+        && returns_whole(ret, cols)
     {
         // The whole row as one composite column: its fields are the result's.
         let domains = if cols[0].ty == *ret { None } else { Binder::new(ctx, Vec::new()).composite_coerce(ret)? };
@@ -1462,7 +1754,7 @@ fn sql_result(
     }
     if f.ret == DataType::Record
         && f.out_cols.is_empty()
-        && !matches!(&cols[..], [c] if matches!(c.ty, DataType::Row(_) | DataType::Record))
+        && !matches!(cols, [c] if matches!(c.ty, DataType::Row(_) | DataType::Record))
     {
         // RECORD of no known columns: each row one value.
         return Ok(rows.into_iter().map(|r| vec![Value::Record(Arc::new(r))]).collect());
@@ -1557,7 +1849,7 @@ fn call_procedure_in(
         } else {
             f.ret.clone()
         };
-        let rows = call_sql(ctx, &fx, inputs)?;
+        let rows = call_sql(ctx, &fx, inputs, None)?;
         return Ok((!f.out_cols.is_empty()).then(|| match rows.into_iter().next() {
             Some(r) if !r.is_empty() => r,
             _ => vec![Value::Null; f.out_cols.len()],
