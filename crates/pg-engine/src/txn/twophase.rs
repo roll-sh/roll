@@ -161,13 +161,20 @@ impl TwoPhase {
         Ok(())
     }
 
+    /// `txn` for the registry, where it may stay for long: without what it had of the session that tried to finish it.
+    /// (`commit_settings`' commit_delay holds every open database: one a failed sync stopped, its own too, never closed, and so
+    /// was never opened again.)
+    fn at_rest(mut txn: Txn) -> Option<Txn> {
+        txn.commit_delay = Default::default();
+        Some(txn)
+    }
+
     /// MarkAsPrepared and PostPrepare_Twophase: `gid` is prepared, held by nobody.
     pub fn prepared(&self, gid: &str, txn: Txn) {
+        let txn = Self::at_rest(txn);
         let mut l = self.list.lock();
         if let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) {
-            g.valid = true;
-            g.busy = false;
-            g.txn = Some(txn);
+            (g.valid, g.busy, g.txn) = (true, false, txn);
         }
     }
 
@@ -179,9 +186,10 @@ impl TwoPhase {
     /// `gid`, claimed by `lock`, can't be made whole again: it stays claimed, its transaction's
     /// locks held, until a restart reads its state record.
     pub fn stuck(&self, gid: &str, txn: Txn) {
+        let txn = Self::at_rest(txn);
         let mut l = self.list.lock();
         if let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) {
-            g.txn = Some(txn);
+            g.txn = txn;
         }
     }
 
@@ -189,9 +197,10 @@ impl TwoPhase {
     pub fn unsure(&self, gid: &str, mut txn: Txn) {
         // (As any whose commit failed. If it is prepared, recovery has them run again.)
         txn.ids_failed();
+        let txn = Self::at_rest(txn);
         let mut l = self.list.lock();
         if let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) {
-            (g.unsure, g.busy, g.txn) = (true, true, Some(txn));
+            (g.unsure, g.busy, g.txn) = (true, true, txn);
         }
     }
 
@@ -296,6 +305,11 @@ impl TwoPhase {
     /// record of isn't prepared: it was finished, or its PREPARE lost.
     pub(super) fn opened(&self, db: &Database) {
         let mut l = self.list.lock();
+        // (One that couldn't be read, and isn't there now: its ROLLBACK PREPARED was in the WAL though its sync failed. Listed,
+        // it couldn't be finished, and kept its identifier and the database from being dropped.)
+        let unread: Vec<Gxact> = l.extract_if(.., |g| g.info.db == db.oid && g.shut.is_some() && g.txn.is_none()).collect();
+        let ids = unread.iter().flat_map(|g| std::iter::once(g.info.xid).chain(g.shut.iter().flat_map(|s| s.subs.iter().copied())));
+        db.xids().finish_all(ids, false);
         l.iter_mut().filter(|g| g.info.db == db.oid).for_each(|g| g.shut = None);
         let gone: Vec<Gxact> =
             l.extract_if(.., |g| g.info.db == db.oid && g.txn.as_ref().is_some_and(|t| t.db.instance != db.instance)).collect();
@@ -350,7 +364,9 @@ impl TwoPhase {
         }
         let gone: Vec<Gxact> = l.extract_if(.., |g| g.info.db == db && g.unsure).collect();
         drop(l);
-        drop((read, gone));
+        // (With those an opening before this one found not to be prepared, and that failed later: `settled` doesn't come.)
+        let ended: Vec<(u32, Txn)> = self.ended.lock().extract_if(.., |t| t.0 == db).collect();
+        drop((read, gone, ended));
     }
 
     /// Why nobody can connect to database `db`, if a prepared transaction of it can't be read (and none is to be rolled back
@@ -440,6 +456,12 @@ impl TwoPhase {
     /// nprepared).
     pub fn in_database(&self, db: u32) -> usize {
         self.list.lock().iter().filter(|g| g.info.db == db).count()
+    }
+
+    /// Whether something of database `db` is held until it is open again: a transaction that is or may be prepared, or one an
+    /// opening found not to be, which failed before everybody could see that (`opened`, then `settled`).
+    pub fn waits_for(&self, db: u32) -> bool {
+        self.in_database(db) > 0 || self.ended.lock().iter().any(|t| t.0 == db)
     }
 
     /// The writes in [start, end) of database `db`'s prepared transactions, by xid.
@@ -1189,6 +1211,10 @@ fn catalog_records(d: &mut Dec<'_>) -> Result<Vec<(u8, u32, Option<Bytes>)>> {
     (0..d.u64()?).map(|_| Ok((d.u8()?, d.u32()?, d.opt_bytes()?.map(Bytes::copy_from_slice)))).collect()
 }
 
+/// The database whose next ROLLBACK PREPARED of one that can't be read fails to sync, for tests.
+#[cfg(test)]
+pub(super) static FAIL_DISCARD: Mutex<String> = Mutex::new(String::new());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1471,7 +1497,7 @@ mod tests {
     }
 
     /// Wait for `what`. (Not for a number of threads held: one let go counts until it notices.)
-    fn until(what: &str, is: impl Fn() -> bool) {
+    fn until(what: &str, mut is: impl FnMut() -> bool) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !is() {
             assert!(std::time::Instant::now() < end, "never: {what}");
@@ -1875,18 +1901,118 @@ mod tests {
         }
     }
 
+    /// A session's commit_delay counts the transactions of every open database when it commits. What a transaction that goes back
+    /// to the registry kept of that kept them all: the one its failed sync stopped wasn't opened again, nor another's
+    /// (rv-a375-8b).
+    #[test]
+    fn a_commit_delay_keeps_no_database_from_opening_again() {
+        for finish in ["PREPARE TRANSACTION", "COMMIT PREPARED", "ROLLBACK PREPARED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut o = connect(&e, 1);
+            for sql in ["CREATE DATABASE delays", "CREATE ROLE r"] {
+                o.query(sql).unwrap();
+            }
+            let mut s = e.connect(2, "delays", "postgres", "t").unwrap();
+            s.query("SET commit_delay = 10; CREATE TABLE u (i int); BEGIN; ALTER TABLE u OWNER TO r").unwrap();
+            if finish != "PREPARE TRANSACTION" {
+                s.query("PREPARE TRANSACTION 'p'").unwrap();
+            }
+            s.state.db.store.fail_next_wal_sync();
+            s.query(&format!("{finish} 'p'")).unwrap_err();
+            let (tp, db) = (o.state.db.twophase(), s.state.db.oid);
+            drop(s);
+            until(finish, || !tp.waits_for(db) || !tp.unsettled(db) && e.open_to_others("delays"));
+            drop(e.connect(3, "delays", "postgres", "t").unwrap());
+            drop(o);
+            e.shutdown();
+        }
+        // A refused one goes back too; then another database's sync fails.
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut o = connect(&e, 1);
+        for sql in ["CREATE DATABASE refuses", "CREATE DATABASE stops"] {
+            o.query(sql).unwrap();
+        }
+        let mut b = e.connect(3, "stops", "postgres", "t").unwrap();
+        let mut a = e.connect(2, "refuses", "postgres", "t").unwrap();
+        let f = |n: u32| format!("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {n}'");
+        a.query(&format!("SET commit_delay = 10; {}; BEGIN; {}; PREPARE TRANSACTION 'p'", f(1), f(2))).unwrap();
+        a.query(&f(3)).unwrap();
+        assert_eq!(code_of(&mut a, "COMMIT PREPARED 'p'"), "40001");
+        b.state.db.store.fail_next_wal_sync();
+        b.query("CREATE TABLE z ()").unwrap_err();
+        drop(b);
+        until("open again", || e.connect(4, "stops", "postgres", "t").is_ok());
+        a.query("ROLLBACK PREPARED 'p'").unwrap();
+        drop((a, o));
+        e.shutdown();
+    }
+
+    /// An opening finds that a transaction isn't prepared, and fails before anybody is let in: what the transaction held goes
+    /// with the next one, which nobody has to ask for (rv-a375-8b: its role's lock stayed until somebody logged in there).
+    #[test]
+    fn what_a_failed_opening_found_out_is_settled_by_the_next() {
+        use crate::engine::FAIL_OPENINGS;
+        let _holds = HOLDS_USED.lock();
+        for finish in ["COMMIT PREPARED", "ROLLBACK PREPARED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut o = connect(&e, 1);
+            for sql in ["CREATE DATABASE finds_out", "CREATE ROLE r", "SET lock_timeout = '100ms'"] {
+                o.query(sql).unwrap();
+            }
+            let mut s = e.connect(2, "finds_out", "postgres", "t").unwrap();
+            s.query("CREATE TABLE u (i int); BEGIN; GRANT SELECT ON u TO r; PREPARE TRANSACTION 'p'").unwrap();
+            *FAIL_OPENINGS.lock() = ("finds_out".into(), 0);
+            s.state.db.store.fail_next_wal_sync();
+            s.query(&format!("{finish} 'p'")).unwrap_err();
+            let (tp, db) = (o.state.db.twophase(), s.state.db.oid);
+            drop(s);
+            until("an opening failed", || FAIL_OPENINGS.lock().1 >= 2);
+            assert_eq!(code_of(&mut o, "DROP ROLE r"), "55P03", "{finish}: whether r is in use isn't for others to see yet");
+            *FAIL_OPENINGS.lock() = (String::new(), 0);
+            until(finish, || !tp.waits_for(db));
+            assert_eq!(code_of(&mut o, "DROP ROLE r"), if finish == "COMMIT PREPARED" { "2BP01" } else { "" }, "{finish}");
+            drop(o);
+            e.shutdown();
+        }
+    }
+
+    /// ROLLBACK PREPARED of one that can't be read fails to sync, but is in the WAL: the next opening doesn't find it, and it is
+    /// gone from the list (rv-a375-8b: it kept its identifier, and the database from being dropped, and couldn't be finished).
+    #[test]
+    fn an_unreadable_ones_rollback_that_fails_to_sync_is_found_out() {
+        let dir = one_unreadable(&[]);
+        let e = open(dir.path());
+        let mut o = connect(&e, 1);
+        *FAIL_DISCARD.lock() = "meet".into();
+        assert_ne!(code_of(&mut o, "ROLLBACK PREPARED 'one'"), "");
+        until("known", || {
+            let _ = o.query("ROLLBACK PREPARED 'one'");
+            get(&mut o, "SELECT string_agg(gid, ',') FROM pg_prepared_xacts") == "whole"
+        });
+        o.query("BEGIN; CREATE TABLE z (i int); PREPARE TRANSACTION 'one'").unwrap();
+        o.query("ROLLBACK PREPARED 'one'").unwrap();
+        e.connect(5, "meet", "postgres", "t").unwrap().query("ROLLBACK PREPARED 'whole'").unwrap();
+        o.query("DROP DATABASE meet").unwrap();
+        drop(o);
+        e.shutdown();
+    }
+
     /// Openings that fail by another failed sync are tried again by who tried the first, not by one more each (rv-a375-5: 4,697
     /// threads in 45 s).
     #[test]
     fn openings_that_fail_to_sync_too_are_one_threads() {
         use crate::engine::FAIL_OPENINGS;
+        let _holds = HOLDS_USED.lock();
         let dir = tempfile::tempdir().unwrap();
         let e = open(dir.path());
         let mut o = connect(&e, 1);
         o.query("CREATE DATABASE fails_again").unwrap();
         let mut s = e.connect(2, "fails_again", "postgres", "t").unwrap();
         s.query("CREATE TABLE t (i int); BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION 'p'").unwrap();
-        FAIL_OPENINGS.lock().0 = "fails_again".into();
+        *FAIL_OPENINGS.lock() = ("fails_again".into(), 0);
         s.state.db.store.fail_next_wal_sync();
         s.query("CREATE TABLE z ()").unwrap_err();
         drop(s);

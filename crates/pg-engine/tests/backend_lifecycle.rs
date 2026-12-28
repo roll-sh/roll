@@ -31,6 +31,7 @@ fn open(dir: &std::path::Path) -> Arc<Engine> {
         sync: false,
         idle_close: Duration::from_secs(60),
         password: None,
+        max_prepared_transactions: 5,
         ..EngineOptions::default()
     })
     .unwrap()
@@ -657,6 +658,28 @@ fn what_the_client_was_not_sent_is_not_committed() {
             rows(&mut ctl, "TRUNCATE t, d");
         }
     }
+    // PREPARE TRANSACTION asks as a commit does: the last thing its deferred trigger does raises a notice, which reaches nobody
+    // (rv-a375-4c10b: the prepared transaction stayed, with its locks, and nobody knew of it).
+    rows(&mut ctl, "CREATE TABLE l (i int); CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.7); DROP TABLE IF EXISTS nope; RETURN NULL; END $$;
+        CREATE CONSTRAINT TRIGGER c AFTER INSERT ON l DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION g()");
+    for (goes, want) in [(true, "0"), (false, "1")] {
+        let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
+        c.simple_query("BEGIN; INSERT INTO l VALUES (1)").unwrap();
+        // (What it leaves unread closes its connection at once.)
+        c.send_query("SELECT repeat('x', 100000); PREPARE TRANSACTION 'unsaid'").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        if !goes {
+            c.results().unwrap();
+        }
+        drop(c);
+        let started = Instant::now();
+        while e.client_backends() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "PREPARE");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rows(&mut ctl, "SELECT count(*) FROM pg_prepared_xacts"), [want], "PREPARE, its client goes: {goes}");
+    }
+    rows(&mut ctl, "ROLLBACK PREPARED 'unsaid'");
     // One wide row: the cancel comes when it has gone out.
     for sql in [format!("SELECT {WIDE}"), format!("COPY (SELECT {WIDE}) TO STDOUT")] {
         let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
