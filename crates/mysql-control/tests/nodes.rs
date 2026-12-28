@@ -195,6 +195,13 @@ async fn set_up(m: &Machine, url: &str, all: &[&str]) {
 async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
     let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
     let all = vec![w.start("node-a").await, w.start("node-b").await];
+    // (One that knows of no other takes every database for its own, and hands half of them over when it does.)
+    let meet = async {
+        while all.iter().any(|m| m.cluster.nodes().len() < all.len()) {
+            sleep(MS * 10).await;
+        }
+    };
+    timeout(MS * 15_000, meet).await.expect("they find each other");
     let (id, url) = all[0].create("d").await;
     set_up(&all[0], &url, &["CREATE TABLE IF NOT EXISTS t (a INT PRIMARY KEY)"]).await;
     (w, all, id, url)
