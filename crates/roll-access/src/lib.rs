@@ -349,6 +349,9 @@ pub struct Config {
     /// The products this node runs (rule names; the workspace and access always): the token
     /// builder offers only them. Empty: every product (tests, embedding).
     pub products: Vec<String>,
+    /// Products this node runs that only roll's admins have yet: to any other person, whatever of theirs asks (their session, a
+    /// token, a client they signed in, a bot), they're products that are off. They aren't among `products`.
+    pub trial: Vec<String>,
     /// When set, `X-Forwarded-For` counts only from these peers (the edge's addresses), and the
     /// client is the right-most address in it that isn't one of them: what a client wrote into the
     /// header itself is never taken (`ROLL_TRUSTED_PROXIES`).
@@ -389,6 +392,7 @@ impl Default for Config {
             audit_days: 90,
             trust_forwarded_for: false,
             products: Vec::new(),
+            trial: Vec::new(),
             trusted_proxies: Vec::new(),
             approval_wait: std::time::Duration::from_secs(55),
             refresh_grace: std::time::Duration::from_millis(store::REFRESH_GRACE_MS as u64),

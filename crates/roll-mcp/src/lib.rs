@@ -115,6 +115,8 @@ pub struct Config {
     pub locked: bool,
     /// Products that are on (`roll_auth::scope::PRODUCTS` names): only their tools are listed.
     pub products: Vec<String>,
+    /// Products that only roll's admins have yet: their tools are listed to nobody else.
+    pub trial: Vec<String>,
     /// Where the operator's tool calls are audited (a grant's are audited by the gate).
     pub access: Option<Arc<roll_access::Access>>,
     /// The operator's inspector, if one is set (docs/mcp.md, "Inspector"): every tool call and its
@@ -171,10 +173,6 @@ impl Fronted {
 }
 
 impl Mcp {
-    /// Whether this server runs `product`.
-    fn runs(&self, product: &str) -> bool {
-        self.config.products.iter().any(|p| p == product)
-    }
 
     /// A fronted set's tool by the name it's listed as, and its set.
     fn fronted(&self, name: &str) -> Option<(&Fronted, &Value)> {
@@ -247,6 +245,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         headers: HeaderMap::new(),
         principal: Principal::Grant(grant),
         as_user,
+        tries: !as_user,
         session,
         ip: None,
         url_elicitation: false,
@@ -296,8 +295,9 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         return unauthorized(&m.config);
     }
     let person = ext.get::<roll_auth::SignedIn>();
+    let tries = person.is_none_or(|p| p.admin);
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -655,7 +655,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if let Some(e) = &envelope {
         e.take();
     }
-    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -927,6 +927,8 @@ struct Ctx {
     ip: Option<std::net::IpAddr>,
     /// A signed-in user's own token: tools only for what their account reaches.
     as_user: bool,
+    /// They're roll's admin or the operator: products in trial are there for them ([`Config::trial`]).
+    tries: bool,
     /// That person's session grant (their roles in their projects, now): a member product's tool
     /// is listed only when their role allows it too, as the gate decides its calls.
     session: Option<roll_auth::Grant>,
@@ -994,6 +996,7 @@ impl Ctx {
             principal: Principal::Grant(g),
             ip: self.ip,
             as_user: self.as_user,
+            tries: self.tries,
             session,
             url_elicitation: self.url_elicitation,
             form_elicitation: self.form_elicitation,
@@ -1054,6 +1057,12 @@ impl Ctx {
         g.kind != roll_auth::GrantKind::Session && policy.is_some_and(|p| p.flow_guard.is_ask() && (egress || actions.iter().any(|a| p.flow_guard_acts.0.has(*a))))
     }
 
+    /// Whether this server runs `product` for the caller.
+    fn runs(&self, product: &str) -> bool {
+        let named = |l: &[String]| l.iter().any(|p| p == product);
+        named(&self.m.config.products) || (self.tries && named(&self.m.config.trial))
+    }
+
     /// A person's own token reaches only what their session can (`USER_REACH`).
     fn reaches(&self, product: &str) -> bool {
         !self.as_user || product == "access" || roll_access::USER_REACH.contains(&product)
@@ -1061,7 +1070,7 @@ impl Ctx {
 
     /// Whether this rolld runs the product and the connection asked for its toolset.
     fn on(&self, product: &str) -> bool {
-        self.asked(product) && (product == "access" || product == "workspace" || product == "mcp" || self.m.runs(product))
+        self.asked(product) && (product == "access" || product == "workspace" || product == "mcp" || self.runs(product))
     }
 
     /// Whether the connection asked for this product's toolset, or one of its areas (the access
@@ -1523,7 +1532,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 rpc_result(id, json!({ "resources": all }))
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
-                Some(resources::GUIDE) => rpc_result(id, resources::guide(ctx.m.runs("sqlite"), ctx.m.runs("mysql"))),
+                Some(resources::GUIDE) => rpc_result(id, resources::guide(ctx.runs("sqlite"), ctx.runs("mysql"))),
                 Some(ui::TABLE) => rpc_result(id, ui::read()),
                 Some(resources::ME) => match read_me(ctx).await {
                     Ok(v) => rpc_result(id, v),
@@ -2023,7 +2032,7 @@ fn instructions(ctx: &Ctx) -> Value {
         Principal::Operator => None,
         Principal::Grant(g) => Some(&*g.name),
     };
-    json!(compose(&Says { token, finds, search: ctx.search, metadata: ctx.metadata, lockdown: ctx.lockdown, gateway: ctx.fronts && ctx.reaches("mcp"), sqlite: ctx.m.runs("sqlite"), mysql: ctx.m.runs("mysql"), workflows }))
+    json!(compose(&Says { token, finds, search: ctx.search, metadata: ctx.metadata, lockdown: ctx.lockdown, gateway: ctx.fronts && ctx.reaches("mcp"), sqlite: ctx.runs("sqlite"), mysql: ctx.runs("mysql"), workflows }))
 }
 
 /// What a connection's instructions say, from its flags: [`compose`] is pure, so a test tries the
