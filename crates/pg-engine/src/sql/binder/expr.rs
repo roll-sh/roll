@@ -827,7 +827,7 @@ impl Binder<'_, '_> {
                 if let Some(&(_, _, i)) = l.fn_quals.iter().find(|(lb, n, _)| lb == q && n == col) {
                     return Some(Expr::Outer(1, i, args[i].1.clone()));
                 }
-                let i = l.fn_arg_index(q)?;
+                let i = l.fn_record_index(q)?;
                 let ty = args[i].1.clone();
                 let DataType::Row(fields) = &ty else {
                     return None;
@@ -1222,7 +1222,7 @@ impl Binder<'_, '_> {
                     {
                         // block_label.variable
                         found = Some(Expr::Outer(1, i, args[i].1.clone()));
-                    } else if let Some(i) = lv.fn_arg_index(q) {
+                    } else if let Some(i) = lv.fn_record_index(q) {
                         // record_variable.field
                         let ty = args[i].1.clone();
                         let record = Expr::Outer(1, i, ty.clone());
