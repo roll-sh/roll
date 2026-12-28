@@ -1423,6 +1423,14 @@ fn key_expr(ctx: &ExecCtx, t: &Arc<crate::catalog::Table>, e: &Def, pretty: bool
     (def_shown(ctx, place, e, pretty), def_tree(ctx, place, e).as_ref().is_some_and(crate::sql::ruleutils::looks_like_function))
 }
 
+/// The collation, by name, key expression `e` of `t` derives: a key under it is shown without a COLLATE.
+fn derived_key_collation(ctx: &ExecCtx, t: &Arc<crate::catalog::Table>, e: &Def) -> String {
+    match crate::sql::binder::Binder::new(ctx, vec![]).def_key_collation(t, e) {
+        Ok(crate::sql::binder::KeyCollation::Of(c)) => c,
+        _ => "default".into(),
+    }
+}
+
 /// An index's key expression as `pg_get_indexdef_columns` shows it (in a key's error
 /// detail): pretty, parenthesized unless it looks like a function call.
 pub fn index_key_text(ctx: &ExecCtx, t: &crate::catalog::Table, e: &Def) -> String {
@@ -1486,7 +1494,9 @@ fn index_body(
             if let Some(coll) = &c.collation {
                 let natural = match &c.key {
                     IndexKey::Column(i) => crate::catalog::system::column_collation(&t.columns[*i]),
-                    IndexKey::Expr(_) => 100,
+                    IndexKey::Expr(e) => {
+                        crate::types::collation::def_by_name(&ctx.catalog(), &derived_key_collation(ctx, t, e)).map_or(100, |d| d.oid)
+                    }
                 };
                 // (A made collation is another collation, even one copying the column's.)
                 let oid = crate::types::collation::def_by_name(&ctx.catalog(), coll).map_or(100, |d| d.oid);
@@ -3548,12 +3558,16 @@ fn pg_get_partkeydef(a: &[Value], c: &FnCtx) -> Result<Value> {
                 _ => String::new(),
             };
             // Shown when it isn't the key column's (expression's) own collation.
+            let mut derived = None;
             let own = match k.col {
                 Some(i) => t.columns[i].collation.as_deref().unwrap_or(match &t.columns[i].ty {
                     T::Name => "C",
                     _ => "default",
                 }),
-                None => "default",
+                None => match k.expr.as_ref().filter(|_| k.collation.is_some()) {
+                    Some(e) => derived.insert(derived_key_collation(c.exec, t, e)).as_str(),
+                    None => "default",
+                },
             };
             if let Some(coll) = &k.collation
                 && coll != own
