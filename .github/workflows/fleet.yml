@@ -5,6 +5,12 @@ name: fleet
 # Slow (~20 min with the image build); run on demand.
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: One part instead of everything. `worker` answers first.
+        type: choice
+        options: [everything, worker, fleet]
+        default: everything
 
 concurrency:
   group: fleet-${{ github.ref }}
@@ -16,7 +22,71 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
+  # The image, once: both parts below start from it.
+  image:
+    # arm64, like the fleet (Graviton).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Swap
+        run: scripts/ci-swap.sh
+      # The images deploy/cloud/Dockerfile builds from, as it names them.
+      - name: Pull the base images
+        run: |
+          mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
+          scripts/ci-pull.sh "${images[@]}"
+      - run: docker build --build-arg PROFILE=dev -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
+      - run: docker save roll-cloud-e2e:dev | zstd -T0 -3 -o image.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-image
+          path: image.tar.zst
+          compression-level: 0
+          retention-days: 3
+
+  # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
+  # confine.rs). Its own tests, in a container as the fleet's: its user, Docker's seccomp profile,
+  # no capability added.
+  confined:
+    if: inputs.only != 'fleet'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build the tests
+        run: |
+          cargo test --locked --no-run -p sqlite-worker --test confined --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable' >"$RUNNER_TEMP/confined"
+          test -x "$(cat "$RUNNER_TEMP/confined")"
+      - name: Run them in a container
+        run: |
+          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
+          scripts/ci-pull.sh "$image"
+          uname -a && docker info -f '{{.SecurityOptions}}'
+          docker run --rm --user 10001:10001 -v "$(cat "$RUNNER_TEMP/confined"):/confined:ro" "$image" /confined --nocapture --test-threads=2
+
+  # And a node of the image itself: a database made, asleep and awake, and its worker as the kernel sees it.
+  worker:
+    if: inputs.only != 'fleet'
+    needs: image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: fleet-image
+      - run: zstd -dc image.tar.zst | docker load
+      - run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
+
   e2e:
+    if: inputs.only != 'worker'
+    needs: image
     # arm64, like the fleet (Graviton).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -26,14 +96,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Swap
-        run: scripts/ci-swap.sh
-      # The images deploy/cloud/Dockerfile builds from, as it names them.
-      - name: Pull the base images
-        run: |
-          mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
-          scripts/ci-pull.sh "${images[@]}"
-      - run: scripts/test-fleet.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: fleet-image
+      - run: zstd -dc image.tar.zst | docker load && rm image.tar.zst
+      - run: scripts/test-fleet.sh --no-build
         env:
           ROLL_E2E_WORK: ${{ runner.temp }}/fleet
       - if: failure()
