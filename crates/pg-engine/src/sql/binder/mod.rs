@@ -973,6 +973,8 @@ pub struct Binder<'b, 'a> {
     /// Scalar subqueries (by id) whose column is a table column with a collation other
     /// than its type's default: the collation the subquery derives.
     pub(crate) sub_colls: HashMap<usize, Coll>,
+    /// While a simple CASE's comparisons are bound: the collation its operand derives, which `Expr::CaseTest` stands for.
+    pub(crate) case_test_coll: Option<Coll>,
     /// Scalar and ARRAY() subqueries (by id) whose column is of a domain: the domain (or
     /// array-of-domain) type the sub-select has.
     pub(crate) sub_domains: HashMap<usize, u32>,
@@ -1366,6 +1368,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             unmatched: None,
             const_colls: HashMap::new(),
             sub_colls: HashMap::new(),
+            case_test_coll: None,
             sub_domains: HashMap::new(),
             sublink_nodes: HashMap::new(),
             natural_using: HashMap::new(),
@@ -3650,6 +3653,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 None
             }
+            Expr::CaseTest(_) if let Some(c) = &self.case_test_coll => return Ok(c.clone()),
             Expr::Col(i, _) => depth.checked_sub(1).map(|l| (l, *i)),
             // A composite's field: the collation it is declared with (FieldSelect's
             // resultcollid, the attcollation).
@@ -3760,6 +3764,11 @@ impl<'b, 'a> Binder<'b, 'a> {
                 let mut k: Vec<&Expr> = subs.iter().flat_map(|(a, b, _)| a.iter().chain(b.iter())).collect();
                 k.extend([&**base, &**value]);
                 k
+            }
+            // (What a CASE compares says nothing of its result: its operand keeps its own collation.)
+            Expr::Case { operand: Some(op), .. } => {
+                kid(op)?;
+                e.children().into_iter().filter(|k| !std::ptr::eq(*k, &**op)).collect()
             }
             _ => e.children(),
         };

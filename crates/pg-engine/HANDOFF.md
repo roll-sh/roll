@@ -50838,3 +50838,6 @@ the scan asks every condition of the rows again.
 - An equality under a nondeterministic collation carries no other order over: `param_equalities` says under which one it holds. Tests: tests/locale/a371_merge, orderjoin.py beside colljoin.py (two seeds of three in ICU databases).
 - An equality's collation is its operator's (`FuncDef::coll`); where that has none it is derived as assign_collations_walker does (`result_collation`): from what an expression's value is made of, not from what a CASE compares or `length(z)` reads.
   A clause that compares exactly is never merged by a collation that takes other strings for equal.
+
+- A simple CASE compares under the collation its operand derives (`Binder::case_test_coll`; before, `CASE z WHEN 'A'` ignored a nondeterministic one), and that says nothing of the result's (`collation_node`). `width_bucket` over an array takes its
+  input collation too. Golden a371_case_collation: every form of comparison over such a column. An index on such a CASE, made before, must be rebuilt.
