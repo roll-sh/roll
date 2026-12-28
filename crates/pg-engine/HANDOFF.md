@@ -50460,3 +50460,16 @@ random: ~/.cache/rv-a371-40/three2.py and three.py (reviewer's).
 
 Every string parameter of a SQL function has the collation the call's arguments derive together (`Level::input_coll`), as sql_fn_make_param gives it: before, each had its own argument's, and one run statement by statement (`call_sql`) none. The parameters of a BEGIN ATOMIC or
 RETURN body have their types' own: that body was parsed when the function was made. Golden a371_body_collation; the reviewer's ~/.cache/rv-a371-53/atom.py.
+
+### Two equalities of the same columns under different collations (a371-40)
+
+- **Wrong rows**: `a.x = b.x AND a.x = b.x COLLATE ci` checked one of the two, as did three tables joined under two collations, and an expression equated under `ci` in a class that compares exactly. A class keeps one collation (`ec_coll`, for a
+  class of expressions `XMember::coll`; `class_coll` reads both): a clause of another one is in no class (`other_collation`), is checked as written and isn't merged by the class's order.
+- A merge join sorts each side under its clause's collation by name, the database's default too (`order_under`, `expr_order`), and compares by the same (`JoinMeta::merge_dirs`): before, rows were sorted by one and compared by the other in a
+  database with an ICU default, and `ORDER BY` over such a join came unsorted. An outer join's too. A column or expression merged under two collations is merged by the first; the other clause is a join filter (18.6 can plan both).
+- 18.6 itself gives wrong rows or "mergejoin input data is out of order" for a few of these; `~/.cache/a371/a371-40/colljoin.py` works the right rows out by itself.
+- An equality under a nondeterministic collation carries no other order over: `param_equalities` says under which one it holds. Tests: tests/locale/a371_merge, orderjoin.py beside colljoin.py (two seeds of three in ICU databases).
+- An equality's collation is its operator's (`FuncDef::coll`); where that has none it is derived as assign_collations_walker does (`result_collation`): from what an expression's value is made of, not from what a CASE compares or `length(z)` reads.
+  A clause that compares exactly is never merged by a collation that takes other strings for equal.
+- With a370-44c (above, "A merge join over sub-selects an index sorts"): a Sort under a merge join names its clause's collation now, so an ORDER BY above it under the same one needs none. A key compared under a collation is never one the rows come by the
+  values of (`keys_by_value`): the outer side of such a join is read to its end, as before. To stop there as 18.6 does, `keys_by_value` would have to know that the rows come in that very collation's order.
