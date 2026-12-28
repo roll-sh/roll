@@ -248,6 +248,8 @@ enum CteIs {
 /// One SELECT while it's bound.
 #[derive(Default)]
 struct Block {
+    /// Its one column is one that an index can be asked for.
+    indexed: bool,
     tables: Vec<Table>,
     /// Slots of an input row.
     width: usize,

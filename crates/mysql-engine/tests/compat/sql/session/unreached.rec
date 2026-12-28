@@ -1,0 +1,735 @@
+>>> 62c0e129 s1 CREATE TABLE a (id INT PRIMARY KEY, z INT, i INT, b BIGINT, n DECIMAL(8,2), f DOUBLE, y YEAR, w BIT(
+  ok 0
+>>> 79f6bd6b s1 INSERT INTO a VALUES (1,1,1,1,1,1,2001,1,'2024-01-01','10:00:00','1'),(2,2,2,2,2,2,2002,2,'2024-01-0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b0b4f9d7 s1 CREATE TABLE w (id INT, z INT)
+  ok 0
+>>> 3ff301d3 s1 SET @x = 'x'
+  ok 0
+>>> c12309ac s1 UPDATE a SET z = z WHERE 'x' + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 553ac176 s1 UPDATE a SET z = z WHERE ABS('x') = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5e0abc43 s1 UPDATE a SET z = z WHERE CAST('x' AS SIGNED) = 0
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> b2f38627 s1 UPDATE a SET z = z WHERE CAST('x' AS DATE) = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> ac5d503e s1 UPDATE a SET z = z WHERE DATE_ADD('x', INTERVAL 1 DAY) = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> aacb920d s1 UPDATE a SET z = z WHERE 1/0 = 0
+  error 1365 22012 Division by 0
+>>> 854e58a4 s1 UPDATE a SET z = z WHERE STR_TO_DATE('x', '%Y') = 0
+  error 1411 HY000 Incorrect datetime value: 'x' for function str_to_date
+>>> 88d9804d s1 UPDATE a SET z = z WHERE 'x' = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7af98940 s1 UPDATE a SET z = z WHERE NOT 'x' = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 25104f34 s1 UPDATE a SET z = z WHERE LOG(0) = 0
+  error 3020 2201E Invalid argument for logarithm
+>>> 98a8053f s1 UPDATE a SET z = z WHERE 9223372036854775807 + 1 = 0
+  error 1690 22003 BIGINT value is out of range in '(9223372036854775807 + 1)'
+>>> a5a5d3ad s1 UPDATE a SET z = z WHERE CONCAT('2', 'x') + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b8ed97d9 s1 UPDATE a SET z = z WHERE YEAR('x') = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 39832f13 s1 UPDATE a SET z = z WHERE CAST('99999' AS TIME) = 0
+  error 1292 22007 Truncated incorrect time value: '99999'
+>>> d8caf248 s1 UPDATE a SET z = z WHERE @x + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5e40a851 s1 UPDATE a SET z = z WHERE JSON_EXTRACT('{', '$') = 0
+  error 3141 22032 Invalid JSON text in argument 1 to function json_extract: "Missing a name for object member." at position 1.
+>>> bfdc5805 s1 UPDATE a SET z = z WHERE UNIX_TIMESTAMP('x') = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> a7513cd0 s1 UPDATE a SET z = z WHERE -'x' = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2ecb398f s1 UPDATE a SET z = z WHERE 'x' AND 1 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7a793878 s1 UPDATE a SET z = z WHERE CAST(300 AS DECIMAL(2)) = 0
+  error 1264 22003 Out of range value for column '(null)' at row 1
+>>> 9dc8cfbb s1 UPDATE a SET z = z WHERE id = 99 AND 'x' + 0 = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 87447917 s1 UPDATE a SET z = z WHERE id = 99 AND ABS('x') = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dd320690 s1 UPDATE a SET z = z WHERE id = 99 AND CAST('x' AS SIGNED) = 0 OR id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 6eaf8370 s1 UPDATE a SET z = z WHERE id = 99 AND CAST('x' AS DATE) = 0 OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 5dbbad91 s1 UPDATE a SET z = z WHERE id = 99 AND DATE_ADD('x', INTERVAL 1 DAY) = 0 OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 51968aae s1 UPDATE a SET z = z WHERE id = 99 AND 1/0 = 0 OR id = 1
+  error 1365 22012 Division by 0
+>>> 8e7cc6a9 s1 UPDATE a SET z = z WHERE id = 99 AND STR_TO_DATE('x', '%Y') = 0 OR id = 1
+  error 1411 HY000 Incorrect datetime value: 'x' for function str_to_date
+>>> 558aaae2 s1 UPDATE a SET z = z WHERE id = 99 AND 'x' = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 8cb2e8c3 s1 UPDATE a SET z = z WHERE id = 99 AND NOT 'x' = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4482c011 s1 UPDATE a SET z = z WHERE id = 99 AND LOG(0) = 0 OR id = 1
+  error 3020 2201E Invalid argument for logarithm
+>>> b423d85c s1 UPDATE a SET z = z WHERE id = 99 AND 9223372036854775807 + 1 = 0 OR id = 1
+  error 1690 22003 BIGINT value is out of range in '(9223372036854775807 + 1)'
+>>> 3f0ebc70 s1 UPDATE a SET z = z WHERE id = 99 AND CONCAT('2', 'x') + 0 = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 20e9592a s1 UPDATE a SET z = z WHERE id = 99 AND YEAR('x') = 0 OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 415a16ac s1 UPDATE a SET z = z WHERE id = 99 AND CAST('99999' AS TIME) = 0 OR id = 1
+  error 1292 22007 Truncated incorrect time value: '99999'
+>>> 80cc713d s1 UPDATE a SET z = z WHERE id = 99 AND @x + 0 = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7757f498 s1 UPDATE a SET z = z WHERE id = 99 AND JSON_EXTRACT('{', '$') = 0 OR id = 1
+  error 3141 22032 Invalid JSON text in argument 1 to function json_extract: "Missing a name for object member." at position 1.
+>>> 3f323a7a s1 UPDATE a SET z = z WHERE id = 99 AND UNIX_TIMESTAMP('x') = 0 OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 49f29721 s1 UPDATE a SET z = z WHERE id = 99 AND -'x' = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 667be634 s1 UPDATE a SET z = z WHERE id = 99 AND 'x' AND 1 = 0 OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bf763323 s1 UPDATE a SET z = z WHERE id = 99 AND CAST(300 AS DECIMAL(2)) = 0 OR id = 1
+  error 1264 22003 Out of range value for column '(null)' at row 1
+>>> 490d0e70 s1 UPDATE a SET z = z WHERE id > 0 OR 'x' + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 42a57da2 s1 UPDATE a SET z = z WHERE id > 0 OR ABS('x') = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 40ca442f s1 UPDATE a SET z = z WHERE id > 0 OR CAST('x' AS SIGNED) = 0
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 072fe1db s1 UPDATE a SET z = z WHERE id > 0 OR CAST('x' AS DATE) = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 20f7f65a s1 UPDATE a SET z = z WHERE id > 0 OR DATE_ADD('x', INTERVAL 1 DAY) = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 072f33f9 s1 UPDATE a SET z = z WHERE id > 0 OR 1/0 = 0
+  error 1365 22012 Division by 0
+>>> bec8aad0 s1 UPDATE a SET z = z WHERE id > 0 OR STR_TO_DATE('x', '%Y') = 0
+  error 1411 HY000 Incorrect datetime value: 'x' for function str_to_date
+>>> 85616d31 s1 UPDATE a SET z = z WHERE id > 0 OR 'x' = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 200fa88c s1 UPDATE a SET z = z WHERE id > 0 OR NOT 'x' = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 48178388 s1 UPDATE a SET z = z WHERE id > 0 OR LOG(0) = 0
+  error 3020 2201E Invalid argument for logarithm
+>>> 87a0ca33 s1 UPDATE a SET z = z WHERE id > 0 OR 9223372036854775807 + 1 = 0
+  error 1690 22003 BIGINT value is out of range in '(9223372036854775807 + 1)'
+>>> 65568fb9 s1 UPDATE a SET z = z WHERE id > 0 OR CONCAT('2', 'x') + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 858c1ae5 s1 UPDATE a SET z = z WHERE id > 0 OR YEAR('x') = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 2cc35f87 s1 UPDATE a SET z = z WHERE id > 0 OR CAST('99999' AS TIME) = 0
+  error 1292 22007 Truncated incorrect time value: '99999'
+>>> 57f01904 s1 UPDATE a SET z = z WHERE id > 0 OR @x + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6137803d s1 UPDATE a SET z = z WHERE id > 0 OR JSON_EXTRACT('{', '$') = 0
+  error 3141 22032 Invalid JSON text in argument 1 to function json_extract: "Missing a name for object member." at position 1.
+>>> f37e1d69 s1 UPDATE a SET z = z WHERE id > 0 OR UNIX_TIMESTAMP('x') = 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 01e374e4 s1 UPDATE a SET z = z WHERE id > 0 OR -'x' = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b1aea053 s1 UPDATE a SET z = z WHERE id > 0 OR 'x' AND 1 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e5c37ca4 s1 UPDATE a SET z = z WHERE id > 0 OR CAST(300 AS DECIMAL(2)) = 0
+  error 1264 22003 Out of range value for column '(null)' at row 1
+>>> b510e359 s1 UPDATE a SET z = z WHERE id = 99 AND ('x' + 0) OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e4263c05 s1 UPDATE a SET z = z WHERE id = 99 AND (ABS('x')) OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a9338698 s1 UPDATE a SET z = z WHERE id = 99 AND (CAST('x' AS SIGNED)) OR id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 79415f04 s1 UPDATE a SET z = z WHERE id = 99 AND (CAST('x' AS DATE)) OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 8b757767 s1 UPDATE a SET z = z WHERE id = 99 AND (DATE_ADD('x', INTERVAL 1 DAY)) OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> b0339d06 s1 UPDATE a SET z = z WHERE id = 99 AND (1/0) OR id = 1
+  error 1365 22012 Division by 0
+>>> 94bef7df s1 UPDATE a SET z = z WHERE id = 99 AND (STR_TO_DATE('x', '%Y')) OR id = 1
+  error 1411 HY000 Incorrect datetime value: 'x' for function str_to_date
+>>> 291ece16 s1 UPDATE a SET z = z WHERE id = 99 AND ('x') OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dcffb565 s1 UPDATE a SET z = z WHERE id = 99 AND (NOT 'x') OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 67cccceb s1 UPDATE a SET z = z WHERE id = 99 AND (LOG(0)) OR id = 1
+  error 3020 2201E Invalid argument for logarithm
+>>> 4f7005d4 s1 UPDATE a SET z = z WHERE id = 99 AND (9223372036854775807 + 1) OR id = 1
+  error 1690 22003 BIGINT value is out of range in '(9223372036854775807 + 1)'
+>>> 9e16c964 s1 UPDATE a SET z = z WHERE id = 99 AND (CONCAT('2', 'x') + 0) OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 43eb770a s1 UPDATE a SET z = z WHERE id = 99 AND (YEAR('x')) OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> bba84690 s1 UPDATE a SET z = z WHERE id = 99 AND (CAST('99999' AS TIME)) OR id = 1
+  error 1292 22007 Truncated incorrect time value: '99999'
+>>> 84371a33 s1 UPDATE a SET z = z WHERE id = 99 AND (@x + 0) OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4c9400cc s1 UPDATE a SET z = z WHERE id = 99 AND (JSON_EXTRACT('{', '$')) OR id = 1
+  error 3141 22032 Invalid JSON text in argument 1 to function json_extract: "Missing a name for object member." at position 1.
+>>> d600b262 s1 UPDATE a SET z = z WHERE id = 99 AND (UNIX_TIMESTAMP('x')) OR id = 1
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 708461ab s1 UPDATE a SET z = z WHERE id = 99 AND (-'x') OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e6161bc0 s1 UPDATE a SET z = z WHERE id = 99 AND ('x' AND 1) OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dad54c25 s1 UPDATE a SET z = z WHERE id = 99 AND (CAST(300 AS DECIMAL(2))) OR id = 1
+  error 1264 22003 Out of range value for column '(null)' at row 1
+>>> c5daeb28 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x' + 0, 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5a4455cc s1 UPDATE a SET z = z WHERE IF(id > 90, ABS('x'), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1f1e50f7 s1 UPDATE a SET z = z WHERE IF(id > 90, CAST('x' AS SIGNED), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 82d6eeff s1 UPDATE a SET z = z WHERE IF(id > 90, CAST('x' AS DATE), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a325db6e s1 UPDATE a SET z = z WHERE IF(id > 90, DATE_ADD('x', INTERVAL 1 DAY), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d7536dad s1 UPDATE a SET z = z WHERE IF(id > 90, 1/0, 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 55889036 s1 UPDATE a SET z = z WHERE IF(id > 90, STR_TO_DATE('x', '%Y'), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 63f6f7e9 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x', 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 90835d18 s1 UPDATE a SET z = z WHERE IF(id > 90, NOT 'x', 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8d459b96 s1 UPDATE a SET z = z WHERE IF(id > 90, LOG(0), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5bc8ed9b s1 UPDATE a SET z = z WHERE IF(id > 90, 9223372036854775807 + 1, 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9a52ee37 s1 UPDATE a SET z = z WHERE IF(id > 90, CONCAT('2', 'x') + 0, 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 732c6e09 s1 UPDATE a SET z = z WHERE IF(id > 90, YEAR('x'), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5826ba7b s1 UPDATE a SET z = z WHERE IF(id > 90, CAST('99999' AS TIME), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 36829bca s1 UPDATE a SET z = z WHERE IF(id > 90, @x + 0, 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8ce8488f s1 UPDATE a SET z = z WHERE IF(id > 90, JSON_EXTRACT('{', '$'), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 73b741d1 s1 UPDATE a SET z = z WHERE IF(id > 90, UNIX_TIMESTAMP('x'), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0fd4f126 s1 UPDATE a SET z = z WHERE IF(id > 90, -'x', 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 16a6cfa3 s1 UPDATE a SET z = z WHERE IF(id > 90, 'x' AND 1, 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 74601d08 s1 UPDATE a SET z = z WHERE IF(id > 90, CAST(300 AS DECIMAL(2)), 1) = 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 29deefce s1 UPDATE a SET z = z WHERE COALESCE(id, 'x' + 0) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 59550d60 s1 UPDATE a SET z = z WHERE COALESCE(id, ABS('x')) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c29b2ea1 s1 UPDATE a SET z = z WHERE COALESCE(id, CAST('x' AS SIGNED)) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 82615c85 s1 UPDATE a SET z = z WHERE COALESCE(id, CAST('x' AS DATE)) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d3330118 s1 UPDATE a SET z = z WHERE COALESCE(id, DATE_ADD('x', INTERVAL 1 DAY)) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bfccb5d3 s1 UPDATE a SET z = z WHERE COALESCE(id, 1/0) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 34047e6e s1 UPDATE a SET z = z WHERE COALESCE(id, STR_TO_DATE('x', '%Y')) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8f22c9ab s1 UPDATE a SET z = z WHERE COALESCE(id, 'x') = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8b3253c2 s1 UPDATE a SET z = z WHERE COALESCE(id, NOT 'x') = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 51f31d26 s1 UPDATE a SET z = z WHERE COALESCE(id, LOG(0)) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 55015bfd s1 UPDATE a SET z = z WHERE COALESCE(id, 9223372036854775807 + 1) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a1fd2af3 s1 UPDATE a SET z = z WHERE COALESCE(id, CONCAT('2', 'x') + 0) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9643af17 s1 UPDATE a SET z = z WHERE COALESCE(id, YEAR('x')) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2481cc99 s1 UPDATE a SET z = z WHERE COALESCE(id, CAST('99999' AS TIME)) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c65e61fa s1 UPDATE a SET z = z WHERE COALESCE(id, @x + 0) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4fecf2ef s1 UPDATE a SET z = z WHERE COALESCE(id, JSON_EXTRACT('{', '$')) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 13d7cd23 s1 UPDATE a SET z = z WHERE COALESCE(id, UNIX_TIMESTAMP('x')) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d34200ba s1 UPDATE a SET z = z WHERE COALESCE(id, -'x') = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 13de9f1d s1 UPDATE a SET z = z WHERE COALESCE(id, 'x' AND 1) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c07a875a s1 UPDATE a SET z = z WHERE COALESCE(id, CAST(300 AS DECIMAL(2))) = id
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bc0baef6 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = 'x' + 0) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f1aa08b4 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = ABS('x')) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0ef87053 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = CAST('x' AS SIGNED)) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 77fc6f63 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = CAST('x' AS DATE)) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 89164fd8 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = DATE_ADD('x', INTERVAL 1 DAY)) OR id =
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bc6adcf5 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = 1/0) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4e98b63a s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = STR_TO_DATE('x', '%Y')) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9e7f6bc9 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = 'x') OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a46271ce s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = NOT 'x') OR id = 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NOT 'x') OR id = 1' at line 1
+>>> 000d0456 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = LOG(0)) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 64d64a77 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = 9223372036854775807 + 1) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 329fa455 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = CONCAT('2', 'x') + 0) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5250cc11 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = YEAR('x')) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> da64cec7 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = CAST('99999' AS TIME)) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 45f76aae s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = @x + 0) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 15982af1 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = JSON_EXTRACT('{', '$')) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 23db7a05 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = UNIX_TIMESTAMP('x')) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5b7f563a s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = -'x') OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2da0ff63 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = 'x' AND 1) OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d37bbc7e s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM w WHERE w.id = CAST(300 AS DECIMAL(2))) OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 35877b65 s1 UPDATE a SET z = IF(id > 90, 'x' + 0, 1)
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
+>>> 3fe94f37 s1 UPDATE a SET z = IF(id > 90, ABS('x'), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 72cf570a s1 UPDATE a SET z = IF(id > 90, CAST('x' AS SIGNED), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 201492a6 s1 UPDATE a SET z = IF(id > 90, CAST('x' AS DATE), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> de485def s1 UPDATE a SET z = IF(id > 90, DATE_ADD('x', INTERVAL 1 DAY), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b6ab04bc s1 UPDATE a SET z = IF(id > 90, 1/0, 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 520cb695 s1 UPDATE a SET z = IF(id > 90, STR_TO_DATE('x', '%Y'), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d1ab9724 s1 UPDATE a SET z = IF(id > 90, 'x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0acddf01 s1 UPDATE a SET z = IF(id > 90, NOT 'x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 274a5b7d s1 UPDATE a SET z = IF(id > 90, LOG(0), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1b92c5fe s1 UPDATE a SET z = IF(id > 90, 9223372036854775807 + 1, 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 66cd036c s1 UPDATE a SET z = IF(id > 90, CONCAT('2', 'x') + 0, 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e9ecde28 s1 UPDATE a SET z = IF(id > 90, YEAR('x'), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 56438bd2 s1 UPDATE a SET z = IF(id > 90, CAST('99999' AS TIME), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8658f209 s1 UPDATE a SET z = IF(id > 90, @x + 0, 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 79e01eb0 s1 UPDATE a SET z = IF(id > 90, JSON_EXTRACT('{', '$'), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 542299bc s1 UPDATE a SET z = IF(id > 90, UNIX_TIMESTAMP('x'), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5febb6e9 s1 UPDATE a SET z = IF(id > 90, -'x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 22ac845e s1 UPDATE a SET z = IF(id > 90, 'x' AND 1, 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d8760789 s1 UPDATE a SET z = IF(id > 90, CAST(300 AS DECIMAL(2)), 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> afe42e25 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d0faca74 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i <> '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 1a2b63d2 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i IN ('x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6ddd3086 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d55fbcfe s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b42b472 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i IN ('x', '2')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e4791fc3 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7eeeaf89 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6ee9a700 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i NOT IN (NULL, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> c3916576 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 57ada92f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d8f18c9a s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN '1' AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e4c1c1ba s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN '2x' AND '5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a9196fe0 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN 1 AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 82b4f310 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN '2x' AND 5
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> db5b46fd s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN z AND 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 76e79a14 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> be7e8cb4 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i = 'x' + 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2490c862 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i = CONCAT('x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4d8f2dc9 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (i, 1) = ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2d142657 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (i, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 19b1ffd3 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i = 1.5e0 + 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 965c06c8 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, i = 'x', 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e234209c s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b1359aeb s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND i + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ba496784 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 143c3e35 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b <> '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 97d573dd s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b IN ('x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> c583ea93 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 43830937 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> df5f9773 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b IN ('x', '2')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 30203ae2 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3b777638 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9d92d2f3 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b NOT IN (NULL, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 45bed20f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c26099c2 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 94d5f341 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN '1' AND '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> aaa0b825 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN '2x' AND '5'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> ad720ebb s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN 1 AND '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 6d8fa7ef s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN '2x' AND 5
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 5fd29efc s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN z AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dd7facff s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b BETWEEN 'x' AND NULL
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6aa584e5 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b = 'x' + 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3b6a5e4f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b = CONCAT('x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 8ec4ad82 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (b, 1) = ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 45d805ba s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (b, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> b505c48a s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b = 1.5e0 + 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 38dfc081 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, b = 'x', 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7aaf1cad s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6c14858e s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND b + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 95603330 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = 'x'
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> ccdfdab9 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n <> '2x'
+  error 1292 22007 Truncated incorrect DECIMAL value: '2x'
+>>> 3e3df3e1 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n IN ('x')
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> f0b47e17 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cdf474db s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 97f25cd7 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n IN ('x', '2')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 33befbd6 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 438a78b4 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dc5984b7 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n NOT IN (NULL, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 84d80513 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bd7f50b6 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> dc1fe57d s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN '1' AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 956154d9 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN '2x' AND '5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 79028fb7 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN 1 AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 246dac73 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN '2x' AND 5
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 746f2650 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN z AND 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a06210fb s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 49c51681 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = 'x' + 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 38713653 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = CONCAT('x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1285dc96 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (n, 1) = ('x', 1)
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> f31d1596 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (n, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 29008eee s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = 1.5e0 + 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f9e83875 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, n = 'x', 0)
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 240676e9 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ebc91102 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 10808b88 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 54c01d01 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f <> '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> d765f259 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f IN ('x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7a425a6f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f IN ('x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 88ec28f3 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f IN (2, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 8c0f798f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f IN ('x', '2')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b4d3e3de s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b1c845cc s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f NOT IN (0, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 911d4a2f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f NOT IN (NULL, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dcfb19bb s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dffda30e s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> df99c835 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN '1' AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 838f45b1 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN '2x' AND '5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f6501bcf s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN 1 AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 797adb4b s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN '2x' AND 5
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 07dbce88 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN z AND 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 59d4f5e3 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c31b2a09 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f = 'x' + 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e8a1080b s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f = CONCAT('x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f250f64e s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (f, 1) = ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> da02bdae s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (f, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d9be1726 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f = 1.5e0 + 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9d841cfd s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, f = 'x', 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 98c7c431 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5be4074a s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND f + 0 IN ('x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e493ac15 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 9204b464 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y <> '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 53476382 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y IN ('x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7b4c88b6 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4734c66e s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b010bb22 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y IN ('x', '2')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b2f3f933 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0fc5ec19 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 58ffc5b0 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y NOT IN (NULL, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 207634e6 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a879da9f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5a59234a s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN '1' AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 031bf6aa s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN '2x' AND '5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c89faa90 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN 1 AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8af77400 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN '2x' AND 5
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7fef9fed s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN z AND 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 778d0324 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 86ff96c4 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y = 'x' + 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2762c132 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y = CONCAT('x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f9154079 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (y, 1) = ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5ea04507 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (y, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 455df823 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y = 1.5e0 + 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 1d22f378 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, y = 'x', 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0e0693ec s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3eb1647b s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cbd7c3db s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 76e3d96a s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w <> '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 979b8668 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w IN ('x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9874f934 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cb33be2c s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3dea0a58 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w IN ('x', '2')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5904617d s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 34e43d13 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 410508fa s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w NOT IN (NULL, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 13466934 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d45d36b5 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN 'x' AND 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ab264a18 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN '1' AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 32a8d510 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN '2x' AND '5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af840dee s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN 1 AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 50a327be s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN '2x' AND 5
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6ac9dcd7 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN z AND 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fa999fca s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a20a5b26 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w = 'x' + 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4dac4208 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w = CONCAT('x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9c597797 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (w, 1) = ('x', 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 738536dd s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (w, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 6cf54659 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w = 1.5e0 + 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a296be12 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, w = 'x', 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6b0a0dee s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 46757115 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND w + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 230f101e s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d = 'x'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 66d4363f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d <> '2x'
+  error 1292 22007 Incorrect date value: '2x' for column 'd' at row 1
+>>> 8ebcd9a7 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d IN ('x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b0db4d85 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1fe261d1 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 197ffb65 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d IN ('x', '2')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 2da63f30 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d IN ('x', 'y')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 9c004c26 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0df77829 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d NOT IN (NULL, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 0952a879 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ef0734dc s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN 'x' AND 'x'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 8d7f482b s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN '1' AND '2x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 983bc9af s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN '2x' AND '5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 94bd46e5 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN 1 AND '2x'
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> aa37d539 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN '2x' AND 5
+  error 1292 22007 Incorrect date value: '2x' for column 'd' at row 1
+>>> ad5a44c2 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN z AND 'x'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 4037edb9 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b99b633 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d = 'x' + 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 32bcbd19 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d = CONCAT('x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b59f00cc s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (d, 1) = ('x', 1)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> f0621a24 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (d, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 929d72fc s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d = 1.5e0 + 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6b854c3f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, d = 'x', 0)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 428d56db s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0ee5f434 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND d + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6ef9d642 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h = 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> e305f7fb s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h <> '2x'
+  error 1292 22007 Incorrect time value: '2x' for column 'h' at row 1
+>>> 90395273 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h IN ('x')
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> f27cf3e1 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e95d433d s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h IN (2, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 518c1501 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h IN ('x', '2')
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> f73865dc s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h IN ('x', 'y')
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 5209d01a s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h NOT IN (0, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f83715e5 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h NOT IN (NULL, 'x')
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 7af55fa5 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h IN (z, 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3fb56578 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN 'x' AND 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> d08cfb5f s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN '1' AND '2x'
+  error 1292 22007 Incorrect time value: '2x' for column 'h' at row 1
+>>> 7b6d895b s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN '2x' AND '5'
+  error 1292 22007 Incorrect time value: '2x' for column 'h' at row 1
+>>> 2d253e09 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN 1 AND '2x'
+  error 1292 22007 Incorrect time value: '2x' for column 'h' at row 1
+>>> 6dd6a485 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN '2x' AND 5
+  error 1292 22007 Incorrect time value: '2x' for column 'h' at row 1
+>>> 7d5e2eee s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN z AND 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 876e9bdd s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h BETWEEN 'x' AND NULL
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 356c07c7 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h = 'x' + 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f8831445 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h = CONCAT('x')
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 1402aff8 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (h, 1) = ('x', 1)
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 7c3f2f78 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND (h, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 12a80df8 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h = 1.5e0 + 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 09e0763b s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND IF(id = 5, h = 'x', 0)
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> bc2206bf s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h + 0 = 'x'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 99f98820 s1 UPDATE a SET z = z WHERE id = 1 OR id = 99 AND h + 0 IN ('x', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 1
+  2 | 1
+  rows 2

@@ -9,7 +9,7 @@ use crate::env::Env;
 use crate::error::{Error, Level, Result};
 use crate::json::{Doc, Json};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
-use crate::types::{Kind, NOT_FIXED, Type};
+use crate::types::{Kind, Loose, NOT_FIXED, Type};
 use crate::value::{Value, part, text, timestamp_local};
 use bytes::Bytes;
 use std::borrow::Cow;
@@ -111,7 +111,12 @@ pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
         Value::Bytes(b) if t.dated => return to_f64(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let (r, all) = parse_real(&ascii(b, t));
-            if !all && !b.is_empty() {
+            let may_be = || match t.loose {
+                Loose::No => false,
+                Loose::Words => number_len(ascii(b, t).trim_ascii_start()) == 0,
+                Loose::All => true,
+            };
+            if !all && !b.is_empty() && !may_be() {
                 incorrect(env, "DOUBLE", b, t)?;
             }
             r
@@ -365,7 +370,7 @@ fn datetime_for(v: &Value, t: &Type, kind: &str, env: &mut Env) -> Result<Option
         Some((d, truncated)) => {
             if truncated {
                 let s = shown(&to_text(v, t, env), t);
-                env.warn(1292, format!("Truncated incorrect {kind} value: '{s}'"));
+                env.strict(1292, format!("Truncated incorrect {kind} value: '{s}'"))?;
             }
             Ok(Some(d))
         }
@@ -478,9 +483,11 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
     match read_time(v, t, env) {
         Some((x, truncated)) => {
             let c = Time(x.0.clamp(-MAX_TIME, MAX_TIME));
-            if truncated || c != x {
+            // (A time after a day that isn't there is none to a change.)
+            let mut odd = || matches!(v, Value::Bytes(b) if env.writing && ascii(b, t).iter().skip(1).any(|c| *c == b'-')) && read_datetime(v, t, env).is_none();
+            if truncated || c != x || odd() {
                 let s = shown(&to_text(v, t, env), t);
-                env.warn(1292, format!("Truncated incorrect time value: '{s}'"));
+                env.strict(1292, format!("Truncated incorrect time value: '{s}'"))?;
             }
             Ok(Some(c))
         }

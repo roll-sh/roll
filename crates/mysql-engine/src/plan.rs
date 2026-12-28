@@ -173,7 +173,18 @@ pub enum ExprKind {
     Scalar(usize),
     Exists(usize),
     /// `(left…) op ANY` or `ALL (nth)`; IN is `= ANY`.
-    Quantified { op: Compare, all: bool, left: Vec<(Expr, By)>, query: usize },
+    Quantified { op: Compare, all: bool, left: Vec<(Expr, By)>, query: usize, words: Words },
+}
+
+/// When a text that is no number ends a strict change that asks whether it is among a query's numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Words {
+    /// It is compared with each of them.
+    Compared,
+    /// It is only compared with those that have the number it begins with: an index was asked for that.
+    Found,
+    /// `NOT IN`.
+    Never,
 }
 
 /// One column of a row in a list: the left side's own constant for it, if it is one, and what it's compared with.
@@ -249,6 +260,8 @@ impl std::fmt::Debug for Plain {
 #[derive(Clone, Debug)]
 pub struct Query {
     pub plain: Option<Arc<Plain>>,
+    /// It answers a table's column that an index can be asked for.
+    pub indexed: bool,
     pub root: Node,
     /// Slots of the block's rows.
     pub width: usize,
@@ -635,7 +648,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0, counts: None, free: false };
+        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false };
         q.measure();
         q
     }
