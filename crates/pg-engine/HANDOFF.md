@@ -50827,7 +50827,6 @@ the scan asks every condition of the rows again.
 
 - Keys (GROUP BY, DISTINCT, a partition's) take an explicit COLLATE inside them too (`nondeterministic_key`); a sorted set operation sorts by the collation it compares by, whatever gives the column (`output_collation` reads `nondet`: before, equal rows
   stayed apart); a cast to a domain goes under a COLLATE (`collate_under_casts`); a SQL function's string parameters all have the collation its arguments derive together (`Level::input_coll`), their types' own when those conflict; `IN (SELECT ..)`
-  without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
   an index on an expression is keyed by the default collation when its columns have several (`dml::expr_collation`), a UNIQUE one too.
 
   input collation too. Golden a371_case_collation: every form of comparison over such a column. Indexes and stored columns made before: index key format 6.
@@ -50852,3 +50851,5 @@ had asked about (`catch_up`, indexes on columns only: no function runs for a clo
   without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`.
 - The collation of an index's expression is what its value derives (`dml::expr_collation`, by joinpath's `result_collation`): before, a COLLATE inside it (`(k COLLATE ci) || ''`) or a CASE over a column of another collation left it the default one, and a UNIQUE
   index or an exclusion constraint took rows 18.6 refuses. A key without any (its columns' conflict) is refused, an index's and a partition's (`Binder::bind_key`). Golden a371_key_expression_collation. Such indexes made before: index key format 6. Open: a key that is a cast to a domain with a collation (`(k::d)`) is keyed by the default one, as before.
+
+  without a collation fails as a join and in a hash set too (`no_collation`). (`UNION` or `GROUP BY` of a `name` under a nondeterministic collation: 18.6's hash goes by its bytes and its sort by the collation, so its rows depend on the plan; here always the collation's.) Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
