@@ -1545,10 +1545,10 @@ impl Ddl<'_, '_> {
         if !t.inherits.contains(&parent.oid) {
             return Err(Error::new(
                 code::UNDEFINED_TABLE,
-                format!(
-                    "relation \"{}\" is not a parent of relation \"{}\"",
-                    parent.name, t.name
-                ),
+                match parent.partkey {
+                    Some(_) => format!("relation \"{}\" is not a partition of relation \"{}\"", t.name, parent.name),
+                    None => format!("relation \"{}\" is not a parent of relation \"{}\"", parent.name, t.name),
+                },
             ));
         }
         for (_, pc) in parent.live_columns() {
