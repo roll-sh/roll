@@ -770,7 +770,7 @@ fn call_function_in(
         if f.language == "sql" {
             // Its statements run in the caller's context: their rows aren't the caller's.
             let processed = ctx.processed.get();
-            let r = call_sql(ctx, f, args);
+            let r = call_sql(ctx, f, args, None);
             ctx.processed.set(processed);
             return r;
         }
@@ -1066,8 +1066,9 @@ fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<Ou
 }
 
 /// Run a SQL function's statements in order over `args`; the last one's rows are the result,
-/// shaped like `call_function`'s.
-fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+/// shaped like `call_function`'s. With `last_open`, a last one that is a SELECT which writes nothing
+/// is only begun, and put there.
+fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, mut last_open: Option<&mut Option<LastStatement>>) -> Result<Vec<Row>> {
     use crate::sql::binder::sql_fn_frame;
     let _d = DefinerGuard::enter(ctx, f);
     let stmts = crate::sql::parse::parse_body(f);
@@ -1116,6 +1117,8 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                         ) => {
                             let one = Function {
                                 body: text.clone(),
+                                // (By itself no statement gives a set of void: `body_runs_by_statement`.)
+                                returns_set: f.returns_set && f.ret != DataType::Void,
                                 ..f.clone()
                             };
                             let bind = |custom: bool| {
@@ -1150,8 +1153,10 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 return Err(crate::session::cmdtag::not_allowed(tag));
                             }
                             crate::sql::binder::perms::check(&b.perms, ctx)?;
+                            // (One row of a function that gives no set: lazyEval.)
+                            let first = final_stmt && !f.returns_set && f.ret != DataType::Void;
                             let run = || {
-                                ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, None))
+                                ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, first.then_some(1)))
                             };
                             // auto_explain.log_nested_statements: the statement's own executor
                             // run (an inlined call has none).
@@ -1164,6 +1169,40 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 let i = Rc::new(crate::exec::Instr::default());
                                 (ctx.instr.replace(Some(i.clone())), i)
                             });
+                            if final_stmt
+                                && let Some(slot) = last_open.as_deref_mut()
+                                && f.ret != DataType::Void
+                                && matches!(node.node, Some(NodeEnum::SelectStmt(_)))
+                                && !plan.modifies()
+                            {
+                                let started = std::time::Instant::now();
+                                let snap = if f.volatility == 'v' { ctx.fresh_snapshot() } else { ctx.cursor_snapshot() };
+                                let args = Rc::new(args.clone());
+                                let mut kept = None;
+                                let opened = ctx.in_run(&mut kept, || {
+                                    ctx.with_snapshot(snap.clone(), || ctx.with_outer(args.clone(), || crate::exec::nodes::open(&plan, ctx)))
+                                });
+                                let instr = ae_instr.map(|(outer, i)| {
+                                    *ctx.instr.borrow_mut() = outer;
+                                    i
+                                });
+                                *slot = Some(LastStatement {
+                                    node: opened?,
+                                    plan,
+                                    cols,
+                                    args,
+                                    snap,
+                                    run: kept,
+                                    frame: sql_fn_frame(f, at),
+                                    off: off as u32,
+                                    text: text.clone(),
+                                    rtes: b.hidden_rtes,
+                                    explain: ae.map(|a| (a, instr)),
+                                    spent: started.elapsed(),
+                                    rows: 0,
+                                });
+                                return Ok(Some(Vec::new()));
+                            }
                             // Each statement of a volatile function is a command of its own.
                             let started = std::time::Instant::now();
                             let rows = ctx.temp_cleanup.statement(|| {
@@ -1260,6 +1299,125 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
     }
 }
 
+/// The last statement of a SQL function that is running, a SELECT: each row computed when it
+/// is asked for (fmgr_sql's lazyEval).
+struct LastStatement {
+    node: crate::exec::BoxNode,
+    plan: Arc<Plan>,
+    cols: Vec<OutCol>,
+    args: Rc<Row>,
+    snap: Rc<crate::txn::Snap>,
+    /// What it keeps from one row to the next (`ExecCtx::in_run`).
+    run: Option<Box<crate::exec::Run>>,
+    frame: Frame,
+    /// Where it starts in the body.
+    off: u32,
+    text: String,
+    rtes: usize,
+    explain: Option<(crate::ext::auto_explain::Run, Option<Rc<crate::exec::Instr>>)>,
+    /// The time and the rows so far.
+    spent: std::time::Duration,
+    rows: u64,
+}
+
+impl LastStatement {
+    /// Its next row, as a result row of `f` (without its SET clauses, which are in effect).
+    fn step(&mut self, caller: &ExecCtx, f: &Function) -> Result<Option<Row>> {
+        let started = std::time::Instant::now();
+        let _d = DefinerGuard::enter(caller, f);
+        // (Names as they are now: it may be another command that asks for this row.)
+        let resynced = (caller.path_stale() || caller.names_stale()).then(|| caller.resynced());
+        let ctx = resynced.as_ref().unwrap_or(caller);
+        let r = ctx.sess.framed(self.frame.clone(), |_| {
+            let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
+            let (node, args) = (&mut self.node, &self.args);
+            let row = ctx
+                .in_run(&mut self.run, || ctx.with_snapshot(self.snap.clone(), || ctx.with_outer(args.clone(), || node.next(ctx))))
+                .and_then(|r| match r {
+                    Some(r) => Ok(sql_result(ctx, f, (vec![r], self.cols.clone()))?.pop()),
+                    None => Ok(None),
+                });
+            row.map_err(|mut e| {
+                if !e.stacked {
+                    e.position = e.position.map(|p| p + self.off);
+                }
+                e
+            })
+        });
+        self.spent += started.elapsed();
+        if let Ok(Some(_)) = &r {
+            self.rows += 1;
+        }
+        if let Ok(None) = &r {
+            let started = std::time::Instant::now().checked_sub(self.spent).unwrap_or(started);
+            if let Some((a, instr)) = &self.explain {
+                sql_fn_explain(ctx, f, a, &self.plan, self.rtes, &self.args, instr.as_deref(), started);
+            }
+            sql_fn_pgss(ctx, f, &self.text, self.rows, started);
+        }
+        if let Some(c) = &resynced {
+            caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
+        }
+        r
+    }
+}
+
+/// A call of a set-returning SQL function that runs statement by statement, in a select list:
+/// the statements before its last one run when it is made, the last one's rows as they are
+/// asked for.
+pub(crate) struct SqlSet {
+    func: Arc<Function>,
+    /// Every row, where the last statement ran to its end.
+    rows: std::vec::IntoIter<Row>,
+    last: Option<LastStatement>,
+    spent: std::time::Duration,
+}
+
+impl SqlSet {
+    pub(crate) fn start(ctx: &ExecCtx, func: &Arc<Function>, args: Vec<Value>) -> Result<SqlSet> {
+        let mut last = None;
+        let started = std::time::Instant::now();
+        let rows = in_sql_call(ctx, func, |ctx, f| call_sql(ctx, f, args, Some(&mut last)))?;
+        let set = SqlSet { func: func.clone(), rows: rows.into_iter(), last, spent: started.elapsed() };
+        if set.last.is_none() {
+            set.counted(ctx);
+        }
+        Ok(set)
+    }
+
+    pub(crate) fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let Some(last) = &mut self.last else { return Ok(self.rows.next()) };
+        let started = std::time::Instant::now();
+        let r = in_sql_call(ctx, &self.func, |ctx, f| last.step(ctx, f));
+        self.spent += started.elapsed();
+        if !matches!(r, Ok(Some(_))) {
+            self.last = None;
+            if r.is_ok() {
+                self.counted(ctx);
+            }
+        }
+        r
+    }
+
+    /// pgstat_end_function_usage, once the set is at its end.
+    fn counted(&self, ctx: &ExecCtx) {
+        crate::exec::pgstat::count_function(ctx, self.func.oid, &self.func.language, self.spent.as_secs_f64() * 1000.0);
+    }
+}
+
+/// `run` as (a part of) a call of the SQL function `f`: with its SET clauses, and what its
+/// statements write not counted as the caller's.
+fn in_sql_call<T>(ctx: &ExecCtx, f: &Function, run: impl FnOnce(&ExecCtx, &Function) -> Result<T>) -> Result<T> {
+    ctx.in_function(f.volatility != 'v', || {
+        with_config(ctx, f, |ctx, f| {
+            let processed = ctx.processed.get();
+            let r = run(ctx, f);
+            ctx.processed.set(processed);
+            r
+        })
+    })
+}
+
 /// auto_explain's line for a statement of SQL function `f` that ran `plan` over `args`:
 /// the function's source as the query text, its arguments as the parameters.
 #[allow(clippy::too_many_arguments)]
@@ -1332,6 +1490,7 @@ fn sql_fn_call(
     } else {
         let one = Function {
             body: format!("SELECT {}", texts.join(", ")),
+            returns_set: f.returns_set && f.ret != DataType::Void,
             ..f.clone()
         };
         let (plan, cols, _) = body_locked(ctx, |b| crate::sql::scs::quietly(|| b.bind_user_body(&one, consts)))?;
@@ -1434,7 +1593,8 @@ fn sql_result(
         rows.truncate(1);
     }
     if f.ret == DataType::Void {
-        return Ok(if f.returns_set { rows } else { vec![vec![Value::Null]] });
+        // (A SETOF void one gives no rows: none of its statements sets the result.)
+        return Ok(if f.returns_set { Vec::new() } else { vec![vec![Value::Null]] });
     }
     let ret = result_row(f);
     if rows.is_empty() && !f.returns_set {
@@ -1557,7 +1717,7 @@ fn call_procedure_in(
         } else {
             f.ret.clone()
         };
-        let rows = call_sql(ctx, &fx, inputs)?;
+        let rows = call_sql(ctx, &fx, inputs, None)?;
         return Ok((!f.out_cols.is_empty()).then(|| match rows.into_iter().next() {
             Some(r) if !r.is_empty() => r,
             _ => vec![Value::Null; f.out_cols.len()],

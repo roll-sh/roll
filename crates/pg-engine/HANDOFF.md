@@ -42337,12 +42337,21 @@ Golden a365_view_chains.
 - Open: a hash join whose inner side has no rows doesn't read the outer side's first row, which 18.6 has read before the build where that side starts sooner than the other is hashed: an error there is lost. Reading it cured 286 of 52,000 random joins and gave 80 others an error 18.6 doesn't raise, nearly all where our plan isn't 18.6's.
 Golden a365_with_fails.
 
+## Sets given row by row, and calls made at the first row (agent 365, cand/a365-70, 2026-12-29)
+
+- **A SQL function of several statements, with a SET clause, or calling itself, in a select list** gives its last statement's rows one by one (fmgr_sql's lazyEval), as one of a single statement did: it ran to its end, so that it wrote too much under a LIMIT or an EXISTS, and what runs between two rows saw the wrong state. `plpgsql::SqlSet`: the statements before run at the first row; the last one stays open (`LastStatement`), and its owner, SET clauses, snapshot and frame are put back for each row. One that writes still runs to its end.
+- **One that gives no set** stops at its last statement's first row; a void one runs to its end.
+- **RETURNS SETOF void** in a select list runs to its end and gives no rows. (In FROM it still doesn't run at all: the binder, `range_fn_body`; the next candidate.)
+- **A function in FROM is called when its first row is asked for** (`CallNode`, `FunctionScanNode::start`), not when the plan is opened: `SELECT * FROM f() LIMIT 0` and DECLARE CURSOR ran it.
+- Open: a select list computes all its sets before its other columns, 18.6 in the list's order (`SELECT f(), g()`, f volatile and no set: f first); two equal volatile sets are one here (cured by cand/a365-47c).
+Golden a365_sets_row_by_row.
+
 ## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
 
 - **A set-returning one in FROM runs to its end once its first row is asked for** (ExecMakeTableFunctionResult's tuplestore; `ContextNode::whole`, on disk past work_mem): under a LIMIT, an EXISTS or a cursor it stopped with them, so that what it writes, and an error in a later row, was missing.
   One whose body is put in place of its call (STABLE, IMMUTABLE) is read as far as it is needed, now also where the call stands alone: the one row of no columns beside it is no join.
 - **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
-- Open: in a select list these run to their end, in 18.6 row by row: the last of several statements, a function with a SET clause, one that calls itself in a UNION ALL; of a function that gives no set 18.6 reads the last statement's first row. `FROM f() WITH ORDINALITY LIMIT 0` runs a STABLE body.
+- Those that run statement by statement: the section below.
   DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
 Golden a365_set_functions.
 
