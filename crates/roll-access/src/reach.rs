@@ -186,6 +186,9 @@ impl Access {
         if !PRODUCTS.contains(&ask.product.as_str()) {
             return Err(Error::BadRequest(format!("product {:?}: one of {}", ask.product, PRODUCTS.join(", "))));
         }
+        if mine.is_some() && self.tried_out(&ask.product) {
+            return Err(Error::NotFound(format!("roll {} is off on this node (ROLL_PRODUCTS)", ask.product)));
+        }
         let action = Action::parse(&ask.action).ok_or_else(|| Error::BadRequest(format!("action {:?}: one of read, write, delete, reveal, deploy, admin, scan", ask.action)))?;
         if ask.resource.is_none() && (ask.index.is_some() || ask.environment.is_some()) {
             return Err(Error::BadRequest("index and environment go with resource".into()));

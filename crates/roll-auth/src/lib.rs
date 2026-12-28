@@ -1312,6 +1312,11 @@ fn origin_of(url: &str) -> Option<String> {
 /// An open gate's 421. Fixed text: the Host it refused isn't echoed.
 const OPEN_MISDIRECTED: &str = "this rolld runs without ROLL_ADMIN_TOKEN, so it answers only requests to localhost, 127.0.0.1, [::1] or a name under .localhost. To reach it by another name (a proxy, tailscale serve, ssh -R), set ROLL_DASHBOARD_ORIGIN to the URL you open it at, or set ROLL_ADMIN_TOKEN";
 
+/// What the routes of a product answer that this node doesn't run.
+pub fn product_off(product: &str) -> Response {
+    (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": format!("roll {product} is off on this node (ROLL_PRODUCTS)"), "product": product }))).into_response()
+}
+
 fn error(status: StatusCode, msg: &str, code: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": msg, "code": code }))).into_response()
 }
