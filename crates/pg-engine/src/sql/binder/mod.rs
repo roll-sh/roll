@@ -701,6 +701,9 @@ pub(crate) struct Level {
     pub fn_quals: Vec<(String, String, usize)>,
     /// More names of PL/pgSQL variables (`ALIAS FOR`): (name, argument index).
     pub fn_aliases: Vec<(String, usize)>,
+    /// PL/pgSQL's composite variables under a name that is an inner variable's of another type:
+    /// `name.field` is theirs.
+    pub fn_records: Vec<(String, usize)>,
     /// PL/pgSQL variables (`fn_args`): how a name that is also a column resolves. `None`: a
     /// SQL function, whose columns win.
     pub var_conflict: Option<VarConflict>,
@@ -801,6 +804,7 @@ impl Level {
             fn_name: String::new(),
             fn_quals: Vec::new(),
             fn_aliases: Vec::new(),
+            fn_records: Vec::new(),
             var_conflict: None,
             inline_args: false,
             rt_len: 0,
@@ -811,6 +815,11 @@ impl Level {
             on_reads: 0,
             written: Written::default(),
         }
+    }
+
+    /// The argument (PL/pgSQL variable) whose field `name.field` is.
+    pub(crate) fn fn_record_index(&self, name: &str) -> Option<usize> {
+        self.fn_records.iter().find(|(n, _)| n == name).map(|(_, i)| *i).or_else(|| self.fn_arg_index(name))
     }
 
     /// The argument (PL/pgSQL variable) `name` names, by its name or an alias of it.
@@ -1915,10 +1924,11 @@ impl<'b, 'a> Binder<'b, 'a> {
             l.fn_args.take(),
             std::mem::take(&mut l.fn_quals),
             std::mem::take(&mut l.fn_aliases),
+            std::mem::take(&mut l.fn_records),
         );
         let r = f(self);
         let l = self.level();
-        (l.scope, l.barrier, l.var_conflict, l.pl_vars, l.fn_args, l.fn_quals, l.fn_aliases) = own;
+        (l.scope, l.barrier, l.var_conflict, l.pl_vars, l.fn_args, l.fn_quals, l.fn_aliases, l.fn_records) = own;
         self.back_in_statement(reach);
         r
     }
