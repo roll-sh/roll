@@ -485,7 +485,7 @@ pub fn splice_routes(cluster: &roll_cluster::Cluster, p: &Products<'_>) -> anyho
     }
     // A MySQL connection another node logged in, for a database this node serves.
     if let Some(front) = &p.mysql {
-        handlers.register(mysql_control::cluster::PRODUCT, front.handler());
+        handlers.register_staying(mysql_control::cluster::PRODUCT, front.handler());
     }
     // A CQL connection whose database this node serves.
     if let Some(n) = p.nosql {

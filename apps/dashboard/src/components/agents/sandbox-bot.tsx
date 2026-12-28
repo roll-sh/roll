@@ -55,7 +55,7 @@ export function SandboxBot({ row, asleep }: { row: TeamRow; asleep: boolean }) {
           <span className="truncate text-[14px] font-semibold tracking-[-0.015em]" title={`${name} (@${bot.handle})`}>{name}</span>
           <BotChip />
         </div>
-        <p data-line className={`mt-0.5 truncate text-[12px] ${row.tone === "danger" ? "text-danger" : row.tone === "accent" ? "text-accent" : "text-muted"}`}>{status(row, asleep)}</p>
+        <p className={`mt-0.5 truncate text-[12px] ${row.tone === "danger" ? "text-danger" : row.tone === "accent" ? "text-accent" : "text-muted"}`}>{status(row, asleep)}</p>
       </div>
       <Link
         data-bot-chat

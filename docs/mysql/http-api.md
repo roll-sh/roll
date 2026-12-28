@@ -252,6 +252,8 @@ What limits a connection:
 - A client that falls silent in the middle of a packet is let go after `net_read_timeout`: 30 seconds unless set.
   One that goes on sending, however slowly, has two minutes (`net_read_timeout` if that is more), and a second more
   for every 16 KB.
+- When a client closes its connection, or only its sending half, the statement it runs usually ends within a second and is
+  rolled back.
 - A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer
   may take a few minutes, or `net_write_timeout` if that is less. A client that is there and reads slowly has all of

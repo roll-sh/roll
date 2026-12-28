@@ -333,6 +333,8 @@ grep -q 'in ALARM after the swap' alarm.log
   [[ $(own_alarms "$STACK-latency" 0) == "$STACK-latency" ]]
   breaches() { return 1; }
   if own_alarms "$STACK-latency" 0; then exit 1; fi
+  # In the minute of the switch there's nothing to ask yet; another alarm still counts.
+  [[ $(own_alarms "$STACK-latency $STACK-errors" $(( $(date -u +%s) + 60 ))) == "$STACK-errors" ]]
 )
 # `diagnose` names the slow routes, the most time spent first; a log it can't read fails nothing.
 (

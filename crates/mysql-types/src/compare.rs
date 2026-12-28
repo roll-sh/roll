@@ -104,7 +104,8 @@ pub enum As {
     Str(Collation),
     DateTime,
     Time,
-    /// A YEAR beside a date or time, of which only the year counts.
+    /// A YEAR beside a constant date or time, of which only the year counts. (Beside a column it's a date without a month, or
+    /// the time that its digits say.)
     Year,
     Json,
 }
@@ -117,12 +118,14 @@ pub struct Comparator {
     b: Type,
     /// That side is a constant: a text there that is no date is an error, not just before all dates.
     constant: [bool; 2],
+    /// That side isn't the same in every row. What is no date or time there ends a change (a constant was looked at before).
+    varies: [bool; 2],
 }
 
 impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
     pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
-        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()] }
+        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()] }
     }
 
     /// `x BETWEEN low AND high`: as the three are compared together. Numbers among texts make all of
@@ -165,7 +168,7 @@ impl Comparator {
             _ if t.is_string() || t.kind == Kind::Geometry => As::Str(t.collation),
             _ => As::Int,
         };
-        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2] }
+        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2] }
     }
 
     /// `None` when a side is NULL.
@@ -201,12 +204,13 @@ impl Comparator {
                 c.compare(&x, &y)
             }
             As::DateTime => {
-                let x = date_side(a, &self.a, self.b.kind, self.constant[0], env)?;
-                let y = date_side(b, &self.b, self.a.kind, self.constant[1], env)?;
+                let x = fitting(self.varies[0], env, |env| date_side(a, &self.a, self.b.kind, self.constant[0], env))?;
+                let y = fitting(self.varies[1], env, |env| date_side(b, &self.b, self.a.kind, self.constant[1], env))?;
                 x.cmp(&y)
             }
             As::Time => {
-                match (cast::to_time(a, &self.a, env)?, cast::to_time(b, &self.b, env)?) {
+                let x = fitting(self.varies[0], env, |env| cast::to_time(a, &self.a, env))?;
+                match (x, fitting(self.varies[1], env, |env| cast::to_time(b, &self.b, env))?) {
                     (Some(x), Some(y)) => x.cmp(&y),
                     _ => return Ok(None),
                 }
@@ -236,7 +240,11 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
         // A constant beside a column is read as the column's type if it can be.
         let reads = |f: fn(&Value) -> bool| t.column && o.value.as_ref().is_some_and(f);
         if o.ty.kind == Kind::Year && o.column {
-            return As::Year;
+            return match t.ty.kind {
+                _ if t.value.is_some() => As::Year,
+                Kind::Time => As::Time,
+                _ => As::DateTime,
+            };
         }
         if o.ty.is_numeric() {
             return match t.ty.kind {
@@ -264,10 +272,27 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
     if whole(a, b) || whole(b, a) || decimal(a, b) || decimal(b, a) { As::Decimal } else { numbers }
 }
 
+/// What `read` makes of a value of a row. When it warns that the value doesn't fit, a strict change ends: it must not take
+/// or leave a row for a value that says nothing.
+fn fitting<T>(varies: bool, env: &mut Env, read: impl FnOnce(&mut Env) -> Result<T>) -> Result<T> {
+    let before = env.warnings.count;
+    let made = read(env)?;
+    if varies && env.writing && env.mode.strict && env.warnings.count > before {
+        let said = env.warnings.kept.last().map_or_else(|| "Incorrect datetime value".into(), |w| w.message.clone());
+        return Err(Error::new(1292, said));
+    }
+    Ok(made)
+}
+
 fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) -> Result<crate::temporal::DateTime> {
     match v {
         Value::DateTime(d) => Ok(*d),
         Value::Timestamp(x) => Ok(timestamp_local(*x, &env.zone)),
+        // A year is before all its days, and equals none. A strict change doesn't take one for a date.
+        Value::UInt(y) if t.kind == Kind::Year && *y > 0 && env.writing && env.mode.strict => {
+            Err(Error::new(1292, format!("Incorrect {} value: '{y}'", if other == Kind::Date { "date" } else { "datetime" })))
+        }
+        Value::UInt(y) if t.kind == Kind::Year => Ok(crate::temporal::DateTime { year: *y as u16, month: 0, day: 0, hour: 0, minute: 0, second: 0, micros: 0 }),
         _ => cast::to_datetime_checked(v, t, other, constant, env),
     }
 }

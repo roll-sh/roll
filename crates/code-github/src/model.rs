@@ -95,6 +95,10 @@ pub struct Installation {
     pub app_slug: Option<String>,
     #[serde(default)]
     pub suspended_at: Option<String>,
+    /// What the account let the App do, by GitHub's names (`workflows`: `read`, `write`): what the
+    /// App asks for now may be more, until an owner approves it.
+    #[serde(default)]
+    pub permissions: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

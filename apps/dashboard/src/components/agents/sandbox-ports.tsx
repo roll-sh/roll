@@ -37,7 +37,7 @@ export function SandboxPorts({ machine }: { machine: Machine }) {
   };
   const rest = ports.slice(SHOWN);
   return (
-    <ul data-chips data-nodrag className="flex flex-wrap gap-1" aria-label={`Running on ${machine.name}`}>
+    <ul data-nodrag className="flex flex-wrap gap-1" aria-label={`Running on ${machine.name}`}>
       {ports.slice(0, SHOWN).map(({ port, name }) => {
         const open = shared.includes(port);
         const url = portAddress(machine, port)!;

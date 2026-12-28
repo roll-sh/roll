@@ -139,17 +139,35 @@ impl Binder<'_> {
         if a.distinct || !a.order_by.is_empty() {
             return Err(Error::unsupported("<window function>(DISTINCT ..)").into());
         }
-        let args = self.exprs(&a.args)?;
+        let mut args = self.aggregated(a.func, &a.args)?;
+        if matches!(a.func, ast::AggregateFunc::Min | ast::AggregateFunc::Max) {
+            args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
+        }
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable, weight) = (func.ty.clone(), func.nullable, func.coercibility);
         let made = Aggregate { func: Some(Collect(Arc::new(func))), grouping: vec![], distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
         Ok(typing::weighing(self.over(WindowKind::Aggregate(made), ty, nullable, over)?, weight))
     }
 
+    /// LAG(value, how far, what else) and its like: how far is an integer, and what else of the value's type.
+    fn reached(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
+        let mut out = match list {
+            [v, _, other] => { let (a, b) = self.pair(v, other)?; vec![a, b] }
+            [v, ..] => vec![self.expr(v)?],
+            [] => vec![],
+        };
+        if let Some(n) = list.get(1) {
+            // (Of a text the digits at its beginning count, as in a LIMIT.)
+            out.insert(1, self.integer(n)?);
+        }
+        out.into_iter().map(|e| Ok(self.types.text(e)?)).collect()
+    }
+
     pub(super) fn window_call(&mut self, w: &ast::WindowCall) -> Bound<Expr> {
-        let args = match w.func {
+        let args: Vec<Expr> = match w.func {
             ast::WindowFunc::Ntile => w.args.iter().map(|a| self.integer(a)).collect::<Bound<_>>()?,
-            _ => self.exprs(&w.args)?,
+            ast::WindowFunc::Lag | ast::WindowFunc::Lead | ast::WindowFunc::NthValue => self.reached(&w.args)?,
+            _ => self.exprs(&w.args)?.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
         };
         let name = ranking_name(w.func);
         let func = mysql_types::agg::Window::by_name(name).ok_or_else(|| Error::unsupported(name))?;

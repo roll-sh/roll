@@ -176,6 +176,11 @@ impl Type {
         if self.kind == Kind::Bit { Type { length: self.length, ..Type::int(Kind::Int, true) } } else { self.computed() }
     }
 
+    /// What an expression makes of an ENUM or a SET: its text, which sorts and compares as one. Any other type as it is.
+    pub fn as_text(&self) -> Type {
+        if matches!(self.kind, Kind::Enum | Kind::Set) { Type::varchar(self.length, self.collation) } else { self.clone() }
+    }
+
     pub fn is_temporal(&self) -> bool {
         matches!(self.kind, Kind::Date | Kind::Time | Kind::DateTime | Kind::Timestamp)
     }

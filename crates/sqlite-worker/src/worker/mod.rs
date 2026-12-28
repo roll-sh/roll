@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 /// Runs code of a test in the worker, as a tenant would who found a bug in SQLite.
@@ -26,6 +26,8 @@ pub struct Running {
     /// The number of its request, as rolld counts them too, and SQLite's side of it while it's open.
     now: Mutex<(u64, *mut ffi::sqlite3)>,
     stopped: AtomicBool,
+    /// A request that is to stop, and isn't here yet: it comes on another socket than the order to.
+    early: AtomicU64,
 }
 // SQLite lets another thread interrupt a connection that's open: the pointer is only used under the lock, and taken out of it first.
 unsafe impl Send for Running {}
@@ -33,14 +35,14 @@ unsafe impl Sync for Running {}
 
 impl Running {
     fn new() -> Arc<Self> {
-        Arc::new(Running { now: Mutex::new((0, std::ptr::null_mut())), stopped: AtomicBool::new(false) })
+        Arc::new(Running { now: Mutex::new((0, std::ptr::null_mut())), stopped: AtomicBool::new(false), early: AtomicU64::new(0) })
     }
 
     /// The next request begins.
     fn next(&self) {
         let mut now = self.now.lock();
         now.0 += 1;
-        self.stopped.store(false, Ordering::Relaxed);
+        self.stopped.store(self.early.load(Ordering::Relaxed) == now.0, Ordering::Relaxed);
     }
 
     pub fn open(&self, db: *mut ffi::sqlite3) {
@@ -53,6 +55,9 @@ impl Running {
 
     fn stop(&self, request: u64) {
         let now = self.now.lock();
+        if request > now.0 {
+            self.early.store(request, Ordering::Relaxed);
+        }
         if now.0 == request {
             self.stopped.store(true, Ordering::Relaxed);
             if !now.1.is_null() {

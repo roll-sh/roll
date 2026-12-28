@@ -356,6 +356,9 @@ impl Session {
             "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
             "INNODB_FT_DEFAULT_STOPWORD" => out.extend(crate::fulltext::STOPWORDS.map(|w| vec![s(w)])),
+            // As 8.4.13 lists them; a star for those that can't be a name without backquotes. Connector/J asks for them
+            // when a program wants to know the server's metadata: Hibernate doesn't start without.
+            "KEYWORDS" => out.extend(include_str!("keywords.txt").split_whitespace().map(|w| vec![s(w.trim_end_matches('*')), n(w.ends_with('*') as u64)])),
             "PARTITIONS" => {
                 let mut all = Everything::new(self, rows).await?;
                 while let Some(r) = all.next().await? {

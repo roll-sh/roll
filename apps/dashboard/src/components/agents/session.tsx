@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { saidFrom } from "@/lib/here";
 import { coming, isBusy, machineState, reachable, type Checkpoint, type Diff, type Machine, type Request, type Run, type Terminal, type Thread } from "@/lib/agents-api";
 import { checkpointsOf, nodeTree, runsOf } from "@/lib/agents-store";
 import { readyPlan } from "@/lib/agents-plan";
@@ -145,7 +146,7 @@ export function Conversation({ thread, machine, start, end, pin }: {
                 const before = [...(data.checkpoints.get(thread.id)?.values() ?? [])].map((c) => c.value).find((c) => c.ordinal === r.ordinal - 1);
                 if (!before) throw new Error("There's no checkpoint from before this message to go back to.");
                 await client.run(mid!, { type: "checkpoint.rollback", thread: thread.id, checkpoint: before.id });
-                composeInto(thread.id, { text: r.prompt, attachments: r.attachments });
+                composeInto(thread.id, { text: saidFrom(r.prompt).text, attachments: r.attachments });
               }),
         fork: (r: Run) =>
           run(async () => {
@@ -821,12 +822,12 @@ function Switcher({ thread, onRename }: { thread: Thread; onRename?: () => void 
   );
 }
 
-export function IconButton({ label, onClick, disabled, active, children }: { label: string; onClick: () => void; disabled?: boolean; active?: boolean; children: ReactNode }) {
+export function IconButton({ label, title = label, onClick, disabled, active, children }: { label: string; title?: string; onClick: () => void; disabled?: boolean; active?: boolean; children: ReactNode }) {
   return (
     <button
       onClick={onClick}
       disabled={disabled}
-      title={label}
+      title={title}
       aria-label={label}
       aria-pressed={active}
       className={`grid size-7 place-items-center rounded-md transition hover:bg-panel-2 hover:text-fg disabled:opacity-30 ${active ? "bg-panel-2 text-fg" : ""}`}

@@ -1342,8 +1342,11 @@ pub mod feature {
     /// Not a field: it finds and clears what its tools can make again (`disk.look`,
     /// `disk.clear`). Only a daemon on Linux names it, so it isn't in [`ALL`].
     pub const DISK: &str = "machine.disk";
+    /// Not a field: it answers a stream to a port or to its runs (`TunnelTarget`). One without it
+    /// may, or may leave the stream unanswered.
+    pub const RUNS: &str = "sandbox.runs";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, BOT_NO_MEMORY, USAGE];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, BOT_NO_MEMORY, USAGE, RUNS];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.

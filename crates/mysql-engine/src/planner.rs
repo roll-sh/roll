@@ -6,12 +6,12 @@
 
 use crate::catalog::{IndexKind, Table};
 use crate::exec::spill::Kept;
-use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
+use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Wait, Window};
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
 use mysql_types::{Kind, Result, Type, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex};
 
@@ -19,12 +19,30 @@ use std::sync::{Arc, Mutex};
 /// asked again once somebody has looked ([`Looks::wanted`]). Only for reads that lock and end at a LIMIT, where a
 /// guess could lock a whole table.
 #[derive(Default)]
-pub struct Looks(Mutex<Vec<(Vec<kv_store::KeyRange>, Option<f64>)>>);
+pub struct Looks {
+    asked: Mutex<Vec<(Vec<kv_store::KeyRange>, Option<Looked>)>>,
+    /// Of a query. A change passes rows in order only where that locks fewer: the server asks an index for the ones that
+    /// fit, so it never waits for a row of another queue that somebody has locked. A query of its does.
+    query: bool,
+    /// The transaction lets go of rows that don't fit (READ COMMITTED): passing them keeps nobody else from them.
+    lets_go: bool,
+}
+
+/// How many there are: at least, as far as they were counted, and about.
+#[derive(Clone, Copy)]
+pub struct Looked {
+    pub least: f64,
+    pub about: f64,
+}
 
 impl Looks {
+    pub fn new(query: bool, lets_go: bool) -> Looks {
+        Looks { asked: Mutex::default(), query, lets_go }
+    }
+
     /// So many; `None` the first time.
-    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<f64> {
-        let mut all = self.0.lock().unwrap();
+    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<Looked> {
+        let mut all = self.asked.lock().unwrap();
         match all.iter().find(|(r, _)| *r == of) {
             Some((_, n)) => *n,
             None => {
@@ -36,11 +54,11 @@ impl Looks {
 
     /// What nobody has looked at yet.
     pub fn wanted(&self) -> Vec<Vec<kv_store::KeyRange>> {
-        self.0.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
+        self.asked.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
     }
 
-    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: f64) {
-        self.0.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
+    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: Looked) {
+        self.asked.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
     }
 }
 
@@ -67,6 +85,27 @@ pub struct From {
     pub local: bool,
     /// Where to ask how much there is, for a read that locks.
     pub looks: Option<(Arc<Looks>, mysql_types::Env)>,
+    pub joined: Joined,
+}
+
+/// Plans of the joins inside a join, by their tables. A side is planned twice, once to be looked up for each row and
+/// once to be read whole: without these that would double with each join that stands in another's side.
+#[derive(Default)]
+pub struct Joined(Mutex<HashMap<Vec<usize>, Vec<PlannedJoin>>>);
+
+struct PlannedJoin {
+    led: bool,
+    /// What of the slots known before it its conditions read.
+    known: BTreeSet<usize>,
+    conditions: Vec<Expr>,
+    node: Node,
+}
+
+/// (Another FROM may have other tables of the same numbers.)
+impl Clone for Joined {
+    fn clone(&self) -> Joined {
+        Joined::default()
+    }
 }
 
 /// What a name in FROM is.
@@ -146,13 +185,13 @@ fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
             strict(a, out);
             strict(b, out);
         }
-        ExprKind::In(a, ..) => strict(a, out),
+        ExprKind::In(a, ..) | ExprKind::Holds(a, ..) => strict(a, out),
         ExprKind::Quantified { op, all: false, left, .. } if *op != Compare::NullSafeEq && left.len() == 1 => strict(&left[0].0, out),
         ExprKind::IsTrue(a) => rejects(a, out),
         ExprKind::Not(a) => match &a.kind {
             ExprKind::IsNull(a) => strict(a, out),
             // NOT of a NULL is NULL.
-            ExprKind::Compare(..) | ExprKind::In(..) => rejects(a, out),
+            ExprKind::Compare(..) | ExprKind::In(..) | ExprKind::Holds(..) => rejects(a, out),
             _ => {}
         },
         ExprKind::Call { function, args } if function.0.name() == "like" => strict(&args[0], out),
@@ -464,7 +503,34 @@ struct Piece {
 /// The plan of a tree whose rows meet `conditions`. `known` are the slots of rows to the left of
 /// it, which it may read.
 fn tree_node(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
-    crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order))
+    let (mut items, mut reads) = (Vec::new(), BTreeSet::new());
+    let nested = matches!(&tree, Tree::Join { left, right, .. } if [left, right].into_iter().any(|t| matches!(**t, Tree::Join { .. })));
+    if !nested || !order.is_empty() {
+        return crate::walk::deeper(|| tree_node_here(f, tree, conditions, known, order));
+    }
+    items_and_reads(&tree, &mut items, &mut reads);
+    lateral_reads(f, &tree, &mut reads);
+    reads.extend(conditions.iter().flat_map(|c| c.slots()));
+    let known_here: BTreeSet<usize> = known.intersection(&reads).copied().collect();
+    let same = |p: &&PlannedJoin| p.led == f.led && p.known == known_here && p.conditions == conditions;
+    if let Some(p) = f.joined.0.lock().unwrap().get(&items).and_then(|all| all.iter().find(same)) {
+        return p.node.clone();
+    }
+    let node = crate::walk::deeper(|| tree_node_here(f, tree, conditions.clone(), known, order));
+    f.joined.0.lock().unwrap().entry(items).or_default().push(PlannedJoin { led: f.led, known: known_here, conditions, node: node.clone() });
+    node
+}
+
+/// The tables of a tree, and all that its conditions read.
+fn items_and_reads(t: &Tree, items: &mut Vec<usize>, reads: &mut BTreeSet<usize>) {
+    match t {
+        Tree::Item(i) => items.push(*i),
+        Tree::Join { left, right, on, .. } => {
+            reads.extend(on.iter().flat_map(|c| c.slots()));
+            crate::walk::deeper(|| items_and_reads(left, items, reads));
+            crate::walk::deeper(|| items_and_reads(right, items, reads));
+        }
+    }
 }
 
 fn tree_node_here(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
@@ -717,8 +783,12 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
 /// and then whether one value of the column at most equals it. (Beside a double an integer is one too, and past 2^53
 /// several are the same one.)
 fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
-    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
+    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) || other.any(&mut |e| matches!(e.kind, ExprKind::Refused(_))) {
         return None;
+    }
+    // Nothing equals it, whatever is compared, or what is NULL.
+    if matches!(other.kind, ExprKind::Const(Value::Null)) {
+        return Some(true);
     }
     let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
     let number = match &other.kind {
@@ -728,7 +798,12 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
         ExprKind::Const(Value::Real(r)) => Some(*r),
         _ => None,
     }.filter(|n| n.is_finite());
-    let small = number.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
+    // A text that isn't a number all through is one too as a double: '2 ', '2abc' and ''. The key is made of the same.
+    let real = number.or_else(|| match &other.kind {
+        ExprKind::Const(v @ Value::Bytes(_)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => mysql_types::cast::to_f64(v, &other.ty, &mut mysql_types::Env::default()).ok(),
+        _ => None,
+    });
+    let small = real.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
     let same = match by {
         As::Int => ty.is_integer(),
         As::Decimal => ty.kind == Kind::Decimal || ty.is_integer() && other.ty.is_integer() || whole && (other.ty.kind == Kind::Decimal || other.ty.is_string() && number.is_some()),
@@ -738,7 +813,7 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
         As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
         As::Real => match ty.kind {
             Kind::Double => true,
-            Kind::Float => other.ty.is_numeric() || number.is_some(),
+            Kind::Float => other.ty.is_numeric() || real.is_some(),
             // A decimal of 15 digits is another double than the next one.
             Kind::Decimal if other.ty.is_real() => return Some(ty.length <= 15),
             _ if whole && other.ty.is_real() => return Some(ty.kind != Kind::BigInt || small),
@@ -812,8 +887,9 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 let mut counted = Vec::new();
                 for c in &mut choices {
                     if let Some(n) = crate::exec::scan::constant_ranges(table, c.index, &c.access, &mut env).and_then(|r| looks.rows(r)) {
-                        c.reads = n;
-                        counted.push((n, c.answered.clone()));
+                        c.reads = n.about.min(ask.table_rows()).max(n.least);
+                        // What is only guessed may be far more than there is, and then reading in order looks cheap.
+                        counted.push((n.least, c.answered.clone()));
                     }
                 }
                 // What an index was asked for a condition by itself is its share of the table.
@@ -823,8 +899,22 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 about = counted.iter().map(hold).reduce(f64::min);
             }
             let narrow = choices.iter().any(|c| !full(c));
+            let (query, lets_go) = f.looks.as_ref().map_or((false, false), |(looks, _)| (looks.query, looks.lets_go));
+            let asked = choices.iter().filter(|c| !c.stops).map(|c| c.reads).reduce(f64::min).unwrap_or(f64::MAX);
+            // Passing a row that somebody else has locked is a wait, for a job of another queue perhaps, but not with SKIP
+            // LOCKED. The server risks it too where the other way has many rows; where they are few, neither does.
+            let passes = lock.is_some_and(|l| l.wait == Wait::Skip) || asked >= 100.0;
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
-                (Some(l), Some(about)) => (c.reads - about.min(c.reads) + l).min(c.reads),
+                (Some(l), Some(about)) => {
+                    let worst = (c.reads - about.min(c.reads) + l).min(c.reads);
+                    match query && passes {
+                        // It takes time to pass rows, but no locks: as long as that isn't much more than the other way.
+                        true if lets_go && worst <= 3.0 * asked => l.min(worst),
+                        // Where it is about the same at worst, it is mostly less.
+                        true => worst * 0.9,
+                        false => worst,
+                    }
+                }
                 (Some(l), None) if !narrow => l.min(c.reads),
                 _ => c.reads,
             };
@@ -967,7 +1057,7 @@ impl Ask<'_> {
         self.conditions.iter().enumerate().filter(|(n, _)| !answered.contains(n)).map(|(n, c)| share(n).unwrap_or(match &c.kind {
             ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, ..) => 0.1,
             ExprKind::Compare(Compare::Ne, ..) => 0.9,
-            ExprKind::In(..) => 0.2,
+            ExprKind::In(..) | ExprKind::InRows(..) => 0.2,
             _ => 0.33,
         })).product::<f64>().max(1e-6)
     }
@@ -1193,6 +1283,8 @@ impl Ask<'_> {
             let same = matches!(by.0.by, As::Int | As::Decimal | As::Real | As::Str(_)) && same_order(by.0.by, &a.ty, e) == Some(true);
             match &e.kind {
                 ExprKind::Const(Value::Null) => continue,
+                // What isn't quite a number is an error only when a row is compared with it.
+                ExprKind::Const(Value::Bytes(b)) if a.ty.is_numeric() && !mysql_types::cast::parse_real(b).1 => return None,
                 ExprKind::Const(_) if same => {}
                 _ => return None,
             }

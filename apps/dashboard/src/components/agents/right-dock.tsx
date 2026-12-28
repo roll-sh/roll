@@ -23,11 +23,12 @@ const PANEL_MIN = 380;
  * Every animation starts from where the last one was (open then close quickly reverses), a closing
  * sheet is inert (clicks reach the canvas behind it at once), and reduced motion jumps to the end.
  */
-export function RightDock({ pane, phone, wide = false }: { pane: DockPane | null; phone: boolean; wide?: boolean }) {
-  return <AnimatePresence>{pane && <Dock key="dock" pane={pane} phone={phone} wide={wide} />}</AnimatePresence>;
+/** `top`: nothing stands over it (the dashboard), so it keeps its gap there too. */
+export function RightDock({ pane, phone, wide = false, top = false }: { pane: DockPane | null; phone: boolean; wide?: boolean; top?: boolean }) {
+  return <AnimatePresence>{pane && <Dock key="dock" pane={pane} phone={phone} wide={wide} top={top} />}</AnimatePresence>;
 }
 
-function Dock({ pane, phone, wide }: { pane: DockPane; phone: boolean; wide: boolean }) {
+function Dock({ pane, phone, wide, top }: { pane: DockPane; phone: boolean; wide: boolean; top: boolean }) {
   const reduced = useReducedMotion();
   const ref = useRef<HTMLElement>(null);
   const area = useAreaWidth(ref);
@@ -94,7 +95,7 @@ function Dock({ pane, phone, wide }: { pane: DockPane; phone: boolean; wide: boo
     >
       {/* At least its normal width while the gap is narrower, so it slides rather than squeezes. */}
       <motion.div
-        className={`absolute inset-0 flex flex-col ${phone ? "" : wide ? "p-2 pt-0" : "pr-2 pb-2"}`}
+        className={`absolute inset-0 flex flex-col ${phone ? "" : `${top ? "pt-2" : ""} ${wide ? "px-2 pb-2" : "pr-2 pb-2"}`}`}
         style={{ minWidth: phone ? undefined : normal, opacity: phone ? 1 : fade }}
       >
         {!phone && !wide && (

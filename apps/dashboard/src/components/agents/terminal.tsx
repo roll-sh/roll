@@ -119,9 +119,9 @@ function FoldedTerminal({ terminal, machine }: { terminal: TerminalRec; machine:
         <div className="flex items-center gap-2 text-[12px]">
           <SquareTerminal className="size-3.5 shrink-0 text-subtle" />
           <span data-title title={terminal.title} className="min-w-0 flex-1 truncate font-mono">{terminal.title}</span>
-          <span data-line className={`shrink-0 text-[11px] ${failed ? "text-danger" : "text-subtle"}`}>{exited ? (terminal.exit_code === null ? "ended" : failed ? `exited ${terminal.exit_code}` : "done") : "open"}</span>
+          <span className={`shrink-0 text-[11px] ${failed ? "text-danger" : "text-subtle"}`}>{exited ? (terminal.exit_code === null ? "ended" : failed ? `exited ${terminal.exit_code}` : "done") : "open"}</span>
         </div>
-        <p data-line title={line || undefined} className="mt-1 truncate font-mono text-[11px] text-muted">{line || terminal.cwd}</p>
+        <p title={line || undefined} className="mt-1 truncate font-mono text-[11px] text-muted">{line || terminal.cwd}</p>
       </div>
     </Card>
   );

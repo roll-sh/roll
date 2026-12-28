@@ -40,7 +40,9 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   text, a button or a state; only a blocked or failed head has a marker, muted or danger. A
   resource on a project's canvas has its kind's colour (`--kind-*` in globals.css): its card's ground
   and edge, and the charts on its page. Its mark (`components/resource/face.tsx`) is roll's in that
-  colour, or the logo of what runs there in the logo's own. A
+  colour, or the logo of what runs there in the logo's own. Another company's logo is in its own
+  colours everywhere (`--logo-*`, set in the mark itself: Claude's orange too; OpenAI's is the
+  text's), never tinted to a state. A
   repository's pages (`[data-repo-page]` in globals.css) sit on slightly lighter neutral greys and
   colour what means something: folders, links, the activity chart, a landing, a person's portrait.
   They keep to the repository: no bots, drawings or background effects there. Still
