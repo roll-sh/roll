@@ -330,6 +330,8 @@ impl Ddl<'_, '_> {
             },
             layout,
         )?;
+        // (The typed tables'.)
+        self.check_retyped_keys()?;
         self.save()?;
         Ok("ALTER TYPE".into())
     }

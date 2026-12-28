@@ -7473,6 +7473,7 @@ impl Ddl<'_, '_> {
         // ATPostAlterTypeCleanup makes anew what depends on the column, taking new oids (in
         // the later passes: flush_type_rebuilds); the table is rewritten unless the new type
         // is binary compatible.
+        self.lock_retyped_keys(&old, idx)?;
         self.remember_type_rebuilds(&old, idx);
         let domain_checked = domain
             .and_then(|d| self.cat.domains.get(&d))
@@ -7654,6 +7655,32 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// Column `idx` of `t` gets another type: the tables at the other end of the foreign keys on it are locked, before any row is
+    /// written, whether the key is checked again or not (ATPostAlterTypeCleanup drops the key and makes it anew).
+    fn lock_retyped_keys(&mut self, t: &Table, idx: usize) -> Result<()> {
+        let mut others: Vec<u32> = Vec::new();
+        for c in &t.constraints {
+            if let ConstraintKind::ForeignKey { columns, ref_table, .. } = &c.kind
+                && columns.contains(&idx)
+            {
+                others.push(*ref_table);
+            }
+        }
+        let on = |c: &Constraint| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if ref_columns.contains(&idx));
+        others.extend(self.cat.referencing_fks(t.oid).into_iter().filter(|(_, c)| on(c)).map(|(t, _)| t.oid));
+        let mut seen = HashSet::from([t.oid]);
+        for o in others {
+            let parted = self.cat.tables.get(&o).is_some_and(|t| t.partkey.is_some());
+            for o in if parted { self.cat.inheritors(o) } else { vec![o] } {
+                if seen.insert(o) {
+                    self.note_lock_ok(o, lockmode::ACCESS_EXCLUSIVE)?;
+                }
+            }
+        }
+        // (What others did to one that was waited for.)
+        self.refresh_catalog()
+    }
+
     fn retyped(&mut self, old: &Table, columns: &[usize]) {
         let rewritten = self.rewrites.contains(&old.oid);
         if let Some(r) = self.retyped.iter_mut().find(|r| r.table == old.oid) {
@@ -7669,7 +7696,7 @@ impl Ddl<'_, '_> {
     /// a foreign key on them, from either side, is still possible; and the valid ones and the exclusion constraints hold, where
     /// a value may be another (the table was written anew) or equal to others than before (ATPostAlterTypeCleanup makes them
     /// anew, and TryReuseIndex and TryReuseForeignKey say which needn't be checked).
-    fn check_retyped_keys(&mut self) -> Result<()> {
+    pub(super) fn check_retyped_keys(&mut self) -> Result<()> {
         // (Table, constraint, whether its table or the referenced one was written anew.)
         let mut keys: Vec<(u32, u32, bool)> = Vec::new();
         for r in std::mem::take(&mut self.retyped) {
@@ -7719,7 +7746,6 @@ impl Ddl<'_, '_> {
                 continue;
             }
             if rewritten || self.key_compares_otherwise(&before, &t, key, columns, &parent, ref_columns) {
-                self.note_lock(oid, lockmode::ACCESS_EXCLUSIVE)?;
                 self.validate_fk(&t, &parent, columns, ref_columns, &key.name, *match_full, key.is_period())?;
             }
         }
