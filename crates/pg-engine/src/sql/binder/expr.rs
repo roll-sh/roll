@@ -2862,7 +2862,7 @@ impl Binder<'_, '_> {
     fn record_compare_def(&self, def: Arc<FuncDef>, args: &[Expr]) -> Arc<FuncDef> {
         if def.coll.is_some()
             || !matches!(
-                def.name,
+                func::opfuncs::operator(def.name),
                 "=" | "<>" | "<" | "<=" | ">" | ">=" | "btrecordcmp" | "btarraycmp" | "enum_cmp" | "enum_larger"
                     | "enum_smaller" | "array_larger" | "array_smaller" | "record_larger" | "record_smaller" | "width_bucket"
                     | "hash_record" | "hash_record_extended" | "hash_range" | "hash_range_extended" | "hash_multirange" | "hash_multirange_extended"
@@ -10464,7 +10464,7 @@ fn window_sigs() -> &'static func::Registry {
 /// alone or in arrays (`k < ANY(array)` has the element's operator over both).
 fn orders_citext(def: &func::FuncDef, args: &[Expr]) -> bool {
     matches!(
-        def.name,
+        func::opfuncs::operator(def.name),
         "<" | "<=" | ">" | ">=" | "citext_lt" | "citext_le" | "citext_gt" | "citext_ge" | "citext_cmp" | "citext_larger" | "citext_smaller" | "btarraycmp" | "array_larger" | "array_smaller"
     ) && args.iter().all(|a| crate::types::collation::citext(&a.ty()))
 }
@@ -10481,7 +10481,12 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
-    Some(match func::opfuncs::operator(def.name) {
+    let name = func::opfuncs::operator(def.name);
+    if name == "string_to_array" || def.args.iter().any(|t| matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray | DataType::Array(_))) {
+        return OVER_ARRAYS.iter().position(|f| f.0 == name || f.1 == name).map(|i| UNCOLLATED[i]);
+    }
+    Some(match name {
+        "hashtext" | "hashtextextended" | "hashbpchar" | "hashbpcharextended" => indeterminate::<7>,
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
         | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller"
         | "bttextcmp" | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
@@ -10514,6 +10519,82 @@ fn indeterminate<const K: u8>(_: &[Value], _: &func::FnCtx) -> Result<Value> {
         format!("could not determine which collation to use for {what}"),
     )
     .hint("Use the COLLATE clause to set the collation explicitly."))
+}
+
+/// What compares or hashes the strings of an array: the function, and its operator.
+const OVER_ARRAYS: [(&str, &str); 21] = [
+    ("array_eq", "="),
+    ("array_ne", "<>"),
+    ("array_lt", "<"),
+    ("array_le", "<="),
+    ("array_gt", ">"),
+    ("array_ge", ">="),
+    ("arraycontains", "@>"),
+    ("arraycontained", "<@"),
+    ("arrayoverlap", "&&"),
+    ("btarraycmp", ""),
+    ("array_larger", ""),
+    ("array_smaller", ""),
+    ("width_bucket", ""),
+    ("array_sort", ""),
+    ("array_position", ""),
+    ("array_positions", ""),
+    ("array_remove", ""),
+    ("array_replace", ""),
+    ("hash_array", ""),
+    ("hash_array_extended", ""),
+    ("string_to_array", ""),
+];
+
+/// `uncollated` of each.
+const UNCOLLATED: [func::FnImpl; OVER_ARRAYS.len()] = [
+    uncollated::<0>,
+    uncollated::<1>,
+    uncollated::<2>,
+    uncollated::<3>,
+    uncollated::<4>,
+    uncollated::<5>,
+    uncollated::<6>,
+    uncollated::<7>,
+    uncollated::<8>,
+    uncollated::<9>,
+    uncollated::<10>,
+    uncollated::<11>,
+    uncollated::<12>,
+    uncollated::<13>,
+    uncollated::<14>,
+    uncollated::<15>,
+    uncollated::<16>,
+    uncollated::<17>,
+    uncollated::<18>,
+    uncollated::<19>,
+    uncollated::<20>,
+];
+
+/// `OVER_ARRAYS[F]` where its inputs derive no collation: it fails at the first two strings it compares, so not where
+/// there are none.
+fn uncollated<const F: usize>(a: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let name = OVER_ARRAYS[F].0;
+    let some = |v: &Value| match v {
+        Value::Array(x) => x.items.iter().any(|v| !v.is_null()),
+        Value::Text(s) if name == "string_to_array" => !s.is_empty(),
+        v => !v.is_null(),
+    };
+    let compares = a.iter().take(2).all(some)
+        && match (name, a) {
+            // (Arrays of other dimensions aren't equal.)
+            ("array_eq" | "array_ne", [Value::Array(x), Value::Array(y)]) => x.dims == y.dims,
+            ("array_sort", [Value::Array(x), ..]) => x.dims.first().is_some_and(|d| d.0 > 1),
+            _ => true,
+        };
+    match (compares, name) {
+        (true, "hash_array" | "hash_array_extended") => indeterminate::<7>(a, c),
+        (true, _) => indeterminate::<0>(a, c),
+        _ => match func::registry().funcs.get(name).and_then(|f| f.iter().find(|f| f.args.len() == a.len())) {
+            Some(f) => (f.imp)(a, c),
+            None => Err(crate::error::internal(name)),
+        },
+    }
 }
 
 /// `eq` (an `=` over JOIN USING's columns, bound before their scopes are visible) as it
