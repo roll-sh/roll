@@ -83,8 +83,11 @@
 //! meanwhile. It may name an object that is gone. If it is the one that names the log, segments behind the number it
 //! names may be gone too: what is acknowledged in the log after that can be lost, since the next owner takes the first
 //! gap for the end. It takes a suspension of more than a day in the middle of that one write, and a wall clock that is
-//! still wrong after it. S3 refuses that write: it takes no request that was signed more than 15 minutes ago, or by a
-//! clock that is as much off, and a request that is sent again keeps its signature.
+//! still wrong after it. S3 refuses even that write, as it takes no request whose signature is more than 15 minutes
+//! off: object_store's own retries keep the signature from before the suspension, and the log's second try
+//! (`Log::twice`), which signs anew, does so by the wrong clock. (With a right one it isn't sent: each try looks at the
+//! clocks first.) What is left is a clock that is set right between that look and the signature, and storage that
+//! doesn't look at when a request was signed.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
