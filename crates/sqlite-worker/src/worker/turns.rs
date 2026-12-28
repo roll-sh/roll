@@ -37,11 +37,17 @@ impl State {
     fn has_room(&mut self) -> bool {
         let cores = cores();
         if self.at_work.len() >= cores {
-            let over = super::process_us().saturating_sub(3 * SLICE.as_micros() as u64 * cores as u64);
+            let over = clock().saturating_sub(3 * SLICE.as_micros() as u64 * cores as u64);
             self.at_work.retain(|(_, began)| *began > over);
         }
         self.at_work.len() < cores
     }
+}
+
+/// The process's own clock. (In rv-worker's tests it stands still, as it nearly does on Linux while nobody computes. Under gVisor
+/// waiting itself costs processor time.)
+fn clock() -> u64 {
+    if cfg!(test) { 1_000_000_000 } else { super::process_us() }
 }
 
 /// How many this process may use now: rolld binds it to fewer while others want some.
@@ -73,7 +79,7 @@ impl Turns {
                 s.line.retain(|(n, _)| *n != me);
                 self.waiting.store(s.line.len(), Ordering::Relaxed);
                 if turn {
-                    s.at_work.push((me, super::process_us()));
+                    s.at_work.push((me, clock()));
                 }
                 // (There may be room for one more, or this one was the first.)
                 if let Some((_, next)) = s.line.front() {
@@ -144,5 +150,97 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         self.leave();
+    }
+}
+
+/// rv-worker on 0366baf24e: says what should hold, and fails where it doesn't.
+#[cfg(all(test, target_os = "linux"))]
+mod review {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// This thread, and those it makes, have one core.
+    fn one_core() {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::sched_getaffinity(0, size_of_val(&set), &mut set);
+            let first = (0..libc::CPU_SETSIZE as usize).find(|c| libc::CPU_ISSET(*c, &set)).unwrap();
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(first, &mut one);
+            assert_eq!(libc::sched_setaffinity(0, size_of_val(&one), &one), 0);
+        }
+        assert_eq!(cores(), 1);
+    }
+
+    /// 28 long statements of a database that has a fortieth of a core: a turn of 5 ms takes 200 there, as it stands still in between.
+    #[test]
+    fn everybody_in_a_long_line_has_turns() {
+        let _one = ONE.lock();
+        let had: Vec<usize> = std::thread::spawn(|| {
+            one_core();
+            let (all, go) = (Arc::new(Turns::default()), Arc::new(AtomicBool::new(true)));
+            let threads: Vec<_> = (0..28)
+                .map(|_| {
+                    let (all, go) = (all.clone(), go.clone());
+                    std::thread::spawn(move || {
+                        let (turn, mut had) = (Turn::new(all), 0);
+                        std::thread::sleep(SLICE);
+                        while go.load(Ordering::Relaxed) {
+                            turn.go_on(|| !go.load(Ordering::Relaxed));
+                            if turn.has.get().is_some() {
+                                had += 1;
+                                std::thread::sleep(40 * SLICE);
+                            } else {
+                                std::thread::sleep(Duration::from_micros(100));
+                            }
+                        }
+                        had
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_secs(28));
+            go.store(false, Ordering::Relaxed);
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        })
+        .join()
+        .unwrap();
+        println!("line: turns that each of 28 had in 28 s: {had:?}");
+        // (Five each, if they were shared.)
+        assert!(had.iter().all(|n| *n >= 2), "{had:?}");
+    }
+
+    /// One that waits for something while it has a turn (for room in its socket: `Connection::call` gives it back only after it has
+    /// written) doesn't hold up the others for long.
+    #[test]
+    fn who_has_a_turn_and_waits_holds_nobody_up() {
+        let _one = ONE.lock();
+        let looked = std::thread::spawn(|| {
+            one_core();
+            let all = Arc::new(Turns::default());
+            let theirs = all.clone();
+            let holds = std::thread::spawn(move || {
+                let turn = Turn::new(theirs);
+                std::thread::sleep(SLICE);
+                turn.go_on(|| false);
+                assert!(turn.has.get().is_some());
+                std::thread::sleep(Duration::from_secs(4));
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let (turn, began, mut looked) = (Turn::new(all), Instant::now(), 0);
+            std::thread::sleep(SLICE);
+            // (Each of these is a thousand of SQLite's steps or so.)
+            while began.elapsed() < Duration::from_millis(3500) {
+                turn.go_on(|| false);
+                looked += 1;
+            }
+            holds.join().unwrap();
+            looked
+        })
+        .join()
+        .unwrap();
+        println!("blocked: another came to {looked} looks in 3.5 s, with 1 s of patience");
+        assert!(looked > 100, "{looked}");
     }
 }

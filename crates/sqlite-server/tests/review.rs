@@ -21,10 +21,10 @@ async fn a_request_of_many_statements_ends_in_time() {
     let store = common::storage::node(&common::storage::new_bucket(Duration::ZERO)).await;
     let go = Arc::new(AtomicBool::new(true));
     let mut all = vec![];
-    // Eight databases of one owner work all the time, on a node with one place.
+    // The databases of eight owners work all the time, on a node with one place.
     for i in 0..8 {
         let id: &'static str = Box::leak(format!("sqlite/busy{i}").into_boxed_str());
-        let db = Db::open_of(&pool, Who::new("a", id), common::storage::create(&store, id).await, |_| {}).unwrap();
+        let db = Db::open_of(&pool, Who::new(id, id), common::storage::create(&store, id).await, |_| {}).unwrap();
         let go = go.clone();
         all.push(tokio::spawn(async move {
             while go.load(Relaxed) {
