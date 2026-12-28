@@ -184,7 +184,9 @@ async fn ran(State(code): S, caller: Caller) -> Result<Json<Value>> {
     }
     let owners: Vec<Owner> = code.db.owners()?.into_iter().filter(|o| bindings::may_import(&caller, &o.id)).collect();
     let name = |id: &str| owners.iter().find(|o| o.id == id).map(|o| o.name.clone());
-    let mut accounts = store::accounts(code.db.sql())?;
+    // Without the App there's no table of accounts, and no jobs of theirs.
+    let missing = code.actions_missing();
+    let mut accounts = if missing.is_none() { store::accounts(code.db.sql())? } else { Vec::new() };
     accounts.retain(|a| name(&a.owner_id).is_some());
     let mut bound: Vec<String> = accounts.iter().map(|a| a.owner_id.clone()).collect();
     bound.dedup();
@@ -231,7 +233,7 @@ async fn ran(State(code): S, caller: Caller) -> Result<Json<Value>> {
         })
         .collect();
     let accounts: Vec<Value> = accounts.iter().map(|a| json!({ "account": a.account, "owner": name(&a.owner_id), "on": a.on })).collect();
-    Ok(Json(json!({ "available": code.actions_missing().is_none(), "accounts": accounts, "repos": repos })))
+    Ok(Json(json!({ "available": missing.is_none(), "accounts": accounts, "repos": repos })))
 }
 
 // ── a machine's own calls ──

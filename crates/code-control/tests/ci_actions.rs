@@ -394,9 +394,9 @@ async fn on_full_servers_jobs_wait_for_a_machine_to_end() {
         assert!(Instant::now() < deadline, "nothing says they wait");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let registered = w.github.lock().runners.len();
+    w.until("a runner for each machine", || (w.github.lock().runners.len() == 2).then_some(())).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(w.github.lock().runners.len(), registered, "tries that come to nothing register nobody");
+    assert_eq!(w.github.lock().runners.len(), 2, "tries that come to nothing register nobody");
     let runner = w.runner(&two[0]).await;
     let now = chrono::Utc::now();
     w.github.lock().tell("roll", 4, json!([job("JobCompleted", &runner, now, Some(now))]));
