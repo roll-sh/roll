@@ -3374,42 +3374,7 @@ impl Ddl<'_, '_> {
             Some(n) => n,
             None => self.constraint_name(t, &colnames, "fkey"),
         };
-        for (c, r) in f.cols.iter().zip(&ref_cols) {
-            let (a, b) = (&t.columns[*c].ty, &parent.columns[*r].ty);
-            let compatible = fk_types_compatible(a, b);
-            if !compatible {
-                return Err(Error::new(code::DATATYPE_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
-                    "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
-                    t.columns[*c].name,
-                    parent.columns[*r].name,
-                    // (format_type_be: no typmod.)
-                    a.without_typmod().display(),
-                    b.without_typmod().display()
-                )));
-            }
-            // Different collations only when both are deterministic: the keys need one
-            // notion of equality.
-            if a.collatable() && b.collatable() {
-                let coll = |col: &crate::catalog::Column| {
-                    col.collation.clone().unwrap_or_else(|| {
-                        col.ty.default_collation().unwrap_or("default").to_string()
-                    })
-                };
-                let (fc, pc) = (coll(&t.columns[*c]), coll(&parent.columns[*r]));
-                let det = |n: &str| {
-                    crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic)
-                };
-                if fc != pc && (!det(&fc) || !det(&pc)) {
-                    return Err(Error::new(code::COLLATION_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
-                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
-                        t.columns[*c].name,
-                        parent.columns[*r].name,
-                        crate::types::collation::plain_name(&self.cat, &fc),
-                        crate::types::collation::plain_name(&self.cat, &pc),
-                    )));
-                }
-            }
-        }
+        self.fk_keys_fit(&name, t, &f.cols, &parent, &ref_cols)?;
         if matches!(f.on_delete, FkAction::SetNull) || matches!(f.on_update, FkAction::SetNull) {
             for c in &f.cols {
                 if t.columns[*c].generated.is_some() {
@@ -3660,6 +3625,47 @@ impl Ddl<'_, '_> {
         period: bool,
     ) -> Result<()> {
         self.validate_fk_locking(t, parent, cols, ref_cols, name, match_full, period, lockmode::SHARE_ROW_EXCLUSIVE)
+    }
+
+    /// Whether foreign key `name` of `cols` of `t` can refer to `ref_cols` of `parent`: their types and collations.
+    fn fk_keys_fit(&self, name: &str, t: &Table, cols: &[usize], parent: &Table, ref_cols: &[usize]) -> Result<()> {
+        for (c, r) in cols.iter().zip(ref_cols) {
+            let (a, b) = (&t.columns[*c].ty, &parent.columns[*r].ty);
+            let compatible = fk_types_compatible(a, b);
+            if !compatible {
+                return Err(Error::new(code::DATATYPE_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
+                    "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
+                    t.columns[*c].name,
+                    parent.columns[*r].name,
+                    // (format_type_be: no typmod.)
+                    a.without_typmod().display(),
+                    b.without_typmod().display()
+                )));
+            }
+            // Different collations only when both are deterministic: the keys need one
+            // notion of equality.
+            if a.collatable() && b.collatable() {
+                let coll = |col: &crate::catalog::Column| {
+                    col.collation.clone().unwrap_or_else(|| {
+                        col.ty.default_collation().unwrap_or("default").to_string()
+                    })
+                };
+                let (fc, pc) = (coll(&t.columns[*c]), coll(&parent.columns[*r]));
+                let det = |n: &str| {
+                    crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic)
+                };
+                if fc != pc && (!det(&fc) || !det(&pc)) {
+                    return Err(Error::new(code::COLLATION_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
+                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                        t.columns[*c].name,
+                        parent.columns[*r].name,
+                        crate::types::collation::plain_name(&self.cat, &fc),
+                        crate::types::collation::plain_name(&self.cat, &pc),
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `validate_fk`, locking the referenced table in `ref_mode` (VALIDATE CONSTRAINT:
@@ -7636,63 +7642,15 @@ impl Ddl<'_, '_> {
             return Ok(t);
         }
         self.store_reprints(&mut t)?;
-        // Foreign keys must stay type-compatible: re-check by rebuilding them.
         if !self.stored_alike(&old, &t, &[idx]) {
             self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
                 r[idx] = eval(&conv, &r, self.ctx)?;
                 Ok(r)
             })?;
         }
-        // Foreign keys over the column are made anew (ATPostAlterTypeCleanup): their
-        // types must still go together.
-        let fk_mismatch = |name: &str, ca: &str, cb: &str, a: &DataType, b: &DataType| {
-            Error::new(
-                code::DATATYPE_MISMATCH,
-                format!("foreign key constraint \"{name}\" cannot be implemented"),
-            )
-            .detail(format!(
-                "Key columns \"{ca}\" of the referencing table and \"{cb}\" of the referenced table are of incompatible types: {} and {}.",
-                a.without_typmod().display(),
-                b.without_typmod().display()
-            ))
-        };
-        for c in &t.constraints {
-            if let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &c.kind
-                && (columns.contains(&idx) || *ref_table == t.oid && ref_columns.contains(&idx))
-            {
-                let parent = if *ref_table == t.oid {
-                    Some(Arc::new(t.clone()))
-                } else {
-                    self.cat.tables.get(ref_table).cloned()
-                };
-                if let Some(p) = parent {
-                    for (a, r) in columns.iter().zip(ref_columns) {
-                        let (ta, tb) = (&t.columns[*a].ty, &p.columns[*r].ty);
-                        if !fk_types_compatible(ta, tb) {
-                            return Err(fk_mismatch(&c.name, &t.columns[*a].name, &p.columns[*r].name, ta, tb));
-                        }
-                    }
-                }
-            }
-        }
-        for (child, con) in self.cat.referencing_fks(t.oid) {
-            if child.oid == t.oid {
-                continue;
-            }
-            if let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind
-                && ref_columns.contains(&idx)
-            {
-                for (a, r) in columns.iter().zip(ref_columns) {
-                    let (ta, tb) = (&child.columns[*a].ty, &t.columns[*r].ty);
-                    if !fk_types_compatible(ta, tb) {
-                        return Err(fk_mismatch(&con.name, &child.columns[*a].name, &t.columns[*r].name, ta, tb));
-                    }
-                }
-            }
-        }
         // Re-validate constraints with the new type (made anew from their text: errors
         // carry no position).
-        self.retyped(t.oid, vec![idx]);
+        self.retyped(&old, &[idx]);
         self.check_rewritten_rows(&t, &[idx])?;
         Ok(t)
     }
@@ -7716,9 +7674,8 @@ impl Ddl<'_, '_> {
                 Ok(out)
             })?;
         }
-        self.check_rewritten_rows(t, &columns)?;
-        self.retyped(t.oid, columns);
-        Ok(())
+        self.retyped(from, &columns);
+        self.check_rewritten_rows(t, &columns)
     }
 
     /// Whether `old`'s stored rows and index entries are `new`'s as they are, byte for byte,
@@ -7781,52 +7738,104 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// (Without a rewrite the values are what they were.)
-    fn retyped(&mut self, table: u32, columns: Vec<usize>) {
-        if self.rewrites.contains(&table) {
-            self.retyped.push((table, columns));
+    fn retyped(&mut self, old: &Table, columns: &[usize]) {
+        let rewritten = self.rewrites.contains(&old.oid);
+        if let Some(r) = self.retyped.iter_mut().find(|r| r.table == old.oid) {
+            r.columns.extend(columns);
+            r.rewritten |= rewritten;
+            return;
         }
+        let old_cols = old.columns.iter().map(|c| (c.ty.clone(), c.collation.clone())).collect();
+        self.retyped.push(Retyped { table: old.oid, columns: columns.to_vec(), rewritten, old_cols });
     }
 
-    /// The end of an ALTER TABLE that gave columns other values with their new types: the valid foreign keys on them, from
-    /// both sides, and the exclusion constraints hold for those, or it fails (ATPostAlterTypeCleanup makes them anew).
-    /// Once every table of the statement has its new rows and indexes.
+    /// The end of an ALTER TABLE that gave columns other types, once every table of the statement has its new rows and indexes:
+    /// a foreign key on them, from either side, is still possible; and the valid ones and the exclusion constraints hold, where
+    /// a value may be another (the table was written anew) or equal to others than before (ATPostAlterTypeCleanup makes them
+    /// anew, and TryReuseIndex and TryReuseForeignKey say which needn't be checked).
     fn check_retyped_keys(&mut self) -> Result<()> {
-        let mut keys: Vec<(u32, u32)> = Vec::new();
-        for (oid, columns) in std::mem::take(&mut self.retyped) {
-            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
-            let on = |cols: &[usize]| cols.iter().any(|c| columns.contains(c));
+        // (Table, constraint, whether its table or the referenced one was written anew.)
+        let mut keys: Vec<(u32, u32, bool)> = Vec::new();
+        for r in std::mem::take(&mut self.retyped) {
+            let Some(t) = self.cat.tables.get(&r.table).cloned() else { continue };
+            let on = |cols: &[usize]| cols.iter().any(|c| r.columns.contains(c));
             for c in &t.constraints {
                 match &c.kind {
-                    ConstraintKind::ForeignKey { columns, .. } if on(columns) => keys.push((oid, c.oid)),
-                    ConstraintKind::Exclusion { index, .. } if self.cat.index(*index).is_some_and(|ix| index_reads(ix, &t, &columns)) => {
-                        self.as_owner(t.owner, |d| d.validate_exclusion(&t, *index, &c.name))?;
+                    ConstraintKind::ForeignKey { columns, .. } if on(columns) => keys.push((t.oid, c.oid, r.rewritten)),
+                    ConstraintKind::Exclusion { index, ops } if t.partkey.is_none() => {
+                        let anew = |ix: &Index| index_reads(ix, &t, &r.columns) && (r.rewritten || !index_compatible(ix, &r.old_cols, &t, Some(ops)));
+                        if self.cat.index(*index).is_some_and(|ix| anew(ix)) {
+                            self.as_owner(t.owner, |d| d.validate_exclusion(&t, *index, &c.name))?;
+                        }
                     }
                     _ => {}
                 }
             }
-            let refs = self.cat.referencing_fks(oid).into_iter();
-            keys.extend(refs.filter(|(_, c)| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if on(ref_columns))).map(|(t, c)| (t.oid, c.oid)));
+            let refs = self.cat.referencing_fks(t.oid).into_iter();
+            keys.extend(refs.filter(|(_, c)| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if on(ref_columns))).map(|(t, c)| (t.oid, c.oid, r.rewritten)));
         }
-        let mut seen = HashSet::new();
-        for (oid, con) in keys {
-            // (A partitioned table's rows are its partitions', whose copies of the key are among these or found here.)
+        let before = self.synced.clone();
+        let mut checks: Vec<(u32, u32, bool)> = Vec::new();
+        for (oid, con, rewritten) in keys {
             let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
             // An entry for one partition of the referenced table: the key itself is on the whole of it.
             let mut key = t.constraints.iter().find(|c| c.oid == con);
             while let Some(up) = key.and_then(|k| t.constraints.iter().find(|c| c.oid == k.parent)) {
                 key = Some(up);
             }
-            let Some(key) = key.filter(|k| k.validated && k.enforced && seen.insert(k.oid)) else { continue };
+            let Some(key) = key else { continue };
+            match checks.iter_mut().find(|c| (c.0, c.1) == (oid, key.oid)) {
+                Some(c) => c.2 |= rewritten,
+                None => checks.push((oid, key.oid, rewritten)),
+            }
+        }
+        for (oid, con, rewritten) in checks {
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            let Some(key) = t.constraints.iter().find(|c| c.oid == con) else { continue };
             let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, match_full, .. } = &key.kind else { continue };
             let Some(parent) = self.cat.tables.get(ref_table).cloned() else { continue };
-            if self.pending_detach(oid) || t.partkey.is_some() {
+            // (A partition's copy: its table's key has been looked at.)
+            if key.parent == 0 {
+                self.fk_keys_fit(&key.name, &t, columns, &parent, ref_columns)?;
+            }
+            // (A partitioned table's rows are its partitions', whose copies of the key are here too.)
+            if !key.validated || !key.enforced || t.partkey.is_some() || self.pending_detach(oid) {
                 continue;
             }
-            self.note_lock(oid, lockmode::ACCESS_EXCLUSIVE)?;
-            self.validate_fk(&t, &parent, columns, ref_columns, &key.name, *match_full, key.is_period())?;
+            if rewritten || self.key_compares_otherwise(&before, &t, key, columns, &parent, ref_columns) {
+                self.note_lock(oid, lockmode::ACCESS_EXCLUSIVE)?;
+                self.validate_fk(&t, &parent, columns, ref_columns, &key.name, *match_full, key.is_period())?;
+            }
         }
         Ok(())
+    }
+
+    /// Whether foreign key `key` of `t` may find another row of `parent` equal, or none, than in catalog `was`, the stored
+    /// values the same (ATAddForeignKeyConstraint's old_check_ok): by another operator, another cast to its operand, or a
+    /// nondeterministic collation.
+    fn key_compares_otherwise(&self, was: &Catalog, t: &Table, key: &Constraint, columns: &[usize], parent: &Table, ref_columns: &[usize]) -> bool {
+        let (Some(t0), Some(p0)) = (was.tables.get(&t.oid), was.tables.get(&parent.oid)) else { return true };
+        let ops = |cat: &Catalog, t: &Table| {
+            let index = crate::catalog::depend::fk_index(cat, parent.oid, ref_columns)?;
+            system::fk_eq_ops(cat, t, columns, parent.oid, ref_columns, index, key.is_period()).map(|o| o.0)
+        };
+        let (Some(old), Some(new)) = (ops(was, t0), ops(&self.cat, t)) else { return true };
+        let operand = |op: u32| match crate::sql::func::operator_by_oid(op) {
+            Some(o) => Some(system::type_oid(&self.cat, &o.right)),
+            None => self.cat.operators.get(&op).map(|o| system::type_oid(&self.cat, &o.right)),
+        };
+        // (A polymorphic operand is of the column's type.)
+        let relabeled = |ty: u32, op: u32| {
+            operand(op).is_some_and(|o| !matches!(o, 2249 | 2277 | 2283 | 2776 | 3500 | 3831 | 4537 | 4538 | 5077..=5080) && self.binary_coercible(ty, o).is_some())
+        };
+        let nondeterministic = |cat: &Catalog, c: &crate::catalog::Column| crate::types::collation::equality(cat, c).is_some();
+        columns.iter().zip(ref_columns).zip(old.iter().zip(&new)).any(|((c, r), (o, n))| {
+            let (from, to) = (system::type_oid(was, &t0.columns[*c].ty), system::type_oid(&self.cat, &t.columns[*c].ty));
+            let sides = [(&t0.columns[*c], &t.columns[*c]), (&p0.columns[*r], &parent.columns[*r])];
+            o != n
+                || from != to && !(relabeled(from, *n) && relabeled(to, *n))
+                || sides.into_iter().any(|(a, b)| a.collation != b.collation && (nondeterministic(was, a) || nondeterministic(&self.cat, b)))
+        })
     }
 
     /// ALTER TABLE DROP CONSTRAINT: the constraint and whatever depends on it.
@@ -11087,6 +11096,16 @@ pub(crate) struct TypeRebuild {
     /// (column, name) of an inheritor's not-null constraints of its own also inherited, which
     /// are added again by name.
     local_not_nulls: Vec<(usize, String)>,
+}
+
+/// A table with columns that an ALTER COLUMN TYPE gave other types: `Ddl::check_retyped_keys`.
+pub struct Retyped {
+    table: u32,
+    columns: Vec<usize>,
+    /// Its rows were written anew: the values may be others.
+    rewritten: bool,
+    /// Its columns' types and collations before the statement.
+    old_cols: Vec<(DataType, Option<String>)>,
 }
 
 /// The position of table `oid`'s working copy in `tables`, taken from the table in hand or the

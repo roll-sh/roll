@@ -391,8 +391,8 @@ pub(crate) struct Ddl<'c, 'a> {
     /// Tables the ALTER TABLE rewrites into a new heap, which happens at its end
     /// (ATRewriteTables).
     pub rewrites: Vec<u32>,
-    /// The columns that an ALTER COLUMN TYPE with a rewrite gave other values, by table: `check_retyped_keys`.
-    pub retyped: Vec<(u32, Vec<usize>)>,
+    /// The columns that ALTER COLUMN TYPE gave other types, by table.
+    pub retyped: Vec<table::Retyped>,
     /// Why each table in `rewrites` is rewritten (AT_REWRITE_* bits, for table_rewrite
     /// event triggers).
     pub rewrite_why: Vec<(u32, i32)>,
