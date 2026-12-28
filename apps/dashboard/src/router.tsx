@@ -6,6 +6,9 @@ import { NotFound } from "./components/not-found";
 import { markBooted } from "./lib/boot-guard";
 import { browserHistory } from "./lib/browser-history";
 import { reportFor, sendReport } from "./lib/client-errors";
+import { sheetMove } from "./lib/public-sheet";
+import { drawnSignedIn } from "./lib/public-pages";
+import { sheetReady } from "./components/sheet/frame";
 import { wantedIn } from "./lib/html-asks";
 import { parseSearch, stringifySearch } from "./lib/search";
 import { installStaleBuildReload, isStaleChunkError, reloadForNewBuild } from "./lib/stale-build";
@@ -39,6 +42,13 @@ export function getRouter() {
     defaultNotFoundComponent: NotFound,
     defaultPreload: "intent",
     scrollRestoration: true,
+    // lib/public-sheet.ts: a public page slides over the dashboard page it's opened from.
+    defaultViewTransition:
+      typeof window !== "undefined" && window.CSS?.supports?.("selector(:active-view-transition-type(a))")
+        ? { types: ({ fromLocation, toLocation }) => sheetMove(fromLocation?.pathname, toLocation.pathname) }
+        : undefined,
+    // The page the server drew for someone signed in: its frame's code first, so nothing is drawn twice.
+    hydrate: () => sheetReady(window.location.pathname, drawnSignedIn()),
     // The dashboard's panel, which scrolls instead of the page in the desktop app (app-shell.tsx).
     scrollToTopSelectors: ['[data-scroll-restoration-id="page"]'],
     // This response's nonce (start.ts) on the inline scripts the server renders; the browser reads

@@ -136,14 +136,14 @@ export function graceLeft(pastDueSince: number | null, now: number): string | nu
 export interface SpendRow {
   key: string;
   product: string;
-  /** The resource, or `null` for a product's total. */
-  resource: string | null;
+  /** The product's id of what was used; a product's total has its own name. */
+  resource: string;
   /** What its costliest line says, for a resource. */
   description: string;
   amount: bigint;
 }
 
-/** Products first by what they cost (machines first when it ties), then resources the same way, machines' first. */
+/** Products and what they were spent on, each the dearest first. */
 export function spendBy(lines: StatementLine[]): { products: SpendRow[]; resources: SpendRow[] } {
   const products = new Map<string, SpendRow>();
   const resources = new Map<string, SpendRow>();
@@ -151,7 +151,7 @@ export function spendBy(lines: StatementLine[]): { products: SpendRow[]; resourc
   const most = new Map<string, bigint>();
   for (const l of lines) {
     const amount = nanos(l.amount_usd);
-    const p = products.get(l.product) ?? { key: l.product, product: l.product, resource: null, description: l.product, amount: 0n };
+    const p = products.get(l.product) ?? { key: l.product, product: l.product, resource: l.product, description: l.product, amount: 0n };
     p.amount += amount;
     products.set(l.product, p);
     const key = `${l.product}/${l.resource}`;
@@ -163,25 +163,22 @@ export function spendBy(lines: StatementLine[]): { products: SpendRow[]; resourc
     }
     resources.set(key, r);
   }
-  const machinesFirst = (a: SpendRow, b: SpendRow) =>
-    Number(b.product === "machines") - Number(a.product === "machines") || (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0) || a.key.localeCompare(b.key);
-  const byAmount = (a: SpendRow, b: SpendRow) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0) || machinesFirst(a, b);
-  return { products: [...products.values()].sort(byAmount), resources: [...resources.values()].sort(machinesFirst) };
+  const byAmount = (a: SpendRow, b: SpendRow) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0) || a.key.localeCompare(b.key);
+  return { products: [...products.values()].sort(byAmount), resources: [...resources.values()].sort(byAmount) };
 }
 
-/** A product's name as people read it. */
-export const PRODUCT_LABEL: Record<string, string> = {
-  machines: "Machines",
-  ci: "CI",
-  storage: "Storage",
-  postgres: "Postgres",
-  search: "Search",
-  streams: "Streams",
-  queues: "Queues",
-  code: "Code reviews",
-  apps: "Apps",
-};
-export const productLabel = (p: string) => PRODUCT_LABEL[p] ?? p;
+/**
+ * What a line is of, by the name people gave it. A bill has the products' ids: a machine's name is
+ * its sandbox's (`names`), a repository's is in its CI line's words, packages are billed by their
+ * owner, and SQLite's and MySQL's databases all together. Null: only the id is known.
+ */
+export function nameOf(l: Pick<StatementLine, "product" | "resource" | "description">, names: ReadonlyMap<string, string>): string | null {
+  const known = names.get(l.resource);
+  if (known) return known;
+  if (l.product === "ci") return l.resource ? l.description.replace(/^checks of /, "").replace(/ \(late\)$/, "") : "Free minutes";
+  if (l.product === "packages") return l.resource;
+  return l.resource === l.product ? "All databases" : null;
+}
 
 /** A statement line's quantity: hours to two places, anything else as given. */
 export function quantity(l: Pick<StatementLine, "quantity" | "unit">): string {

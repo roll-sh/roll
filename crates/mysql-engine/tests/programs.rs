@@ -9,6 +9,10 @@ use mysql_types::{Collation, Kind, Type, Value};
 use std::time::Duration;
 use support::Server;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 #[tokio::test]
 async fn a_program_means_what_it_meant_when_it_was_made() {
     let s = Server::start().await;

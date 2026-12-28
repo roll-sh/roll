@@ -13,10 +13,15 @@
 #[cfg(test)]
 extern crate self as mysql_engine;
 
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 mod access;
 mod alter;
 mod api;
 mod bind;
+mod bounds;
 mod catalog;
 mod ddl;
 mod definitions;
@@ -58,6 +63,9 @@ pub use access::account::{Directory, LoginRecord, Managed, ROLL, Verifier};
 pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub use bounds::DOUBLES;
 pub use engine::{Engine, Options};
 pub use exec::work::{Work, WorkOptions};
 pub use kept::Room;

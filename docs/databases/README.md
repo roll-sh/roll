@@ -289,8 +289,8 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   (Two threads of one core are each slower when both are busy: there it can't be much better.) A small query of B's has a p99 of 2
   to 8 ms, and of up to 15 ms beside statements that are in each other's way.
 
-  `SELECT 1` of A's, beside 28 long statements in its own database, on two cores, p99: 1 to 4 ms if nobody else is there, 8 to 19 ms
-  beside another owner with as many, 22 to 32 ms beside three, and 26 to 40 ms beside eight (p50 up to 6, longest 51). On four cores
+  `SELECT 1` of A's, beside 28 long statements in its own database, on two cores, p99: 1 to 4 ms if nobody else is there, 8 to 31 ms
+  beside another owner with as many, 22 to 32 ms beside three, and 26 to 40 ms beside eight (p50 up to 6, longest 59). On four cores
   it's 15 to 19 ms beside eight. That is the price of turns, for it stands still with its database until its next turn: without them it's
   2 to 13 ms.
 

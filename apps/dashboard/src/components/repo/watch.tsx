@@ -42,7 +42,7 @@ export function WatchButton({ repo, className }: { repo: Repo; className: string
       label={
         <>
           <Icon className="size-3.5" />
-          <span className="@max-[60rem]/bar:sr-only">{level === "all" ? "Watching" : level === "ignore" ? "Ignoring" : "Watch"}</span>
+          <span className="@max-[72rem]/bar:sr-only">{level === "all" ? "Watching" : level === "ignore" ? "Ignoring" : "Watch"}</span>
         </>
       }
     >

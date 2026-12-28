@@ -289,7 +289,7 @@ pub fn migrate(code: &Code) -> Result<usize> {
 
 /// The owner `name` for someone who may read its repos (a member, or who manages it): 404 to
 /// anyone else, 401 anonymous.
-fn readable(code: &Code, caller: &Caller, name: &str) -> Result<crate::model::Owner> {
+pub(crate) fn readable(code: &Code, caller: &Caller, name: &str) -> Result<crate::model::Owner> {
     if *caller == Caller::Anonymous {
         return Err(Error::Unauthorized);
     }
