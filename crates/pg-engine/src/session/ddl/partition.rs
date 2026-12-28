@@ -903,6 +903,9 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
+        if self.ctx.sess.others_temp(&self.cat, t.schema) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, "cannot attach temporary relation of another session as partition"));
+        }
         if t.of_type != 0 {
             return Err(Error::new(
                 code::WRONG_OBJECT_TYPE,

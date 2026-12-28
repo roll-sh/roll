@@ -364,6 +364,7 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_owner(t.owner, word, &t.name)?;
+        self.not_others(t.schema, "create indexes on")?;
         if rv.inh && t.partkey.is_some() {
             self.lock_inheritors(t.oid, mode)?;
         }
@@ -1019,6 +1020,9 @@ impl Ddl<'_, '_> {
         match found {
             Some(Relation::Index(ix)) => {
                 use pb::AlterTableType as A;
+                if let Some(t) = self.cat.index_table(ix.table) {
+                    self.not_others(t.schema, "alter")?;
+                }
                 for c in &s.cmds {
                     let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
                         continue;
@@ -1457,6 +1461,7 @@ impl Ddl<'_, '_> {
         )?;
         match found {
             Some(Relation::View(v)) => {
+                self.not_others(v.schema, "alter")?;
                 let word = word(&v);
                 let mut nv = (*v).clone();
                 for c in &s.cmds {
@@ -2089,6 +2094,7 @@ impl Ddl<'_, '_> {
                 ));
             }
         };
+        self.not_others(q.schema, "alter")?;
         let q = self.lock_sequence(q.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         let mut nq = (*q).clone();
         for c in &s.cmds {
@@ -2162,6 +2168,7 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_owner(sq.owner, "sequence", &sq.name)?;
+        self.not_others(sq.schema, "access")?;
         // AlterSequence: SHARE ROW EXCLUSIVE (nextval's ROW EXCLUSIVE waits for it).
         let sq = self.lock_sequence(sq.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
         // An identity column's sequence (owned internally) can't be given another owner.

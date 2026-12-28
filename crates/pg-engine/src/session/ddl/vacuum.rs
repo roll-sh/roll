@@ -1429,6 +1429,7 @@ impl Ddl<'_, '_> {
             }
         };
         self.require_rel_priv(t.oid, crate::catalog::acl::MAINTAIN, false)?;
+        self.not_others(t.schema, "cluster")?;
         let t = self.lock_to_rewrite(t.oid)?;
         let ix = if s.indexname.is_empty() {
             self.clustered_index(&t).ok_or_else(|| {
