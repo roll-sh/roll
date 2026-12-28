@@ -5,6 +5,7 @@ use crate::logins::Logins;
 use crate::peers::{Budgets, ByDatabase, Why, shrink};
 use crate::scratch::{BLOCK, Scratch};
 use crate::socket::Socket;
+use budget::cores::Cores;
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -59,6 +60,8 @@ pub struct Config {
     /// what awake sessions keep (variables, prepared statements, locks' names). It may be one that
     /// others count in too: roll sqlite, say.
     pub memory: Arc<Budget>,
+    /// Who computes when many want to: the node's cores.
+    pub cores: Arc<Cores>,
     /// Bytes of the node's memory for sleeping sessions; the connection of one that finds no room closes.
     pub asleep: Share,
     /// Bytes of the node's disk for open cursors' rows.
@@ -90,6 +93,7 @@ impl Default for Config {
             idle_grace: Duration::from_secs(3),
             spread: Duration::from_secs(2),
             memory: Budget::new(Share { node: 2048 * MB, owner: 256 * MB, database: 192 * MB }),
+            cores: Cores::of_machine(),
             asleep: Share { node: 512 * MB, owner: 64 * MB, database: 32 * MB },
             cursors: Share { node: 8192 * MB, owner: 1024 * MB, database: 1024 * MB },
             connections: Share { node: 50_000, owner: 5000, database: 5000 },

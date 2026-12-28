@@ -376,7 +376,8 @@ impl crate::Engine for Engine {
                 db.leaving().await;
                 tokio::time::sleep(self.node.cfg.grace).await;
             };
-            console::run(&db.served.0, q, leaving).await
+            let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
+            console::run(&db.served.0, self.node.cfg.cores.runs(&who), q, leaving).await
         })
     }
 

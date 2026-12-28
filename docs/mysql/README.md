@@ -466,6 +466,17 @@ the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
 
+**Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
+processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
+of the last fraction of a second (for their plan), of that owner's database that had the least, and there who has waited
+longest. So a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+
+The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
+else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
+in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
+that compute, not for those that want to. What no place covers is reading what clients send and sending them answers:
+that grows with their connections, of which an owner has a bounded number.
+
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
 
@@ -596,9 +607,8 @@ value, and a document's text on its way to the client, one value at a time.
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
-another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
-processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
+another one. After that it asks every few milliseconds whether it is somebody else's turn (`exec/turns.rs`, "Many at
+once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more begins again if it can, as one that finds no memory does, and
 waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
 takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
 limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its

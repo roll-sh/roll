@@ -245,6 +245,8 @@ struct KillState {
     /// since [`EPOCH`].
     closed: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     asked: AtomicU64,
+    /// Its share of the node's cores, if somebody hands them out.
+    runs: std::sync::OnceLock<Arc<budget::cores::Runs>>,
 }
 
 impl Killer {
@@ -252,6 +254,9 @@ impl Killer {
     pub fn kill_query(&self) {
         self.0.query.store(true, Ordering::Release);
         self.0.wake.notify_waiters();
+        if let Some(runs) = self.runs() {
+            runs.end();
+        }
     }
 
     /// The running statement ends with 1927, as one sent later would, and the server is to close the
@@ -265,6 +270,15 @@ impl Killer {
     /// has the thread for itself: then that asks, [`ASK`] after another.
     pub fn ask(&self, closed: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.0.closed.set(Box::new(closed));
+    }
+
+    /// Whoever polls the session's statements does it in a [`budget::cores::Timed`] of these.
+    pub fn computes(&self, runs: Arc<budget::cores::Runs>) {
+        let _ = self.0.runs.set(runs);
+    }
+
+    pub(crate) fn runs(&self) -> Option<&Arc<budget::cores::Runs>> {
+        self.0.runs.get()
     }
 
     /// [`Killer::check`] in the middle of work that nobody can listen beside.
@@ -305,7 +319,11 @@ impl Killer {
 
     pub(crate) fn begin(&self) {
         self.0.late.store(false, Ordering::Release);
-        self.0.query.store(false, Ordering::Release);
+        if self.0.query.swap(false, Ordering::AcqRel)
+            && let Some(runs) = self.runs()
+        {
+            runs.goes_on();
+        }
     }
 
     /// The running statement ends with 3024 after so long, unless what this returns is dropped before.
