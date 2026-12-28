@@ -423,7 +423,7 @@ impl<E: Engine> Node<E> {
                     drop(db);
                     node.move_away(&watched, leaving, tenure).await
                 }
-                _ = db.lost() => node.let_go(&watched, leaving, "another node took it over").await,
+                _ = db.lost() => node.let_go(&watched, leaving, "it can't go on here: another node took it over, or storage didn't confirm a commit").await,
                 _ = looks => node.let_go(&watched, leaving, "its data is elsewhere now").await,
             }
         });

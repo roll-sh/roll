@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
@@ -65,6 +65,8 @@ pub(crate) struct Core {
     pub inner: Mutex<Inner>,
     turn: Arc<Semaphore>,
     publishing: tokio::sync::Mutex<()>,
+    #[cfg(debug_assertions)]
+    names: Mutex<Names>,
     /// Held by whoever replaces layers: not by a flush that only adds one.
     pub layers: tokio::sync::Mutex<()>,
     lost: watch::Sender<Option<Error>>,
@@ -100,8 +102,27 @@ pub(crate) struct Inner {
     /// Layers of a commit that isn't in the log yet: the manifest names them first, so that they
     /// aren't taken for garbage while only the log does.
     pending: Vec<String>,
+    /// The manifest may name some of those, also once nobody needs them: the client went away before its commit.
+    pub named: bool,
     /// What the manifest covers.
     pub published: Version,
+}
+
+impl Inner {
+    /// The manifest is to say something else of the layers there are.
+    pub fn unstored(&self) -> bool {
+        self.stack.covered() > self.published || self.named && self.pending.is_empty()
+    }
+}
+
+/// What the states of an open database name, for [`Core::agrees`].
+#[cfg(debug_assertions)]
+struct Names {
+    covered: Version,
+    /// By the last one, whether or not its answer was heard.
+    named: HashSet<String>,
+    /// By one before that, and not any more.
+    gone: HashSet<String>,
 }
 
 /// Why pages are read.
@@ -137,6 +158,11 @@ impl Db {
         if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
             stack.runs.insert(0, Run::Mem(Arc::default()));
         }
+        // Its last owner died in the middle of a large commit, or its client went away and nothing was stored since.
+        let named = {
+            let has: HashSet<&String> = stack.layers().map(|l| &l.meta.key).collect();
+            opened.state.refs.iter().any(|k| !has.contains(k))
+        };
         let core = Arc::new(Core {
             id: id.into(),
             uid: store.next.fetch_add(1, Relaxed),
@@ -150,10 +176,13 @@ impl Db {
                 durable_count: count,
                 waiting: VecDeque::new(),
                 pending: Vec::new(),
+                named,
                 published: opened.state.covered,
             }),
             turn: Arc::new(Semaphore::new(1)),
             publishing: Default::default(),
+            #[cfg(debug_assertions)]
+            names: Mutex::new(Names { covered: opened.state.covered, named: opened.state.refs.iter().cloned().collect(), gone: HashSet::new() }),
             layers: Default::default(),
             lost: watch::Sender::new(None),
             closing: watch::Sender::new(false),
@@ -295,13 +324,17 @@ impl Db {
         // The next wake-up replays a little from the manifest, which has it: no write now, and one
         // layer for many wake-ups.
         let rests = core.rests().await?;
+        let named = core.inner.lock().named;
         while !rests && merge::flush(core, true).await? {}
         core.forget();
         let stack = core.inner.lock().stack.clone();
         // One that nobody wrote stays as it is, with what is known of its wake-ups.
-        let used = !rests && (!core.first.lock().is_empty() || stack.covered() > core.found);
+        let used = !rests && (named || !core.first.lock().is_empty() || stack.covered() > core.found);
         let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
-        *core.stored.lock() = Some(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?);
+        let state = used.then(|| core.state(&stack, Vec::new()));
+        #[cfg(debug_assertions)]
+        core.agrees(state.as_ref().map(|s| (s, &*stack)), true);
+        *core.stored.lock() = Some(tenant.close_with(state).await?);
         Ok(())
     }
 }
@@ -491,23 +524,30 @@ impl Core {
         let tenant = self.tenant.read().await;
         let tenant = tenant.as_ref().ok_or(Error::Closed)?;
         let i = self.inner.lock();
-        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && i.pending.is_empty() && i.stack.covered() <= i.published)
+        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && i.pending.is_empty() && !i.named && i.stack.covered() <= i.published)
     }
 
     /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile. An error ends the open
     /// database, except [`Error::Closed`]. What was committed stays in the log, and that decides what its clients hear.
     pub async fn publish(&self, edit: &(dyn Fn(&Stack) -> Stack + Send + Sync)) -> Result<()> {
         let _one = self.publishing.lock().await;
+        // The one before may have ended this: what is here now may name what was let go of.
+        self.usable_for_writer()?;
         let (next, pending) = {
-            let i = self.inner.lock();
+            let mut i = self.inner.lock();
+            // (Before it's stored: this may end halfway.)
+            i.named |= !i.pending.is_empty();
             (edit(&i.stack), i.pending.clone())
         };
+        let named = !pending.is_empty();
         let covered = next.covered();
         self.durable(covered).await?;
         if !self.last.load(Relaxed) {
             // The log names layers that this state doesn't have yet: it must stay for them.
             let ahead = !pending.is_empty() || next.layers().count() > next.stored().len() + next.parts.len();
             let state = self.state(&next, pending);
+            #[cfg(debug_assertions)]
+            self.agrees(Some((&state, &next)), false);
             let tenant = self.tenant.read().await;
             let tenant = tenant.as_ref().ok_or(Error::Closed)?;
             let advanced = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
@@ -517,13 +557,15 @@ impl Core {
         }
         let mut i = self.inner.lock();
         i.stack = Arc::new(edit(&i.stack));
-        i.published = covered;
+        (i.published, i.named) = (covered, named);
         drop(i);
         self.relief.notify_waiters();
         Ok(())
     }
 
-    /// What the manifest says of `stack`. `refs`: layers that it isn't made of yet.
+    /// What the manifest says of `stack`. `refs`: layers that it isn't made of yet. **It names every layer it's made of and every one
+    /// that a commit after it names; and never one that a state before it let go of**, stored or not, as that may be deleted. Every
+    /// state of an open database comes from here.
     fn state(&self, stack: &Stack, mut refs: Vec<String>) -> tenant_log::State {
         refs.extend(stack.layers().filter(|l| l.meta.data.is_none()).map(|l| l.meta.key.clone()));
         let stored = Stack { runs: stack.stored().to_vec(), parts: stack.parts.clone(), ..Default::default() };
@@ -548,6 +590,49 @@ impl Core {
             warm,
         };
         tenant_log::State { state: serde_json::to_value(state).expect("plain data"), covered: stack.covered(), refs }
+    }
+
+    /// Whether what is stored from now on, `state` of a stack or else the one before, is as [`Core::state`] says. If not the process ends:
+    /// most states are stored by tasks whose panic nobody would hear of. (rv-kv's, from kv-store.)
+    #[cfg(debug_assertions)]
+    fn agrees(&self, state: Option<(&tenant_log::State, &Stack)>, last: bool) {
+        let missing = |of: &mut dyn Iterator<Item = &Arc<Layer>>, named: &HashSet<String>| -> Vec<String> {
+            of.filter(|l| l.meta.data.is_none() && !named.contains(&l.meta.key)).map(|l| l.meta.key.clone()).collect()
+        };
+        let mut n = self.names.lock();
+        if let Some((s, stack)) = state {
+            let new: HashSet<String> = s.refs.iter().cloned().collect();
+            let back: Vec<_> = new.intersection(&n.gone).collect();
+            if !back.is_empty() {
+                self.disagrees(&format!("a state up to {} names again what one before it let go of: {back:?}", s.covered));
+            }
+            let own = missing(&mut stack.stored().iter().filter_map(Run::layer).chain(&stack.parts), &new);
+            if !own.is_empty() {
+                self.disagrees(&format!("a state up to {} doesn't name what it's made of: {own:?}", s.covered));
+            }
+            let old = std::mem::replace(&mut n.named, new);
+            let gone: Vec<String> = old.difference(&n.named).cloned().collect();
+            n.gone.extend(gone);
+            n.covered = s.covered;
+        }
+        // By what was committed, not by what is said to be pending.
+        let now = self.inner.lock().stack.clone();
+        let mut later = now.runs.iter().filter_map(Run::layer).filter(|l| l.meta.to > n.covered).peekable();
+        // (The history has to keep a state with names for a commit after it, which a close can't say: `advance_kept`.)
+        if last && state.is_some() && later.peek().is_some() {
+            self.disagrees(&format!("a close stores a state up to {}, with a large commit after it", n.covered));
+        }
+        let missing = missing(&mut later, &n.named);
+        if !missing.is_empty() {
+            self.disagrees(&format!("the state up to {} doesn't name what a commit after it does: {missing:?}", n.covered));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn disagrees(&self, how: &str) -> ! {
+        // (Not `eprintln`: a test would keep that to itself.)
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{}: {how}\n", self.id).as_bytes());
+        std::process::abort()
     }
 
     fn cached(&self, page: u32, at: Version) -> Option<Bytes> {
@@ -981,6 +1066,7 @@ impl Writer {
         self.pages.retain(|p, _| *p <= count);
         let core = self.snapshot.core.clone();
         let was = self.snapshot.count;
+        let mut naming = None;
         let mut changed: Pages = Vec::new();
         let frame = if self.spilled.runs.is_empty() {
             changed = self.pages.drain().map(|(p, i)| (p, Bytes::copy_from_slice(&i))).collect();
@@ -998,6 +1084,7 @@ impl Writer {
             }
             let layers: Vec<_> = self.spilled.layers().map(|l| l.meta.clone()).collect();
             core.inner.lock().pending = layers.iter().map(|m| m.key.clone()).collect();
+            naming = Some(Pending { core: core.clone(), committed: false });
             core.publish(&Stack::clone).await?;
             frame::encode_layers(&Spilled { count, layers })
         };
@@ -1006,6 +1093,13 @@ impl Writer {
         let tenant = tenant.as_ref().ok_or(Error::Closed)?;
         tenant.ready().await.map_err(|e| core.fail(e.into()))?;
         core.usable_for_writer()?;
+        #[cfg(debug_assertions)]
+        {
+            let named = core.names.lock();
+            if let Some(l) = self.spilled.layers().find(|l| !named.named.contains(&l.meta.key)) {
+                core.disagrees(&format!("a commit names {}, and the state up to {} doesn't", l.meta.key, named.covered));
+            }
+        }
 
         let mut i = core.inner.lock();
         let version = tenant.append(&[&frame]).map_err(|e| core.fail(e.into()))?;
@@ -1033,6 +1127,7 @@ impl Writer {
                 stack.runs.insert(0, Run::Mem(Arc::new(Mem::default())));
                 i.stack = Arc::new(stack);
                 i.pending.clear();
+                naming.iter_mut().for_each(|p| p.committed = true);
                 core.store.pages.truncate(core.uid, 0);
             }
         }
@@ -1041,6 +1136,26 @@ impl Writer {
         drop(i);
         merge::tend(&self.db.0.core);
         Ok(Commit { version, bytes: frame.len() })
+    }
+}
+
+/// A commit's own layers are named in the manifest before it's in the log. If it never gets there, because the client went
+/// away, nobody needs them: they are named no longer, and the database can rest.
+struct Pending {
+    core: Arc<Core>,
+    committed: bool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.core.inner.lock().pending.clear();
+        // (Otherwise the close sees to it, or whoever opens it next.)
+        if self.core.usable().is_ok() && tokio::runtime::Handle::try_current().is_ok() {
+            merge::tend(&self.core);
+        }
     }
 }
 
