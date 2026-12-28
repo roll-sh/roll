@@ -3630,6 +3630,10 @@ impl Binder<'_, '_> {
         if let Ok(ty) = super::unify_types(&types, "IN")
             && let Ok(res) = self.builtin_op(None, "=", &probe(ty.clone()), &probe(ty.clone()), loc)
         {
+            // (transformAExprIn: only the values take the common type, the operator is the one for the left side as it is
+            // and that type: `n IN ('1.1'::float4, ..)` of a numeric `n` compares float8s, where 1.1 isn't 1.1::float4.)
+            let float4 = matches!(ty, DataType::Float4) && !matches!(l.ty(), DataType::Float4 | DataType::Unknown);
+            let res = if float4 { resolve_binop("=", &l.ty(), &ty).unwrap_or(res) } else { res };
             // (Values not all constants, of a common type the operator takes only coerced
             // (varchar's `=` is text's): the array of them coerced as a whole, as the
             // parser leaves it (an ArrayCoerceExpr, which partition pruning can't use).)
@@ -3647,7 +3651,7 @@ impl Binder<'_, '_> {
             let rights: Result<Vec<Expr>> = items
                 .iter()
                 .map(|i| {
-                    let i = if matches!(i.ty(), DataType::Unknown) && ty != res.arg_types[1] {
+                    let i = if (float4 || matches!(i.ty(), DataType::Unknown)) && ty != res.arg_types[1] {
                         self.coerce_implicit(i.clone(), &ty)?
                     } else {
                         i.clone()
