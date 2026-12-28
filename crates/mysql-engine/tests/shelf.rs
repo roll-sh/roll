@@ -137,10 +137,16 @@ async fn a_program_at_work_stays() {
     });
     for _ in 0..4 {
         assert_eq!(c.run("SELECT outer_one(1), outer_one(0)").await, "31|30");
-        assert_eq!(c.run("INSERT INTO t (id) VALUES (1), (2), (0); SELECT GROUP_CONCAT(n ORDER BY id) FROM t; TRUNCATE t").await, "ok 3\n30,31,31\nok 0");
     }
     for o in others {
         o.await.unwrap();
+    }
+    // (One with triggers can't begin again when others have the memory: it has it to itself here, and what is kept goes.)
+    for i in 0..3 {
+        assert_eq!(c.run("INSERT INTO t (id) VALUES (1), (2), (0); SELECT GROUP_CONCAT(n ORDER BY id) FROM t; TRUNCATE t").await, "ok 3\n30,31,31\nok 0");
+        for n in 0..12 {
+            assert_eq!(c.run(&format!("SELECT f{}(20000)", i * 12 + n)).await, "0");
+        }
     }
     changing.await.unwrap();
     drop(c);
