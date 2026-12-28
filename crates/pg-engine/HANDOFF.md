@@ -50895,3 +50895,9 @@ Golden a371_constant_collation.
 
 A build before could let rows into an EXCLUDE constraint that conflict under its keys now. It refused every new row then (55000), and the log spoke of a search_path. It is built over them like a unique index (`building_unchecked`, which
 `check_exclusion` minds): INVALID, no query reads it, new rows are taken and further conflicts refused. The log names the constraint and says to delete the rows and REINDEX. Test index_key_format::an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones.
+
+### EXECUTE after harmless DDL, LOCK TABLE after a REVOKE (a371-65)
+
+- SQL's `EXECUTE` of a statement that returns a whole row (`SELECT t FROM t`, `row(t)`, `array_agg(t)`) failed with "cached plan must not change result type" after any column was added or renamed: the types were compared field by field. By their
+  oids now, as equalRowTypes does (the wire protocol's path did). Golden a371_prepared_rows.
+- A command that waited for a table's lock found it by a schema it lost USAGE on meanwhile (`open_locked`). Both found by the farm's sessions (areas parsed, rights).

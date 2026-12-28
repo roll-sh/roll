@@ -1875,7 +1875,13 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut last: Option<u32> = None;
         loop {
-            let found = self.lookup(rv)?;
+            // (A name without a schema: the path is of the rights there were as the statement began. A schema that was closed to
+            // the caller while it waited isn't searched.)
+            let closed = |d: &Self, r: &Relation| {
+                let schema = d.rel_schema(r.oid()).map(|s| d.cat.schema_name(s).to_string());
+                schema.is_some_and(|s| d.search_path().namespace(&d.cat, &s).is_err())
+            };
+            let found = self.lookup(rv)?.filter(|r| last.is_none() || !rv.schemaname.is_empty() || !closed(self, r));
             if let Some(oid) = last {
                 if let Some(r) = found.as_ref().filter(|r| r.oid() == oid) {
                     // (The callback runs on every lookup: the owner may have changed meanwhile.)
