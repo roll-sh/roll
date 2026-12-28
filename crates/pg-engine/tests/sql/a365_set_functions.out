@@ -1487,6 +1487,30 @@ price_loop:text
 34 34 34 34 
 -- SELECT 1
 
+> CREATE FUNCTION vol_d(p int) RETURNS SETOF int LANGUAGE sql VOLATILE SECURITY DEFINER AS $$SELECT 6 / (g - p) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sta_d(p int) RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT 6 / (g - p) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> INSERT INTO o62 SELECT i FROM (SELECT i, (SELECT count(*) FROM vol_d(i)) FROM four LIMIT 2) s
+ERROR 22012: division by zero
+CONTEXT: SQL function "vol_d" statement 1
+
+> SELECT count(*) FROM (SELECT i, (SELECT count(*) FROM vol_d(i)) FROM four LIMIT 2) s
+ERROR 22012: division by zero
+CONTEXT: SQL function "vol_d" statement 1
+
+> SELECT count(*) FROM (SELECT i, (SELECT count(*) FROM sta_d(i)) FROM four LIMIT 2) s
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM o62
+count:int8
+0
+-- SELECT 1
+
 > SELECT count(*) FROM sixth_s(2)
 count:int8
 4

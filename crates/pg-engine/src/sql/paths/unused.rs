@@ -38,6 +38,8 @@ pub(super) fn plan_volatile(p: &Plan) -> bool {
             return true;
         }
         Plan::PlCall { func, .. } if func.volatility == 'v' => return true,
+        // (A SQL function's statement: by what the function is declared, contain_volatile_functions.)
+        Plan::Context { volatile: true, .. } => return true,
         _ => {}
     }
     crate::sql::explain::plan_children(p).iter().any(|c| plan_volatile(c))
