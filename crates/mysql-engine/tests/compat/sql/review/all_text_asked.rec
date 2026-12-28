@@ -1,0 +1,4842 @@
+>>> ef7e78fd s1 CREATE TABLE w (id INT PRIMARY KEY, vs VARCHAR(20), v63 VARCHAR(63), v64 VARCHAR(64), vl VARCHAR(300
+  ok 0
+>>> cf98bc47 s1 INSERT INTO w VALUES (1, 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 0, 0,
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> 65d3dc77 s1 CREATE TABLE nums (id INT PRIMARY KEY, k INT, u INT, p INT, de DECIMAL(10,2), db DOUBLE, z INT NOT N
+  ok 0
+>>> 26bb0987 s1 INSERT INTO nums VALUES (1, 0, 0, 0, 0, 0, 0), (2, 2, 2, 2, 2, 2, 2), (3, 5, 5, 5, 5, 5, 5)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1b09f206 s1 CREATE TABLE nulls LIKE nums
+  ok 0
+>>> 4d29850a s1 INSERT INTO nulls VALUES (1, 2, 2, 2, 2, 2, 2), (2, NULL, NULL, NULL, NULL, NULL, 7)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4b29f9cc s1 CREATE TABLE none LIKE w
+  ok 0
+>>> af1e1f25 s1 CREATE TABLE empty LIKE nums
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'empty LIKE nums' at line 1
+>>> f9bef3a6 s1 SELECT id, vs = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0 longlong(1) charset 63 binary
+  = id | vs = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> dec239bd s1 SELECT id, vs = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1 longlong(1) charset 63 binary
+  = id | vs = 1
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 7c520e6c s1 SELECT id, 0 = vs FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vs longlong(1) charset 63 binary
+  = id | 0 = vs
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> e6c11088 s1 SELECT id, vs <> 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <> 1 longlong(1) charset 63 binary
+  = id | vs <> 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 159c74c0 s1 SELECT id, vs > 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs > 1 longlong(1) charset 63 binary
+  = id | vs > 1
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> df0094e2 s1 SELECT id, vs <=> 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <=> 0 longlong(1) charset 63 not_null binary
+  = id | vs <=> 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 40d13a9f s1 SELECT id, vs + 0 = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs + 0 = 0 longlong(1) charset 63 binary
+  = id | vs + 0 = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> bfcc35ca s1 SELECT id, COALESCE(vs, 'x') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vs, 'x') = 0
+  1 | 1
+  rows 1
+>>> 75004d71 s1 SELECT id, IFNULL(vs, 'x') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vs, 'x') = 0
+  1 | 1
+  rows 1
+>>> ddcb91f8 s1 SELECT id, IF(id > 0, vs, 1) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vs, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vs, 1) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 9ae71b2e s1 SELECT id, NULLIF(vs, 'q') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vs, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vs, 'q') = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 0e609d08 s1 SELECT id, vs IN (0, 7) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0, 7) longlong(1) charset 63 binary
+  = id | vs IN (0, 7)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 241aec85 s1 SELECT id, vs IN (0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0) longlong(1) charset 63 binary
+  = id | vs IN (0)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 33b60e52 s1 SELECT id, vs NOT IN (1, 7) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vs NOT IN (1, 7)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 082a505d s1 SELECT id, vs BETWEEN 0 AND 3 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vs BETWEEN 0 AND 3
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> d5287267 s1 SELECT id, vs NOT BETWEEN 1 AND 3 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vs NOT BETWEEN 1 AND 3
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> e1078209 s1 SELECT id, vs FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs var_string(80) charset 255 from test.w
+  = id | vs
+  1 | abc
+  rows 1
+>>> 43b3c9c2 s1 SELECT id, NOT vs FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vs longlong(1) charset 63 binary
+  = id | NOT vs
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> ed3ed061 s1 SELECT id, vs IS TRUE FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IS TRUE longlong(1) charset 63 not_null binary
+  = id | vs IS TRUE
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 67b1079c s1 SELECT id, vs = TRUE FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = TRUE longlong(1) charset 63 binary
+  = id | vs = TRUE
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 1e62e38b s1 SELECT id, IF(vs, 1, 0) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vs, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vs, 1, 0) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> d2e080fb s1 SELECT id, CASE vs WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vs WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vs WHEN 0 THEN 1 ELSE 0 END
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 750be1ac s1 SELECT id, vs = n FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = n longlong(1) charset 63 binary
+  = id | vs = n
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 13a06d52 s1 SELECT id, n = vs FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vs longlong(1) charset 63 binary
+  = id | n = vs
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5dc2d12a s1 SELECT id, vs = db FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = db longlong(1) charset 63 binary
+  = id | vs = db
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f5def7a7 s1 SELECT id, vs = de FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = de longlong(1) charset 63 binary
+  = id | vs = de
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> e7d54306 s1 SELECT id, b = vs FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vs longlong(1) charset 63 binary
+  = id | b = vs
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> c5bc5a25 s1 SELECT id, ABS(vs) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vs) = 0 longlong(1) charset 63 binary
+  = id | ABS(vs) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 00c6a2df s1 SELECT id, vs = 0.5 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0.5 longlong(1) charset 63 binary
+  = id | vs = 0.5
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 50d9fed8 s1 SELECT id, vs = 1e0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1e0 longlong(1) charset 63 binary
+  = id | vs = 1e0
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 52982833 s1 SELECT id, vs AND 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs AND 1 longlong(1) charset 63 binary
+  = id | vs AND 1
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> bb617ed0 s1 SELECT id, vs OR 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs OR 0 longlong(1) charset 63 binary
+  = id | vs OR 0
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> a2ff3ae3 s1 SELECT id, vs XOR 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs XOR 1 longlong(1) charset 63 binary
+  = id | vs XOR 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5431dc02 s1 SELECT id, (id, vs) = (id, 0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vs) = (id, 0)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 24337e2f s1 SELECT id, (id, vs) IN ((99, 0), (100, 1)) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vs) IN ((99, 0), (100, 1))
+  1 | 0
+  rows 1
+>>> d7b14cd5 s1 SELECT id, CONCAT(vs, '') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vs, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vs, '') = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 353a8ebb s1 SELECT id, LEFT(vs, 300) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vs, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vs, 300) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 7cf2b70f s1 SELECT id, vs = (SELECT 0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = (SELECT 0) longlong(1) charset 63 binary
+  = id | vs = (SELECT 0)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 532c17b1 s1 SELECT id, (SELECT vs) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vs) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vs) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> d9a1c9f6 s1 SELECT id, GREATEST(vs, 0) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vs, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vs, 0) = 0
+  1 | 1
+  rows 1
+>>> dcf66caf s1 SELECT id, LEAST(vs, 1) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vs, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vs, 1) = 0
+  1 | 0
+  rows 1
+>>> aab12c28 s1 SELECT id, INTERVAL(vs, 0, 1) = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vs, 0, 1) = 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> d7ff48c7 s1 SELECT id, FIELD(vs, 0, 1) = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vs, 0, 1) = 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f6b6d8a7 s1 SELECT id, ELT(vs, 1) IS NULL FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vs, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vs, 1) IS NULL
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> 17bbfc0e s1 SELECT COALESCE(vs, 'x') FROM w WHERE id = 1
+# COALESCE(vs, 'x') var_string(80,31) charset 255 not_null
+  = COALESCE(vs, 'x')
+  abc
+  rows 1
+>>> 3f2e5f8c s1 SELECT IFNULL(vs, 1) FROM w WHERE id = 1
+# IFNULL(vs, 1) var_string(80,31) charset 255 not_null
+  = IFNULL(vs, 1)
+  abc
+  rows 1
+>>> 6d52103c s1 SELECT IF(id > 0, vs, 1) FROM w WHERE id = 1
+# IF(id > 0, vs, 1) var_string(80,31) charset 255
+  = IF(id > 0, vs, 1)
+  abc
+  rows 1
+>>> 7549a521 s1 SELECT CASE WHEN id > 0 THEN vs ELSE 'q' END FROM w WHERE id = 1
+# CASE WHEN id > 0 THEN vs ELSE 'q' END var_string(80,31) charset 255
+  = CASE WHEN id > 0 THEN vs ELSE 'q' END
+  abc
+  rows 1
+>>> 6b564a56 s1 SELECT NULLIF(vs, 'q') FROM w WHERE id = 1
+# NULLIF(vs, 'q') var_string(80,31) charset 255
+  = NULLIF(vs, 'q')
+  abc
+  rows 1
+>>> 45eb43b9 s1 SELECT GREATEST(vs, '1') FROM w WHERE id = 1
+# GREATEST(vs, '1') var_string(80,31) charset 255
+  = GREATEST(vs, '1')
+  abc
+  rows 1
+>>> a081937b s1 SELECT CONCAT(vs, '') FROM w WHERE id = 1
+# CONCAT(vs, '') var_string(80,31) charset 255
+  = CONCAT(vs, '')
+  abc
+  rows 1
+>>> 780a75fd s1 SELECT vs + 0 FROM w WHERE id = 1
+# vs + 0 double(23,31) charset 63 binary
+  = vs + 0
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5a00da75 s1 SELECT ABS(vs) FROM w WHERE id = 1
+# ABS(vs) double(23,31) charset 63 binary
+  = ABS(vs)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5144c40f s1 SELECT -vs FROM w WHERE id = 1
+# -vs double(23,31) charset 63 binary
+  = -vs
+  -0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 0a17c3dd s1 SELECT ROUND(vs) FROM w WHERE id = 1
+# ROUND(vs) double(23,31) charset 63 binary
+  = ROUND(vs)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 89ee6e8c s1 SELECT vs * 1.5 FROM w WHERE id = 1
+# vs * 1.5 double(23,31) charset 63 binary
+  = vs * 1.5
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 1d4d8ee9 s1 SELECT (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) FROM w WHERE id = 1
+# (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 0db2c522 s1 SELECT CAST(vs AS SIGNED) FROM w WHERE id = 1
+# CAST(vs AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vs AS SIGNED)
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> d5206241 s1 SELECT CAST(vs AS DOUBLE) FROM w WHERE id = 1
+# CAST(vs AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vs AS DOUBLE)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f7deef5d s1 SELECT CAST(vs AS DECIMAL(10,2)) FROM w WHERE id = 1
+# CAST(vs AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vs AS DECIMAL(10,2))
+  0.00
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> 8c77af51 s1 SELECT UPPER(vs) FROM w WHERE id = 1
+# UPPER(vs) var_string(80,31) charset 255
+  = UPPER(vs)
+  ABC
+  rows 1
+>>> a69701b2 s1 SELECT COALESCE(vs, 1) + 0 FROM w WHERE id = 1
+# COALESCE(vs, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vs, 1) + 0
+  0
+  rows 1
+>>> cb748ddb s1 SELECT SQRT(vs) FROM w WHERE id = 1
+# SQRT(vs) double(23,31) charset 63 binary
+  = SQRT(vs)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 08039574 s1 SELECT vs DIV 1 FROM w WHERE id = 1
+# vs DIV 1 longlong(21) charset 63 binary
+  = vs DIV 1
+  0
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> 97b8831e s1 SELECT vs % 7 FROM w WHERE id = 1
+# vs % 7 double(23,31) charset 63 binary
+  = vs % 7
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f0c67753 s1 SELECT vs | 1 FROM w WHERE id = 1
+# vs \| 1 longlong(21) charset 63 unsigned binary
+  = vs \| 1
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> 9b7771bb s1 SELECT id, vs = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0 longlong(1) charset 63 binary
+  = id | vs = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 020ded7c s1 SELECT id, vs = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1 longlong(1) charset 63 binary
+  = id | vs = 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 59065aad s1 SELECT id, 0 = vs FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vs longlong(1) charset 63 binary
+  = id | 0 = vs
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> a3752a69 s1 SELECT id, vs <> 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <> 1 longlong(1) charset 63 binary
+  = id | vs <> 1
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f250c101 s1 SELECT id, vs > 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs > 1 longlong(1) charset 63 binary
+  = id | vs > 1
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 00b84977 s1 SELECT id, vs <=> 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <=> 0 longlong(1) charset 63 not_null binary
+  = id | vs <=> 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 4056ecea s1 SELECT id, vs + 0 = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs + 0 = 0 longlong(1) charset 63 binary
+  = id | vs + 0 = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 4184817f s1 SELECT id, COALESCE(vs, 'x') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vs, 'x') = 0
+  2 | 0
+  rows 1
+>>> 18ea9b70 s1 SELECT id, IFNULL(vs, 'x') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vs, 'x') = 0
+  2 | 0
+  rows 1
+>>> 9a7fabd9 s1 SELECT id, IF(id > 0, vs, 1) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vs, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vs, 1) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 1b623263 s1 SELECT id, NULLIF(vs, 'q') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vs, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vs, 'q') = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> cb14b6e9 s1 SELECT id, vs IN (0, 7) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0, 7) longlong(1) charset 63 binary
+  = id | vs IN (0, 7)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 6766d2a4 s1 SELECT id, vs IN (0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0) longlong(1) charset 63 binary
+  = id | vs IN (0)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 556dc2e7 s1 SELECT id, vs NOT IN (1, 7) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vs NOT IN (1, 7)
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ab76cd9c s1 SELECT id, vs BETWEEN 0 AND 3 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vs BETWEEN 0 AND 3
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> b370bdd2 s1 SELECT id, vs NOT BETWEEN 1 AND 3 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vs NOT BETWEEN 1 AND 3
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 24536828 s1 SELECT id, vs FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs var_string(80) charset 255 from test.w
+  = id | vs
+  2 | 2abc
+  rows 1
+>>> 642e49d7 s1 SELECT id, NOT vs FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vs longlong(1) charset 63 binary
+  = id | NOT vs
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 108a8420 s1 SELECT id, vs IS TRUE FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IS TRUE longlong(1) charset 63 not_null binary
+  = id | vs IS TRUE
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> c4648a5d s1 SELECT id, vs = TRUE FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = TRUE longlong(1) charset 63 binary
+  = id | vs = TRUE
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 7d49c936 s1 SELECT id, IF(vs, 1, 0) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vs, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vs, 1, 0) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 312802e6 s1 SELECT id, CASE vs WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vs WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vs WHEN 0 THEN 1 ELSE 0 END
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 51c02ded s1 SELECT id, vs = n FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = n longlong(1) charset 63 binary
+  = id | vs = n
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 355821e7 s1 SELECT id, n = vs FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vs longlong(1) charset 63 binary
+  = id | n = vs
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 5e3d1edf s1 SELECT id, vs = db FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = db longlong(1) charset 63 binary
+  = id | vs = db
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> d4274312 s1 SELECT id, vs = de FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = de longlong(1) charset 63 binary
+  = id | vs = de
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 084fc31b s1 SELECT id, b = vs FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vs longlong(1) charset 63 binary
+  = id | b = vs
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 09084044 s1 SELECT id, ABS(vs) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vs) = 0 longlong(1) charset 63 binary
+  = id | ABS(vs) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 004c552a s1 SELECT id, vs = 0.5 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0.5 longlong(1) charset 63 binary
+  = id | vs = 0.5
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 0d8e18b9 s1 SELECT id, vs = 1e0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1e0 longlong(1) charset 63 binary
+  = id | vs = 1e0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 517e76be s1 SELECT id, vs AND 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs AND 1 longlong(1) charset 63 binary
+  = id | vs AND 1
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 98b39bd1 s1 SELECT id, vs OR 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs OR 0 longlong(1) charset 63 binary
+  = id | vs OR 0
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 228423ae s1 SELECT id, vs XOR 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs XOR 1 longlong(1) charset 63 binary
+  = id | vs XOR 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 74ac5c17 s1 SELECT id, (id, vs) = (id, 0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vs) = (id, 0)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 2319ccba s1 SELECT id, (id, vs) IN ((99, 0), (100, 1)) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vs) IN ((99, 0), (100, 1))
+  2 | 0
+  rows 1
+>>> 9a5e98b4 s1 SELECT id, CONCAT(vs, '') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vs, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vs, '') = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 938210a6 s1 SELECT id, LEFT(vs, 300) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vs, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vs, 300) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> fbd9cf1a s1 SELECT id, vs = (SELECT 0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = (SELECT 0) longlong(1) charset 63 binary
+  = id | vs = (SELECT 0)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f71665b0 s1 SELECT id, (SELECT vs) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vs) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vs) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 7abae44b s1 SELECT id, GREATEST(vs, 0) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vs, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vs, 0) = 0
+  2 | 0
+  rows 1
+>>> dbdcbb3a s1 SELECT id, LEAST(vs, 1) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vs, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vs, 1) = 0
+  2 | 0
+  rows 1
+>>> 67654609 s1 SELECT id, INTERVAL(vs, 0, 1) = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vs, 0, 1) = 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 3783ff32 s1 SELECT id, FIELD(vs, 0, 1) = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vs, 0, 1) = 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> d4ff2412 s1 SELECT id, ELT(vs, 1) IS NULL FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vs, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vs, 1) IS NULL
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 19737e43 s1 SELECT COALESCE(vs, 'x') FROM w WHERE id = 2
+# COALESCE(vs, 'x') var_string(80,31) charset 255 not_null
+  = COALESCE(vs, 'x')
+  2abc
+  rows 1
+>>> 1be2abcd s1 SELECT IFNULL(vs, 1) FROM w WHERE id = 2
+# IFNULL(vs, 1) var_string(80,31) charset 255 not_null
+  = IFNULL(vs, 1)
+  2abc
+  rows 1
+>>> 4a065c7d s1 SELECT IF(id > 0, vs, 1) FROM w WHERE id = 2
+# IF(id > 0, vs, 1) var_string(80,31) charset 255
+  = IF(id > 0, vs, 1)
+  2abc
+  rows 1
+>>> 989558e0 s1 SELECT CASE WHEN id > 0 THEN vs ELSE 'q' END FROM w WHERE id = 2
+# CASE WHEN id > 0 THEN vs ELSE 'q' END var_string(80,31) charset 255
+  = CASE WHEN id > 0 THEN vs ELSE 'q' END
+  2abc
+  rows 1
+>>> 0c6f64ab s1 SELECT NULLIF(vs, 'q') FROM w WHERE id = 2
+# NULLIF(vs, 'q') var_string(80,31) charset 255
+  = NULLIF(vs, 'q')
+  2abc
+  rows 1
+>>> 893729d8 s1 SELECT GREATEST(vs, '1') FROM w WHERE id = 2
+# GREATEST(vs, '1') var_string(80,31) charset 255
+  = GREATEST(vs, '1')
+  2abc
+  rows 1
+>>> fec91566 s1 SELECT CONCAT(vs, '') FROM w WHERE id = 2
+# CONCAT(vs, '') var_string(80,31) charset 255
+  = CONCAT(vs, '')
+  2abc
+  rows 1
+>>> 9b5629bc s1 SELECT vs + 0 FROM w WHERE id = 2
+# vs + 0 double(23,31) charset 63 binary
+  = vs + 0
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 1deb5ad4 s1 SELECT ABS(vs) FROM w WHERE id = 2
+# ABS(vs) double(23,31) charset 63 binary
+  = ABS(vs)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> d02bdc1a s1 SELECT -vs FROM w WHERE id = 2
+# -vs double(23,31) charset 63 binary
+  = -vs
+  -2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ad64411c s1 SELECT ROUND(vs) FROM w WHERE id = 2
+# ROUND(vs) double(23,31) charset 63 binary
+  = ROUND(vs)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 66a2bacd s1 SELECT vs * 1.5 FROM w WHERE id = 2
+# vs * 1.5 double(23,31) charset 63 binary
+  = vs * 1.5
+  3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 60997508 s1 SELECT (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) FROM w WHERE id = 2
+# (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 2f6a79b7 s1 SELECT CAST(vs AS SIGNED) FROM w WHERE id = 2
+# CAST(vs AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vs AS SIGNED)
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> f86c1600 s1 SELECT CAST(vs AS DOUBLE) FROM w WHERE id = 2
+# CAST(vs AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vs AS DOUBLE)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 9b2b6c9c s1 SELECT CAST(vs AS DECIMAL(10,2)) FROM w WHERE id = 2
+# CAST(vs AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vs AS DECIMAL(10,2))
+  2.00
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2abc'
+>>> af259250 s1 SELECT UPPER(vs) FROM w WHERE id = 2
+# UPPER(vs) var_string(80,31) charset 255
+  = UPPER(vs)
+  2ABC
+  rows 1
+>>> 47124b47 s1 SELECT COALESCE(vs, 1) + 0 FROM w WHERE id = 2
+# COALESCE(vs, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vs, 1) + 0
+  2
+  rows 1
+>>> aafa0dc6 s1 SELECT SQRT(vs) FROM w WHERE id = 2
+# SQRT(vs) double(23,31) charset 63 binary
+  = SQRT(vs)
+  1.4142135623730951
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 45564995 s1 SELECT vs DIV 1 FROM w WHERE id = 2
+# vs DIV 1 longlong(21) charset 63 binary
+  = vs DIV 1
+  2
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2abc'
+>>> 18d16b13 s1 SELECT vs % 7 FROM w WHERE id = 2
+# vs % 7 double(23,31) charset 63 binary
+  = vs % 7
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 6fad8f5e s1 SELECT vs | 1 FROM w WHERE id = 2
+# vs \| 1 longlong(21) charset 63 unsigned binary
+  = vs \| 1
+  3
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 1c9059b0 s1 SELECT id, vs = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0 longlong(1) charset 63 binary
+  = id | vs = 0
+  3 | 1
+  rows 1
+>>> 80f50587 s1 SELECT id, vs = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1 longlong(1) charset 63 binary
+  = id | vs = 1
+  3 | 0
+  rows 1
+>>> da1f42a2 s1 SELECT id, 0 = vs FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vs longlong(1) charset 63 binary
+  = id | 0 = vs
+  3 | 1
+  rows 1
+>>> c3efaa7e s1 SELECT id, vs <> 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <> 1 longlong(1) charset 63 binary
+  = id | vs <> 1
+  3 | 1
+  rows 1
+>>> 74090cb6 s1 SELECT id, vs > 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs > 1 longlong(1) charset 63 binary
+  = id | vs > 1
+  3 | 0
+  rows 1
+>>> 813360ac s1 SELECT id, vs <=> 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <=> 0 longlong(1) charset 63 not_null binary
+  = id | vs <=> 0
+  3 | 1
+  rows 1
+>>> 9f3dd295 s1 SELECT id, vs + 0 = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs + 0 = 0 longlong(1) charset 63 binary
+  = id | vs + 0 = 0
+  3 | 1
+  rows 1
+>>> e29d9bd4 s1 SELECT id, COALESCE(vs, 'x') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vs, 'x') = 0
+  3 | 1
+  rows 1
+>>> 97d1b37b s1 SELECT id, IFNULL(vs, 'x') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vs, 'x') = 0
+  3 | 1
+  rows 1
+>>> bc37606e s1 SELECT id, IF(id > 0, vs, 1) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vs, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vs, 1) = 0
+  3 | 1
+  rows 1
+>>> bc7b4cb8 s1 SELECT id, NULLIF(vs, 'q') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vs, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vs, 'q') = 0
+  3 | 1
+  rows 1
+>>> eb8f36fe s1 SELECT id, vs IN (0, 7) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0, 7) longlong(1) charset 63 binary
+  = id | vs IN (0, 7)
+  3 | 1
+  rows 1
+>>> 46ec528f s1 SELECT id, vs IN (0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0) longlong(1) charset 63 binary
+  = id | vs IN (0)
+  3 | 1
+  rows 1
+>>> 5687745c s1 SELECT id, vs NOT IN (1, 7) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vs NOT IN (1, 7)
+  3 | 1
+  rows 1
+>>> aa5d1c27 s1 SELECT id, vs BETWEEN 0 AND 3 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vs BETWEEN 0 AND 3
+  3 | 1
+  rows 1
+>>> 32f5a69d s1 SELECT id, vs NOT BETWEEN 1 AND 3 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vs NOT BETWEEN 1 AND 3
+  3 | 1
+  rows 1
+>>> 83d81e93 s1 SELECT id, vs FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs var_string(80) charset 255 from test.w
+  = id | vs
+  3 | 
+  rows 1
+>>> 65e5cc0c s1 SELECT id, NOT vs FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vs longlong(1) charset 63 binary
+  = id | NOT vs
+  3 | 1
+  rows 1
+>>> 8ed2386b s1 SELECT id, vs IS TRUE FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IS TRUE longlong(1) charset 63 not_null binary
+  = id | vs IS TRUE
+  3 | 0
+  rows 1
+>>> 44dfa192 s1 SELECT id, vs = TRUE FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = TRUE longlong(1) charset 63 binary
+  = id | vs = TRUE
+  3 | 0
+  rows 1
+>>> fb917d81 s1 SELECT id, IF(vs, 1, 0) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vs, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vs, 1, 0) = 0
+  3 | 1
+  rows 1
+>>> b00f1af1 s1 SELECT id, CASE vs WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vs WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vs WHEN 0 THEN 1 ELSE 0 END
+  3 | 1
+  rows 1
+>>> d2d915e2 s1 SELECT id, vs = n FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = n longlong(1) charset 63 binary
+  = id | vs = n
+  3 | 1
+  rows 1
+>>> 3671d35c s1 SELECT id, n = vs FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vs longlong(1) charset 63 binary
+  = id | n = vs
+  3 | 1
+  rows 1
+>>> 7f5702b4 s1 SELECT id, vs = db FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = db longlong(1) charset 63 binary
+  = id | vs = db
+  3 | 1
+  rows 1
+>>> 53ac2bdd s1 SELECT id, vs = de FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = de longlong(1) charset 63 binary
+  = id | vs = de
+  3 | 1
+  rows 1
+>>> 09697490 s1 SELECT id, b = vs FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vs longlong(1) charset 63 binary
+  = id | b = vs
+  3 | 1
+  rows 1
+>>> e7508baf s1 SELECT id, ABS(vs) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vs) = 0 longlong(1) charset 63 binary
+  = id | ABS(vs) = 0
+  3 | 1
+  rows 1
+>>> 5f333ad5 s1 SELECT id, vs = 0.5 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0.5 longlong(1) charset 63 binary
+  = id | vs = 0.5
+  3 | 0
+  rows 1
+>>> ae09624e s1 SELECT id, vs = 1e0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1e0 longlong(1) charset 63 binary
+  = id | vs = 1e0
+  3 | 0
+  rows 1
+>>> 3103f6a9 s1 SELECT id, vs AND 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs AND 1 longlong(1) charset 63 binary
+  = id | vs AND 1
+  3 | 0
+  rows 1
+>>> 99cd4d46 s1 SELECT id, vs OR 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs OR 0 longlong(1) charset 63 binary
+  = id | vs OR 0
+  3 | 0
+  rows 1
+>>> 00cc6f19 s1 SELECT id, vs XOR 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs XOR 1 longlong(1) charset 63 binary
+  = id | vs XOR 1
+  3 | 1
+  rows 1
+>>> 7663de4c s1 SELECT id, (id, vs) = (id, 0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vs) = (id, 0)
+  3 | 1
+  rows 1
+>>> 029f4ca5 s1 SELECT id, (id, vs) IN ((99, 0), (100, 1)) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vs) IN ((99, 0), (100, 1))
+  3 | 0
+  rows 1
+>>> 7944b4df s1 SELECT id, CONCAT(vs, '') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vs, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vs, '') = 0
+  3 | 1
+  rows 1
+>>> 126928b1 s1 SELECT id, LEFT(vs, 300) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vs, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vs, 300) = 0
+  3 | 1
+  rows 1
+>>> 5a215105 s1 SELECT id, vs = (SELECT 0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = (SELECT 0) longlong(1) charset 63 binary
+  = id | vs = (SELECT 0)
+  3 | 1
+  rows 1
+>>> 75fd7dbb s1 SELECT id, (SELECT vs) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vs) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vs) = 0
+  3 | 1
+  rows 1
+>>> 7b353200 s1 SELECT id, GREATEST(vs, 0) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vs, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vs, 0) = 0
+  3 | 1
+  rows 1
+>>> bb623b25 s1 SELECT id, LEAST(vs, 1) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vs, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vs, 1) = 0
+  3 | 1
+  rows 1
+>>> 891cfa9e s1 SELECT id, INTERVAL(vs, 0, 1) = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vs, 0, 1) = 1
+  3 | 1
+  rows 1
+>>> 35cc7cfd s1 SELECT id, FIELD(vs, 0, 1) = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vs, 0, 1) = 1
+  3 | 1
+  rows 1
+>>> 54840cdd s1 SELECT id, ELT(vs, 1) IS NULL FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vs, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vs, 1) IS NULL
+  3 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> ba8c9898 s1 SELECT COALESCE(vs, 'x') FROM w WHERE id = 3
+# COALESCE(vs, 'x') var_string(80,31) charset 255 not_null
+  = COALESCE(vs, 'x')
+  
+  rows 1
+>>> 1cfc5d42 s1 SELECT IFNULL(vs, 1) FROM w WHERE id = 3
+# IFNULL(vs, 1) var_string(80,31) charset 255 not_null
+  = IFNULL(vs, 1)
+  
+  rows 1
+>>> 4bbddeb2 s1 SELECT IF(id > 0, vs, 1) FROM w WHERE id = 3
+# IF(id > 0, vs, 1) var_string(80,31) charset 255
+  = IF(id > 0, vs, 1)
+  
+  rows 1
+>>> 16dd0d2b s1 SELECT CASE WHEN id > 0 THEN vs ELSE 'q' END FROM w WHERE id = 3
+# CASE WHEN id > 0 THEN vs ELSE 'q' END var_string(80,31) charset 255
+  = CASE WHEN id > 0 THEN vs ELSE 'q' END
+  
+  rows 1
+>>> 8e27b060 s1 SELECT NULLIF(vs, 'q') FROM w WHERE id = 3
+# NULLIF(vs, 'q') var_string(80,31) charset 255
+  = NULLIF(vs, 'q')
+  
+  rows 1
+>>> e81e0f83 s1 SELECT GREATEST(vs, '1') FROM w WHERE id = 3
+# GREATEST(vs, '1') var_string(80,31) charset 255
+  = GREATEST(vs, '1')
+  1
+  rows 1
+>>> 7db02d71 s1 SELECT CONCAT(vs, '') FROM w WHERE id = 3
+# CONCAT(vs, '') var_string(80,31) charset 255
+  = CONCAT(vs, '')
+  
+  rows 1
+>>> 1a3d41c7 s1 SELECT vs + 0 FROM w WHERE id = 3
+# vs + 0 double(23,31) charset 63 binary
+  = vs + 0
+  0
+  rows 1
+>>> 7cd2407f s1 SELECT ABS(vs) FROM w WHERE id = 3
+# ABS(vs) double(23,31) charset 63 binary
+  = ABS(vs)
+  0
+  rows 1
+>>> 2e735e05 s1 SELECT -vs FROM w WHERE id = 3
+# -vs double(23,31) charset 63 binary
+  = -vs
+  -0
+  rows 1
+>>> ac4a8fa7 s1 SELECT ROUND(vs) FROM w WHERE id = 3
+# ROUND(vs) double(23,31) charset 63 binary
+  = ROUND(vs)
+  0
+  rows 1
+>>> 67bc6c42 s1 SELECT vs * 1.5 FROM w WHERE id = 3
+# vs * 1.5 double(23,31) charset 63 binary
+  = vs * 1.5
+  0
+  rows 1
+>>> 3ee1c073 s1 SELECT (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) FROM w WHERE id = 3
+# (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id)
+  0
+  rows 1
+>>> afe590ec s1 SELECT CAST(vs AS SIGNED) FROM w WHERE id = 3
+# CAST(vs AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vs AS SIGNED)
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> f7f1c84b s1 SELECT CAST(vs AS DOUBLE) FROM w WHERE id = 3
+# CAST(vs AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vs AS DOUBLE)
+  0
+  rows 1
+>>> 9a11bb27 s1 SELECT CAST(vs AS DECIMAL(10,2)) FROM w WHERE id = 3
+# CAST(vs AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vs AS DECIMAL(10,2))
+  0.00
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: ''
+>>> ae0be0db s1 SELECT UPPER(vs) FROM w WHERE id = 3
+# UPPER(vs) var_string(80,31) charset 255
+  = UPPER(vs)
+  
+  rows 1
+>>> c82b333c s1 SELECT COALESCE(vs, 1) + 0 FROM w WHERE id = 3
+# COALESCE(vs, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vs, 1) + 0
+  0
+  rows 1
+>>> a9e05c51 s1 SELECT SQRT(vs) FROM w WHERE id = 3
+# SQRT(vs) double(23,31) charset 63 binary
+  = SQRT(vs)
+  0
+  rows 1
+>>> e66f63ea s1 SELECT vs DIV 1 FROM w WHERE id = 3
+# vs DIV 1 longlong(21) charset 63 binary
+  = vs DIV 1
+  0
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: ''
+>>> b94cb4a8 s1 SELECT vs % 7 FROM w WHERE id = 3
+# vs % 7 double(23,31) charset 63 binary
+  = vs % 7
+  0
+  rows 1
+>>> 4df5dac9 s1 SELECT vs | 1 FROM w WHERE id = 3
+# vs \| 1 longlong(21) charset 63 unsigned binary
+  = vs \| 1
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 5711da27 s1 SELECT id, vs = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0 longlong(1) charset 63 binary
+  = id | vs = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 46738510 s1 SELECT id, vs = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1 longlong(1) charset 63 binary
+  = id | vs = 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 1d6b28c1 s1 SELECT id, 0 = vs FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vs longlong(1) charset 63 binary
+  = id | 0 = vs
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> df105c55 s1 SELECT id, vs <> 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <> 1 longlong(1) charset 63 binary
+  = id | vs <> 1
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 2debf2ed s1 SELECT id, vs > 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs > 1 longlong(1) charset 63 binary
+  = id | vs > 1
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 451de10b s1 SELECT id, vs <=> 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs <=> 0 longlong(1) charset 63 not_null binary
+  = id | vs <=> 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 841d20be s1 SELECT id, vs + 0 = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs + 0 = 0 longlong(1) charset 63 binary
+  = id | vs + 0 = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 05e94f93 s1 SELECT id, COALESCE(vs, 'x') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vs, 'x') = 0
+  6 | 0
+  rows 1
+>>> 5485cd5c s1 SELECT id, IFNULL(vs, 'x') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vs, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vs, 'x') = 0
+  6 | 0
+  rows 1
+>>> 561a1445 s1 SELECT id, IF(id > 0, vs, 1) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vs, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vs, 1) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 579b350f s1 SELECT id, NULLIF(vs, 'q') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vs, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vs, 'q') = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 06afe8d5 s1 SELECT id, vs IN (0, 7) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0, 7) longlong(1) charset 63 binary
+  = id | vs IN (0, 7)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> abcc6a38 s1 SELECT id, vs IN (0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IN (0) longlong(1) charset 63 binary
+  = id | vs IN (0)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 99d35a7b s1 SELECT id, vs NOT IN (1, 7) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vs NOT IN (1, 7)
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 6fdb9bb0 s1 SELECT id, vs BETWEEN 0 AND 3 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vs BETWEEN 0 AND 3
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 77d58be6 s1 SELECT id, vs NOT BETWEEN 1 AND 3 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vs NOT BETWEEN 1 AND 3
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 608c6ad4 s1 SELECT id, vs FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs var_string(80) charset 255 from test.w
+  = id | vs
+  6 | 2024-01-01
+  rows 1
+>>> 289317eb s1 SELECT id, NOT vs FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vs longlong(1) charset 63 binary
+  = id | NOT vs
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> cc24ec8c s1 SELECT id, vs IS TRUE FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs IS TRUE longlong(1) charset 63 not_null binary
+  = id | vs IS TRUE
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 882b87b1 s1 SELECT id, vs = TRUE FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = TRUE longlong(1) charset 63 binary
+  = id | vs = TRUE
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> b8459762 s1 SELECT id, IF(vs, 1, 0) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vs, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vs, 1, 0) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 6cc334d2 s1 SELECT id, CASE vs WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vs WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vs WHEN 0 THEN 1 ELSE 0 END
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 1624fc01 s1 SELECT id, vs = n FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = n longlong(1) charset 63 binary
+  = id | vs = n
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 79bdb97b s1 SELECT id, n = vs FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vs longlong(1) charset 63 binary
+  = id | n = vs
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> a2a2b673 s1 SELECT id, vs = db FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = db longlong(1) charset 63 binary
+  = id | vs = db
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 988c1126 s1 SELECT id, vs = de FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = de longlong(1) charset 63 binary
+  = id | vs = de
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 43eaf507 s1 SELECT id, b = vs FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vs longlong(1) charset 63 binary
+  = id | b = vs
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> cd6d0e58 s1 SELECT id, ABS(vs) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vs) = 0 longlong(1) charset 63 binary
+  = id | ABS(vs) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 441288fe s1 SELECT id, vs = 0.5 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 0.5 longlong(1) charset 63 binary
+  = id | vs = 0.5
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 49294aa5 s1 SELECT id, vs = 1e0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = 1e0 longlong(1) charset 63 binary
+  = id | vs = 1e0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 0db842ea s1 SELECT id, vs AND 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs AND 1 longlong(1) charset 63 binary
+  = id | vs AND 1
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 53b0337d s1 SELECT id, vs OR 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs OR 0 longlong(1) charset 63 binary
+  = id | vs OR 0
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5e1f559a s1 SELECT id, vs XOR 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs XOR 1 longlong(1) charset 63 binary
+  = id | vs XOR 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 39112a2b s1 SELECT id, (id, vs) = (id, 0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vs) = (id, 0)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 677f644e s1 SELECT id, (id, vs) IN ((99, 0), (100, 1)) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vs) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vs) IN ((99, 0), (100, 1))
+  6 | 0
+  rows 1
+>>> df620108 s1 SELECT id, CONCAT(vs, '') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vs, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vs, '') = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> cf1d4292 s1 SELECT id, LEFT(vs, 300) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vs, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vs, 300) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> c03e9d2e s1 SELECT id, vs = (SELECT 0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vs = (SELECT 0) longlong(1) charset 63 binary
+  = id | vs = (SELECT 0)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 32b1979c s1 SELECT id, (SELECT vs) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vs) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vs) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 36554cb7 s1 SELECT id, GREATEST(vs, 0) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vs, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vs, 0) = 0
+  6 | 0
+  rows 1
+>>> 204252ce s1 SELECT id, LEAST(vs, 1) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vs, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vs, 1) = 0
+  6 | 0
+  rows 1
+>>> 22ffae75 s1 SELECT id, INTERVAL(vs, 0, 1) = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vs, 0, 1) = 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 7be996c6 s1 SELECT id, FIELD(vs, 0, 1) = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vs, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vs, 0, 1) = 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 9963f226 s1 SELECT id, ELT(vs, 1) IS NULL FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vs, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vs, 1) IS NULL
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> d47015ef s1 SELECT COALESCE(vs, 'x') FROM w WHERE id = 6
+# COALESCE(vs, 'x') var_string(80,31) charset 255 not_null
+  = COALESCE(vs, 'x')
+  2024-01-01
+  rows 1
+>>> 60484361 s1 SELECT IFNULL(vs, 1) FROM w WHERE id = 6
+# IFNULL(vs, 1) var_string(80,31) charset 255 not_null
+  = IFNULL(vs, 1)
+  2024-01-01
+  rows 1
+>>> 8f09c4d1 s1 SELECT IF(id > 0, vs, 1) FROM w WHERE id = 6
+# IF(id > 0, vs, 1) var_string(80,31) charset 255
+  = IF(id > 0, vs, 1)
+  2024-01-01
+  rows 1
+>>> 542fc14c s1 SELECT CASE WHEN id > 0 THEN vs ELSE 'q' END FROM w WHERE id = 6
+# CASE WHEN id > 0 THEN vs ELSE 'q' END var_string(80,31) charset 255
+  = CASE WHEN id > 0 THEN vs ELSE 'q' END
+  2024-01-01
+  rows 1
+>>> 480a9697 s1 SELECT NULLIF(vs, 'q') FROM w WHERE id = 6
+# NULLIF(vs, 'q') var_string(80,31) charset 255
+  = NULLIF(vs, 'q')
+  2024-01-01
+  rows 1
+>>> c4d25bc4 s1 SELECT GREATEST(vs, '1') FROM w WHERE id = 6
+# GREATEST(vs, '1') var_string(80,31) charset 255
+  = GREATEST(vs, '1')
+  2024-01-01
+  rows 1
+>>> 3a644752 s1 SELECT CONCAT(vs, '') FROM w WHERE id = 6
+# CONCAT(vs, '') var_string(80,31) charset 255
+  = CONCAT(vs, '')
+  2024-01-01
+  rows 1
+>>> dfbbc150 s1 SELECT vs + 0 FROM w WHERE id = 6
+# vs + 0 double(23,31) charset 63 binary
+  = vs + 0
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> e1b25828 s1 SELECT ABS(vs) FROM w WHERE id = 6
+# ABS(vs) double(23,31) charset 63 binary
+  = ABS(vs)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 9490aa2e s1 SELECT -vs FROM w WHERE id = 6
+# -vs double(23,31) charset 63 binary
+  = -vs
+  -2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 71c90f30 s1 SELECT ROUND(vs) FROM w WHERE id = 6
+# ROUND(vs) double(23,31) charset 63 binary
+  = ROUND(vs)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> ab085261 s1 SELECT vs * 1.5 FROM w WHERE id = 6
+# vs * 1.5 double(23,31) charset 63 binary
+  = vs * 1.5
+  3036
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 1b960cb4 s1 SELECT (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) FROM w WHERE id = 6
+# (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vs) FROM w x WHERE x.id = w.id)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 73d0114b s1 SELECT CAST(vs AS SIGNED) FROM w WHERE id = 6
+# CAST(vs AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vs AS SIGNED)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 340747ec s1 SELECT CAST(vs AS DOUBLE) FROM w WHERE id = 6
+# CAST(vs AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vs AS DOUBLE)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5f903ab0 s1 SELECT CAST(vs AS DECIMAL(10,2)) FROM w WHERE id = 6
+# CAST(vs AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vs AS DECIMAL(10,2))
+  2024.00
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2024-01-01'
+>>> 6abffabc s1 SELECT UPPER(vs) FROM w WHERE id = 6
+# UPPER(vs) var_string(80,31) charset 255
+  = UPPER(vs)
+  2024-01-01
+  rows 1
+>>> 0b77195b s1 SELECT COALESCE(vs, 1) + 0 FROM w WHERE id = 6
+# COALESCE(vs, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vs, 1) + 0
+  2024
+  rows 1
+>>> 66947632 s1 SELECT SQRT(vs) FROM w WHERE id = 6
+# SQRT(vs) double(23,31) charset 63 binary
+  = SQRT(vs)
+  44.98888751680797
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 09bb17a9 s1 SELECT vs DIV 1 FROM w WHERE id = 6
+# vs DIV 1 longlong(21) charset 63 binary
+  = vs DIV 1
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2024-01-01'
+>>> 546c9cff s1 SELECT vs % 7 FROM w WHERE id = 6
+# vs % 7 double(23,31) charset 63 binary
+  = vs % 7
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> aaa95d8a s1 SELECT vs | 1 FROM w WHERE id = 6
+# vs \| 1 longlong(21) charset 63 unsigned binary
+  = vs \| 1
+  2025
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 82d4a263 s1 SELECT id, vl = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0 longlong(1) charset 63 binary
+  = id | vl = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 2788bcac s1 SELECT id, vl = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1 longlong(1) charset 63 binary
+  = id | vl = 1
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 8905b73d s1 SELECT id, 0 = vl FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vl longlong(1) charset 63 binary
+  = id | 0 = vl
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 03564907 s1 SELECT id, vl <> 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <> 1 longlong(1) charset 63 binary
+  = id | vl <> 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 14b5d769 s1 SELECT id, vl > 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl > 1 longlong(1) charset 63 binary
+  = id | vl > 1
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 6bc8a327 s1 SELECT id, vl <=> 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <=> 0 longlong(1) charset 63 not_null binary
+  = id | vl <=> 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 84eb8a7a s1 SELECT id, vl + 0 = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl + 0 = 0 longlong(1) charset 63 binary
+  = id | vl + 0 = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> adda2407 s1 SELECT id, COALESCE(vl, 'x') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vl, 'x') = 0
+  1 | 1
+  rows 1
+>>> 4625e598 s1 SELECT id, IFNULL(vl, 'x') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vl, 'x') = 0
+  1 | 1
+  rows 1
+>>> bfe65f39 s1 SELECT id, IF(id > 0, vl, 1) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vl, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vl, 1) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 843381cb s1 SELECT id, NULLIF(vl, 'q') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vl, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vl, 'q') = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f23d03f9 s1 SELECT id, vl IN (0, 7) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0, 7) longlong(1) charset 63 binary
+  = id | vl IN (0, 7)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> c308704a s1 SELECT id, vl IN (0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0) longlong(1) charset 63 binary
+  = id | vl IN (0)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 892fc1f3 s1 SELECT id, vl NOT IN (1, 7) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vl NOT IN (1, 7)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 102e4414 s1 SELECT id, vl BETWEEN 0 AND 3 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vl BETWEEN 0 AND 3
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 2692bcae s1 SELECT id, vl NOT BETWEEN 1 AND 3 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vl NOT BETWEEN 1 AND 3
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> ad03c160 s1 SELECT id, vl FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl var_string(1200) charset 255 from test.w
+  = id | vl
+  1 | abc
+  rows 1
+>>> 9f975f77 s1 SELECT id, NOT vl FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vl longlong(1) charset 63 binary
+  = id | NOT vl
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> ac102e74 s1 SELECT id, vl IS TRUE FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IS TRUE longlong(1) charset 63 not_null binary
+  = id | vl IS TRUE
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 9203a3ab s1 SELECT id, vl = TRUE FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = TRUE longlong(1) charset 63 binary
+  = id | vl = TRUE
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 23c07978 s1 SELECT id, IF(vl, 1, 0) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vl, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vl, 1, 0) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> cabb7b04 s1 SELECT id, CASE vl WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vl WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vl WHEN 0 THEN 1 ELSE 0 END
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 913f14bd s1 SELECT id, vl = n FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = n longlong(1) charset 63 binary
+  = id | vl = n
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> fee63c67 s1 SELECT id, n = vl FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vl longlong(1) charset 63 binary
+  = id | n = vl
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> d135af9d s1 SELECT id, vl = db FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = db longlong(1) charset 63 binary
+  = id | vl = db
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 04bdcdb4 s1 SELECT id, vl = de FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = de longlong(1) charset 63 binary
+  = id | vl = de
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> fa788083 s1 SELECT id, b = vl FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vl longlong(1) charset 63 binary
+  = id | b = vl
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 4371d466 s1 SELECT id, ABS(vl) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vl) = 0 longlong(1) charset 63 binary
+  = id | ABS(vl) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5e003486 s1 SELECT id, vl = 0.5 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0.5 longlong(1) charset 63 binary
+  = id | vl = 0.5
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 6f64a9c1 s1 SELECT id, vl = 1e0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1e0 longlong(1) charset 63 binary
+  = id | vl = 1e0
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 419c2612 s1 SELECT id, vl AND 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl AND 1 longlong(1) charset 63 binary
+  = id | vl AND 1
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 7f800787 s1 SELECT id, vl OR 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl OR 0 longlong(1) charset 63 binary
+  = id | vl OR 0
+  1 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 9064f85a s1 SELECT id, vl XOR 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl XOR 1 longlong(1) charset 63 binary
+  = id | vl XOR 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> ff807461 s1 SELECT id, (id, vl) = (id, 0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vl) = (id, 0)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> c4cb8fea s1 SELECT id, (id, vl) IN ((99, 0), (100, 1)) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vl) IN ((99, 0), (100, 1))
+  1 | 0
+  rows 1
+>>> 0440d7da s1 SELECT id, CONCAT(vl, '') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vl, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vl, '') = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 3b3b07da s1 SELECT id, LEFT(vl, 300) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vl, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vl, 300) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 692326e4 s1 SELECT id, vl = (SELECT 0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = (SELECT 0) longlong(1) charset 63 binary
+  = id | vl = (SELECT 0)
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 726a4fca s1 SELECT id, (SELECT vl) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vl) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vl) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 2f824ee3 s1 SELECT id, GREATEST(vl, 0) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vl, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vl, 0) = 0
+  1 | 1
+  rows 1
+>>> c64fcd3a s1 SELECT id, LEAST(vl, 1) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vl, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vl, 1) = 0
+  1 | 0
+  rows 1
+>>> 4f321dd3 s1 SELECT id, INTERVAL(vl, 0, 1) = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vl, 0, 1) = 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> db5044a4 s1 SELECT id, FIELD(vl, 0, 1) = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vl, 0, 1) = 1
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> c5e24a22 s1 SELECT id, ELT(vl, 1) IS NULL FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vl, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vl, 1) IS NULL
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> bc416b7b s1 SELECT COALESCE(vl, 'x') FROM w WHERE id = 1
+# COALESCE(vl, 'x') var_string(1200,31) charset 255 not_null
+  = COALESCE(vl, 'x')
+  abc
+  rows 1
+>>> 671f938d s1 SELECT IFNULL(vl, 1) FROM w WHERE id = 1
+# IFNULL(vl, 1) var_string(1200,31) charset 255 not_null
+  = IFNULL(vl, 1)
+  abc
+  rows 1
+>>> 2da888dd s1 SELECT IF(id > 0, vl, 1) FROM w WHERE id = 1
+# IF(id > 0, vl, 1) var_string(1200,31) charset 255
+  = IF(id > 0, vl, 1)
+  abc
+  rows 1
+>>> 0e0330fa s1 SELECT CASE WHEN id > 0 THEN vl ELSE 'q' END FROM w WHERE id = 1
+# CASE WHEN id > 0 THEN vl ELSE 'q' END var_string(1200,31) charset 255
+  = CASE WHEN id > 0 THEN vl ELSE 'q' END
+  abc
+  rows 1
+>>> ca949bab s1 SELECT NULLIF(vl, 'q') FROM w WHERE id = 1
+# NULLIF(vl, 'q') var_string(1200,31) charset 255
+  = NULLIF(vl, 'q')
+  abc
+  rows 1
+>>> c10e22c0 s1 SELECT GREATEST(vl, '1') FROM w WHERE id = 1
+# GREATEST(vl, '1') var_string(1200,31) charset 255
+  = GREATEST(vl, '1')
+  abc
+  rows 1
+>>> 031957a4 s1 SELECT CONCAT(vl, '') FROM w WHERE id = 1
+# CONCAT(vl, '') var_string(1200,31) charset 255
+  = CONCAT(vl, '')
+  abc
+  rows 1
+>>> b61c8bcc s1 SELECT vl + 0 FROM w WHERE id = 1
+# vl + 0 double(23,31) charset 63 binary
+  = vl + 0
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 95be435e s1 SELECT ABS(vl) FROM w WHERE id = 1
+# ABS(vl) double(23,31) charset 63 binary
+  = ABS(vl)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f73973ca s1 SELECT -vl FROM w WHERE id = 1
+# -vl double(23,31) charset 63 binary
+  = -vl
+  -0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 88159316 s1 SELECT ROUND(vl) FROM w WHERE id = 1
+# ROUND(vl) double(23,31) charset 63 binary
+  = ROUND(vl)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 0c0a10d9 s1 SELECT vl * 1.5 FROM w WHERE id = 1
+# vl * 1.5 double(23,31) charset 63 binary
+  = vl * 1.5
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> fc7e64ce s1 SELECT (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) FROM w WHERE id = 1
+# (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 7c88579d s1 SELECT CAST(vl AS SIGNED) FROM w WHERE id = 1
+# CAST(vl AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vl AS SIGNED)
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> b65d80a6 s1 SELECT CAST(vl AS DOUBLE) FROM w WHERE id = 1
+# CAST(vl AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vl AS DOUBLE)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 007b7d54 s1 SELECT CAST(vl AS DECIMAL(10,2)) FROM w WHERE id = 1
+# CAST(vl AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vl AS DECIMAL(10,2))
+  0.00
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> aa9869d2 s1 SELECT UPPER(vl) FROM w WHERE id = 1
+# UPPER(vl) var_string(1200,31) charset 255
+  = UPPER(vl)
+  ABC
+  rows 1
+>>> 3a4bb80f s1 SELECT COALESCE(vl, 1) + 0 FROM w WHERE id = 1
+# COALESCE(vl, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vl, 1) + 0
+  0
+  rows 1
+>>> 1e71b9f0 s1 SELECT SQRT(vl) FROM w WHERE id = 1
+# SQRT(vl) double(23,31) charset 63 binary
+  = SQRT(vl)
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 966cc0ed s1 SELECT vl DIV 1 FROM w WHERE id = 1
+# vl DIV 1 longlong(22) charset 63 binary
+  = vl DIV 1
+  0
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: 'abc'
+>>> eeb36cbb s1 SELECT vl % 7 FROM w WHERE id = 1
+# vl % 7 double(23,31) charset 63 binary
+  = vl % 7
+  0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> d9dc0b76 s1 SELECT vl | 1 FROM w WHERE id = 1
+# vl \| 1 longlong(21) charset 63 unsigned binary
+  = vl \| 1
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> 02598b2e s1 SELECT id, vl = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0 longlong(1) charset 63 binary
+  = id | vl = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 043d08ed s1 SELECT id, vl = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1 longlong(1) charset 63 binary
+  = id | vl = 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ac516afc s1 SELECT id, 0 = vl FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vl longlong(1) charset 63 binary
+  = id | 0 = vl
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 62daff72 s1 SELECT id, vl <> 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <> 1 longlong(1) charset 63 binary
+  = id | vl <> 1
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 5801bd88 s1 SELECT id, vl > 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl > 1 longlong(1) charset 63 binary
+  = id | vl > 1
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 4a10ee92 s1 SELECT id, vl <=> 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <=> 0 longlong(1) charset 63 not_null binary
+  = id | vl <=> 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 86053bef s1 SELECT id, vl + 0 = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl + 0 = 0 longlong(1) charset 63 binary
+  = id | vl + 0 = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 0d5eda72 s1 SELECT id, COALESCE(vl, 'x') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vl, 'x') = 0
+  2 | 0
+  rows 1
+>>> 02d9ff79 s1 SELECT id, IFNULL(vl, 'x') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vl, 'x') = 0
+  2 | 0
+  rows 1
+>>> 03324558 s1 SELECT id, IF(id > 0, vl, 1) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vl, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vl, 1) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> e31a6776 s1 SELECT id, NULLIF(vl, 'q') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vl, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vl, 'q') = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 3588ea18 s1 SELECT id, vl IN (0, 7) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0, 7) longlong(1) charset 63 binary
+  = id | vl IN (0, 7)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 44c0bbff s1 SELECT id, vl IN (0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0) longlong(1) charset 63 binary
+  = id | vl IN (0)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 8816107e s1 SELECT id, vl NOT IN (1, 7) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vl NOT IN (1, 7)
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 4c43c3b5 s1 SELECT id, vl BETWEEN 0 AND 3 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vl BETWEEN 0 AND 3
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> a70dd3e3 s1 SELECT id, vl NOT BETWEEN 1 AND 3 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vl NOT BETWEEN 1 AND 3
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 89b80da1 s1 SELECT id, vl FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl var_string(1200) charset 255 from test.w
+  = id | vl
+  2 | 2abc
+  rows 1
+>>> 7ddfaae2 s1 SELECT id, NOT vl FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vl longlong(1) charset 63 binary
+  = id | NOT vl
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> e962e295 s1 SELECT id, vl IS TRUE FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IS TRUE longlong(1) charset 63 not_null binary
+  = id | vl IS TRUE
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f0ea8956 s1 SELECT id, vl = TRUE FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = TRUE longlong(1) charset 63 binary
+  = id | vl = TRUE
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> e0749359 s1 SELECT id, IF(vl, 1, 0) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vl, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vl, 1, 0) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 876f94e5 s1 SELECT id, CASE vl WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vl WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vl WHEN 0 THEN 1 ELSE 0 END
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> b48ac87c s1 SELECT id, vl = n FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = n longlong(1) charset 63 binary
+  = id | vl = n
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> dd2e87d2 s1 SELECT id, n = vl FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vl longlong(1) charset 63 binary
+  = id | n = vl
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 74822cdc s1 SELECT id, vl = db FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = db longlong(1) charset 63 binary
+  = id | vl = db
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 421081d5 s1 SELECT id, vl = de FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = de longlong(1) charset 63 binary
+  = id | vl = de
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f8c0fe4e s1 SELECT id, b = vl FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vl longlong(1) charset 63 binary
+  = id | b = vl
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> e52a527b s1 SELECT id, ABS(vl) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vl) = 0 longlong(1) charset 63 binary
+  = id | ABS(vl) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 7e7ab49b s1 SELECT id, vl = 0.5 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0.5 longlong(1) charset 63 binary
+  = id | vl = 0.5
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 92b05d80 s1 SELECT id, vl = 1e0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1e0 longlong(1) charset 63 binary
+  = id | vl = 1e0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 6353daa7 s1 SELECT id, vl AND 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl AND 1 longlong(1) charset 63 binary
+  = id | vl AND 1
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> df04bdf2 s1 SELECT id, vl OR 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl OR 0 longlong(1) charset 63 binary
+  = id | vl OR 0
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 117de04f s1 SELECT id, vl XOR 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl XOR 1 longlong(1) charset 63 binary
+  = id | vl XOR 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 22cc2820 s1 SELECT id, (id, vl) = (id, 0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vl) = (id, 0)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> c545dd9f s1 SELECT id, (id, vl) IN ((99, 0), (100, 1)) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vl) IN ((99, 0), (100, 1))
+  2 | 0
+  rows 1
+>>> 8559bfcf s1 SELECT id, CONCAT(vl, '') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vl, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vl, '') = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> bc53efcf s1 SELECT id, LEFT(vl, 300) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vl, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vl, 300) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 25d740c5 s1 SELECT id, vl = (SELECT 0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = (SELECT 0) longlong(1) charset 63 binary
+  = id | vl = (SELECT 0)
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> f4229b7f s1 SELECT id, (SELECT vl) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vl) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vl) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> af0737ae s1 SELECT id, GREATEST(vl, 0) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vl, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vl, 0) = 0
+  2 | 0
+  rows 1
+>>> c7697eaf s1 SELECT id, LEAST(vl, 1) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vl, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vl, 1) = 0
+  2 | 0
+  rows 1
+>>> ce1935de s1 SELECT id, INTERVAL(vl, 0, 1) = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vl, 0, 1) = 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 98045e85 s1 SELECT id, FIELD(vl, 0, 1) = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vl, 0, 1) = 1
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> e799feb7 s1 SELECT id, ELT(vl, 1) IS NULL FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vl, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vl, 1) IS NULL
+  2 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 1a88ed66 s1 SELECT COALESCE(vl, 'x') FROM w WHERE id = 2
+# COALESCE(vl, 'x') var_string(1200,31) charset 255 not_null
+  = COALESCE(vl, 'x')
+  2abc
+  rows 1
+>>> 8a6b474c s1 SELECT IFNULL(vl, 1) FROM w WHERE id = 2
+# IFNULL(vl, 1) var_string(1200,31) charset 255 not_null
+  = IFNULL(vl, 1)
+  2abc
+  rows 1
+>>> d0f5061c s1 SELECT IF(id > 0, vl, 1) FROM w WHERE id = 2
+# IF(id > 0, vl, 1) var_string(1200,31) charset 255
+  = IF(id > 0, vl, 1)
+  2abc
+  rows 1
+>>> 0f1ce26f s1 SELECT CASE WHEN id > 0 THEN vl ELSE 'q' END FROM w WHERE id = 2
+# CASE WHEN id > 0 THEN vl ELSE 'q' END var_string(1200,31) charset 255
+  = CASE WHEN id > 0 THEN vl ELSE 'q' END
+  2abc
+  rows 1
+>>> 297b8156 s1 SELECT NULLIF(vl, 'q') FROM w WHERE id = 2
+# NULLIF(vl, 'q') var_string(1200,31) charset 255
+  = NULLIF(vl, 'q')
+  2abc
+  rows 1
+>>> 9dc26f01 s1 SELECT GREATEST(vl, '1') FROM w WHERE id = 2
+# GREATEST(vl, '1') var_string(1200,31) charset 255
+  = GREATEST(vl, '1')
+  2abc
+  rows 1
+>>> bfcd7185 s1 SELECT CONCAT(vl, '') FROM w WHERE id = 2
+# CONCAT(vl, '') var_string(1200,31) charset 255
+  = CONCAT(vl, '')
+  2abc
+  rows 1
+>>> 92d0d80d s1 SELECT vl + 0 FROM w WHERE id = 2
+# vl + 0 double(23,31) charset 63 binary
+  = vl + 0
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 16d72b53 s1 SELECT ABS(vl) FROM w WHERE id = 2
+# ABS(vl) double(23,31) charset 63 binary
+  = ABS(vl)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 78f1bf7f s1 SELECT -vl FROM w WHERE id = 2
+# -vl double(23,31) charset 63 binary
+  = -vl
+  -2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 292ead6b s1 SELECT ROUND(vl) FROM w WHERE id = 2
+# ROUND(vl) double(23,31) charset 63 binary
+  = ROUND(vl)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 4f55f6f8 s1 SELECT vl * 1.5 FROM w WHERE id = 2
+# vl * 1.5 double(23,31) charset 63 binary
+  = vl * 1.5
+  3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> fe35e703 s1 SELECT (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) FROM w WHERE id = 2
+# (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 1fd4d4dc s1 SELECT CAST(vl AS SIGNED) FROM w WHERE id = 2
+# CAST(vl AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vl AS SIGNED)
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 5815febb s1 SELECT CAST(vl AS DOUBLE) FROM w WHERE id = 2
+# CAST(vl AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vl AS DOUBLE)
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 3c90fcf5 s1 SELECT CAST(vl AS DECIMAL(10,2)) FROM w WHERE id = 2
+# CAST(vl AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vl AS DECIMAL(10,2))
+  2.00
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2abc'
+>>> cc501e67 s1 SELECT UPPER(vl) FROM w WHERE id = 2
+# UPPER(vl) var_string(1200,31) charset 255
+  = UPPER(vl)
+  2ABC
+  rows 1
+>>> b932d01a s1 SELECT COALESCE(vl, 1) + 0 FROM w WHERE id = 2
+# COALESCE(vl, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vl, 1) + 0
+  2
+  rows 1
+>>> 7a876bf1 s1 SELECT SQRT(vl) FROM w WHERE id = 2
+# SQRT(vl) double(23,31) charset 63 binary
+  = SQRT(vl)
+  1.4142135623730951
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> b9b874ac s1 SELECT vl DIV 1 FROM w WHERE id = 2
+# vl DIV 1 longlong(22) charset 63 binary
+  = vl DIV 1
+  2
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2abc'
+>>> 4cfaeea6 s1 SELECT vl % 7 FROM w WHERE id = 2
+# vl % 7 double(23,31) charset 63 binary
+  = vl % 7
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 7af525cb s1 SELECT vl | 1 FROM w WHERE id = 2
+# vl \| 1 longlong(21) charset 63 unsigned binary
+  = vl \| 1
+  3
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> e0a1d699 s1 SELECT id, vl = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0 longlong(1) charset 63 binary
+  = id | vl = 0
+  3 | 1
+  rows 1
+>>> 8555f0e2 s1 SELECT id, vl = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1 longlong(1) charset 63 binary
+  = id | vl = 1
+  3 | 0
+  rows 1
+>>> 2b388307 s1 SELECT id, 0 = vl FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vl longlong(1) charset 63 binary
+  = id | 0 = vl
+  3 | 1
+  rows 1
+>>> 61237d3d s1 SELECT id, vl <> 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <> 1 longlong(1) charset 63 binary
+  = id | vl <> 1
+  3 | 1
+  rows 1
+>>> 364a08f3 s1 SELECT id, vl > 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl > 1 longlong(1) charset 63 binary
+  = id | vl > 1
+  3 | 0
+  rows 1
+>>> c995d75d s1 SELECT id, vl <=> 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <=> 0 longlong(1) charset 63 not_null binary
+  = id | vl <=> 0
+  3 | 1
+  rows 1
+>>> a7bcf084 s1 SELECT id, vl + 0 = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl + 0 = 0 longlong(1) charset 63 binary
+  = id | vl + 0 = 0
+  3 | 1
+  rows 1
+>>> 0ba7583d s1 SELECT id, COALESCE(vl, 'x') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vl, 'x') = 0
+  3 | 1
+  rows 1
+>>> a355490e s1 SELECT id, IFNULL(vl, 'x') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vl, 'x') = 0
+  3 | 1
+  rows 1
+>>> 62192b03 s1 SELECT id, IF(id > 0, vl, 1) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vl, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vl, 1) = 0
+  3 | 1
+  rows 1
+>>> 61621bc1 s1 SELECT id, NULLIF(vl, 'q') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vl, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vl, 'q') = 0
+  3 | 1
+  rows 1
+>>> 946fcfc3 s1 SELECT id, vl IN (0, 7) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0, 7) longlong(1) charset 63 binary
+  = id | vl IN (0, 7)
+  3 | 1
+  rows 1
+>>> e5d9d654 s1 SELECT id, vl IN (0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0) longlong(1) charset 63 binary
+  = id | vl IN (0)
+  3 | 1
+  rows 1
+>>> 679b9069 s1 SELECT id, vl NOT IN (1, 7) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vl NOT IN (1, 7)
+  3 | 1
+  rows 1
+>>> ed5cde0a s1 SELECT id, vl BETWEEN 0 AND 3 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vl BETWEEN 0 AND 3
+  3 | 1
+  rows 1
+>>> 4826ee38 s1 SELECT id, vl NOT BETWEEN 1 AND 3 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vl NOT BETWEEN 1 AND 3
+  3 | 1
+  rows 1
+>>> 8a325b56 s1 SELECT id, vl FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl var_string(1200) charset 255 from test.w
+  = id | vl
+  3 | 
+  rows 1
+>>> fcc6c2ed s1 SELECT id, NOT vl FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vl longlong(1) charset 63 binary
+  = id | NOT vl
+  3 | 1
+  rows 1
+>>> 8a7bfcea s1 SELECT id, vl IS TRUE FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IS TRUE longlong(1) charset 63 not_null binary
+  = id | vl IS TRUE
+  3 | 0
+  rows 1
+>>> f0703ba1 s1 SELECT id, vl = TRUE FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = TRUE longlong(1) charset 63 binary
+  = id | vl = TRUE
+  3 | 0
+  rows 1
+>>> 022c47ee s1 SELECT id, IF(vl, 1, 0) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vl, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vl, 1, 0) = 0
+  3 | 1
+  rows 1
+>>> a7ea14fa s1 SELECT id, CASE vl WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vl WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vl WHEN 0 THEN 1 ELSE 0 END
+  3 | 1
+  rows 1
+>>> 3371e087 s1 SELECT id, vl = n FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = n longlong(1) charset 63 binary
+  = id | vl = n
+  3 | 1
+  rows 1
+>>> 5cb3709d s1 SELECT id, n = vl FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vl longlong(1) charset 63 binary
+  = id | n = vl
+  3 | 1
+  rows 1
+>>> 73687b67 s1 SELECT id, vl = db FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = db longlong(1) charset 63 binary
+  = id | vl = db
+  3 | 1
+  rows 1
+>>> e3299c2a s1 SELECT id, vl = de FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = de longlong(1) charset 63 binary
+  = id | vl = de
+  3 | 1
+  rows 1
+>>> 5845b4b9 s1 SELECT id, b = vl FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vl longlong(1) charset 63 binary
+  = id | b = vl
+  3 | 1
+  rows 1
+>>> 66433a70 s1 SELECT id, ABS(vl) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vl) = 0 longlong(1) charset 63 binary
+  = id | ABS(vl) = 0
+  3 | 1
+  rows 1
+>>> 7f946610 s1 SELECT id, vl = 0.5 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0.5 longlong(1) charset 63 binary
+  = id | vl = 0.5
+  3 | 0
+  rows 1
+>>> 92360fcb s1 SELECT id, vl = 1e0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1e0 longlong(1) charset 63 binary
+  = id | vl = 1e0
+  3 | 0
+  rows 1
+>>> 646d8c1c s1 SELECT id, vl AND 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl AND 1 longlong(1) charset 63 binary
+  = id | vl AND 1
+  3 | 0
+  rows 1
+>>> dd4d3bbd s1 SELECT id, vl OR 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl OR 0 longlong(1) charset 63 binary
+  = id | vl OR 0
+  3 | 0
+  rows 1
+>>> 31f86064 s1 SELECT id, vl XOR 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl XOR 1 longlong(1) charset 63 binary
+  = id | vl XOR 1
+  3 | 1
+  rows 1
+>>> a113dc6b s1 SELECT id, (id, vl) = (id, 0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vl) = (id, 0)
+  3 | 1
+  rows 1
+>>> e65fc174 s1 SELECT id, (id, vl) IN ((99, 0), (100, 1)) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vl) IN ((99, 0), (100, 1))
+  3 | 0
+  rows 1
+>>> a5d43fe4 s1 SELECT id, CONCAT(vl, '') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vl, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vl, '') = 0
+  3 | 1
+  rows 1
+>>> dcce6fe4 s1 SELECT id, LEFT(vl, 300) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vl, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vl, 300) = 0
+  3 | 1
+  rows 1
+>>> c78fbeda s1 SELECT id, vl = (SELECT 0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = (SELECT 0) longlong(1) charset 63 binary
+  = id | vl = (SELECT 0)
+  3 | 1
+  rows 1
+>>> 953bb5d4 s1 SELECT id, (SELECT vl) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vl) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vl) = 0
+  3 | 1
+  rows 1
+>>> 8d4f8319 s1 SELECT id, GREATEST(vl, 0) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vl, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vl, 0) = 0
+  3 | 1
+  rows 1
+>>> e9213344 s1 SELECT id, LEAST(vl, 1) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vl, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vl, 1) = 0
+  3 | 1
+  rows 1
+>>> ac618149 s1 SELECT id, INTERVAL(vl, 0, 1) = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vl, 0, 1) = 1
+  3 | 1
+  rows 1
+>>> 39bcdc9a s1 SELECT id, FIELD(vl, 0, 1) = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vl, 0, 1) = 1
+  3 | 1
+  rows 1
+>>> 681515ec s1 SELECT id, ELT(vl, 1) IS NULL FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vl, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vl, 1) IS NULL
+  3 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 99700571 s1 SELECT COALESCE(vl, 'x') FROM w WHERE id = 3
+# COALESCE(vl, 'x') var_string(1200,31) charset 255 not_null
+  = COALESCE(vl, 'x')
+  
+  rows 1
+>>> 88b3c517 s1 SELECT IFNULL(vl, 1) FROM w WHERE id = 3
+# IFNULL(vl, 1) var_string(1200,31) charset 255 not_null
+  = IFNULL(vl, 1)
+  
+  rows 1
+>>> cfdb54a7 s1 SELECT IF(id > 0, vl, 1) FROM w WHERE id = 3
+# IF(id > 0, vl, 1) var_string(1200,31) charset 255
+  = IF(id > 0, vl, 1)
+  
+  rows 1
+>>> 30d49704 s1 SELECT CASE WHEN id > 0 THEN vl ELSE 'q' END FROM w WHERE id = 3
+# CASE WHEN id > 0 THEN vl ELSE 'q' END var_string(1200,31) charset 255
+  = CASE WHEN id > 0 THEN vl ELSE 'q' END
+  
+  rows 1
+>>> 290133a1 s1 SELECT NULLIF(vl, 'q') FROM w WHERE id = 3
+# NULLIF(vl, 'q') var_string(1200,31) charset 255
+  = NULLIF(vl, 'q')
+  
+  rows 1
+>>> 1f7abab6 s1 SELECT GREATEST(vl, '1') FROM w WHERE id = 3
+# GREATEST(vl, '1') var_string(1200,31) charset 255
+  = GREATEST(vl, '1')
+  1
+  rows 1
+>>> 6185ef9a s1 SELECT CONCAT(vl, '') FROM w WHERE id = 3
+# CONCAT(vl, '') var_string(1200,31) charset 255
+  = CONCAT(vl, '')
+  
+  rows 1
+>>> 93ea8982 s1 SELECT vl + 0 FROM w WHERE id = 3
+# vl + 0 double(23,31) charset 63 binary
+  = vl + 0
+  0
+  rows 1
+>>> b75274e8 s1 SELECT ABS(vl) FROM w WHERE id = 3
+# ABS(vl) double(23,31) charset 63 binary
+  = ABS(vl)
+  0
+  rows 1
+>>> 1a0ad9d4 s1 SELECT -vl FROM w WHERE id = 3
+# -vl double(23,31) charset 63 binary
+  = -vl
+  -0
+  rows 1
+>>> aae6f920 s1 SELECT ROUND(vl) FROM w WHERE id = 3
+# ROUND(vl) double(23,31) charset 63 binary
+  = ROUND(vl)
+  0
+  rows 1
+>>> ae3cdca3 s1 SELECT vl * 1.5 FROM w WHERE id = 3
+# vl * 1.5 double(23,31) charset 63 binary
+  = vl * 1.5
+  0
+  rows 1
+>>> 9f4f0158 s1 SELECT (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) FROM w WHERE id = 3
+# (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id)
+  0
+  rows 1
+>>> 1ebb2367 s1 SELECT CAST(vl AS SIGNED) FROM w WHERE id = 3
+# CAST(vl AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vl AS SIGNED)
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> d92ee6b0 s1 SELECT CAST(vl AS DOUBLE) FROM w WHERE id = 3
+# CAST(vl AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vl AS DOUBLE)
+  0
+  rows 1
+>>> ddaa174a s1 SELECT CAST(vl AS DECIMAL(10,2)) FROM w WHERE id = 3
+# CAST(vl AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vl AS DECIMAL(10,2))
+  0.00
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: ''
+>>> cd69cfdc s1 SELECT UPPER(vl) FROM w WHERE id = 3
+# UPPER(vl) var_string(1200,31) charset 255
+  = UPPER(vl)
+  
+  rows 1
+>>> 177a5205 s1 SELECT COALESCE(vl, 1) + 0 FROM w WHERE id = 3
+# COALESCE(vl, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vl, 1) + 0
+  0
+  rows 1
+>>> fba053e6 s1 SELECT SQRT(vl) FROM w WHERE id = 3
+# SQRT(vl) double(23,31) charset 63 binary
+  = SQRT(vl)
+  0
+  rows 1
+>>> 393d5d77 s1 SELECT vl DIV 1 FROM w WHERE id = 3
+# vl DIV 1 longlong(22) charset 63 binary
+  = vl DIV 1
+  0
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+  warning 1292 Truncated incorrect DECIMAL value: ''
+>>> cbe206b1 s1 SELECT vl % 7 FROM w WHERE id = 3
+# vl % 7 double(23,31) charset 63 binary
+  = vl % 7
+  0
+  rows 1
+>>> 7b6f7380 s1 SELECT vl | 1 FROM w WHERE id = 3
+# vl \| 1 longlong(21) charset 63 unsigned binary
+  = vl \| 1
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 3df4bd1a s1 SELECT id, vl = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0 longlong(1) charset 63 binary
+  = id | vl = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> c8a1d701 s1 SELECT id, vl = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1 longlong(1) charset 63 binary
+  = id | vl = 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> f0b70290 s1 SELECT id, 0 = vl FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = vl longlong(1) charset 63 binary
+  = id | 0 = vl
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> a7409706 s1 SELECT id, vl <> 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <> 1 longlong(1) charset 63 binary
+  = id | vl <> 1
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 12fe5534 s1 SELECT id, vl > 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl > 1 longlong(1) charset 63 binary
+  = id | vl > 1
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 0e75bca6 s1 SELECT id, vl <=> 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl <=> 0 longlong(1) charset 63 not_null binary
+  = id | vl <=> 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> cb08a443 s1 SELECT id, vl + 0 = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl + 0 = 0 longlong(1) charset 63 binary
+  = id | vl + 0 = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 51c47206 s1 SELECT id, COALESCE(vl, 'x') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(vl, 'x') = 0
+  6 | 0
+  rows 1
+>>> 3e753165 s1 SELECT id, IFNULL(vl, 'x') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(vl, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(vl, 'x') = 0
+  6 | 0
+  rows 1
+>>> 3ecd7744 s1 SELECT id, IF(id > 0, vl, 1) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, vl, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, vl, 1) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 1e1635a2 s1 SELECT id, NULLIF(vl, 'q') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(vl, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(vl, 'q') = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 71241c04 s1 SELECT id, vl IN (0, 7) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0, 7) longlong(1) charset 63 binary
+  = id | vl IN (0, 7)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 09258a13 s1 SELECT id, vl IN (0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IN (0) longlong(1) charset 63 binary
+  = id | vl IN (0)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 444fdcaa s1 SELECT id, vl NOT IN (1, 7) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | vl NOT IN (1, 7)
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 90a95b49 s1 SELECT id, vl BETWEEN 0 AND 3 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | vl BETWEEN 0 AND 3
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> e346d68f s1 SELECT id, vl NOT BETWEEN 1 AND 3 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | vl NOT BETWEEN 1 AND 3
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4552760d s1 SELECT id, vl FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl var_string(1200) charset 255 from test.w
+  = id | vl
+  6 | 2024-01-01
+  rows 1
+>>> 42e3dcb6 s1 SELECT id, NOT vl FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT vl longlong(1) charset 63 binary
+  = id | NOT vl
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> adc7b0a9 s1 SELECT id, vl IS TRUE FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl IS TRUE longlong(1) charset 63 not_null binary
+  = id | vl IS TRUE
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> ad245582 s1 SELECT id, vl = TRUE FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = TRUE longlong(1) charset 63 binary
+  = id | vl = TRUE
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 9c0efbc5 s1 SELECT id, IF(vl, 1, 0) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(vl, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(vl, 1, 0) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4bd462f9 s1 SELECT id, CASE vl WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE vl WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE vl WHEN 0 THEN 1 ELSE 0 END
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> f8f06010 s1 SELECT id, vl = n FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = n longlong(1) charset 63 binary
+  = id | vl = n
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> a19355e6 s1 SELECT id, n = vl FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = vl longlong(1) charset 63 binary
+  = id | n = vl
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 38e6faf0 s1 SELECT id, vl = db FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = db longlong(1) charset 63 binary
+  = id | vl = db
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 06754fe9 s1 SELECT id, vl = de FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = de longlong(1) charset 63 binary
+  = id | vl = de
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> b45b66ba s1 SELECT id, b = vl FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = vl longlong(1) charset 63 binary
+  = id | b = vl
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> a0c4bae7 s1 SELECT id, ABS(vl) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(vl) = 0 longlong(1) charset 63 binary
+  = id | ABS(vl) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> ba15e687 s1 SELECT id, vl = 0.5 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 0.5 longlong(1) charset 63 binary
+  = id | vl = 0.5
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> ce4b8f6c s1 SELECT id, vl = 1e0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = 1e0 longlong(1) charset 63 binary
+  = id | vl = 1e0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> a7b9723b s1 SELECT id, vl AND 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl AND 1 longlong(1) charset 63 binary
+  = id | vl AND 1
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 236a5586 s1 SELECT id, vl OR 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl OR 0 longlong(1) charset 63 binary
+  = id | vl OR 0
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> d544dda3 s1 SELECT id, vl XOR 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl XOR 1 longlong(1) charset 63 binary
+  = id | vl XOR 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> de66908c s1 SELECT id, (id, vl) = (id, 0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, vl) = (id, 0)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 09ab7533 s1 SELECT id, (id, vl) IN ((99, 0), (100, 1)) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, vl) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, vl) IN ((99, 0), (100, 1))
+  6 | 0
+  rows 1
+>>> 4920bd23 s1 SELECT id, CONCAT(vl, '') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(vl, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(vl, '') = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 801aed23 s1 SELECT id, LEFT(vl, 300) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(vl, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(vl, 300) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 6a3cd859 s1 SELECT id, vl = (SELECT 0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# vl = (SELECT 0) longlong(1) charset 63 binary
+  = id | vl = (SELECT 0)
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> b8876993 s1 SELECT id, (SELECT vl) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT vl) = 0 longlong(1) charset 63 binary
+  = id | (SELECT vl) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> eaa2699a s1 SELECT id, GREATEST(vl, 0) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(vl, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(vl, 0) = 0
+  6 | 0
+  rows 1
+>>> 0c6ce703 s1 SELECT id, LEAST(vl, 1) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(vl, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(vl, 1) = 0
+  6 | 0
+  rows 1
+>>> 0915040a s1 SELECT id, INTERVAL(vl, 0, 1) = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(vl, 0, 1) = 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> dc69f619 s1 SELECT id, FIELD(vl, 0, 1) = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(vl, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(vl, 0, 1) = 1
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 2bff964b s1 SELECT id, ELT(vl, 1) IS NULL FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(vl, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(vl, 1) IS NULL
+  6 | 1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 56241f52 s1 SELECT COALESCE(vl, 'x') FROM w WHERE id = 6
+# COALESCE(vl, 'x') var_string(1200,31) charset 255 not_null
+  = COALESCE(vl, 'x')
+  2024-01-01
+  rows 1
+>>> ced0dee0 s1 SELECT IFNULL(vl, 1) FROM w WHERE id = 6
+# IFNULL(vl, 1) var_string(1200,31) charset 255 not_null
+  = IFNULL(vl, 1)
+  2024-01-01
+  rows 1
+>>> 9559d430 s1 SELECT IF(id > 0, vl, 1) FROM w WHERE id = 6
+# IF(id > 0, vl, 1) var_string(1200,31) charset 255
+  = IF(id > 0, vl, 1)
+  2024-01-01
+  rows 1
+>>> 54204ac3 s1 SELECT CASE WHEN id > 0 THEN vl ELSE 'q' END FROM w WHERE id = 6
+# CASE WHEN id > 0 THEN vl ELSE 'q' END var_string(1200,31) charset 255
+  = CASE WHEN id > 0 THEN vl ELSE 'q' END
+  2024-01-01
+  rows 1
+>>> e5b54d82 s1 SELECT NULLIF(vl, 'q') FROM w WHERE id = 6
+# NULLIF(vl, 'q') var_string(1200,31) charset 255
+  = NULLIF(vl, 'q')
+  2024-01-01
+  rows 1
+>>> d95da0ed s1 SELECT GREATEST(vl, '1') FROM w WHERE id = 6
+# GREATEST(vl, '1') var_string(1200,31) charset 255
+  = GREATEST(vl, '1')
+  2024-01-01
+  rows 1
+>>> 04330919 s1 SELECT CONCAT(vl, '') FROM w WHERE id = 6
+# CONCAT(vl, '') var_string(1200,31) charset 255
+  = CONCAT(vl, '')
+  2024-01-01
+  rows 1
+>>> d7366fa1 s1 SELECT vl + 0 FROM w WHERE id = 6
+# vl + 0 double(23,31) charset 63 binary
+  = vl + 0
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 52725d3f s1 SELECT ABS(vl) FROM w WHERE id = 6
+# ABS(vl) double(23,31) charset 63 binary
+  = ABS(vl)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 3d568d93 s1 SELECT -vl FROM w WHERE id = 6
+# -vl double(23,31) charset 63 binary
+  = -vl
+  -2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 64c9df57 s1 SELECT ROUND(vl) FROM w WHERE id = 6
+# ROUND(vl) double(23,31) charset 63 binary
+  = ROUND(vl)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 0af05f64 s1 SELECT vl * 1.5 FROM w WHERE id = 6
+# vl * 1.5 double(23,31) charset 63 binary
+  = vl * 1.5
+  3036
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> b9327eaf s1 SELECT (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) FROM w WHERE id = 6
+# (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.vl) FROM w x WHERE x.id = w.id)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> e439a2f0 s1 SELECT CAST(vl AS SIGNED) FROM w WHERE id = 6
+# CAST(vl AS SIGNED) longlong(21) charset 63 binary
+  = CAST(vl AS SIGNED)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 13b06727 s1 SELECT CAST(vl AS DOUBLE) FROM w WHERE id = 6
+# CAST(vl AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(vl AS DOUBLE)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 80f69489 s1 SELECT CAST(vl AS DECIMAL(10,2)) FROM w WHERE id = 6
+# CAST(vl AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(vl AS DECIMAL(10,2))
+  2024.00
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2024-01-01'
+>>> 10b5b5fb s1 SELECT UPPER(vl) FROM w WHERE id = 6
+# UPPER(vl) var_string(1200,31) charset 255
+  = UPPER(vl)
+  2024-01-01
+  rows 1
+>>> 7d979e2e s1 SELECT COALESCE(vl, 1) + 0 FROM w WHERE id = 6
+# COALESCE(vl, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(vl, 1) + 0
+  2024
+  rows 1
+>>> b6c06e9d s1 SELECT SQRT(vl) FROM w WHERE id = 6
+# SQRT(vl) double(23,31) charset 63 binary
+  = SQRT(vl)
+  44.98888751680797
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 7e1d42c0 s1 SELECT vl DIV 1 FROM w WHERE id = 6
+# vl DIV 1 longlong(22) charset 63 binary
+  = vl DIV 1
+  2024
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '2024-01-01'
+>>> 88962092 s1 SELECT vl % 7 FROM w WHERE id = 6
+# vl % 7 double(23,31) charset 63 binary
+  = vl % 7
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 368f8e37 s1 SELECT vl | 1 FROM w WHERE id = 6
+# vl \| 1 longlong(21) charset 63 unsigned binary
+  = vl \| 1
+  2025
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 7b91c3bd s1 SELECT id, tx = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0 longlong(1) charset 63 binary
+  = id | tx = 0
+  1 | 1
+  rows 1
+>>> 968e7da6 s1 SELECT id, tx = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1 longlong(1) charset 63 binary
+  = id | tx = 1
+  1 | 0
+  rows 1
+>>> fa351277 s1 SELECT id, 0 = tx FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = tx longlong(1) charset 63 binary
+  = id | 0 = tx
+  1 | 1
+  rows 1
+>>> b4513df9 s1 SELECT id, tx <> 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <> 1 longlong(1) charset 63 binary
+  = id | tx <> 1
+  1 | 1
+  rows 1
+>>> 7a1d0a97 s1 SELECT id, tx > 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx > 1 longlong(1) charset 63 binary
+  = id | tx > 1
+  1 | 0
+  rows 1
+>>> ecc3962d s1 SELECT id, tx <=> 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <=> 0 longlong(1) charset 63 not_null binary
+  = id | tx <=> 0
+  1 | 1
+  rows 1
+>>> b6e72528 s1 SELECT id, tx + 0 = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx + 0 = 0 longlong(1) charset 63 binary
+  = id | tx + 0 = 0
+  1 | 1
+  rows 1
+>>> f8e2f9dd s1 SELECT id, COALESCE(tx, 'x') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(tx, 'x') = 0
+  1 | 1
+  rows 1
+>>> ca0b4cea s1 SELECT id, IFNULL(tx, 'x') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(tx, 'x') = 0
+  1 | 1
+  rows 1
+>>> f94b320b s1 SELECT id, IF(id > 0, tx, 1) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, tx, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, tx, 1) = 0
+  1 | 1
+  rows 1
+>>> 9236c435 s1 SELECT id, NULLIF(tx, 'q') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(tx, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(tx, 'q') = 0
+  1 | 1
+  rows 1
+>>> e0ec5453 s1 SELECT id, tx IN (0, 7) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0, 7) longlong(1) charset 63 binary
+  = id | tx IN (0, 7)
+  1 | 1
+  rows 1
+>>> a903579c s1 SELECT id, tx IN (0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0) longlong(1) charset 63 binary
+  = id | tx IN (0)
+  1 | 1
+  rows 1
+>>> 1b20067d s1 SELECT id, tx NOT IN (1, 7) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | tx NOT IN (1, 7)
+  1 | 1
+  rows 1
+>>> 5575bcd2 s1 SELECT id, tx BETWEEN 0 AND 3 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | tx BETWEEN 0 AND 3
+  1 | 1
+  rows 1
+>>> 26ed962c s1 SELECT id, tx NOT BETWEEN 1 AND 3 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | tx NOT BETWEEN 1 AND 3
+  1 | 1
+  rows 1
+>>> 3f7955e2 s1 SELECT id, tx FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx blob(262140) charset 255 blob from test.w
+  = id | tx
+  1 | abc
+  rows 1
+>>> 5f527045 s1 SELECT id, NOT tx FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT tx longlong(1) charset 63 binary
+  = id | NOT tx
+  1 | 1
+  rows 1
+>>> c24296de s1 SELECT id, tx IS TRUE FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IS TRUE longlong(1) charset 63 not_null binary
+  = id | tx IS TRUE
+  1 | 0
+  rows 1
+>>> 348cbd65 s1 SELECT id, tx = TRUE FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = TRUE longlong(1) charset 63 binary
+  = id | tx = TRUE
+  1 | 0
+  rows 1
+>>> ee652dba s1 SELECT id, IF(tx, 1, 0) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(tx, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(tx, 1, 0) = 0
+  1 | 1
+  rows 1
+>>> d1a42b22 s1 SELECT id, CASE tx WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE tx WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE tx WHEN 0 THEN 1 ELSE 0 END
+  1 | 1
+  rows 1
+>>> 6d275163 s1 SELECT id, tx = n FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = n longlong(1) charset 63 binary
+  = id | tx = n
+  1 | 1
+  rows 1
+>>> 87182915 s1 SELECT id, n = tx FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = tx longlong(1) charset 63 binary
+  = id | n = tx
+  1 | 1
+  rows 1
+>>> 44c1486f s1 SELECT id, tx = db FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = db longlong(1) charset 63 binary
+  = id | tx = db
+  1 | 1
+  rows 1
+>>> 463efd12 s1 SELECT id, tx = de FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = de longlong(1) charset 63 binary
+  = id | tx = de
+  1 | 1
+  rows 1
+>>> 64178ff9 s1 SELECT id, b = tx FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = tx longlong(1) charset 63 binary
+  = id | b = tx
+  1 | 1
+  rows 1
+>>> 58103e2c s1 SELECT id, ABS(tx) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(tx) = 0 longlong(1) charset 63 binary
+  = id | ABS(tx) = 0
+  1 | 1
+  rows 1
+>>> 7c33c594 s1 SELECT id, tx = 0.5 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0.5 longlong(1) charset 63 binary
+  = id | tx = 0.5
+  1 | 0
+  rows 1
+>>> 4f1ebc5b s1 SELECT id, tx = 1e0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1e0 longlong(1) charset 63 binary
+  = id | tx = 1e0
+  1 | 0
+  rows 1
+>>> e64b9528 s1 SELECT id, tx AND 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx AND 1 longlong(1) charset 63 binary
+  = id | tx AND 1
+  1 | 0
+  rows 1
+>>> 9b4a5025 s1 SELECT id, tx OR 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx OR 0 longlong(1) charset 63 binary
+  = id | tx OR 0
+  1 | 0
+  rows 1
+>>> 9c8b97b4 s1 SELECT id, tx XOR 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx XOR 1 longlong(1) charset 63 binary
+  = id | tx XOR 1
+  1 | 1
+  rows 1
+>>> 5010ca13 s1 SELECT id, (id, tx) = (id, 0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, tx) = (id, 0)
+  1 | 1
+  rows 1
+>>> 5b94d9dc s1 SELECT id, (id, tx) IN ((99, 0), (100, 1)) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, tx) IN ((99, 0), (100, 1))
+  1 | 0
+  rows 1
+>>> 0038b5cc s1 SELECT id, CONCAT(tx, '') = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(tx, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(tx, '') = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> dd6304b0 s1 SELECT id, LEFT(tx, 300) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(tx, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(tx, 300) = 0
+  1 | 1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> ab0328aa s1 SELECT id, tx = (SELECT 0) FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = (SELECT 0) longlong(1) charset 63 binary
+  = id | tx = (SELECT 0)
+  1 | 1
+  rows 1
+>>> 4288fa08 s1 SELECT id, (SELECT tx) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT tx) = 0 longlong(1) charset 63 binary
+  = id | (SELECT tx) = 0
+  1 | 1
+  rows 1
+>>> 90bd6751 s1 SELECT id, GREATEST(tx, 0) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(tx, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(tx, 0) = 0
+  1 | 1
+  rows 1
+>>> 8e0b10b8 s1 SELECT id, LEAST(tx, 1) = 0 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(tx, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(tx, 1) = 0
+  1 | 0
+  rows 1
+>>> f19b8669 s1 SELECT id, INTERVAL(tx, 0, 1) = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(tx, 0, 1) = 1
+  1 | 1
+  rows 1
+>>> 1905f132 s1 SELECT id, FIELD(tx, 0, 1) = 1 FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(tx, 0, 1) = 1
+  1 | 1
+  rows 1
+>>> 264ef43c s1 SELECT id, ELT(tx, 1) IS NULL FROM w WHERE id = 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(tx, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(tx, 1) IS NULL
+  1 | 1
+  rows 1
+>>> 43e04fa5 s1 SELECT COALESCE(tx, 'x') FROM w WHERE id = 1
+# COALESCE(tx, 'x') blob(1048560,31) charset 255 not_null
+  = COALESCE(tx, 'x')
+  abc
+  rows 1
+>>> dd942eb3 s1 SELECT IFNULL(tx, 1) FROM w WHERE id = 1
+# IFNULL(tx, 1) blob(1048560,31) charset 255 not_null
+  = IFNULL(tx, 1)
+  abc
+  rows 1
+>>> 701fe323 s1 SELECT IF(id > 0, tx, 1) FROM w WHERE id = 1
+# IF(id > 0, tx, 1) blob(1048560,31) charset 255
+  = IF(id > 0, tx, 1)
+  abc
+  rows 1
+>>> fbeb266c s1 SELECT CASE WHEN id > 0 THEN tx ELSE 'q' END FROM w WHERE id = 1
+# CASE WHEN id > 0 THEN tx ELSE 'q' END blob(1048560,31) charset 255
+  = CASE WHEN id > 0 THEN tx ELSE 'q' END
+  abc
+  rows 1
+>>> ebac38a1 s1 SELECT NULLIF(tx, 'q') FROM w WHERE id = 1
+# NULLIF(tx, 'q') blob(1048560,31) charset 255
+  = NULLIF(tx, 'q')
+  abc
+  rows 1
+>>> b42dfa52 s1 SELECT GREATEST(tx, '1') FROM w WHERE id = 1
+# GREATEST(tx, '1') blob(1048560,31) charset 255
+  = GREATEST(tx, '1')
+  abc
+  rows 1
+>>> cb5eddc2 s1 SELECT CONCAT(tx, '') FROM w WHERE id = 1
+# CONCAT(tx, '') medium_blob(1048560,31) charset 255
+  = CONCAT(tx, '')
+  abc
+  rows 1
+>>> a107d30a s1 SELECT tx + 0 FROM w WHERE id = 1
+# tx + 0 double(23,31) charset 63 binary
+  = tx + 0
+  0
+  rows 1
+>>> 9374749c s1 SELECT ABS(tx) FROM w WHERE id = 1
+# ABS(tx) double(23,31) charset 63 binary
+  = ABS(tx)
+  0
+  rows 1
+>>> 0e76fda8 s1 SELECT -tx FROM w WHERE id = 1
+# -tx double(23,31) charset 63 binary
+  = -tx
+  -0
+  rows 1
+>>> bcdbddd4 s1 SELECT ROUND(tx) FROM w WHERE id = 1
+# ROUND(tx) double(23,31) charset 63 binary
+  = ROUND(tx)
+  0
+  rows 1
+>>> b928208b s1 SELECT tx * 1.5 FROM w WHERE id = 1
+# tx * 1.5 double(23,31) charset 63 binary
+  = tx * 1.5
+  0
+  rows 1
+>>> f6de0344 s1 SELECT (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) FROM w WHERE id = 1
+# (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id)
+  0
+  rows 1
+>>> ceaa82cb s1 SELECT CAST(tx AS SIGNED) FROM w WHERE id = 1
+# CAST(tx AS SIGNED) longlong(21) charset 63 binary
+  = CAST(tx AS SIGNED)
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> abbe7c50 s1 SELECT CAST(tx AS DOUBLE) FROM w WHERE id = 1
+# CAST(tx AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(tx AS DOUBLE)
+  0
+  rows 1
+>>> 6b032ff2 s1 SELECT CAST(tx AS DECIMAL(10,2)) FROM w WHERE id = 1
+# CAST(tx AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(tx AS DECIMAL(10,2))
+  0.00
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+>>> 0f4ed4e8 s1 SELECT UPPER(tx) FROM w WHERE id = 1
+# UPPER(tx) medium_blob(1048560,31) charset 255
+  = UPPER(tx)
+  ABC
+  rows 1
+>>> 481b7c8d s1 SELECT COALESCE(tx, 1) + 0 FROM w WHERE id = 1
+# COALESCE(tx, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(tx, 1) + 0
+  0
+  rows 1
+>>> 4bd79b82 s1 SELECT SQRT(tx) FROM w WHERE id = 1
+# SQRT(tx) double(23,31) charset 63 binary
+  = SQRT(tx)
+  0
+  rows 1
+>>> 78c48423 s1 SELECT tx DIV 1 FROM w WHERE id = 1
+# tx DIV 1 longlong(22) charset 63 binary
+  = tx DIV 1
+  0
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+>>> 38463779 s1 SELECT tx % 7 FROM w WHERE id = 1
+# tx % 7 double(23,31) charset 63 binary
+  = tx % 7
+  0
+  rows 1
+>>> a0bb7ef8 s1 SELECT tx | 1 FROM w WHERE id = 1
+# tx \| 1 longlong(21) charset 63 unsigned binary
+  = tx \| 1
+  1
+  rows 1
+>>> 9edd777c s1 SELECT id, tx = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0 longlong(1) charset 63 binary
+  = id | tx = 0
+  2 | 0
+  rows 1
+>>> 3846fbbb s1 SELECT id, tx = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1 longlong(1) charset 63 binary
+  = id | tx = 1
+  2 | 0
+  rows 1
+>>> d87d5de2 s1 SELECT id, 0 = tx FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = tx longlong(1) charset 63 binary
+  = id | 0 = tx
+  2 | 0
+  rows 1
+>>> f79d2418 s1 SELECT id, tx <> 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <> 1 longlong(1) charset 63 binary
+  = id | tx <> 1
+  2 | 1
+  rows 1
+>>> 59a28a82 s1 SELECT id, tx > 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx > 1 longlong(1) charset 63 binary
+  = id | tx > 1
+  2 | 1
+  rows 1
+>>> 100f49ec s1 SELECT id, tx <=> 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <=> 0 longlong(1) charset 63 not_null binary
+  = id | tx <=> 0
+  2 | 0
+  rows 1
+>>> 739b3f09 s1 SELECT id, tx + 0 = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx + 0 = 0 longlong(1) charset 63 binary
+  = id | tx + 0 = 0
+  2 | 0
+  rows 1
+>>> 9c2f771c s1 SELECT id, COALESCE(tx, 'x') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(tx, 'x') = 0
+  2 | 0
+  rows 1
+>>> ca859a9f s1 SELECT id, IFNULL(tx, 'x') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(tx, 'x') = 0
+  2 | 0
+  rows 1
+>>> 583217b6 s1 SELECT id, IF(id > 0, tx, 1) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, tx, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, tx, 1) = 0
+  2 | 0
+  rows 1
+>>> 56214494 s1 SELECT id, NULLIF(tx, 'q') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(tx, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(tx, 'q') = 0
+  2 | 0
+  rows 1
+>>> 5fd36c5e s1 SELECT id, tx IN (0, 7) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0, 7) longlong(1) charset 63 binary
+  = id | tx IN (0, 7)
+  2 | 0
+  rows 1
+>>> 05b6da5d s1 SELECT id, tx IN (0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0) longlong(1) charset 63 binary
+  = id | tx IN (0)
+  2 | 0
+  rows 1
+>>> 3e6bba3c s1 SELECT id, tx NOT IN (1, 7) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | tx NOT IN (1, 7)
+  2 | 1
+  rows 1
+>>> 772d7167 s1 SELECT id, tx BETWEEN 0 AND 3 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | tx BETWEEN 0 AND 3
+  2 | 1
+  rows 1
+>>> 03a1e26d s1 SELECT id, tx NOT BETWEEN 1 AND 3 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | tx NOT BETWEEN 1 AND 3
+  2 | 0
+  rows 1
+>>> 61310a77 s1 SELECT id, tx FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx blob(262140) charset 255 blob from test.w
+  = id | tx
+  2 | 2abc
+  rows 1
+>>> a29e5664 s1 SELECT id, NOT tx FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT tx longlong(1) charset 63 binary
+  = id | NOT tx
+  2 | 0
+  rows 1
+>>> 435b7ed3 s1 SELECT id, tx IS TRUE FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IS TRUE longlong(1) charset 63 not_null binary
+  = id | tx IS TRUE
+  2 | 1
+  rows 1
+>>> 77d8a384 s1 SELECT id, tx = TRUE FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = TRUE longlong(1) charset 63 binary
+  = id | tx = TRUE
+  2 | 0
+  rows 1
+>>> ef7edf2f s1 SELECT id, IF(tx, 1, 0) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(tx, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(tx, 1, 0) = 0
+  2 | 0
+  rows 1
+>>> f35bdfb7 s1 SELECT id, CASE tx WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE tx WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE tx WHEN 0 THEN 1 ELSE 0 END
+  2 | 0
+  rows 1
+>>> ecac3a2e s1 SELECT id, tx = n FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = n longlong(1) charset 63 binary
+  = id | tx = n
+  2 | 0
+  rows 1
+>>> 49c574f4 s1 SELECT id, n = tx FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = tx longlong(1) charset 63 binary
+  = id | n = tx
+  2 | 0
+  rows 1
+>>> 43a796fa s1 SELECT id, tx = db FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = db longlong(1) charset 63 binary
+  = id | tx = db
+  2 | 0
+  rows 1
+>>> 67f6b1a7 s1 SELECT id, tx = de FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = de longlong(1) charset 63 binary
+  = id | tx = de
+  2 | 0
+  rows 1
+>>> a7637618 s1 SELECT id, b = tx FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = tx longlong(1) charset 63 binary
+  = id | b = tx
+  2 | 0
+  rows 1
+>>> 34c48a6d s1 SELECT id, ABS(tx) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(tx) = 0 longlong(1) charset 63 binary
+  = id | ABS(tx) = 0
+  2 | 0
+  rows 1
+>>> b8494535 s1 SELECT id, tx = 0.5 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0.5 longlong(1) charset 63 binary
+  = id | tx = 0.5
+  2 | 0
+  rows 1
+>>> 2ea43c46 s1 SELECT id, tx = 1e0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1e0 longlong(1) charset 63 binary
+  = id | tx = 1e0
+  2 | 0
+  rows 1
+>>> a2ffaf09 s1 SELECT id, tx AND 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx AND 1 longlong(1) charset 63 binary
+  = id | tx AND 1
+  2 | 1
+  rows 1
+>>> de963644 s1 SELECT id, tx OR 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx OR 0 longlong(1) charset 63 binary
+  = id | tx OR 0
+  2 | 1
+  rows 1
+>>> d9de4bd5 s1 SELECT id, tx XOR 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx XOR 1 longlong(1) charset 63 binary
+  = id | tx XOR 1
+  2 | 0
+  rows 1
+>>> cef7e21e s1 SELECT id, (id, tx) = (id, 0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, tx) = (id, 0)
+  2 | 0
+  rows 1
+>>> b8485c9d s1 SELECT id, (id, tx) IN ((99, 0), (100, 1)) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, tx) IN ((99, 0), (100, 1))
+  2 | 0
+  rows 1
+>>> dced020d s1 SELECT id, CONCAT(tx, '') = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(tx, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(tx, '') = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 3978b6b1 s1 SELECT id, LEFT(tx, 300) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(tx, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(tx, 300) = 0
+  2 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> ab7d765f s1 SELECT id, tx = (SELECT 0) FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = (SELECT 0) longlong(1) charset 63 binary
+  = id | tx = (SELECT 0)
+  2 | 0
+  rows 1
+>>> ff3d13e9 s1 SELECT id, (SELECT tx) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT tx) = 0 longlong(1) charset 63 binary
+  = id | (SELECT tx) = 0
+  2 | 0
+  rows 1
+>>> b36b4a50 s1 SELECT id, GREATEST(tx, 0) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(tx, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(tx, 0) = 0
+  2 | 0
+  rows 1
+>>> 4abf2a99 s1 SELECT id, LEAST(tx, 1) = 0 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(tx, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(tx, 1) = 0
+  2 | 0
+  rows 1
+>>> 34e76c88 s1 SELECT id, INTERVAL(tx, 0, 1) = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(tx, 0, 1) = 1
+  2 | 0
+  rows 1
+>>> b9813ac7 s1 SELECT id, FIELD(tx, 0, 1) = 1 FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(tx, 0, 1) = 1
+  2 | 0
+  rows 1
+>>> 0303407d s1 SELECT id, ELT(tx, 1) IS NULL FROM w WHERE id = 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(tx, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(tx, 1) IS NULL
+  2 | 1
+  rows 1
+>>> 872c35c4 s1 SELECT COALESCE(tx, 'x') FROM w WHERE id = 2
+# COALESCE(tx, 'x') blob(1048560,31) charset 255 not_null
+  = COALESCE(tx, 'x')
+  2abc
+  rows 1
+>>> dc7a7d3e s1 SELECT IFNULL(tx, 1) FROM w WHERE id = 2
+# IFNULL(tx, 1) blob(1048560,31) charset 255 not_null
+  = IFNULL(tx, 1)
+  2abc
+  rows 1
+>>> efa4cbee s1 SELECT IF(id > 0, tx, 1) FROM w WHERE id = 2
+# IF(id > 0, tx, 1) blob(1048560,31) charset 255
+  = IF(id > 0, tx, 1)
+  2abc
+  rows 1
+>>> d89f72ad s1 SELECT CASE WHEN id > 0 THEN tx ELSE 'q' END FROM w WHERE id = 2
+# CASE WHEN id > 0 THEN tx ELSE 'q' END blob(1048560,31) charset 255
+  = CASE WHEN id > 0 THEN tx ELSE 'q' END
+  2abc
+  rows 1
+>>> 0ef7ec60 s1 SELECT NULLIF(tx, 'q') FROM w WHERE id = 2
+# NULLIF(tx, 'q') blob(1048560,31) charset 255
+  = NULLIF(tx, 'q')
+  2abc
+  rows 1
+>>> d5e5aee7 s1 SELECT GREATEST(tx, '1') FROM w WHERE id = 2
+# GREATEST(tx, '1') blob(1048560,31) charset 255
+  = GREATEST(tx, '1')
+  2abc
+  rows 1
+>>> ebd95dd7 s1 SELECT CONCAT(tx, '') FROM w WHERE id = 2
+# CONCAT(tx, '') medium_blob(1048560,31) charset 255
+  = CONCAT(tx, '')
+  2abc
+  rows 1
+>>> 22c01ebf s1 SELECT tx + 0 FROM w WHERE id = 2
+# tx + 0 double(23,31) charset 63 binary
+  = tx + 0
+  2
+  rows 1
+>>> f027f75d s1 SELECT ABS(tx) FROM w WHERE id = 2
+# ABS(tx) double(23,31) charset 63 binary
+  = ABS(tx)
+  2
+  rows 1
+>>> cb2b1789 s1 SELECT -tx FROM w WHERE id = 2
+# -tx double(23,31) charset 63 binary
+  = -tx
+  -2
+  rows 1
+>>> f8f15d75 s1 SELECT ROUND(tx) FROM w WHERE id = 2
+# ROUND(tx) double(23,31) charset 63 binary
+  = ROUND(tx)
+  2
+  rows 1
+>>> 180f0636 s1 SELECT tx * 1.5 FROM w WHERE id = 2
+# tx * 1.5 double(23,31) charset 63 binary
+  = tx * 1.5
+  3
+  rows 1
+>>> b3921d25 s1 SELECT (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) FROM w WHERE id = 2
+# (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id)
+  2
+  rows 1
+>>> 2d916876 s1 SELECT CAST(tx AS SIGNED) FROM w WHERE id = 2
+# CAST(tx AS SIGNED) longlong(21) charset 63 binary
+  = CAST(tx AS SIGNED)
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2abc'
+>>> 89109951 s1 SELECT CAST(tx AS DOUBLE) FROM w WHERE id = 2
+# CAST(tx AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(tx AS DOUBLE)
+  2
+  rows 1
+>>> 0b7e7987 s1 SELECT CAST(tx AS DECIMAL(10,2)) FROM w WHERE id = 2
+# CAST(tx AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(tx AS DECIMAL(10,2))
+  2.00
+  rows 1
+>>> cc02eec9 s1 SELECT UPPER(tx) FROM w WHERE id = 2
+# UPPER(tx) medium_blob(1048560,31) charset 255
+  = UPPER(tx)
+  2ABC
+  rows 1
+>>> 6b67304c s1 SELECT COALESCE(tx, 1) + 0 FROM w WHERE id = 2
+# COALESCE(tx, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(tx, 1) + 0
+  2
+  rows 1
+>>> 6c521b97 s1 SELECT SQRT(tx) FROM w WHERE id = 2
+# SQRT(tx) double(23,31) charset 63 binary
+  = SQRT(tx)
+  1.4142135623730951
+  rows 1
+>>> f8496cee s1 SELECT tx DIV 1 FROM w WHERE id = 2
+# tx DIV 1 longlong(22) charset 63 binary
+  = tx DIV 1
+  2
+  rows 1
+>>> 7b921d98 s1 SELECT tx % 7 FROM w WHERE id = 2
+# tx % 7 double(23,31) charset 63 binary
+  = tx % 7
+  2
+  rows 1
+>>> 5d6f98d9 s1 SELECT tx | 1 FROM w WHERE id = 2
+# tx \| 1 longlong(21) charset 63 unsigned binary
+  = tx \| 1
+  3
+  rows 1
+>>> 1dc48f87 s1 SELECT id, tx = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0 longlong(1) charset 63 binary
+  = id | tx = 0
+  3 | 1
+  rows 1
+>>> b95fe3b0 s1 SELECT id, tx = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1 longlong(1) charset 63 binary
+  = id | tx = 1
+  3 | 0
+  rows 1
+>>> 576475ed s1 SELECT id, 0 = tx FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = tx longlong(1) charset 63 binary
+  = id | 0 = tx
+  3 | 1
+  rows 1
+>>> 568409c3 s1 SELECT id, tx <> 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <> 1 longlong(1) charset 63 binary
+  = id | tx <> 1
+  3 | 1
+  rows 1
+>>> 5888d90d s1 SELECT id, tx > 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx > 1 longlong(1) charset 63 binary
+  = id | tx > 1
+  3 | 0
+  rows 1
+>>> 8f9432b7 s1 SELECT id, tx <=> 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <=> 0 longlong(1) charset 63 not_null binary
+  = id | tx <=> 0
+  3 | 1
+  rows 1
+>>> 9552f39e s1 SELECT id, tx + 0 = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx + 0 = 0 longlong(1) charset 63 binary
+  = id | tx + 0 = 0
+  3 | 1
+  rows 1
+>>> 9b15c5a7 s1 SELECT id, COALESCE(tx, 'x') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(tx, 'x') = 0
+  3 | 1
+  rows 1
+>>> eb9f7e74 s1 SELECT id, IFNULL(tx, 'x') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(tx, 'x') = 0
+  3 | 1
+  rows 1
+>>> d679cc01 s1 SELECT id, IF(id > 0, tx, 1) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, tx, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, tx, 1) = 0
+  3 | 1
+  rows 1
+>>> b5082a3f s1 SELECT id, NULLIF(tx, 'q') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(tx, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(tx, 'q') = 0
+  3 | 1
+  rows 1
+>>> 3e1bb7c9 s1 SELECT id, tx IN (0, 7) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0, 7) longlong(1) charset 63 binary
+  = id | tx IN (0, 7)
+  3 | 1
+  rows 1
+>>> 8631f192 s1 SELECT id, tx IN (0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0) longlong(1) charset 63 binary
+  = id | tx IN (0)
+  3 | 1
+  rows 1
+>>> bd52d247 s1 SELECT id, tx NOT IN (1, 7) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | tx NOT IN (1, 7)
+  3 | 1
+  rows 1
+>>> 784722dc s1 SELECT id, tx BETWEEN 0 AND 3 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | tx BETWEEN 0 AND 3
+  3 | 1
+  rows 1
+>>> 84baca62 s1 SELECT id, tx NOT BETWEEN 1 AND 3 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | tx NOT BETWEEN 1 AND 3
+  3 | 1
+  rows 1
+>>> e1ac21ac s1 SELECT id, tx FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx blob(262140) charset 255 blob from test.w
+  = id | tx
+  3 | 
+  rows 1
+>>> 8223d64f s1 SELECT id, NOT tx FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT tx longlong(1) charset 63 binary
+  = id | NOT tx
+  3 | 1
+  rows 1
+>>> e3d6c868 s1 SELECT id, tx IS TRUE FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IS TRUE longlong(1) charset 63 not_null binary
+  = id | tx IS TRUE
+  3 | 0
+  rows 1
+>>> 5620eeef s1 SELECT id, tx = TRUE FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = TRUE longlong(1) charset 63 binary
+  = id | tx = TRUE
+  3 | 0
+  rows 1
+>>> 113693c4 s1 SELECT id, IF(tx, 1, 0) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(tx, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(tx, 1, 0) = 0
+  3 | 1
+  rows 1
+>>> 73d6f6ec s1 SELECT id, CASE tx WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE tx WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE tx WHEN 0 THEN 1 ELSE 0 END
+  3 | 1
+  rows 1
+>>> caf48599 s1 SELECT id, tx = n FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = n longlong(1) charset 63 binary
+  = id | tx = n
+  3 | 1
+  rows 1
+>>> 28ab911f s1 SELECT id, n = tx FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = tx longlong(1) charset 63 binary
+  = id | n = tx
+  3 | 1
+  rows 1
+>>> 232d16e5 s1 SELECT id, tx = db FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = db longlong(1) charset 63 binary
+  = id | tx = db
+  3 | 1
+  rows 1
+>>> 6910631c s1 SELECT id, tx = de FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = de longlong(1) charset 63 binary
+  = id | tx = de
+  3 | 1
+  rows 1
+>>> 064a5bc3 s1 SELECT id, b = tx FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = tx longlong(1) charset 63 binary
+  = id | b = tx
+  3 | 1
+  rows 1
+>>> b5dd7262 s1 SELECT id, ABS(tx) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(tx) = 0 longlong(1) charset 63 binary
+  = id | ABS(tx) = 0
+  3 | 1
+  rows 1
+>>> 59625f8a s1 SELECT id, tx = 0.5 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0.5 longlong(1) charset 63 binary
+  = id | tx = 0.5
+  3 | 0
+  rows 1
+>>> 2d8a8ad1 s1 SELECT id, tx = 1e0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1e0 longlong(1) charset 63 binary
+  = id | tx = 1e0
+  3 | 0
+  rows 1
+>>> c4b7639e s1 SELECT id, tx AND 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx AND 1 longlong(1) charset 63 binary
+  = id | tx AND 1
+  3 | 0
+  rows 1
+>>> bcde81af s1 SELECT id, tx OR 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx OR 0 longlong(1) charset 63 binary
+  = id | tx OR 0
+  3 | 0
+  rows 1
+>>> 7af7662a s1 SELECT id, tx XOR 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx XOR 1 longlong(1) charset 63 binary
+  = id | tx XOR 1
+  3 | 1
+  rows 1
+>>> ad402d89 s1 SELECT id, (id, tx) = (id, 0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, tx) = (id, 0)
+  3 | 1
+  rows 1
+>>> 38c373d2 s1 SELECT id, (id, tx) IN ((99, 0), (100, 1)) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, tx) IN ((99, 0), (100, 1))
+  3 | 0
+  rows 1
+>>> de06b382 s1 SELECT id, CONCAT(tx, '') = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(tx, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(tx, '') = 0
+  3 | 1
+  rows 1
+>>> ba919ea6 s1 SELECT id, LEFT(tx, 300) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(tx, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(tx, 300) = 0
+  3 | 1
+  rows 1
+>>> cc975a34 s1 SELECT id, tx = (SELECT 0) FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = (SELECT 0) longlong(1) charset 63 binary
+  = id | tx = (SELECT 0)
+  3 | 1
+  rows 1
+>>> 1fb793fe s1 SELECT id, (SELECT tx) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT tx) = 0 longlong(1) charset 63 binary
+  = id | (SELECT tx) = 0
+  3 | 1
+  rows 1
+>>> b25198db s1 SELECT id, GREATEST(tx, 0) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(tx, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(tx, 0) = 0
+  3 | 1
+  rows 1
+>>> 6c76df2e s1 SELECT id, LEAST(tx, 1) = 0 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(tx, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(tx, 1) = 0
+  3 | 1
+  rows 1
+>>> 132fb7f3 s1 SELECT id, INTERVAL(tx, 0, 1) = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(tx, 0, 1) = 1
+  3 | 1
+  rows 1
+>>> 3a9a22bc s1 SELECT id, FIELD(tx, 0, 1) = 1 FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(tx, 0, 1) = 1
+  3 | 1
+  rows 1
+>>> 04bac2b2 s1 SELECT id, ELT(tx, 1) IS NULL FROM w WHERE id = 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(tx, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(tx, 1) IS NULL
+  3 | 1
+  rows 1
+>>> 6574812f s1 SELECT COALESCE(tx, 'x') FROM w WHERE id = 3
+# COALESCE(tx, 'x') blob(1048560,31) charset 255 not_null
+  = COALESCE(tx, 'x')
+  
+  rows 1
+>>> bbfffd29 s1 SELECT IFNULL(tx, 1) FROM w WHERE id = 3
+# IFNULL(tx, 1) blob(1048560,31) charset 255 not_null
+  = IFNULL(tx, 1)
+  
+  rows 1
+>>> cded1759 s1 SELECT IF(id > 0, tx, 1) FROM w WHERE id = 3
+# IF(id > 0, tx, 1) blob(1048560,31) charset 255
+  = IF(id > 0, tx, 1)
+  
+  rows 1
+>>> 59b85aa2 s1 SELECT CASE WHEN id > 0 THEN tx ELSE 'q' END FROM w WHERE id = 3
+# CASE WHEN id > 0 THEN tx ELSE 'q' END blob(1048560,31) charset 255
+  = CASE WHEN id > 0 THEN tx ELSE 'q' END
+  
+  rows 1
+>>> 8d3fa0ab s1 SELECT NULLIF(tx, 'q') FROM w WHERE id = 3
+# NULLIF(tx, 'q') blob(1048560,31) charset 255
+  = NULLIF(tx, 'q')
+  
+  rows 1
+>>> d6ff605c s1 SELECT GREATEST(tx, '1') FROM w WHERE id = 3
+# GREATEST(tx, '1') blob(1048560,31) charset 255
+  = GREATEST(tx, '1')
+  1
+  rows 1
+>>> ed90e00c s1 SELECT CONCAT(tx, '') FROM w WHERE id = 3
+# CONCAT(tx, '') medium_blob(1048560,31) charset 255
+  = CONCAT(tx, '')
+  
+  rows 1
+>>> c3d93914 s1 SELECT tx + 0 FROM w WHERE id = 3
+# tx + 0 double(23,31) charset 63 binary
+  = tx + 0
+  0
+  rows 1
+>>> 70a30e92 s1 SELECT ABS(tx) FROM w WHERE id = 3
+# ABS(tx) double(23,31) charset 63 binary
+  = ABS(tx)
+  0
+  rows 1
+>>> ece2cc1e s1 SELECT -tx FROM w WHERE id = 3
+# -tx double(23,31) charset 63 binary
+  = -tx
+  -0
+  rows 1
+>>> 9a0a77ca s1 SELECT ROUND(tx) FROM w WHERE id = 3
+# ROUND(tx) double(23,31) charset 63 binary
+  = ROUND(tx)
+  0
+  rows 1
+>>> 9656ba81 s1 SELECT tx * 1.5 FROM w WHERE id = 3
+# tx * 1.5 double(23,31) charset 63 binary
+  = tx * 1.5
+  0
+  rows 1
+>>> d40c9d3a s1 SELECT (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) FROM w WHERE id = 3
+# (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id)
+  0
+  rows 1
+>>> abd91cc1 s1 SELECT CAST(tx AS SIGNED) FROM w WHERE id = 3
+# CAST(tx AS SIGNED) longlong(21) charset 63 binary
+  = CAST(tx AS SIGNED)
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 8a2a4ac6 s1 SELECT CAST(tx AS DOUBLE) FROM w WHERE id = 3
+# CAST(tx AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(tx AS DOUBLE)
+  0
+  rows 1
+>>> 8c97617c s1 SELECT CAST(tx AS DECIMAL(10,2)) FROM w WHERE id = 3
+# CAST(tx AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(tx AS DECIMAL(10,2))
+  0.00
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+>>> edbaa35e s1 SELECT UPPER(tx) FROM w WHERE id = 3
+# UPPER(tx) medium_blob(1048560,31) charset 255
+  = UPPER(tx)
+  
+  rows 1
+>>> 69afae17 s1 SELECT COALESCE(tx, 1) + 0 FROM w WHERE id = 3
+# COALESCE(tx, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(tx, 1) + 0
+  0
+  rows 1
+>>> 6e099dcc s1 SELECT SQRT(tx) FROM w WHERE id = 3
+# SQRT(tx) double(23,31) charset 63 binary
+  = SQRT(tx)
+  0
+  rows 1
+>>> d691b859 s1 SELECT tx DIV 1 FROM w WHERE id = 3
+# tx DIV 1 longlong(22) charset 63 binary
+  = tx DIV 1
+  0
+  rows 1
+  warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1
+>>> da790343 s1 SELECT tx % 7 FROM w WHERE id = 3
+# tx % 7 double(23,31) charset 63 binary
+  = tx % 7
+  0
+  rows 1
+>>> 7f274d6e s1 SELECT tx | 1 FROM w WHERE id = 3
+# tx \| 1 longlong(21) charset 63 unsigned binary
+  = tx \| 1
+  1
+  rows 1
+>>> e3430f10 s1 SELECT id, tx = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0 longlong(1) charset 63 binary
+  = id | tx = 0
+  6 | 0
+  rows 1
+>>> f3e16427 s1 SELECT id, tx = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1 longlong(1) charset 63 binary
+  = id | tx = 1
+  6 | 0
+  rows 1
+>>> 9d818fb6 s1 SELECT id, 0 = tx FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# 0 = tx longlong(1) charset 63 binary
+  = id | 0 = tx
+  6 | 0
+  rows 1
+>>> 33385604 s1 SELECT id, tx <> 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <> 1 longlong(1) charset 63 binary
+  = id | tx <> 1
+  6 | 1
+  rows 1
+>>> 9d68be56 s1 SELECT id, tx > 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx > 1 longlong(1) charset 63 binary
+  = id | tx > 1
+  6 | 1
+  rows 1
+>>> d4741800 s1 SELECT id, tx <=> 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx <=> 0 longlong(1) charset 63 not_null binary
+  = id | tx <=> 0
+  6 | 0
+  rows 1
+>>> 2f35a775 s1 SELECT id, tx + 0 = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx + 0 = 0 longlong(1) charset 63 binary
+  = id | tx + 0 = 0
+  6 | 0
+  rows 1
+>>> 60944530 s1 SELECT id, COALESCE(tx, 'x') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# COALESCE(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | COALESCE(tx, 'x') = 0
+  6 | 0
+  rows 1
+>>> 0eeb3233 s1 SELECT id, IFNULL(tx, 'x') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IFNULL(tx, 'x') = 0 longlong(1) charset 63 not_null binary
+  = id | IFNULL(tx, 'x') = 0
+  6 | 0
+  rows 1
+>>> 932de5e2 s1 SELECT id, IF(id > 0, tx, 1) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(id > 0, tx, 1) = 0 longlong(1) charset 63 binary
+  = id | IF(id > 0, tx, 1) = 0
+  6 | 0
+  rows 1
+>>> 19e841e8 s1 SELECT id, NULLIF(tx, 'q') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NULLIF(tx, 'q') = 0 longlong(1) charset 63 binary
+  = id | NULLIF(tx, 'q') = 0
+  6 | 0
+  rows 1
+>>> 9acf3a8a s1 SELECT id, tx IN (0, 7) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0, 7) longlong(1) charset 63 binary
+  = id | tx IN (0, 7)
+  6 | 0
+  rows 1
+>>> c97dd7b1 s1 SELECT id, tx IN (0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IN (0) longlong(1) charset 63 binary
+  = id | tx IN (0)
+  6 | 0
+  rows 1
+>>> 82d151d0 s1 SELECT id, tx NOT IN (1, 7) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT IN (1, 7) longlong(1) charset 63 binary
+  = id | tx NOT IN (1, 7)
+  6 | 1
+  rows 1
+>>> bb9308fb s1 SELECT id, tx BETWEEN 0 AND 3 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx BETWEEN 0 AND 3 longlong(1) charset 63 binary
+  = id | tx BETWEEN 0 AND 3
+  6 | 0
+  rows 1
+>>> c806b081 s1 SELECT id, tx NOT BETWEEN 1 AND 3 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx NOT BETWEEN 1 AND 3 longlong(1) charset 63 binary
+  = id | tx NOT BETWEEN 1 AND 3
+  6 | 1
+  rows 1
+>>> a596a20b s1 SELECT id, tx FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx blob(262140) charset 255 blob from test.w
+  = id | tx
+  6 | 2024-01-01
+  rows 1
+>>> e703edf8 s1 SELECT id, NOT tx FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# NOT tx longlong(1) charset 63 binary
+  = id | NOT tx
+  6 | 0
+  rows 1
+>>> 7ef6b0bf s1 SELECT id, tx IS TRUE FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx IS TRUE longlong(1) charset 63 not_null binary
+  = id | tx IS TRUE
+  6 | 1
+  rows 1
+>>> 3c3d7198 s1 SELECT id, tx = TRUE FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = TRUE longlong(1) charset 63 binary
+  = id | tx = TRUE
+  6 | 0
+  rows 1
+>>> 34824783 s1 SELECT id, IF(tx, 1, 0) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# IF(tx, 1, 0) = 0 longlong(1) charset 63 not_null binary
+  = id | IF(tx, 1, 0) = 0
+  6 | 0
+  rows 1
+>>> 37c1774b s1 SELECT id, CASE tx WHEN 0 THEN 1 ELSE 0 END FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CASE tx WHEN 0 THEN 1 ELSE 0 END longlong(2) charset 63 not_null binary
+  = id | CASE tx WHEN 0 THEN 1 ELSE 0 END
+  6 | 0
+  rows 1
+>>> 28476c1a s1 SELECT id, tx = n FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = n longlong(1) charset 63 binary
+  = id | tx = n
+  6 | 0
+  rows 1
+>>> 8ec8dd48 s1 SELECT id, n = tx FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# n = tx longlong(1) charset 63 binary
+  = id | n = tx
+  6 | 0
+  rows 1
+>>> 880d2e8e s1 SELECT id, tx = db FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = db longlong(1) charset 63 binary
+  = id | tx = db
+  6 | 0
+  rows 1
+>>> ac5c493b s1 SELECT id, tx = de FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = de longlong(1) charset 63 binary
+  = id | tx = de
+  6 | 0
+  rows 1
+>>> e2fea804 s1 SELECT id, b = tx FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# b = tx longlong(1) charset 63 binary
+  = id | b = tx
+  6 | 0
+  rows 1
+>>> f9295881 s1 SELECT id, ABS(tx) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ABS(tx) = 0 longlong(1) charset 63 binary
+  = id | ABS(tx) = 0
+  6 | 0
+  rows 1
+>>> fcaedcc9 s1 SELECT id, tx = 0.5 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 0.5 longlong(1) charset 63 binary
+  = id | tx = 0.5
+  6 | 0
+  rows 1
+>>> ea3ea4b2 s1 SELECT id, tx = 1e0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = 1e0 longlong(1) charset 63 binary
+  = id | tx = 1e0
+  6 | 0
+  rows 1
+>>> 5e9a1775 s1 SELECT id, tx AND 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx AND 1 longlong(1) charset 63 binary
+  = id | tx AND 1
+  6 | 1
+  rows 1
+>>> a2fb0458 s1 SELECT id, tx OR 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx OR 0 longlong(1) charset 63 binary
+  = id | tx OR 0
+  6 | 1
+  rows 1
+>>> 9e4319e9 s1 SELECT id, tx XOR 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx XOR 1 longlong(1) charset 63 binary
+  = id | tx XOR 1
+  6 | 0
+  rows 1
+>>> 09f3b04a s1 SELECT id, (id, tx) = (id, 0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) = (id, 0) longlong(1) charset 63 binary
+  = id | (id, tx) = (id, 0)
+  6 | 0
+  rows 1
+>>> 7c0f59f1 s1 SELECT id, (id, tx) IN ((99, 0), (100, 1)) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (id, tx) IN ((99, 0), (100, 1)) longlong(1) charset 63 binary
+  = id | (id, tx) IN ((99, 0), (100, 1))
+  6 | 0
+  rows 1
+>>> 215299a1 s1 SELECT id, CONCAT(tx, '') = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# CONCAT(tx, '') = 0 longlong(1) charset 63 binary
+  = id | CONCAT(tx, '') = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 75b1b95d s1 SELECT id, LEFT(tx, 300) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEFT(tx, 300) = 0 longlong(1) charset 63 binary
+  = id | LEFT(tx, 300) = 0
+  6 | 0
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> efe30df3 s1 SELECT id, tx = (SELECT 0) FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# tx = (SELECT 0) longlong(1) charset 63 binary
+  = id | tx = (SELECT 0)
+  6 | 0
+  rows 1
+>>> 3ad845d5 s1 SELECT id, (SELECT tx) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# (SELECT tx) = 0 longlong(1) charset 63 binary
+  = id | (SELECT tx) = 0
+  6 | 0
+  rows 1
+>>> 6f05b2bc s1 SELECT id, GREATEST(tx, 0) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# GREATEST(tx, 0) = 0 longlong(1) charset 63 binary
+  = id | GREATEST(tx, 0) = 0
+  6 | 0
+  rows 1
+>>> 06599305 s1 SELECT id, LEAST(tx, 1) = 0 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# LEAST(tx, 1) = 0 longlong(1) charset 63 binary
+  = id | LEAST(tx, 1) = 0
+  6 | 0
+  rows 1
+>>> efe40434 s1 SELECT id, INTERVAL(tx, 0, 1) = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# INTERVAL(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | INTERVAL(tx, 0, 1) = 1
+  6 | 0
+  rows 1
+>>> 7de608db s1 SELECT id, FIELD(tx, 0, 1) = 1 FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# FIELD(tx, 0, 1) = 1 longlong(1) charset 63 not_null binary
+  = id | FIELD(tx, 0, 1) = 1
+  6 | 0
+  rows 1
+>>> 4806a8d1 s1 SELECT id, ELT(tx, 1) IS NULL FROM w WHERE id = 6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# ELT(tx, 1) IS NULL longlong(1) charset 63 not_null binary
+  = id | ELT(tx, 1) IS NULL
+  6 | 1
+  rows 1
+>>> 4b9103d8 s1 SELECT COALESCE(tx, 'x') FROM w WHERE id = 6
+# COALESCE(tx, 'x') blob(1048560,31) charset 255 not_null
+  = COALESCE(tx, 'x')
+  2024-01-01
+  rows 1
+>>> 98b4496a s1 SELECT IFNULL(tx, 1) FROM w WHERE id = 6
+# IFNULL(tx, 1) blob(1048560,31) charset 255 not_null
+  = IFNULL(tx, 1)
+  2024-01-01
+  rows 1
+>>> 2b3ffdda s1 SELECT IF(id > 0, tx, 1) FROM w WHERE id = 6
+# IF(id > 0, tx, 1) blob(1048560,31) charset 255
+  = IF(id > 0, tx, 1)
+  2024-01-01
+  rows 1
+>>> 9d0440c1 s1 SELECT CASE WHEN id > 0 THEN tx ELSE 'q' END FROM w WHERE id = 6
+# CASE WHEN id > 0 THEN tx ELSE 'q' END blob(1048560,31) charset 255
+  = CASE WHEN id > 0 THEN tx ELSE 'q' END
+  2024-01-01
+  rows 1
+>>> ca9254cc s1 SELECT NULLIF(tx, 'q') FROM w WHERE id = 6
+# NULLIF(tx, 'q') blob(1048560,31) charset 255
+  = NULLIF(tx, 'q')
+  2024-01-01
+  rows 1
+>>> 1a4b467b s1 SELECT GREATEST(tx, '1') FROM w WHERE id = 6
+# GREATEST(tx, '1') blob(1048560,31) charset 255
+  = GREATEST(tx, '1')
+  2024-01-01
+  rows 1
+>>> b03e2beb s1 SELECT CONCAT(tx, '') FROM w WHERE id = 6
+# CONCAT(tx, '') medium_blob(1048560,31) charset 255
+  = CONCAT(tx, '')
+  2024-01-01
+  rows 1
+>>> e724ecd3 s1 SELECT tx + 0 FROM w WHERE id = 6
+# tx + 0 double(23,31) charset 63 binary
+  = tx + 0
+  2024
+  rows 1
+>>> b3eef4b1 s1 SELECT ABS(tx) FROM w WHERE id = 6
+# ABS(tx) double(23,31) charset 63 binary
+  = ABS(tx)
+  2024
+  rows 1
+>>> 86c57ff5 s1 SELECT -tx FROM w WHERE id = 6
+# -tx double(23,31) charset 63 binary
+  = -tx
+  -2024
+  rows 1
+>>> 3d56f509 s1 SELECT ROUND(tx) FROM w WHERE id = 6
+# ROUND(tx) double(23,31) charset 63 binary
+  = ROUND(tx)
+  2024
+  rows 1
+>>> 530ad462 s1 SELECT tx * 1.5 FROM w WHERE id = 6
+# tx * 1.5 double(23,31) charset 63 binary
+  = tx * 1.5
+  3036
+  rows 1
+>>> 77f6eb39 s1 SELECT (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) FROM w WHERE id = 6
+# (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id) double(23,31) charset 63 binary
+  = (SELECT SUM(x.tx) FROM w x WHERE x.id = w.id)
+  2024
+  rows 1
+>>> 688d36a2 s1 SELECT CAST(tx AS SIGNED) FROM w WHERE id = 6
+# CAST(tx AS SIGNED) longlong(21) charset 63 binary
+  = CAST(tx AS SIGNED)
+  2024
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 440d30fd s1 SELECT CAST(tx AS DOUBLE) FROM w WHERE id = 6
+# CAST(tx AS DOUBLE) double(23,31) charset 63 binary
+  = CAST(tx AS DOUBLE)
+  2024
+  rows 1
+>>> cfe3479b s1 SELECT CAST(tx AS DECIMAL(10,2)) FROM w WHERE id = 6
+# CAST(tx AS DECIMAL(10,2)) newdecimal(12,2) charset 63 binary
+  = CAST(tx AS DECIMAL(10,2))
+  2024.00
+  rows 1
+>>> 879d5735 s1 SELECT UPPER(tx) FROM w WHERE id = 6
+# UPPER(tx) medium_blob(1048560,31) charset 255
+  = UPPER(tx)
+  2024-01-01
+  rows 1
+>>> afccc7e0 s1 SELECT COALESCE(tx, 1) + 0 FROM w WHERE id = 6
+# COALESCE(tx, 1) + 0 double(23,31) charset 63 not_null binary
+  = COALESCE(tx, 1) + 0
+  2024
+  rows 1
+>>> 30b6e9ab s1 SELECT SQRT(tx) FROM w WHERE id = 6
+# SQRT(tx) double(23,31) charset 63 binary
+  = SQRT(tx)
+  44.98888751680797
+  rows 1
+>>> 33e49eda s1 SELECT tx DIV 1 FROM w WHERE id = 6
+# tx DIV 1 longlong(22) charset 63 binary
+  = tx DIV 1
+  2024
+  rows 1
+>>> b72d4f84 s1 SELECT tx % 7 FROM w WHERE id = 6
+# tx % 7 double(23,31) charset 63 binary
+  = tx % 7
+  1
+  rows 1
+>>> 190a0145 s1 SELECT tx | 1 FROM w WHERE id = 6
+# tx \| 1 longlong(21) charset 63 unsigned binary
+  = tx \| 1
+  2025
+  rows 1
