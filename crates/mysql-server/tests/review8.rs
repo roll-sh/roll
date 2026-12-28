@@ -386,3 +386,41 @@ async fn a_database_just_made_lets_the_next_client_in() {
     println!("{nodes} new nodes with 12 logins each, {} refused: {:?}", refused.len(), &refused[..refused.len().min(4)]);
     assert!(refused.is_empty());
 }
+
+/// As many sorts at once as the node has places, by one customer: they end, and another customer's join does too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_many_sorts_as_places_dont_stop_the_node() {
+    let mut stuck = vec![];
+    for places in [1usize, 4] {
+        let addr = two(Config { cores: budget::cores::Cores::new(places), sleep_after: Duration::from_secs(600), ..quick() }).await;
+        for db in ["app.my-1", "app.my-2"] {
+            let mut c = Client::connect(addr, db).await;
+            let rows = (1..=400).map(|n| format!("({n}, {n})")).collect::<Vec<_>>().join(", ");
+            for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, v INT)", &format!("INSERT INTO d.t VALUES {rows}")] {
+                c.query(sql).await.unwrap();
+            }
+        }
+        let sort = "SELECT COUNT(*) FROM (SELECT a.id FROM d.t a JOIN d.t b ON b.id <= 50 ORDER BY REVERSE(CONCAT(a.id * 7919 % 1000, b.id)) LIMIT 15000) q";
+        let mut sorts = vec![];
+        for _ in 0..3 * places {
+            let mut c = Client::connect(addr, "app.my-1").await;
+            c.command(&[b"\x03", sort.as_bytes()].concat()).await;
+            sorts.push(c);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut other = Client::connect(addr, "app.my-2").await;
+        other.command(&[b"\x03", SUM.as_bytes()].concat()).await;
+        let began = Instant::now();
+        let join = tokio::time::timeout(Duration::from_secs(15), other.io.peek(&mut [0; 1])).await.is_ok();
+        let took = began.elapsed();
+        let mut ended = 0;
+        for c in &mut sorts {
+            ended += tokio::time::timeout(Duration::from_millis(500), c.io.peek(&mut [0; 1])).await.is_ok() as usize;
+        }
+        println!("{places} places: {ended} of {} sorts have ended after {:?}; another customer's join: {join} after {took:?}", sorts.len(), began.elapsed() + Duration::from_secs(3));
+        if !join || ended < sorts.len() {
+            stuck.push(places);
+        }
+    }
+    assert!(stuck.is_empty(), "the node stands still with so many places: {stuck:?}");
+}
