@@ -968,7 +968,6 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             owned: false,
             run: Default::default(),
             pending: None,
-            one_run: false,
             distinct: false,
             blocks: Default::default(),
             prune_next: 0,
@@ -1094,7 +1093,6 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             owned: false,
             run: Default::default(),
             pending: None,
-            one_run: false,
             distinct: false,
             blocks: Default::default(),
             prune_next: 0,
@@ -1208,7 +1206,6 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             owned: false,
             run: Default::default(),
             pending: None,
-            one_run: false,
             distinct: false,
             blocks: Default::default(),
             prune_next: 0,
@@ -1411,7 +1408,6 @@ fn open_scan_as(
         am: None,
         keyset: None,
         ios_vis: None,
-        one_run: collation_equal_run(s),
         distinct: distinct_entries(s),
     }))
 }
@@ -3130,7 +3126,6 @@ fn dense_bitmap_scan(
         owned: false,
         run: Default::default(),
         pending: None,
-        one_run: false,
         distinct: false,
         blocks: Default::default(),
         prune_next: 0,
@@ -3455,19 +3450,6 @@ fn unique_entries(s: &ScanPlan) -> bool {
         && !s.table.constraints.iter().any(|c| {
             c.deferrable && matches!(c.kind, ConstraintKind::PrimaryKey { index } | ConstraintKind::Unique { index } if index == ix.oid)
         })
-}
-
-/// An index scan with an equality on its first column under that column's nondeterministic
-/// collation (an index condition the byte-ordered index can't seek).
-fn collation_equal_run(s: &ScanPlan) -> bool {
-    let Access::Index { quals, .. } = &s.access else {
-        return false;
-    };
-    quals.iter().any(|q| {
-        q.col == 0
-            && matches!(&q.expr, crate::sql::expr::Expr::Call(d, a, _)
-                if a.len() == 2 && d.name == "=" && d.coll.as_ref().is_some_and(|c| !c.deterministic))
-    })
 }
 
 /// Where an execution of a point scan (`ScanNode::point`) is with its probe of the key's
@@ -3813,9 +3795,6 @@ struct ScanNode {
     run: std::collections::VecDeque<(Vec<u8>, bytes::Bytes)>,
     /// The index entry that ended the last run (it starts the next).
     pending: Option<(Vec<u8>, Vec<u8>, bytes::Bytes)>,
-    /// An equality on the index's first column under its nondeterministic collation: the
-    /// rows it keeps are one run of equal keys (their bytes differ), in heap order.
-    one_run: bool,
     /// No two entries the scan reads at a snapshot have one key (`distinct_entries`): a run of
     /// equal keys is never looked for.
     distinct: bool,
@@ -5155,7 +5134,7 @@ impl ScanNode {
         let mut more: Vec<(Vec<u8>, bytes::Bytes)> = Vec::new();
         loop {
             match self.next_entry(ctx)? {
-                Some(e) if self.one_run || e.0 == prefix => more.push((e.1, e.2)),
+                Some(e) if e.0 == prefix => more.push((e.1, e.2)),
                 Some(e) => {
                     self.pending = Some(e);
                     break;
@@ -5374,7 +5353,7 @@ impl ScanNode {
         // next batches'.)
         let (n, mut i) = (self.erow.len(), self.epos);
         // (Entries known to be of distinct keys at the snapshot: none compared.)
-        let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
+        let distinct = self.distinct && ctx.snapshot().is_some();
         let prefix = entry_prefix(&self.erb, j);
         let mut more = Vec::new();
         if !distinct {
@@ -5382,7 +5361,7 @@ impl ScanNode {
                 while i < n && self.erow[i] == NO_ROW {
                     i += 1;
                 }
-                if i == n || (!self.one_run && entry_prefix(&self.erb, i) != prefix) {
+                if i == n || entry_prefix(&self.erb, i) != prefix {
                     break;
                 }
                 more.push(i);
@@ -5409,7 +5388,7 @@ impl ScanNode {
                     self.owned = true;
                     loop {
                         match self.next_entry(ctx)? {
-                            Some(e) if self.one_run || e.0 == prefix => run.push((e.1, e.2)),
+                            Some(e) if e.0 == prefix => run.push((e.1, e.2)),
                             Some(e) => {
                                 self.pending = Some(e);
                                 break;
@@ -5424,7 +5403,7 @@ impl ScanNode {
                     while i < n && self.erow[i] == NO_ROW {
                         i += 1;
                     }
-                    if i == n || !(self.one_run || entry_prefix(&self.erb, i) == prefix.as_slice()) {
+                    if i == n || entry_prefix(&self.erb, i) != prefix.as_slice() {
                         break;
                     }
                     run.push(owned(self, i));
@@ -5604,8 +5583,8 @@ impl ScanNode {
         let (n, mut i) = (self.erow.len(), self.epos);
         // (Entries known to be of distinct keys at the snapshot: none compared, as
         // `next_secondary_ref` has it.)
-        let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
-        let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
+        let distinct = self.distinct && ctx.snapshot().is_some();
+        let same = |s: &Self, i: usize, j: usize| entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
         let mut more = Vec::new();
         if !distinct {
             loop {
@@ -5644,7 +5623,7 @@ impl ScanNode {
                     self.owned = true;
                     loop {
                         match self.next_entry(ctx)? {
-                            Some(e) if self.one_run || e.0 == prefix => run.push((e.1, e.2)),
+                            Some(e) if e.0 == prefix => run.push((e.1, e.2)),
                             Some(e) => {
                                 self.pending = Some(e);
                                 break;
@@ -5664,7 +5643,7 @@ impl ScanNode {
                     while i < n && self.erow[i] == NO_ROW {
                         i += 1;
                     }
-                    if i == n || !(self.one_run || entry_prefix(&self.erb, i) == prefix.as_slice()) {
+                    if i == n || entry_prefix(&self.erb, i) != prefix.as_slice() {
                         break;
                     }
                     on.push(i);
@@ -8041,7 +8020,6 @@ impl ScanNode {
                     || spec.words.is_none()
                     || !spec.keys.iter().all(|k| matches!(k, K::Col(_)))
                     || !spec.aggs.iter().all(|(arg, _, a)| matches!(arg, None | Some(K::Col(_))) && !matches!(a, Partial::SumInt(_)))
-                    || self.one_run
                     || self.bound.is_some()
                     || p.filter.is_some()
                     || p.table.columns.iter().any(|c| c.virtual_gen)
@@ -9062,7 +9040,7 @@ impl Node for ScanNode {
             // A dense batch often has many entries with no equal key.
             // Stop before any tie, missing row or possible continuation
             // in the following batch. next_secondary_ref handles those.
-            if !self.owned && self.tid_order && !self.one_run && self.run.is_empty() {
+            if !self.owned && self.tid_order && self.run.is_empty() {
                 let distinct = self.distinct && ctx.snapshot().is_some();
                 while self.epos + 1 < self.erow.len() {
                     let i = self.epos;
@@ -9107,7 +9085,6 @@ impl Node for ScanNode {
             || self.am.is_some()
             || self.sample.is_some()
             || self.only.is_some()
-            || self.one_run
             || self.par.is_some()
             || self.emitted > 0
         {
@@ -9535,7 +9512,6 @@ impl Node for ScanNode {
             part_writes: _,
             run,
             pending,
-            one_run: _,
             distinct: _,
             blocks,
             prune_next,
@@ -9652,7 +9628,6 @@ impl Node for ScanNode {
         }
         let Some(shared) = super::planref::scan(plan) else { return false };
         self.key = &**new as *const ScanPlan as usize;
-        self.one_run = collation_equal_run(new);
         self.plan = shared;
         self.plan_decided = None;
         true
@@ -11609,7 +11584,6 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, lock: Option
         owned: false,
         run: Default::default(),
         pending: None,
-        one_run: false,
         distinct: false,
         blocks: Default::default(),
         prune_next: 0,
