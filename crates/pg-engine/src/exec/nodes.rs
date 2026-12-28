@@ -572,7 +572,12 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     };
                     let (plan, own) = match planned {
                         Some((plan, own)) => (plan, Some(Arc::new(own))),
-                        None => (input.clone(), perms.clone()),
+                        None => {
+                            if let Some(e) = crate::sql::binder::planning_error(input, ctx) {
+                                return Err(e);
+                            }
+                            (input.clone(), perms.clone())
+                        }
                     };
                     let plan = match own {
                         Some(own) => {

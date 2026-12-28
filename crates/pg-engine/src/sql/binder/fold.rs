@@ -268,6 +268,10 @@ impl Cx<'_, '_> {
 
     /// The rest of a level, inputs before the node's own expressions.
     fn quals(&self, p: &Plan) -> Option<Error> {
+        // (A function's statement is planned when the function is called, if it is.)
+        if matches!(p, Plan::Context { .. }) {
+            return None;
+        }
         if matches!(p, Plan::With { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_)) {
             return self.plan(p);
         }
@@ -527,6 +531,8 @@ pub(crate) fn output_candidates(p: &Plan, base: &[Expr]) -> Vec<(usize, Expr)> {
 fn candidates_go(p: &Plan, needed: &[bool], out: &mut Vec<Expr>) {
     let push = |e: &Expr, out: &mut Vec<Expr>| push_candidates(e, out);
     match p {
+        // (Planned when the function is called: `Cx::quals`.)
+        Plan::Context { .. } => return,
         Plan::Empty { info: Some(i), .. } => {
             out.extend(i.kept.iter().cloned());
             for (k, e) in &i.kept_cols {
@@ -658,8 +664,8 @@ fn const_fold(e: &Expr) -> bool {
 /// together after binding.
 pub(crate) fn const_params(p: &Plan) -> bool {
     crate::stack::grow(|| {
-        exprs(p).into_iter().any(const_fold)
-            || crate::sql::explain::plan_inputs(p).into_iter().any(|c| const_params(c))
+        !matches!(p, Plan::Context { .. })
+            && (exprs(p).into_iter().any(const_fold) || crate::sql::explain::plan_inputs(p).into_iter().any(|c| const_params(c)))
     })
 }
 
@@ -686,6 +692,9 @@ pub(crate) fn param_folds(p: &Plan) -> bool {
                 Expr::Subquery(s) => proc_fn(s).is_some() && s.params.iter().all(|a| tree(a, depth + 1, param)),
                 _ => false,
             }
+    }
+    if matches!(p, Plan::Context { .. }) {
+        return false;
     }
     crate::stack::grow(|| {
         let mut found = false;

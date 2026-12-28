@@ -4424,6 +4424,15 @@ impl Coll {
     }
 }
 
+/// The error a function's statement fails with as it is planned, when the function is called: `plan` was made with the calling
+/// statement, which doesn't look into it (`fold::first_error`). None too: nothing in it is a constant left to fold.
+pub(crate) fn planning_error(plan: &std::sync::Arc<Plan>, ctx: &ExecCtx) -> Option<Error> {
+    if !fold::const_params(plan) {
+        return None;
+    }
+    fold::first_error(&settled(plan), &[], ctx)
+}
+
 /// A statement's plan with the constants its empty relations keep for their readers settled
 /// (`analyzejoins::settle_kept_cols`): every output of the statement is read.
 fn settled(plan: &Plan) -> std::borrow::Cow<'_, Plan> {
