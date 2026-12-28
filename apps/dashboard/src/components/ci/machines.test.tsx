@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { ActionsOnRoll } from "@/lib/code-api";
 import { api, resetApi } from "@/test/api";
-import { GithubActions } from "./github-actions";
+import { Machines } from "./machines";
 
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
 
@@ -27,7 +27,7 @@ beforeEach(() => resetApi());
 it("turns an organisation's jobs on with one switch, then says what a minute costs", async () => {
   api.ciActions.mockResolvedValue(state(false));
   api.setCiActions.mockResolvedValue(state(true));
-  render(<GithubActions owner="acme" />);
+  render(<Machines owner="acme" />);
   // A personal account has no switch: GitHub wouldn't take it.
   expect(await screen.findAllByRole("switch")).toHaveLength(1);
   expect(screen.queryByText("$0.0012")).toBeNull();

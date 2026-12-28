@@ -176,6 +176,8 @@ pub enum Kind {
     /// An upstream MCP server roll's MCP gateway fronts (`mcpu_…`; docs/mcp.md, "Gateway").
     #[serde(rename = "mcp_upstream")]
     McpUpstream,
+    /// A GitHub repository's jobs on roll (its name on GitHub; docs/code/ci-actions.md): a way to them, nothing of its own.
+    Ci,
     /// A roll sqlite database (`sq-…`).
     Sqlite,
     /// A roll mysql database (`my-…`).
@@ -183,7 +185,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 13] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service, Kind::McpUpstream, Kind::Sqlite, Kind::Mysql];
+    pub const ALL: [Kind; 14] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service, Kind::McpUpstream, Kind::Ci, Kind::Sqlite, Kind::Mysql];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -198,6 +200,7 @@ impl Kind {
             Kind::Repo => "repo",
             Kind::Service => "service",
             Kind::McpUpstream => "mcp_upstream",
+            Kind::Ci => "ci",
             Kind::Sqlite => "sqlite",
             Kind::Mysql => "mysql",
         }

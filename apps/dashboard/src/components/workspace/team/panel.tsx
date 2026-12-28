@@ -58,7 +58,7 @@ const pushes = (repos: readonly InvitedRepo[] | undefined) => {
 function RightsOf({ of, roles, envs, usual: def, project, people, asks, protect, called, code, change: to }: { usual: Usual; /** What an invite opens besides. */ code?: Code; of: Rights; roles: readonly Role[]; envs?: Named[]; project: WorkspaceProject; people: readonly Person[]; asks: boolean; protect: Protect; called: (slug: string) => string; change: (to: Rights) => void }) {
   const { inventory, refused, unread, off } = useWorkspace();
   const apps = useRuns();
-  const cards = useOn(project).map((r) => ({ ...r, key: resourceKey(r), name: (inventory.get(resourceKey(r)) ?? missing(r, { refused, unread, off })).name, members: protect.members(resourceKey(r)) }));
+  const cards = useOn(project).filter((r) => r.kind !== "ci").map((r) => ({ ...r, key: resourceKey(r), name: (inventory.get(resourceKey(r)) ?? missing(r, { refused, unread, off })).name, members: protect.members(resourceKey(r)) }));
   const ticks = of.role !== "viewer" && code?.repos.length ? code : undefined;
   // What its tick says isn't said again.
   const { says, marked } = exceptions(of, ticks ? cards.filter((c) => c.kind !== "repo" || !ticks.repos.some((r) => r.ref === c.ref)) : cards, def);

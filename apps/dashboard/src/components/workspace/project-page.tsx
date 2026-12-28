@@ -11,6 +11,7 @@ import { CARD_H, CARD_W, freeSpot, GAP_X, mcpUpstream, missing, outsideWhy, reso
 import { onSecretsChanged, secretsSpot } from "@/lib/workspace-secrets-card";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
+import { ciView, onGithub } from "@/lib/ci-ran";
 import { keepUp, loadWorkspace, PlaceError, readEarly, useWorkspace, workspace, workspaceState, type Staged, type WorkspaceState } from "@/lib/workspace-store";
 import { useProjectServices, useProjectTraffic } from "../apps/live";
 import { mainEnvironment, PRODUCTION } from "@/lib/apps-services";
@@ -30,7 +31,7 @@ import { useNarrow } from "@/lib/use-narrow";
 import { toAsk, useLooks, withLook } from "./looks";
 import { Inspector, ResourceMenu, ResourceSheet } from "./inspector";
 import type { Making } from "./make-popup";
-import { MakePopup, NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
+import { CiSheet, MakePopup, NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
 import type { Adding, Lands } from "./add";
 import { AddComing, type Early } from "./add/coming";
 import { Joined } from "./team/joined";
@@ -78,7 +79,7 @@ const MissingProject = onDemand(() => import("./missing-project").then((m) => m.
 const AccessOf = onDemand(() => import("../resource/link-access").then((m) => m.AccessOf));
 /** The page a card opens, over the canvas: drawn ahead once it's here. */
 const ResourcePages = onDemand(() => import("../resource/pages").then((m) => m.ResourcePages));
-const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, DeployChanges, NewEnvironment, Promote, Settings, ResourceMenu, ProjectMenu, CardMenuAt, PreviewsOverlay];
+const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, CiSheet, DeployChanges, NewEnvironment, Promote, Settings, ResourceMenu, ProjectMenu, CardMenuAt, PreviewsOverlay];
 
 export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 
@@ -259,7 +260,8 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     if (askedOf(address.get()).card) address.close();
   };
 
-  const admin = isViewerAdmin(useViewer());
+  const viewer = useViewer();
+  const admin = isViewerAdmin(viewer);
   /** What each was last called, for the card of one that's gone. */
   const called = useRef(new Map<string, string>());
   // Once the canvas is known, so the card's spot is a free one.
@@ -277,7 +279,9 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   if (unsaid) wasUnsaid.current = unsaid;
   const unheard = project.resources.map(resourceKey).find((key) => key === wasUnsaid.current && silent(key));
   // How those stand whose product's list doesn't say: asked again when an opened one closes.
-  const looks = useLooks(useMemo(() => (tab === "canvas" && ready ? toAsk(project.resources.map((r) => ws.inventory.get(resourceKey(r)))) : ""), [tab, ready, project.resources, ws.inventory]), askedCard && opensPage(kindOf(askedCard)) ? askedCard : undefined);
+  /** What its product says of it. A repository's CI is only listed once something ran, and stands on its own before. */
+  const heard = useCallback((r: { kind: ResourceKind; ref: string }) => ws.inventory.get(resourceKey(r)) ?? (r.kind === "ci" && ready && ![coming, ws.off, ws.refused, ws.unread].some((of) => of?.has("ci")) ? ciView(r.ref) : undefined), [ws.inventory, ws.off, ws.refused, ws.unread, coming, ready]);
+  const looks = useLooks(useMemo(() => (tab === "canvas" && ready ? toAsk(project.resources.map(heard)) : ""), [tab, ready, project.resources, heard]), askedCard && opensPage(kindOf(askedCard)) ? askedCard : undefined);
   const resourceCards: Card[] = useMemo(() => {
     for (const [key, v] of ws.inventory) called.current.set(key, v.name);
     // In the order they were added: a card that covers an earlier one is drawn in the next free cell.
@@ -297,11 +301,11 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
         // Still being made, or its making failed: said on the card over what its product says.
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(ws.inventory.get(key), looks), r) ?? missing(r, { ...ws, coming }, called.current.get(key), admin), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(heard(r), looks), r) ?? missing(r, { ...ws, coming }, called.current.get(key), admin), addedAt: r.added_at };
       }),
       ...waits.map((s, i): Card => ({ type: "staged", key: s.id, ...aside[i], staged: s })),
     ];
-  }, [project.resources, project.secrets_at, staged, ws.inventory, ws.refused, ws.unread, ws.off, coming, ready, looks, admin]);
+  }, [project.resources, project.secrets_at, staged, heard, ws.inventory, ws.refused, ws.unread, ws.off, coming, ready, looks, admin]);
 
   // The project's secrets, a card among them once it holds one, anything else is here or an address asks for them. An empty
   // project's canvas stays the list of what it could run.
@@ -314,18 +318,28 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   useWarm(ON_DEMAND, ready);
   // Nothing here yet: everything it could run, right on the canvas.
   const empty = canvas && ready && real.length === 0;
-  // What uses what: a service and what it links, and the repository a service is deployed from.
+  /** What a repository on GitHub is here: its own card, else the apps that are built from it. */
+  const fromGithub = useCallback(
+    (repo: string) => {
+      const is = (name: string | null | undefined) => name?.toLowerCase() === repo.toLowerCase();
+      const own = real.flatMap((c) => (c.type === "placed" && c.view.kind === "repo" && is(c.view.github) ? [c.key] : []));
+      return own.length ? own : (live.services ?? []).filter((s) => is(githubOf(s, ws.inventory))).map((s) => `service:${s.id}`);
+    },
+    [real, live.services, ws.inventory],
+  );
+  // What uses what: a service and what it links, the repository a service is deployed from, and the CI that tests it.
   const edges = useMemo(() => {
     // Another owner's repository deploys nothing here any more.
     const placed = new Set(real.filter((c) => c.type !== "placed" || !c.view.moved).map((c) => c.key));
     const all = [
       ...(live.services ?? []).flatMap((s) => (s.links ?? []).map((l) => [`service:${s.id}`, `${l.kind}:${l.ref}`] as [string, string])),
       ...(live.services ?? []).flatMap((s) => (s.source.kind === "repo" ? [[`repo:${s.source.repo}`, `service:${s.id}`] as [string, string]] : [])),
+      ...project.resources.flatMap((r) => (r.kind === "ci" ? fromGithub(r.ref).map((key) => [resourceKey(r), key] as [string, string]) : [])),
       // Asked for from a service's card: joined to it before it's made.
       ...staged.flatMap((s) => (s.link ? [[`service:${s.link.service}`, s.id] as [string, string]] : [])),
     ];
     return all.filter(([a, b]) => placed.has(a) && placed.has(b));
-  }, [live.services, real, staged]);
+  }, [live.services, real, staged, project.resources, fromGithub]);
   // What the services sent each other lately, on their lines (a pair with no link gets a dashed one).
   const traffic = useMemo(() => {
     if (!calls) return [];
@@ -522,13 +536,13 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
       return;
     }
     const key = resourceKey(v);
-    const users = edges.flatMap(([a, b]) => (b === key ? (viewOf(a)?.name ?? []) : []));
+    const users = edges.flatMap(([a, b]) => (b === key && !a.startsWith("ci:") ? (viewOf(a)?.name ?? []) : []));
     const said = users.length > 3 ? `${users.slice(0, 3).join(", ")} and ${users.length - 3} more` : users.join(users.length === 2 ? " and " : ", ");
     if (users.length && !(await confirmAction(`Take ${v.name} off the canvas? ${said} ${users.length === 1 ? "uses" : "use"} it and will go on doing so. It isn't deleted: it runs on, costs what it does now, and is under Add.`, { action: "Take off", danger: false, startsOnYes: "Undo puts it back, and it runs on" }))) return;
     const at = real.find((c) => c.key === key);
     try {
       await workspace.unplace(project.id, v.kind, v.ref);
-      if (at) setNote({ gone: { x: at.x, y: at.y }, text: `${v.name} is off the canvas and still running`, undo: () => (setNote(undefined), void workspace.place(project.id, v.kind, v.ref, at.x, at.y).catch(fail(`${v.name} is still off the canvas`))) });
+      if (at) setNote({ gone: { x: at.x, y: at.y }, text: v.kind === "ci" ? `${v.name}'s CI is off the canvas. Its jobs go on running on roll` : `${v.name} is off the canvas and still running`, undo: () => (setNote(undefined), void workspace.place(project.id, v.kind, v.ref, at.x, at.y).catch(fail(`${v.name} is still off the canvas`))) });
     } catch (e) {
       fail(`${v.name} is still on the canvas`)(e);
     }
@@ -659,7 +673,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     sheet: (which, at) => {
       wayBack.current = { from: adding?.from, go: false };
       only();
-      setAsking("repo" in which ? { what: "repo", at } : "server" in which ? { what: "mcp", at, start: which.server } : { what: "service", at, preset: which.app });
+      setAsking("repo" in which ? { what: "repo", at } : "ci" in which ? { what: "ci", at } : "server" in which ? { what: "mcp", at, start: which.server } : { what: "service", at, preset: which.app });
     },
   };
   // What exists opens in the side sheet; what's still to be made, in the popup.
@@ -673,6 +687,18 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   const popup = useKept(toMake);
   const sheet = sheetOpen ? 340 + 16 : 0;
   const covered = Math.max(sheet, news ? COLUMN : 0);
+
+  const ci = {
+    owners: memberOf ? [memberOf.name] : project.org ? [project.org.name] : [...(viewer.status === "signed_in" && viewer.handle ? [viewer.handle] : []), ...orgs.orgs.map((o) => o.name)],
+    repos: new Set((live.services ?? []).flatMap((s) => githubOf(s, ws.inventory)?.toLowerCase() ?? [])),
+    placed: (repo: string) => ws.projects.some((p) => p.resources.some((r) => r.kind === "ci" && r.ref.toLowerCase() === repo.toLowerCase())),
+    /** Beside what it tests, where that's here. */
+    add: (repo: string) => {
+      const [of] = fromGithub(repo).flatMap((key) => real.find((c) => c.key === key) ?? []);
+      const at = of ? spotNear(real, { x: of.x - CARD_W - GAP_X, y: of.y }) : asking?.what === "ci" ? spotNear(real, asking.at) : next();
+      void workspace.place(project.id, "ci", repo, at.x, at.y).then(() => reveal(`ci:${repo}`), fail(`${repo.split("/").pop()}'s CI isn't on the canvas`));
+    },
+  };
 
   /** What stands beside the canvas is under whatever is open over it. */
   const beside: typeof openTeam = (what, from) => {
@@ -688,20 +714,25 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     openAdd({});
   };
   useEffect(() => {
+    if (ready && arranges && askedAdd === "ci") {
+      only();
+      setAsking({ what: "ci", at: next() });
+    }
     if (ready && adds && (askedAdd === "service" || askedAdd === "repo")) openAdd(askedAdd === "repo" ? { scope: "repo" } : { code: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once each time it's asked
   }, [askedAdd, ready]);
   // Closed, the address no longer asks for it.
   const added = useRef(false);
+  const asksToAdd = !!adding || asking?.what === "ci";
   useEffect(() => {
-    if (added.current && !adding && askedAdd) {
+    if (added.current && !asksToAdd && askedAdd) {
       const rest = new URLSearchParams(window.location.search);
       rest.delete("add");
       void navigate({ href: path + (rest.size ? `?${rest}` : ""), replace: true });
     }
-    added.current = !!adding;
+    added.current = asksToAdd;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- as it closes
-  }, [adding]);
+  }, [asksToAdd]);
   // What's dropped anywhere on the canvas, or pasted while nobody types, is looked at by the Add panel.
   const takes = canvas && ready && adds && !opened;
   const [over, setOver] = useState(false);
@@ -793,6 +824,11 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
           foot: opensPage(kindOf(key)) || todays(key, look.at) ? toPress(look.many === 1 ? "See it" : "See them", () => opens.current(key, look.at)) : undefined,
           ...all.get(key),
         });
+    for (const [key, look] of looks)
+      if (look && look !== "lost" && look.go) {
+        const { says, href } = look.go;
+        all.set(key, { foot: toPress(says, () => void window.open(href, "_blank", "noopener")), ...all.get(key) });
+      }
     for (const [key, names] of unset)
       all.set(key, {
         foot: may.on(key, "deploy", PRODUCTION) ? toPress(names.length === 1 ? "Set it" : "Set them", () => opens.current(key, { place: "variables" })) : undefined,
@@ -1063,6 +1099,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               setAsking(null);
               live.refresh();
             }}
+            ci={ci}
             onRename={(id, name) => workspace.updateStaged(project.id, id, { name })}
             onRemove={(id) => {
               setSelected(null);
@@ -1190,6 +1227,8 @@ function useProjectOffers(name: string, offers: Offer[]) {
   }, [name, listed]);
 }
 
+/** The repository an app is built from, as GitHub calls it. */
+const githubOf = ({ github, source }: Service, inventory: ReadonlyMap<string, ResourceView>) => github?.repo ?? (source.kind === "git" ? onGithub(source.url) : source.kind === "repo" ? inventory.get(`repo:${source.repo}`)?.github : undefined);
 /** Its product answered for it: it wasn't deleted, isn't switched off, and is open to this person. */
 const there = (v: ResourceView) => v.state !== "missing" && v.state !== "off" && v.state !== "closed";
 /**

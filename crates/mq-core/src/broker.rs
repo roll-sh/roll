@@ -7,9 +7,9 @@ use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind};
 use crate::log::LogStore;
 use crate::meta::{self, MetaStore, kind};
 use crate::policy::{self, Policy};
-use crate::queue::{ChannelId, ConnId, QueueMeta};
+use crate::queue::{ChannelId, ConnId, unopened};
 use crate::value::FieldTable;
-use crate::vhost::{VHost, VHostInfo};
+use crate::vhost::{self, VHost, VHostInfo};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -515,22 +515,13 @@ impl Broker {
         // per queue.
         let mut starting = tokio::task::JoinSet::new();
         for (_, v) in m.list_vhost(kind::QUEUE, &vh.name).await? {
-            let meta = QueueMeta {
-                name: v["name"].as_str().unwrap_or_default().into(),
-                vhost: vh.name.clone(),
-                durable: true,
-                auto_delete: v["auto_delete"].as_bool().unwrap_or(false),
-                exclusive_owner: None,
-                arguments: FieldTable::from_json(&v["arguments"]),
-                created_at: v["created_at"].as_i64().unwrap_or(0),
-            };
-            let generation = v["generation"].as_str().unwrap_or("0").to_string();
+            let meta = vhost::meta_of(&vh.name, &v);
             if starting.len() >= RECOVER_PARALLEL {
                 starting.join_next().await;
             }
             let vh = vh.clone();
             // One that can't be opened yet is there all the same.
-            starting.spawn(async move { crate::queue::unopened::open(&vh, meta, generation).await });
+            starting.spawn(async move { unopened::open(&vh, meta, unopened::OPENS_WITHIN).await });
         }
         while starting.join_next().await.is_some() {}
         for (_, v) in m.list_vhost(kind::BINDING, &vh.name).await? {
@@ -1465,9 +1456,9 @@ impl Broker {
     /// another node changed it (the cluster change feed). Idempotent and order-insensitive:
     /// it reconciles against the store's current value, not the change itself.
     pub async fn apply_change(self: &Arc<Self>, kind_name: &str, key: &str) -> anyhow::Result<()> {
-        let current = self.meta.get(kind_name, key).await?;
         let parts = meta::split_key(key);
-        if matches!(kind_name, kind::EXCHANGE | kind::QUEUE | kind::BINDING)
+        let in_vhost = matches!(kind_name, kind::EXCHANGE | kind::QUEUE | kind::BINDING);
+        if in_vhost
             && self.vhost(parts[0]).is_none()
             && let Some(changes) = self.waking.lock().get_mut(parts[0])
         {
@@ -1475,6 +1466,13 @@ impl Broker {
             changes.push((kind_name.into(), key.into()));
             return Ok(());
         }
+        // Read under the lock its own declarations take: what's read is not older than they are.
+        let vh = self.vhost(parts[0]).filter(|_| in_vhost);
+        let _topo = match &vh {
+            Some(vh) => Some(vh.topo.lock().await),
+            None => None,
+        };
+        let current = self.meta.get(kind_name, key).await?;
         match kind_name {
             kind::VHOST => match current {
                 Some(v) => {
@@ -1607,35 +1605,26 @@ impl Broker {
                 let name = parts[1];
                 match current {
                     Some(v) => {
-                        let created_at = v["created_at"].as_i64().unwrap_or(0);
-                        let existing = vh.queue(name).filter(|q| !q.is_deleted());
-                        if existing.as_ref().is_some_and(|q| q.meta.created_at == created_at) {
-                            return Ok(());
-                        }
-                        if existing.is_some() {
+                        if let Some(q) = vh.queue(name).filter(|q| !q.is_deleted()) {
+                            let named = meta::generation_of(&v);
+                            if q.meta.generation == named {
+                                return Ok(());
+                            }
+                            if meta::same_queue(&self.meta.history(kind::QUEUE, key).await?, &q.meta.generation) {
+                                // The same queue. It keeps its handle, whoever runs it its log.
+                                if let Some(p) = self.placement() {
+                                    p.renamed(parts[0], name, named);
+                                }
+                                return Ok(());
+                            }
                             // Deleted and declared again elsewhere: replace our handle.
                             vh.forget_queue(name);
-                            if let Some(p) = self.placement() {
-                                p.forget(parts[0], name);
-                            }
                         }
-                        let meta = QueueMeta {
-                            name: name.into(),
-                            vhost: vh.name.clone(),
-                            durable: true,
-                            auto_delete: v["auto_delete"].as_bool().unwrap_or(false),
-                            exclusive_owner: None,
-                            arguments: FieldTable::from_json(&v["arguments"]),
-                            created_at,
-                        };
-                        let generation = v["generation"].as_str().unwrap_or("0").to_string();
-                        crate::queue::unopened::open(&vh, meta, generation).await;
+                        // One whose owner can't be reached yet holds nothing else up.
+                        unopened::open(&vh, vhost::meta_of(&vh.name, &v), std::time::Duration::from_secs(1)).await;
                         // Bindings declared before the queue reached us.
-                        let prefix = format!("{}\u{1f}", vh.name);
-                        for (k, b) in self.meta.list(kind::BINDING).await? {
-                            if k.starts_with(&prefix) && b["destination_type"] == "queue" && b["destination"] == name {
-                                vh.restore_binding(binding_from_json(&b));
-                            }
+                        for b in self.bindings_to(&vh, name).await? {
+                            vh.restore_binding(b);
                         }
                     }
                     None => {
@@ -1664,6 +1653,14 @@ impl Broker {
             _ => self.emit(Event::MetaChanged { kind: kind_name.to_string(), key: key.to_string() }),
         }
         Ok(())
+    }
+}
+
+impl Broker {
+    /// The bindings to a queue that the metadata has.
+    pub(crate) async fn bindings_to(&self, vh: &VHost, queue: &str) -> anyhow::Result<Vec<Binding>> {
+        let all = self.meta.list_vhost(kind::BINDING, &vh.name).await?;
+        Ok(all.iter().map(|(_, b)| binding_from_json(b)).filter(|b| b.dest == Dest::queue(queue)).collect())
     }
 }
 

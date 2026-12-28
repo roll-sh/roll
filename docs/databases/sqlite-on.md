@@ -143,8 +143,7 @@ Checks, in this order:
 
    In the nodes' log: `edge: ordering a certificate`, then `edge: certificate installed`, with `set=databases`. If it isn't there after
    ten minutes, the log says why (`edge: certificate sync failed`). The other certificates aren't touched by that.
-3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, the Add menu doesn't show it, and
-   `/dashboard/sqlite` says that this roll doesn't run it.
+3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, neither the Add menu nor ⌘K shows it.
 4. As an admin, a database of our own, in a project that only admins are in:
 
    ```sh
@@ -199,7 +198,19 @@ read of its card in the project's events, and nobody else's work should hang on 
    and slow routes), the reads' own p50 and p99, and on the system database
    `SELECT state, count(*) FROM pg_stat_activity GROUP BY state`. It's good when the other products' p99 is what it was without
    load. If it isn't, more connections come first, and step 5 waits. Then the same once during a swap.
-4. The nodes' memory and the bill of the bucket after a week.
+4. **On the first day: who gets the cores.** How long one owner's query takes beside another's long ones was measured on GitHub's
+   machines only (Linux 7.0), and the fleet's kernel may share differently. In a quiet hour, with eight databases in one account and one in
+   another (an admin's second organization):
+
+   ```sh
+   scripts/sqlite-fair.py a.txt b.txt     # each line: a database's http_url and a token of it; mode 0600, and delete both files afterwards
+   ```
+
+   It puts 32 long queries on the eight for about 20 seconds and writes nothing; ctrl-c ends it. That is load on nodes that everybody uses:
+   keep `deploy/cloud/deploy.sh diagnose 1` beside it, and stop if another product gets slower. A database is on one node, so with
+   eight some are most likely on the one that has B's. Write down its lines, the build and the nodes' `uname -r`. Before roll sqlite takes
+   turns (#3330) B's counting query is expected to take many times as long as alone; with it, about twice at most.
+5. The nodes' memory and the bill of the bucket after a week.
 
 **Back** is as in step 3, and touches nobody but us.
 
