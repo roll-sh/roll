@@ -120,11 +120,11 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     };
   }, [shown, envName, range, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="mx-auto max-w-5xl px-6 py-6" />;
+  if (services === null && servicesError) return <LoadError what="its services" error={servicesError} onRetry={() => void loadServices()} className="px-6 py-6" />;
   if (services?.length === 0) return <NoServices project={project} title="Metrics">When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4 px-6 py-6">
+    <div className="space-y-4 px-6 py-6">
       <div className="flex flex-wrap items-center gap-2">
         <select value={envName} onChange={(e) => setEnvName(e.target.value)} aria-label="Environment" className={`${input} !w-auto text-[12px]`}>
           {(envs.length ? envs : [PRODUCTION]).map((e) => (
