@@ -468,8 +468,8 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 
 **Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
-of the last fraction of a second (for their plan), of that owner's database that had the least, and there who has waited
-longest. So a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
