@@ -50651,3 +50651,9 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## A class's clause takes its place among a scan's conditions by cost (agent 368, cand/a368-50, 2026-12-28)
+
+`WHERE v = 1 AND v = 1 AND nextval('s') > 6` (or `v = k AND k = 1 AND ..`) asked nextval of every row, `v = 1` after it, and gave other rows than 18.6: the class's clauses (`ec_scan_constants`) are put behind the others, and the
+conditions had been sorted before. They are sorted again when a class made some (`order_restrictions`, order_qual_clauses). Older, on tables with and without a policy. Found by agent 373. Golden `a368_class_clause_order`.
+**Open**, older: `EXISTS (.. WHERE .. AND nextval('s') > 6)` is a hash semi join here; 18.6 keeps it a SubPlan (convert_EXISTS_sublink_to_join refuses a volatile WHERE).
