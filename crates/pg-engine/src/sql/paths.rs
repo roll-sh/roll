@@ -670,12 +670,14 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
         } else {
             Vec::new()
         };
+        // (A key's column, not one an expression comes down to, a SQL function that gives its argument back: to
+        // check_index_only such an index hasn't it.)
         let mut canreturn = Vec::new();
         match am {
             Am::Btree => {
-                for k in &b.keys {
-                    if let Expr::Col(c, _) = k {
-                        canreturn.push(*c);
+                for k in &ix.columns {
+                    if let crate::catalog::IndexKey::Column(c) = k.key {
+                        canreturn.push(c);
                     }
                 }
                 canreturn.extend(ix.include.iter().copied());
@@ -687,13 +689,13 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
                 let has = |c: &crate::catalog::userobj::ClassInfo, n: i16| {
                     cat.opmembers_of(true, c.family).iter().any(|m| m.left == c.intype && m.right == c.intype && m.number == n)
                 };
-                for (k, c) in b.keys.iter().zip(&classes) {
+                for (k, c) in ix.columns.iter().zip(&classes) {
                     let Some(c) = c else { continue };
                     let ok = match am {
                         Am::Gist => has(c, 9) || !has(c, 3),
                         _ => c.oid != 10087,
                     };
-                    if let (true, Expr::Col(col, _)) = (ok, k) {
+                    if let (true, crate::catalog::IndexKey::Column(col)) = (ok, &k.key) {
                         canreturn.push(*col);
                     }
                 }

@@ -1,0 +1,251 @@
+> create table m (c text, d text, n int)
+-- CREATE TABLE
+
+> insert into m select g, g, g from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> create function sec(text, text) returns text language sql immutable as 'select $2'
+-- CREATE FUNCTION
+
+> create function sam(int) returns int language sql immutable as 'select $1'
+-- CREATE FUNCTION
+
+> create index m1 on m (sec(c, d))
+-- CREATE INDEX
+
+> create index m2 on m (sam(n), (c))
+-- CREATE INDEX
+
+> vacuum analyze m
+-- VACUUM
+
+> create function same(point) returns point language sql immutable as 'select $1'
+-- CREATE FUNCTION
+
+> create table g (p point)
+-- CREATE TABLE
+
+> insert into g select point(i, i) from generate_series(1, 500) i
+-- INSERT 0 500
+
+> create index g1 on g using gist (same(p))
+-- CREATE INDEX
+
+> vacuum analyze g
+-- VACUUM
+
+> explain (costs off) select max(d) from m
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan Backward using m1 on m
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> select max(d) from m
+max:text
+999
+-- SELECT 1
+
+> explain (costs off) select min(d), max(d) from m
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan using m1 on m
+                Index Cond: (d IS NOT NULL)
+  InitPlan 2
+    ->  Limit
+          ->  Index Scan Backward using m1 on m m_1
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> select min(d), max(d) from m
+min:text | max:text
+1 | 999
+-- SELECT 1
+
+> explain (costs off) select d from m order by d desc limit 2
+QUERY PLAN:text
+Limit
+  ->  Index Scan Backward using m1 on m
+-- EXPLAIN
+
+> select d from m order by d desc limit 2
+d:text
+999
+998
+-- SELECT 2
+
+> explain (costs off) select max(sec(c, d)) from m
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan Backward using m1 on m
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> select max(sec(c, d)) from m
+max:text
+999
+-- SELECT 1
+
+> explain (costs off) select d from m where d = '77'
+QUERY PLAN:text
+Index Scan using m1 on m
+  Index Cond: (d = '77'::text)
+-- EXPLAIN
+
+> select d from m where d = '77'
+d:text
+77
+-- SELECT 1
+
+> explain (costs off) select count(*) from m where d = '77'
+QUERY PLAN:text
+Aggregate
+  ->  Index Scan using m1 on m
+        Index Cond: (d = '77'::text)
+-- EXPLAIN
+
+> select count(*) from m where d = '77'
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off) select n from m where n = 5
+QUERY PLAN:text
+Index Scan using m2 on m
+  Index Cond: (n = 5)
+-- EXPLAIN
+
+> select n from m where n = 5
+n:int4
+5
+-- SELECT 1
+
+> explain (costs off) select c from m where n = 7
+QUERY PLAN:text
+Index Scan using m2 on m
+  Index Cond: (n = 7)
+-- EXPLAIN
+
+> select c from m where n = 7
+c:text
+7
+-- SELECT 1
+
+> explain (costs off) select max(n) from m
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Scan Backward using m2 on m
+                Index Cond: (n IS NOT NULL)
+-- EXPLAIN
+
+> select max(n) from m
+max:int4
+2000
+-- SELECT 1
+
+> explain (costs off) select sam(n) from m order by sam(n) limit 2
+QUERY PLAN:text
+Limit
+  ->  Index Scan using m2 on m
+-- EXPLAIN
+
+> select sam(n) from m order by sam(n) limit 2
+sam:int4
+1
+2
+-- SELECT 2
+
+> explain (costs off) select count(*) from (select d from m order by d) q
+QUERY PLAN:text
+Aggregate
+  ->  Index Scan using m1 on m
+-- EXPLAIN
+
+> select count(*) from (select d from m order by d) q
+count:int8
+2000
+-- SELECT 1
+
+> explain (costs off) select d, count(*) from m group by d order by d limit 1
+QUERY PLAN:text
+Limit
+  ->  GroupAggregate
+        Group Key: d
+        ->  Index Scan using m1 on m
+-- EXPLAIN
+
+> select d, count(*) from m group by d order by d limit 1
+d:text | count:int8
+1 | 1
+-- SELECT 1
+
+> select n, c from m where n < 4 order by n
+n:int4 | c:text
+1 | 1
+2 | 2
+3 | 3
+-- SELECT 3
+
+> select n, c from m where n < 4 and c > '1' order by n
+n:int4 | c:text
+2 | 2
+3 | 3
+-- SELECT 2
+
+> select a.d from m a join m b on a.d = b.d where b.n < 3 order by 1
+d:text
+1
+2
+-- SELECT 2
+
+> select count(*) from m where n < 40
+count:int8
+39
+-- SELECT 1
+
+> select distinct n from m order by n limit 3
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> select p from g where p <@ box '((0,0),(3,3))' order by p[0]
+p:600
+(1,1)
+(2,2)
+(3,3)
+-- SELECT 3
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select p from g where p <@ box '((0,0),(3,3))'
+QUERY PLAN:text
+Index Scan using g1 on g
+  Index Cond: (p <@ '(3,3),(0,0)'::box)
+-- EXPLAIN
+
+> reset enable_seqscan
+-- RESET
+
+> reset enable_bitmapscan
+-- RESET
+
+> drop table m, g
+-- DROP TABLE
+
+> drop function sec, sam, same
+-- DROP FUNCTION
+

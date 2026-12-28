@@ -1,0 +1,24 @@
+-- An index on a SQL function that gives one of its arguments back is found by that column, but hasn't it for an index-only scan.
+create table m (c text, d text, n int); insert into m select g, g, g from generate_series(1, 2000) g; create function sec(text, text) returns text language sql immutable as 'select $2'; create function sam(int) returns int language sql immutable as 'select $1';
+create index m1 on m (sec(c, d)); create index m2 on m (sam(n), (c)); vacuum analyze m;
+create function same(point) returns point language sql immutable as 'select $1'; create table g (p point); insert into g select point(i, i) from generate_series(1, 500) i; create index g1 on g using gist (same(p)); vacuum analyze g;
+explain (costs off) select max(d) from m; select max(d) from m;
+explain (costs off) select min(d), max(d) from m; select min(d), max(d) from m;
+explain (costs off) select d from m order by d desc limit 2; select d from m order by d desc limit 2;
+explain (costs off) select max(sec(c, d)) from m; select max(sec(c, d)) from m;
+explain (costs off) select d from m where d = '77'; select d from m where d = '77';
+explain (costs off) select count(*) from m where d = '77'; select count(*) from m where d = '77';
+explain (costs off) select n from m where n = 5; select n from m where n = 5;
+explain (costs off) select c from m where n = 7; select c from m where n = 7;
+explain (costs off) select max(n) from m; select max(n) from m;
+explain (costs off) select sam(n) from m order by sam(n) limit 2; select sam(n) from m order by sam(n) limit 2;
+explain (costs off) select count(*) from (select d from m order by d) q; select count(*) from (select d from m order by d) q;
+explain (costs off) select d, count(*) from m group by d order by d limit 1; select d, count(*) from m group by d order by d limit 1;
+select n, c from m where n < 4 order by n;
+select n, c from m where n < 4 and c > '1' order by n;
+select a.d from m a join m b on a.d = b.d where b.n < 3 order by 1;
+select count(*) from m where n < 40;
+select distinct n from m order by n limit 3;
+select p from g where p <@ box '((0,0),(3,3))' order by p[0];
+set enable_seqscan = off; set enable_bitmapscan = off; explain (costs off) select p from g where p <@ box '((0,0),(3,3))'; reset enable_seqscan; reset enable_bitmapscan;
+drop table m, g; drop function sec, sam, same;
