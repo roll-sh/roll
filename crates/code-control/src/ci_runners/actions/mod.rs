@@ -20,6 +20,7 @@
 pub mod api;
 pub mod cache;
 pub mod machines;
+mod moving;
 pub mod sets;
 pub mod store;
 

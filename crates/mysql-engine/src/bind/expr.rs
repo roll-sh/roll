@@ -100,7 +100,7 @@ impl Binder<'_> {
             }
 
             A::And(list) => logic(ExprKind::And, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
-            A::Or(list) => logic(ExprKind::Or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
+            A::Or(list) => logic(or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
             A::Not(a) => self.not(a)?,
             A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
                 // The one integer whose positive half doesn't fit.
@@ -131,7 +131,11 @@ impl Binder<'_> {
             },
             A::Quantified { op, all, left, query } => {
                 let op = comparison(*op).ok_or_else(|| Error::unsupported("this operator before ANY or ALL"))?;
-                self.quantified(op, *all, left, query, false)?
+                match (op, all) {
+                    // `NOT IN`.
+                    (Compare::Ne, true) => negate(self.quantified(Compare::Eq, false, left, query, true)?, true),
+                    _ => self.quantified(op, *all, left, query, false)?,
+                }
             }
             A::InQuery { expr, query, not } => {
                 let found = self.quantified(Compare::Eq, false, expr, query, *not)?;
@@ -167,7 +171,7 @@ impl Binder<'_> {
                     found
                 } else if let A::Row(_) = expr.kind {
                     let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
-                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
+                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(or, pairs) }
                 } else {
                     let text = Type::varchar(0, self.types.env.collation);
                     let all: Vec<&ast::Expr> = std::iter::once(&**expr).chain(list).collect();
@@ -444,7 +448,11 @@ impl Binder<'_> {
 
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
-        let a = self.truth(a)?;
+        let mut a = self.truth(a)?;
+        // `NOT (a IN (SELECT …))` is `NOT IN`.
+        if let ExprKind::Quantified { op: Compare::Eq, all: false, query, words, .. } = &mut a.kind && self.block().subqueries[*query].query.columns[0].ty.kind != Kind::Decimal {
+            *words = plan::Words::Never;
+        }
         Ok(negate(a, true))
     }
 
@@ -564,6 +572,9 @@ impl Binder<'_> {
             bound.push(its.next().expect("the left side"));
             columns.push(its);
         }
+        if crate::bounds::doubles() {
+            return Ok(None);
+        }
         let light = left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light);
         let mut made = Vec::with_capacity(rows.len());
         for r in rows {
@@ -584,7 +595,7 @@ impl Binder<'_> {
         }
         if light {
             let one = |r: Vec<(Option<Expr>, Expr)>| self.types.compare_rows(Compare::Eq, r.into_iter().map(|(x, y)| (x.expect("its own"), y)).collect(), true);
-            return Ok(Some(logic(ExprKind::Or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
+            return Ok(Some(logic(or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
         }
         Ok(Some(self.types.in_rows(bound, made)?))
     }
@@ -684,6 +695,8 @@ impl Binder<'_> {
                 Err(e) => return Err(e),
             });
         }
+        // (A table of its own is made of one.)
+        let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         let (query, columns) = self.subquery(query)?;
         let mut types = columns.iter().map(|c| &c.ty);
         let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
@@ -695,15 +708,16 @@ impl Binder<'_> {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
         let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
+        let indexed = self.block().subqueries[query].query.indexed;
         let words = match &right[..] {
-            [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match self.block().subqueries[query].query.indexed {
-                _ if not => plan::Words::Never,
+            [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match indexed {
+                _ if not || is_union => plan::Words::Never,
                 true => plan::Words::Found,
                 false => plan::Words::Compared,
             },
             _ => plan::Words::Compared,
         };
-        Ok(self.types.quantified(op, all, left, &right, query, words)?)
+        Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
     }
 
     /// Bind a query inside this block's expression: its place, and what it answers.
@@ -906,6 +920,10 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::Mod => "%",
         _ => unreachable!("comparisons are bound by themselves"),
     }
+}
+
+fn or(list: Vec<Expr>) -> ExprKind {
+    ExprKind::Or(Arc::new(list))
 }
 
 fn logic(kind: impl FnOnce(Vec<Expr>) -> ExprKind, list: Vec<Expr>) -> Expr {

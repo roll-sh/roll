@@ -22,6 +22,7 @@ use super::super::store::{self as machines, MachineRow};
 use super::super::tunnel::{self, Local, OpenError};
 use crate::api::Via;
 use crate::{Caller, Code, Error, Result, hash_token};
+use agent_proto::tunnel::UNKNOWN_TARGET;
 use agent_proto::{SandboxStatus, TunnelTarget};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
@@ -679,7 +680,7 @@ fn escape(s: &str) -> String {
 
 fn unavailable(port: u16, why: &str) -> Response {
     // An older daemon doesn't know the target.
-    if why.starts_with("this stream's target") {
+    if why == UNKNOWN_TARGET {
         return page(StatusCode::BAD_GATEWAY, "Update this sandbox", "<p>It runs a version of roll from before previews. Update it from its menu in roll, then open this again.</p>");
     }
     page(StatusCode::BAD_GATEWAY, &format!("Port {port} isn't answering"), &format!("<p>{}.</p>", escape(&capital(why))))

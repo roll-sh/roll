@@ -213,6 +213,8 @@ impl Typing<'_> {
                 _ => {}
             }
         }
+        // (Two that were collected have room for four, and a long sum is made of such pairs.)
+        args.shrink_to_fit();
         Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
     }
 
@@ -383,7 +385,7 @@ impl Typing<'_> {
             }
         }
         let upto = if below_it { Compare::Lt } else { Compare::Le };
-        if !x.is_light() {
+        if !x.is_light() && !crate::bounds::doubles() {
             let nullable = x.nullable || low.nullable || high.nullable;
             let mut both = vec![(Compare::Ge, low, By(above)), (upto, high, By(below))];
             if last_first {
@@ -431,7 +433,8 @@ impl Typing<'_> {
             return Ok(());
         }
         match &e.kind {
-            ExprKind::And(l) | ExprKind::Or(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
+            ExprKind::And(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
+            ExprKind::Or(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
             ExprKind::Not(e) => crate::walk::deeper(|| self.constants_hold(e)),
             ExprKind::Refused(_) => Ok(()),
             // What stands beside a column of these is made one of its type before.
@@ -750,9 +753,10 @@ impl Typing<'_> {
             return Ok(e);
         }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
-        let pairs = pairs.into_iter()
+        let mut pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        pairs.shrink_to_fit();
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
@@ -821,7 +825,7 @@ impl Typing<'_> {
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
-        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+        Ok(truth(ExprKind::In(Box::new(a), Arc::new(list), values), nullable))
     }
 
     /// The constants of a long list, when they are all compared alike.
@@ -847,14 +851,15 @@ impl Typing<'_> {
         Ok(Some(Arc::new(out)))
     }
 
-    /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
-    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], query: usize, words: Words) -> Result<Expr> {
+    /// `(left…) op ANY or ALL (query)`, whose columns are `right`. (The query's number, and whether an index can be asked for what
+    /// it answers.)
+    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], (query, indexed): (usize, bool), words: Words) -> Result<Expr> {
         left.iter_mut().zip(right).for_each(|(a, b)| self.year(a, b));
         // An empty answer decides without a value; one that isn't can meet a NULL.
         let nullable = left.iter().chain(right).any(|e| e.nullable);
         let left = left.into_iter().zip(right).map(|(a, b)| self.by(&a, b, op.sql()).map(|mut by| {
-            if words == Words::Found && b.ty.is_temporal() && a.ty.is_integer() {
-                by.0.key = Some(1);
+            if indexed && op == Compare::Eq && b.ty.is_temporal() && a.ty.is_integer() {
+                by.0.key = [false, true];
             }
             (a, by)
         })).collect::<Result<_>>()?;

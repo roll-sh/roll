@@ -31,6 +31,7 @@ Repository permissions:
 | Environments       | Read and write | the agents' pickers list environments; roll secrets syncs environment secrets |
 | Secrets            | Read and write | roll secrets syncs a repository's Actions secrets (docs/secrets.md) |
 | Dependabot secrets | Read and write | roll secrets syncs Dependabot secrets                         |
+| Workflows          | Read and write | the pull request that moves a repository's GitHub Actions to roll ([ci-actions.md](ci-actions.md)), and mirroring any landing that changes a workflow: GitHub refuses both without it |
 | Administration     | Read           | read branch protection to show whether only roll can push    |
 | Metadata           | Read           | required by GitHub                                            |
 
@@ -42,6 +43,9 @@ Organization permissions:
 | Self-hosted runners | Read and write | GitHub Actions jobs on roll's machines ([ci-actions.md](ci-actions.md)) |
 | Secrets            | Read and write | roll secrets syncs organization Actions secrets               |
 | Dependabot secrets | Read and write | roll secrets syncs organization Dependabot secrets            |
+
+A permission added to an App that's installed already waits for an owner of each account to approve
+it (GitHub mails them). Until then roll says so where it needs it, with a link to the page.
 
 Subscribe to these events: **Push**, **Pull request**, **Pull request review**, **Pull request
 review comment**, **Pull request review thread**, **Issues**, **Issue comment**, **Check run**,

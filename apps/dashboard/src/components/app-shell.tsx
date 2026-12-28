@@ -1,10 +1,10 @@
 import { LucideProvider, Menu } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { useModal } from "./use-modal";
-import { InShell, ShellMenu } from "./shell-context";
+import { CloseShellMenu, InShell, ShellMenu } from "./shell-context";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./nav-progress";
@@ -65,6 +65,7 @@ export function AppShell({
   const content = useRef<HTMLDivElement>(null);
   useFocusRescue(content);
   const [drawer, setDrawer] = useState(false);
+  const closeDrawer = useCallback(() => setDrawer(false), []);
   const pathname = useLocation({ select: (l) => l.pathname });
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
   const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
@@ -142,7 +143,9 @@ export function AppShell({
             {bleed ? (
               <main id="main" tabIndex={-1} className="relative min-h-0 flex-1 outline-none">
                 <ShellMenu.Provider value={menu}>
-                  <ContentBoundary>{children}</ContentBoundary>
+                  <CloseShellMenu.Provider value={closeDrawer}>
+                    <ContentBoundary>{children}</ContentBoundary>
+                  </CloseShellMenu.Provider>
                 </ShellMenu.Provider>
               </main>
             ) : flush ? (

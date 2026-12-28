@@ -32,6 +32,10 @@ pub mod tunnel_limits {
     pub const GATEWAY_FORWARD: &str = "roll-gateway";
 }
 
+/// Why a side closes a stream whose target it's too old to know. One from before 27 December 2026
+/// says nothing instead (docs/code/agents.md, "Running commands").
+pub const UNKNOWN_TARGET: &str = "this stream's target isn't one this side knows";
+
 /// Where a stream goes: the opener's org's pool, or its owner's model gateway (on the gateway's
 /// host, the gateway's loopback listener). A machine's `open` names no host and no port, so
 /// nothing else can be reached through it: a port is the relay's own to open, on a sandbox.
@@ -170,7 +174,7 @@ impl TunnelFrame {
         Ok(match b[0] {
             OPEN if p.len() <= tunnel_limits::OPEN => match serde_json::from_slice(p) {
                 Ok(open) => TunnelFrame::Open { stream, open },
-                Err(_) => return bad("this stream's target isn't one this side knows"),
+                Err(_) => return bad(UNKNOWN_TARGET),
             },
             OPEN => return bad("an open is at most 1 KiB"),
             OPENED if p.is_empty() => TunnelFrame::Opened { stream },

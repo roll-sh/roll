@@ -6,7 +6,7 @@ import { openAgentsWindow, type AgentsTarget } from "./desktop";
 import { parseSearch, stringifySearch } from "./search";
 
 /**
- * What the surface shows: the canvas alone, the canvas with one conversation or one machine's or
+ * What the surface shows: one of its pages alone (`SpacePage`), that page with one conversation or one machine's or
  * project's settings in the side panel (`target` is its canvas key, `m:…` or `p:…`), or the
  * launcher over the canvas: preset to a project or a machine, and opened where something was
  * dropped (`at`, in the surface's coordinates) when it was dragged out of a card. Or the owner's
@@ -16,11 +16,23 @@ import { parseSearch, stringifySearch } from "./search";
  * its runs or one run (`run`), and a conversation that run started (`thread`).
  */
 export type AgentsView =
-  | { kind: "canvas" }
+  | SpacePage
   | { kind: "thread"; thread: string }
   | { kind: "settings"; target: string }
   | { kind: "new"; project?: string; machine?: string; at?: { x: number; y: number } }
   | AutomationsView;
+
+/**
+ * The space's own pages, each the canvas with only what it's about: everything, what waits on you,
+ * what's running, the machines, one machine, or one project. The rest (a conversation, settings,
+ * automations, the launcher) opens beside or over the page it was opened from (`page`).
+ */
+export type SpacePage = { kind: "canvas" } | { kind: "needs" } | { kind: "running" } | { kind: "machines"; machine?: string } | { kind: "project"; project: string };
+
+/** What the space is called, everywhere it's named (its row in the sidebar, the page's title, ⌘K). */
+export const SPACE = "Workspaces";
+
+export const isPage = (v: AgentsView): v is SpacePage => /^(canvas|needs|running|machines|project)$/.test(v.kind);
 
 export interface AutomationsView {
   kind: "automations";
@@ -40,17 +52,22 @@ export function threadOfView(view: AgentsView): string | null {
 export interface AgentsSurface {
   open: boolean;
   view: AgentsView;
+  /** The page in the main area: `view` itself, or the one behind what's open. Closing that returns to it. */
+  page: SpacePage;
 }
 
-let state: AgentsSurface = { open: false, view: { kind: "canvas" } };
+const CANVAS: SpacePage = { kind: "canvas" };
+let state: AgentsSurface = { open: false, view: CANVAS, page: CANVAS };
 const listeners = new Set<() => void>();
-let history: RouterHistory;
+let history: RouterHistory; // none on the server
 let from: number | undefined;
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
     agentsFrom?: number;
     agentsView?: AgentsView;
+    /** The space's page this was opened from: closing it returns there, after a reload too. */
+    agentsPage?: SpacePage;
   }
 }
 
@@ -69,7 +86,7 @@ export function bindAgentsHistory(h: RouterHistory) {
     // A plain link can load this module for the first time. Its opener is the
     // preceding router entry. A direct visit starts at index zero.
     else if (!state.open && !saved && location.state.__TSR_index > 0) from = location.state.__TSR_index - 1;
-    const next: AgentsSurface = { open: !!view, view: view ?? { kind: "canvas" } };
+    const next: AgentsSurface = { open: !!view, view: view ?? CANVAS, page: !view ? CANVAS : isPage(view) ? view : (location.state.agentsPage ?? state.page) };
     if (state.open === next.open && sameView(state.view, next.view)) return;
     state = next;
     for (const l of listeners) l();
@@ -101,20 +118,9 @@ export function useLeaveGuard(dirty: boolean, hold: (resume: () => void) => void
   }, [dirty]);
 }
 
-export const sameView = (a: AgentsView, b: AgentsView) => {
-  if (a.kind !== b.kind) return false;
-  if (a.kind === "thread") return a.thread === (b as typeof a).thread;
-  if (a.kind === "settings") return a.target === (b as typeof a).target;
-  if (a.kind === "new") {
-    const c = b as typeof a;
-    return a.project === c.project && a.machine === c.machine && a.at?.x === c.at?.x && a.at?.y === c.at?.y;
-  }
-  if (a.kind === "automations") {
-    const c = b as AutomationsView;
-    return a.list === c.list && a.open === c.open && a.tab === c.tab && a.run === c.run && a.template === c.template && a.thread === c.thread;
-  }
-  return true;
-};
+/** What a view says, whatever the order its fields were set in; one that's undefined says nothing. */
+const said = (v: AgentsView) => JSON.stringify(Object.entries(v).filter(([, x]) => x !== undefined).sort());
+export const sameView = (a: AgentsView, b: AgentsView) => said(a) === said(b);
 
 export const agentsSurface = {
   subscribe(fn: () => void) {
@@ -124,11 +130,9 @@ export const agentsSurface = {
   get: () => state,
 };
 
-if (browserHistory) bindAgentsHistory(browserHistory);
-
 /** In the desktop app's main window the canvas lives in a separate window. */
 export function showAgents(view: AgentsView = state.view) {
-  const target: AgentsTarget = view.kind === "thread" ? view : { kind: view.kind === "automations" ? "canvas" : view.kind };
+  const target: AgentsTarget = view.kind === "thread" ? view : { kind: view.kind === "new" || view.kind === "settings" ? view.kind : "canvas" };
   if (openAgentsWindow(target)) return;
   setAgentsView(view);
 }
@@ -147,8 +151,14 @@ export function agentsHref(view: AgentsView, search = history.location.search) {
 
 export function setAgentsView(view: AgentsView) {
   if (state.open && sameView(view, state.view)) return;
-  history.push(agentsHref(view), { agentsView: view, agentsFrom: state.open ? from : history.location.state.__TSR_index });
+  history.push(agentsHref(view), state.open ? { agentsView: view, agentsFrom: from, agentsPage: state.page } : { agentsView: view, agentsFrom: history.location.state.__TSR_index });
 }
+
+/** Whether what's open was opened from one of the space's pages, not straight from elsewhere. */
+export const openedFromPage = () => history?.location.state.agentsPage !== undefined;
+
+/** Close what's open beside the page. */
+export const closeAgentsView = () => setAgentsView(state.page);
 
 export function useAgentsSurface(): AgentsSurface {
   return useSyncExternalStore(agentsSurface.subscribe, agentsSurface.get, agentsSurface.get);
@@ -168,6 +178,9 @@ export function viewFromPath(path: string): AgentsView | null {
   const [first, target] = parts;
   if (first === "connect" || first === "shares") return null;
   if (first === "new") return { kind: "new" };
+  if (first === "needs" || first === "running") return { kind: first };
+  if (first === "machines") return { kind: first, ...(target && { machine: target }) };
+  if (first === "project" && target) return { kind: first, project: target };
   if (first === "settings" && target) return { kind: "settings", target };
   if (first === "automations") return automationsFromPath(parts.slice(1));
   return { kind: "thread", thread: first };
@@ -185,25 +198,31 @@ function automationsFromPath(p: string[]): AutomationsView {
   return open;
 }
 
-export function pathFor(view: AgentsView): string {
+export const pathFor = (view: AgentsView): string => ["/dashboard/agents", ...partsOf(view)].map((p, i) => (i ? encodeURIComponent(p) : p)).join("/");
+
+/** A view's path under the space's own, piece by piece (`viewFromPath` reads it back). */
+function partsOf(view: AgentsView): string[] {
   switch (view.kind) {
     case "canvas":
-      return "/dashboard/agents";
+      return [];
+    case "needs":
+    case "running":
     case "new":
-      return "/dashboard/agents/new";
+      return [view.kind];
+    case "machines":
+      return view.machine ? [view.kind, view.machine] : [view.kind];
+    case "project":
+      return [view.kind, view.project];
     case "settings":
-      return `/dashboard/agents/settings/${encodeURIComponent(view.target)}`;
+      return [view.kind, view.target];
     case "thread":
-      return `/dashboard/agents/${encodeURIComponent(view.thread)}`;
+      return [view.thread];
     case "automations": {
-      const e = encodeURIComponent;
-      if (!view.open && view.run) return `/dashboard/agents/automations/runs/${e(view.run)}${view.thread ? `/${e(view.thread)}` : ""}`;
-      if (!view.open) return view.list ? `/dashboard/agents/automations/${view.list}` : "/dashboard/agents/automations";
-      if (view.open === "new") return view.template ? `/dashboard/agents/automations/new/${e(view.template)}` : "/dashboard/agents/automations/new";
-      const base = `/dashboard/agents/automations/${e(view.open)}`;
-      if (view.tab === "edit" || view.tab === "settings") return `${base}/${view.tab}`;
-      if (view.tab === "runs") return view.run ? `${base}/runs/${e(view.run)}${view.thread ? `/${e(view.thread)}` : ""}` : `${base}/runs`;
-      return base;
+      const { kind, open, tab, run } = view;
+      const ran = run ? ["runs", run, ...(view.thread ? [view.thread] : [])] : [];
+      if (!open) return [kind, ...(run ? ran : view.list ? [view.list] : [])];
+      if (open === "new") return [kind, open, ...(view.template ? [view.template] : [])];
+      return [kind, open, ...(tab === "runs" ? (run ? ran : [tab]) : tab ? [tab] : [])];
     }
   }
 }
@@ -220,8 +239,11 @@ export function newAgentHint(platform: string): string {
   return /Mac|iPhone|iPad/.test(platform) ? "⌘N" : "Ctrl+Shift+O";
 }
 
+// Last: a reload reads its view at once, with everything above it.
+if (browserHistory) bindAgentsHistory(browserHistory);
+
 /** For tests. */
 export function resetAgentsSurface() {
-  state = { open: false, view: { kind: "canvas" } };
+  state = { open: false, view: CANVAS, page: CANVAS };
   for (const l of listeners) l();
 }

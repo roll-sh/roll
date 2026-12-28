@@ -1286,7 +1286,7 @@ impl Session {
 
     pub(crate) fn drop_temp_objects(&mut self, all: bool) -> Result<()> {
         let held = self.state.notice_hold.replace(self.state.notice_hold.get() + 1);
-        let r = self.drop_temp_objects_quietly(all);
+        let r = super::ddl::keeping_extensions(|| self.drop_temp_objects_quietly(all));
         self.state.notice_hold.set(held);
         r
     }

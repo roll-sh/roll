@@ -121,15 +121,18 @@ pub struct Comparator {
     /// That side isn't the same in every row. What is no date or time there ends a change (a constant was looked at before).
     varies: [bool; 2],
     /// That side is a column of dates or times whose index is asked for the other, a number: one that says none ends a change.
-    pub key: Option<usize>,
+    pub key: [bool; 2],
     /// That side is a query's one value: beside a number its text is the number it begins with, and ends no change.
     pub query: [bool; 2],
 }
 
+/// (A long list has one for each value.)
+const _: () = assert!(size_of::<Comparator>() <= 104);
+
 impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
     pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
-        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()], key: None, query: [false; 2] }
+        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()], key: [false; 2], query: [false; 2] }
     }
 
     /// `x BETWEEN low AND high`: as the three are compared together. Numbers among texts make all of
@@ -172,13 +175,13 @@ impl Comparator {
             _ if t.is_string() || t.kind == Kind::Geometry => As::Str(t.collation),
             _ => As::Int,
         };
-        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2], key: None, query: [false; 2] }
+        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2], key: [false; 2], query: [false; 2] }
     }
 
     /// `None` when a side is NULL.
     pub fn compare(&self, a: &Value, b: &Value, env: &mut Env) -> Result<Option<Ordering>> {
-        if let Some(side) = self.key && env.writing && env.mode.strict {
-            let (number, its, column) = if side == 0 { (b, &self.b, &self.a) } else { (a, &self.a, &self.b) };
+        if self.key != [false; 2] && env.writing && env.mode.strict {
+            let (number, its, column) = if self.key[0] { (b, &self.b, &self.a) } else { (a, &self.a, &self.b) };
             says_a(column.kind, number, its, env)?;
         }
         // The cases a scan is made of.
@@ -306,22 +309,16 @@ fn fitting<T>(varies: bool, env: &mut Env, read: impl FnOnce(&mut Env) -> Result
     Ok(made)
 }
 
-/// A number that is looked for among dates or times has to be one, in a strict change. (0 is the zero date.)
+/// An integer that is looked for among dates or times has to be one, in a strict change.
 fn says_a(kind: Kind, v: &Value, t: &Type, env: &mut Env) -> Result<()> {
     if v.is_null() {
         return Ok(());
     }
     // (A year is the number it is there.)
     let t = if t.kind == Kind::Year { &Type::new(Kind::BigInt) } else { t };
-    if cast::to_f64(v, t, env)? == 0.0 {
-        return Ok(());
-    }
-    let said = std::mem::take(&mut env.warnings);
-    env.writing = false;
-    let made = if kind == Kind::Time { cast::to_time(v, t, env).map(|t| t.is_some()) } else { cast::to_datetime(v, t, env).map(|d| d.is_some()) };
-    env.writing = true;
-    let doubts = std::mem::replace(&mut env.warnings, said).count;
-    if made? && doubts == 0 {
+    let n = cast::to_i128(v, t, env)?;
+    let made = if kind == Kind::Time { i64::try_from(n).is_ok_and(|n| crate::temporal::time_of_number(n).is_some()) } else { crate::temporal::is_a_day(n) };
+    if made {
         return Ok(());
     }
     let what = match kind {
@@ -329,8 +326,7 @@ fn says_a(kind: Kind, v: &Value, t: &Type, env: &mut Env) -> Result<()> {
         Kind::Time => "time",
         _ => "datetime",
     };
-    let text = String::from_utf8_lossy(&cast::to_text(v, t, env)).into_owned();
-    Err(Error::new(1292, format!("Incorrect {what} value: '{text}'")))
+    Err(Error::new(1292, format!("Incorrect {what} value: '{n}'")))
 }
 
 fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) -> Result<crate::temporal::DateTime> {

@@ -79,22 +79,24 @@ impl Default for BrokerConfig {
 /// Queues of a waking vhost that open their logs at once.
 const RECOVER_PARALLEL: usize = 32;
 
-/// Count (and restore) one recovered queue.
-fn recovered(vh: &Arc<VHost>, r: Option<std::result::Result<(Result<crate::queue::QueueRef>, String), tokio::task::JoinError>>) -> usize {
-    match r {
-        Some(Ok((Ok(q), _))) => {
-            vh.restore_queue(q);
-            1
-        }
-        Some(Ok((Err(e), queue))) => {
-            warn!(vhost = %vh.name, %queue, error = %e, "failed to recover queue");
-            0
-        }
-        Some(Err(e)) => {
-            warn!(vhost = %vh.name, error = %e, "queue recovery panicked");
-            0
-        }
-        None => 0,
+/// A vhost that is waking up, for as long as this is held.
+struct Waking<'a>(&'a Broker, &'a str);
+
+impl<'a> Waking<'a> {
+    fn new(b: &'a Broker, name: &'a str) -> Self {
+        b.waking.lock().insert(name.into(), Vec::new());
+        Waking(b, name)
+    }
+
+    /// It's awake: what came in meanwhile. From now on changes are applied to it.
+    fn changes(self) -> Vec<(String, String)> {
+        self.0.waking.lock().remove(self.1).unwrap_or_default()
+    }
+}
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        self.0.waking.lock().remove(self.1);
     }
 }
 
@@ -244,6 +246,8 @@ pub struct Broker {
     vhosts: RwLock<HashMap<String, Arc<VHost>>>,
     /// Known vhosts that are currently unloaded (scaled to zero); loaded on first use.
     asleep: RwLock<HashMap<String, VHostInfo>>,
+    /// Vhosts that are waking up, with the changes that came in meanwhile (kind, key).
+    waking: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// One lock per vhost name: waking (or suspending) one vhost never waits for another's.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     users: RwLock<HashMap<String, User>>,
@@ -335,6 +339,7 @@ impl Broker {
             logs,
             vhosts: RwLock::default(),
             asleep: RwLock::default(),
+            waking: Mutex::default(),
             wake_locks: Mutex::default(),
             users: RwLock::default(),
             permissions: RwLock::default(),
@@ -508,7 +513,6 @@ impl Broker {
         }
         // Queues open their logs in parallel: waking a vhost costs about one log open, not one
         // per queue.
-        let mut n = 0;
         let mut starting = tokio::task::JoinSet::new();
         for (_, v) in m.list_vhost(kind::QUEUE, &vh.name).await? {
             let meta = QueueMeta {
@@ -522,18 +526,22 @@ impl Broker {
             };
             let generation = v["generation"].as_str().unwrap_or("0").to_string();
             if starting.len() >= RECOVER_PARALLEL {
-                n += recovered(vh, starting.join_next().await);
+                starting.join_next().await;
             }
             let vh = vh.clone();
-            starting.spawn(async move { (vh.start_queue(meta.clone(), &generation).await, meta.name) });
+            // One that can't be opened yet is there all the same.
+            starting.spawn(async move { crate::queue::unopened::open(&vh, meta, generation).await });
         }
-        while let Some(r) = starting.join_next().await {
-            n += recovered(vh, Some(r));
-        }
+        while starting.join_next().await.is_some() {}
         for (_, v) in m.list_vhost(kind::BINDING, &vh.name).await? {
             let dest_name = v["destination"].as_str().unwrap_or_default();
             let dest = match v["destination_type"].as_str() {
                 Some("exchange") => Dest::exchange(dest_name),
+                // Every declared queue is there by now, open or not.
+                _ if vh.queue(dest_name).is_none() => {
+                    warn!(vhost = %vh.name, queue = dest_name, "a binding to a queue that doesn't exist is left out");
+                    continue;
+                }
                 _ => Dest::queue(dest_name),
             };
             vh.restore_binding(Binding {
@@ -544,7 +552,8 @@ impl Broker {
             });
         }
         vh.gate.open();
-        info!(vhost = %vh.name, queues = n, "vhost recovered");
+        let (queues, unopened) = vh.queues().iter().fold((0, 0), |(n, u), q| (n + 1, u + q.shared.unopened.load(Ordering::Relaxed) as usize));
+        info!(vhost = %vh.name, queues, unopened, "vhost recovered");
         Ok(())
     }
 
@@ -580,6 +589,7 @@ impl Broker {
         let info = self.asleep.read().get(name).cloned()?;
         let t = std::time::Instant::now();
         let vh = VHost::new(Arc::downgrade(self), info);
+        let waking = Waking::new(self, name);
         if let Err(e) = self.recover_vhost(&vh).await {
             warn!(vhost = name, error = %e, "failed to wake vhost");
             return None;
@@ -587,6 +597,19 @@ impl Broker {
         vh.touch();
         self.asleep.write().remove(name);
         self.vhosts.write().insert(name.to_string(), vh.clone());
+        let changes = waking.changes();
+        if !changes.is_empty() {
+            // In a task of its own: whoever woke the vhost may be gone before the last is applied.
+            let (b, vhost) = (self.clone(), name.to_string());
+            let applied = tokio::spawn(async move {
+                for (kind, key) in changes {
+                    if let Err(e) = b.apply_change(&kind, &key).await {
+                        warn!(%vhost, %kind, error = %e, "failed to apply a change that came in while the vhost woke up");
+                    }
+                }
+            });
+            let _ = applied.await;
+        }
         info!(vhost = name, took_ms = t.elapsed().as_millis() as u64, "vhost woke up");
         Some(vh)
     }
@@ -1444,6 +1467,14 @@ impl Broker {
     pub async fn apply_change(self: &Arc<Self>, kind_name: &str, key: &str) -> anyhow::Result<()> {
         let current = self.meta.get(kind_name, key).await?;
         let parts = meta::split_key(key);
+        if matches!(kind_name, kind::EXCHANGE | kind::QUEUE | kind::BINDING)
+            && self.vhost(parts[0]).is_none()
+            && let Some(changes) = self.waking.lock().get_mut(parts[0])
+        {
+            // It may have read this already, or not.
+            changes.push((kind_name.into(), key.into()));
+            return Ok(());
+        }
         match kind_name {
             kind::VHOST => match current {
                 Some(v) => {
@@ -1598,8 +1629,7 @@ impl Broker {
                             created_at,
                         };
                         let generation = v["generation"].as_str().unwrap_or("0").to_string();
-                        let q = vh.start_queue(meta, &generation).await?;
-                        vh.restore_queue(q);
+                        crate::queue::unopened::open(&vh, meta, generation).await;
                         // Bindings declared before the queue reached us.
                         let prefix = format!("{}\u{1f}", vh.name);
                         for (k, b) in self.meta.list(kind::BINDING).await? {

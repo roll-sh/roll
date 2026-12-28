@@ -39,9 +39,10 @@ WITH members AS (
   LEFT JOIN pg_shdepend o ON o.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND o.classid = d.classid AND o.objid = d.objid
     AND o.objsubid = 0 AND o.refclassid = 'pg_authid'::regclass AND o.deptype = 'o'
   WHERE d.objid >= 16384
-    -- (An array type and a table's row type go with the type and the table.)
+    -- (An array type and a table's row type go with the type and the table: without the table, the type was added by itself.)
     AND NOT (d.classid = 'pg_type'::regclass AND EXISTS (SELECT FROM pg_type t LEFT JOIN pg_class c ON c.oid = t.typrelid
-      WHERE t.oid = d.objid AND (c.relkind <> 'c' OR EXISTS (SELECT FROM pg_type b WHERE b.typarray = t.oid))))
+      WHERE t.oid = d.objid AND (EXISTS (SELECT FROM pg_type b WHERE b.typarray = t.oid) OR c.relkind <> 'c' AND EXISTS (
+        SELECT FROM pg_depend r WHERE (r.classid, r.objid, r.refclassid, r.refobjid, r.deptype) = ('pg_class'::regclass, c.oid, d.refclassid, d.refobjid, 'e')))))
 ), uses AS (
   SELECT 'pg_cast'::regclass AS class, oid, 'pg_type'::regclass AS on_class, unnest(ARRAY[castsource, casttarget]) AS used FROM pg_cast
   UNION ALL SELECT 'pg_foreign_data_wrapper'::regclass, oid, 'pg_proc'::regclass, fdwhandler FROM pg_foreign_data_wrapper
@@ -52,6 +53,7 @@ SELECT extname AS extension, object, format('ALTER EXTENSION %s DROP %s;', extna
 FROM members m
 WHERE :all <> 0 OR schema <> home OR owner NOT IN (extowner, 10)
    OR kind IN ('table', 'sequence', 'materialized view', 'foreign table', 'server', 'schema', 'collation', 'conversion', 'event trigger')
+   OR classid = 'pg_type'::regclass AND EXISTS (SELECT FROM pg_type t JOIN pg_class c ON c.oid = t.typrelid WHERE t.oid = objid AND c.relkind <> 'c')
    OR kind IN ('cast', 'foreign-data wrapper', 'access method') AND NOT EXISTS (
      SELECT FROM uses u JOIN members o ON o.ext = m.ext AND o.schema = o.home AND o.classid = u.on_class AND o.objid = u.used WHERE u.class = m.classid AND u.oid = m.objid)
 ORDER BY extname COLLATE "C", object COLLATE "C";

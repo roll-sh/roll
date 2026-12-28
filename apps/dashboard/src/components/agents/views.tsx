@@ -3,6 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { AgentsServices } from "@/lib/agents-services";
 import type { AgentsData } from "@/lib/agents-store";
 import {
+  allView,
+  byMachine,
+  DEFAULT_VIEWS,
   addView,
   ALL,
   directionOf,
@@ -92,6 +95,22 @@ export interface CanvasViews {
   setDisplay: (display: Display) => void;
   togglePin: (kind: PinKind, id: string, exists?: (p: Pin) => boolean) => void;
   resize: (p: Pin, w: number, h: number) => void;
+  /** The canvas is one of the space's places: what that leaves, on top of `filter`. */
+  only?: ViewFilter;
+}
+
+/** What waits on you, what runs, the machines, one machine or one project filling the canvas. It looks as All does (its order, pins and display) with a frame and a filter of its own. */
+export interface CanvasPlace {
+  /** Its page's kind, or `m:…` and `p:…`. */
+  key: string;
+  name: string;
+  only: ViewFilter;
+  /** What it settles of the display, whatever All's says. */
+  display?: Partial<Display>;
+  /** Whether a pin is something there. */
+  has: (p: Pin) => boolean;
+  /** Back to everything: another view was picked. */
+  leave: () => void;
 }
 
 /**
@@ -100,11 +119,11 @@ export interface CanvasViews {
  * another device's save arrives as a newer `revision` on the stream and loads, unless an edit of
  * ours is about to go out. Which view shows is per device.
  */
-export function useCanvasViews(canvas: AgentsServices["canvas"] | undefined, owner: string, revision: number): CanvasViews {
+export function useCanvasViews(canvas: AgentsServices["canvas"] | undefined, owner: string, revision: number, place?: CanvasPlace): CanvasViews {
   const [doc, setDoc] = useState<CanvasDoc>(() => loadDoc(owner));
   const docRef = useRef(doc);
   const [currentId, setCurrentId] = useState(() => loadCurrentView(owner));
-  const [draft, setDraft] = useState<ViewFilter>({});
+  const [drafts, setDrafts] = useState<{ all: ViewFilter; place?: string; there: ViewFilter }>({ all: {}, there: {} });
   const known = useRef(0);
   const pending = useRef<{ timer: ReturnType<typeof setTimeout>; doc: CanvasDoc } | null>(null);
   const canvasRef = useRef(canvas);
@@ -166,19 +185,31 @@ export function useCanvasViews(canvas: AgentsServices["canvas"] | undefined, own
   );
 
   // Kept while the document is (All is made afresh each time): the canvas renders again only for a change.
-  const current = useMemo(() => viewById(doc, currentId), [doc, currentId]);
+  const at = place?.key;
+  const current = useMemo(() => {
+    if (!place) return viewById(doc, currentId);
+    const all = allView(doc);
+    return { ...all, id: place.key, name: place.name, pins: all.pins.filter(place.has), display: { ...all.display, ...place.display } };
+  }, [doc, currentId, place]);
+  const leave = place?.leave;
   const select = useCallback(
     (id: string) => {
       setCurrentId(id);
       saveCurrentView(owner, id);
+      leave?.();
     },
-    [owner],
+    [owner, leave],
   );
-  const id = current.id;
+  // What's changed in a place is changed on All.
+  const id = at ? ALL : current.id;
+  const draft = !at ? drafts.all : drafts.place === at ? drafts.there : NO_FILTER;
+  const setDraft = useCallback((f: ViewFilter) => setDrafts((d) => (at ? { ...d, place: at, there: f } : { ...d, all: f })), [at]);
   const filter = id === ALL ? draft : current.filter;
-  const setFilter = useCallback((f: ViewFilter) => (id === ALL ? setDraft(f) : update((d) => setViewFilter(d, id, f))), [id, update]);
+  const setFilter = useCallback((f: ViewFilter) => (id === ALL ? setDraft(f) : update((d) => setViewFilter(d, id, f))), [id, update, setDraft]);
+  const only = place?.only;
   const saveAs = useCallback(
-    (name: string, f: ViewFilter) => {
+    (name: string, picked: ViewFilter) => {
+      const f = { ...picked, ...only };
       const vid = newViewId();
       let made = false;
       update((d) => {
@@ -191,10 +222,18 @@ export function useCanvasViews(canvas: AgentsServices["canvas"] | undefined, own
       if (id === ALL) setDraft({});
       select(vid);
     },
-    [update, select, id],
+    [update, select, id, only, setDraft],
   );
   const setOrder = useCallback((o: Order) => update((d) => setViewOrder(d, id, o)), [id, update]);
-  const setDisplay = useCallback((display: Display) => update((d) => setViewDisplay(d, id, display)), [id, update]);
+  const fixed = place?.display;
+  const setDisplay = useCallback(
+    (display: Display) =>
+      update((d) => {
+        const was = viewById(d, id).display;
+        return setViewDisplay(d, id, { ...display, ...(fixed && Object.fromEntries(Object.keys(fixed).map((k) => [k, was[k as keyof Display]]))) });
+      }),
+    [id, update, fixed],
+  );
   const togglePin = useCallback(
     (kind: PinKind, target: string, exists?: (p: Pin) => boolean) =>
       update((d) => (isPinned(viewById(d, id), kind, target) ? unpin(d, id, kind, target) : pin(d, id, kind, target, exists))),
@@ -203,10 +242,12 @@ export function useCanvasViews(canvas: AgentsServices["canvas"] | undefined, own
   const resize = useCallback((p: Pin, w: number, h: number) => update((d) => resizePin(d, id, p.kind, p.id, w, h)), [id, update]);
   const views = useMemo(() => viewsOf(doc), [doc]);
   return useMemo(
-    () => ({ doc, views, current, filter, select, setFilter, saveAs, update, setOrder, setDisplay, togglePin, resize }),
-    [doc, views, current, filter, select, setFilter, saveAs, update, setOrder, setDisplay, togglePin, resize],
+    () => ({ doc, views, current, filter, select, setFilter, saveAs, update, setOrder, setDisplay, togglePin, resize, only }),
+    [doc, views, current, filter, select, setFilter, saveAs, update, setOrder, setDisplay, togglePin, resize, only],
   );
 }
+
+const NO_FILTER: ViewFilter = {};
 
 const typing = (el: Element | null) => !!el && ((el as HTMLElement).isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || !!el.closest(".xterm"));
 
@@ -249,14 +290,20 @@ export function ViewsBar({
   phone,
   focused,
   reveal,
+  title,
+  place,
 }: {
+  /** The canvas is one of the space's places: which, and its controls, in the tabs' place. */
+  place?: ReactNode;
+  /** In the dashboard: what All is called there. What waits and runs have pages of their own, so their views aren't tabs. */
+  title?: string;
   views: CanvasViews;
   data: AgentsData;
   bots?: SandboxBots;
   active: boolean;
   phone: boolean;
-  /** The project filling the canvas: a chip that lets go of it. */
-  focused?: { id: string; name: string; clear: () => void };
+  /** The project filling the canvas. */
+  focused?: string;
   /** Bring a card into view (↓ / Enter from the filter field goes to the first result). */
   reveal?: (key: string) => void;
 }) {
@@ -272,25 +319,31 @@ export function ViewsBar({
   const bar = useRef<HTMLDivElement>(null);
   const now = Date.now();
   const onAll = v.current.id === ALL;
-  const draftActive = onAll && !isEmptyFilter(v.filter);
-  // A project's space or a filter to save takes room in the row: the rest folds sooner.
-  const crowded = !!focused || draftActive;
+  // The machines alone: there's no list or board of them.
+  const cards = v.current.id === "machines";
+  const draft = onAll || !!v.only;
+  const draftActive = draft && !isEmptyFilter(v.filter);
+  // A filter to save takes room in the row: the rest folds sooner.
+  const crowded = draftActive;
   const tight = crowded ? TIGHT.crowded : TIGHT.plain;
 
-  const { views, select } = v;
+  const { select } = v;
   const currentId = v.current.id;
+  const views = useMemo(() => (title ? v.views.filter((x) => x.id === currentId || !hasPage(x)).map((x) => (x.id === ALL ? { ...x, name: title } : x)) : v.views), [title, v.views, currentId]);
+  // Only All: its name, not one tab alone.
+  const alone = !!title && views.length === 1;
   const counts = new Map<string, { count: number; label: string }>();
   for (const view of views) {
     if (view.id === ALL || !threadFilter(view.filter)) continue;
     const threads = countView(data, view.filter, now);
-    const matches = bots && !(focused && currentId === view.id) ? botsInView(data, bots, view.filter, view.display, now).count : 0;
+    const matches = bots ? botsInView(data, bots, view.filter, view.display, now).count : 0;
     if (!threads && !matches) continue;
     const label = [threads && `${threads} thread${threads === 1 ? "" : "s"}`, matches && `${matches} bot${matches === 1 ? "" : "s"}`].filter(Boolean).join(", ");
     counts.set(view.id, { count: threads + matches, label });
   }
   const { setDisplay } = v;
   const shownDisplay = v.current.display;
-  const filterLabel = bots?.size && layoutOf(shownDisplay) === "canvas" && !shownDisplay.group && !focused ? "Filter threads and bots" : "Filter threads";
+  const filterLabel = bots?.size && layoutOf(shownDisplay) === "canvas" && !focused ? "Filter threads and bots" : "Filter threads";
   const setLayout = useCallback(
     (l: Layout) => {
       setDisplay(withLayout(shownDisplay, l));
@@ -320,7 +373,7 @@ export function ViewsBar({
   }, [currentId]);
   // ↓ / Enter in the filter field: the first card it shows.
   const toResults = () => {
-    const card = firstShownCard(bar.current?.parentElement ?? document);
+    const card = firstShownCard((!title && bar.current?.parentElement) || document);
     if (!card) return false;
     (card.querySelector<HTMLElement>("[data-bot-chat], [data-drag][tabindex='0']") ?? card).focus({ preventScroll: true });
     if (card.dataset.key) reveal?.(card.dataset.key);
@@ -340,7 +393,7 @@ export function ViewsBar({
       else if (e.key === "]" && i < views.length - 1) select(views[i + 1].id);
       else if (e.key === "/") field.current?.focus();
       // The shelf: settled, snoozed and archived conversations (the focused project's, if one fills the canvas).
-      else if (e.shiftKey && e.code === "KeyS") openShelf(focused?.id ?? null);
+      else if (e.shiftKey && e.code === "KeyS") openShelf(focused ?? null);
       // ⇧C ⇧L ⇧B: the view as the canvas, a list or a board.
       else if (e.shiftKey && LAYOUT_KEYS[e.code]) setLayout(LAYOUT_KEYS[e.code]);
       // F: "Focus a project…", as the palette's row says.
@@ -350,7 +403,7 @@ export function ViewsBar({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, views, select, v.current.id, focused?.id, setLayout]);
+  }, [active, views, select, v.current.id, focused, setLayout]);
 
   // The shown tab stays in view in a bar that scrolls.
   useEffect(() => {
@@ -364,14 +417,15 @@ export function ViewsBar({
   // One line while it fits. Two on a phone when more comes in (a project's space, a filter to save), and beside a conversation or
   // settings that leave the canvas narrow: nothing is cut or out of reach.
   return (
-    <div ref={bar} data-crowded={crowded || undefined} className="group/views @container/views chrome-in relative z-10 shrink-0 border-b border-line px-2" data-nodrag>
+    <div ref={bar} data-crowded={crowded || undefined} className={`group/views @container/views chrome-in relative z-10 shrink-0 ${title ? "min-w-0 flex-1 pl-2" : "border-b border-line px-2"}`} data-nodrag>
       <div className={`flex h-[43px] items-center gap-1 max-sm:h-auto max-sm:min-h-[43px] max-sm:flex-wrap max-sm:py-1 ${tight.line}`}>
       {/* The tabs alone are the tablist (a tablist holds only tabs); the other-views menu and New view
           sit just after it, so they stay in reach however many views scroll. */}
+      {place ?? (
       <div className={`relative flex min-w-36 flex-[1_1_auto] items-center gap-0.5 sm:mr-1 ${tight.min}`}>
       <div ref={tabs} role="tablist" aria-label="Canvas views" className="relative flex min-w-0 shrink items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
         {/* The selected tab's raised look slides from tab to tab (it scrolls with them). */}
-        <SlidingThumb selector="[data-tab][data-selected]" className="rounded-md border border-line-2 bg-panel-2 shadow-card inset-shadow-highlight" />
+        {!alone && <SlidingThumb selector="[data-tab][data-selected]" className="rounded-md border border-line-2 bg-panel-2 shadow-card inset-shadow-highlight" />}
         {views.map((view, i) => {
           const selected = view.id === v.current.id;
           const badge = counts.get(view.id);
@@ -394,7 +448,7 @@ export function ViewsBar({
               key={view.id}
               data-tab
               data-selected={selected || undefined}
-              className={`group/tab relative flex shrink-0 items-center rounded-md border border-transparent transition-colors duration-150 ${selected ? "text-fg" : `text-muted hover:bg-fg/[0.04] hover:text-fg ${waiting && count ? (focused && draftActive ? "@max-[560px]/views:hidden" : "@max-[200px]/views:hidden") : tight.hidden}`} ${dragging === view.id ? "opacity-50" : ""}`}
+              className={`group/tab relative flex shrink-0 items-center rounded-md border border-transparent transition-colors duration-150 ${selected ? "text-fg" : `text-muted hover:bg-fg/[0.04] hover:text-fg ${waiting && count ? "@max-[200px]/views:hidden" : tight.hidden}`} ${dragging === view.id ? "opacity-50" : ""}`}
               draggable={view.id !== ALL}
               onDragStart={(e) => {
                 setDragging(view.id);
@@ -487,26 +541,10 @@ export function ViewsBar({
           </button>
         )}
       </div>
+      )}
       {/* Short of room (a conversation open beside it), the filter gives way before the tabs and their +; the buttons never
           leave the row. A group of its own only as the second line; else in the row itself, so it can give way there. */}
       <div className={`ml-auto flex min-w-0 flex-wrap items-center justify-end gap-0.5 sm:contents ${tight.group} sm:@max-[200px]/views:hidden`}>
-        {focused && (
-          // Inside a project's space: the way back out, as a breadcrumb.
-          // The project's name never gives way: "All projects" does first (its × does the same).
-          <nav aria-label="Where the canvas is" className="fade-in flex h-7 max-w-80 shrink-0 items-center gap-1 rounded-md border border-line-2 bg-panel-2 pr-0.5 pl-1 text-[12px] text-fg inset-shadow-highlight">
-            <button onClick={focused.clear} title="Every project (Esc)" className="flex sm:@max-[560px]/views:hidden h-6 min-w-0 items-center gap-1.5 rounded px-1 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
-              <FocusIcon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden />
-              <span className="truncate max-sm:sr-only @max-[840px]/views:sr-only">All projects</span>
-            </button>
-            <ChevronRight className="size-3 shrink-0 text-subtle sm:@max-[560px]/views:hidden" aria-hidden />
-            <span className="max-w-48 shrink-0 truncate max-sm:max-w-40 sm:@max-[700px]/views:max-w-18 sm:@max-[560px]/views:max-w-16 sm:@max-[560px]/views:pl-1" aria-current="page">
-              {focused.name}
-            </span>
-            <button onClick={focused.clear} title="Show every project (Esc)" aria-label={`Stop focusing ${focused.name}`} className="grid size-6 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg">
-              <X className="size-3" />
-            </button>
-          </nav>
-        )}
         {/* Left of the field, so the field stays where it is as they appear. */}
         {draftActive && (
           <div className="flex items-center gap-0.5 sm:contents">
@@ -547,10 +585,10 @@ export function ViewsBar({
         )}
         {/* A phone's second line takes them together, never one alone. */}
         <div className={`flex items-center gap-0.5 sm:contents max-sm:[&>button]:px-1.5 ${tight.group} ${tight.small}`}>
-          <LayoutSwitch layout={layoutOf(shownDisplay)} onChange={setLayout} />
-          <ShelfControl data={data} focused={focused?.id ?? null} phone={phone} />
-          <DisplayMenu display={v.current.display} phone={phone} onChange={v.setDisplay} />
-          <MachineRoleFilter data={data} filter={v.filter} onChange={v.setFilter} />
+          {!cards && <LayoutSwitch layout={layoutOf(shownDisplay)} onChange={setLayout} />}
+          <ShelfControl data={data} focused={focused ?? null} phone={phone} />
+          <DisplayMenu grouping={!v.only || !byMachine(shownDisplay)} display={v.current.display} phone={phone} onChange={v.setDisplay} />
+          {!v.only?.machines && !v.only?.projects && <MachineRoleFilter data={data} filter={v.filter} onChange={v.setFilter} />}
           <button
             onClick={() => setEditor((e) => (e ? null : { mode: "edit" }))}
             aria-expanded={!!editor}
@@ -573,7 +611,7 @@ export function ViewsBar({
             <FilterEditor
               key={v.current.id}
               data={data}
-              mode={editor.mode === "new" ? "new" : onAll ? "draft" : "edit"}
+              mode={editor.mode === "new" ? "new" : draft ? "draft" : "edit"}
               name={editor.mode === "new" ? "" : v.current.name}
               filter={v.filter}
               onChange={editor.mode === "new" ? undefined : v.setFilter}
@@ -590,6 +628,8 @@ export function ViewsBar({
   );
 }
 
+/** A built-in view the owner hasn't changed: its page says the same. */
+const hasPage = (v: CanvasViews["current"]) => DEFAULT_VIEWS.some((d) => d.id === v.id && !v.pins.length && JSON.stringify(d.filter) === JSON.stringify(v.filter));
 const threadFilter = (f: ViewFilter) => !!(f.status?.length || f.providers?.length || f.text?.trim());
 const filterCount = (f: ViewFilter) => (f.machines?.length ?? 0) + (f.roles?.length ?? 0) + (f.tags?.length ?? 0) + (f.projects?.length ?? 0) + (f.status?.length ?? 0) + (f.providers?.length ?? 0) + (f.text?.trim() ? 1 : 0);
 
@@ -603,11 +643,11 @@ const HIDE_LABEL: Record<Hideable, { label: string; hint: string }> = {
  * Linear's display options for the view showing (saved with it, so every device agrees): which way
  * it grows (this screen's; a phone keeps its own), density, grouping, and what's shown.
  */
-function DisplayMenu({ display, phone, onChange }: { display: Display; phone: boolean; onChange: (d: Display) => void }) {
+function DisplayMenu({ display, grouping, phone, onChange }: { /** Whether what it's arranged by is a choice here. */ grouping: boolean; display: Display; phone: boolean; onChange: (d: Display) => void }) {
   const direction = directionOf(display, phone);
   const set = (patch: Partial<Display>) => onChange({ ...display, ...patch });
   const hidden = new Set(display.hide ?? []);
-  const changed = !isDefaultDisplay(display);
+  const changed = !isDefaultDisplay(grouping ? display : { ...display, group: undefined });
   return (
     <Popover>
       <PopoverTrigger
@@ -650,17 +690,19 @@ function DisplayMenu({ display, phone, onChange }: { display: Display; phone: bo
             ]}
           />
         </DisplayRow>
-        <DisplayRow label="Grouping">
-          <Segmented
-            label="Grouping"
-            value={display.group ?? "machine"}
-            onChange={(g) => set({ group: g === "project" ? "project" : undefined })}
-            options={[
-              { value: "machine", label: "Machine", title: "Machines, then their projects" },
-              { value: "project", label: "Project", title: "Projects as the anchors" },
-            ]}
-          />
-        </DisplayRow>
+        {grouping && (
+          <DisplayRow label="Grouping">
+            <Segmented
+              label="Grouping"
+              value={display.group ?? "project"}
+              onChange={(g) => set({ group: g === "machine" ? "machine" : undefined })}
+              options={[
+                { value: "project", label: "Project", title: "Projects, each with its agents" },
+                { value: "machine", label: "Machine", title: "Machines, then the projects on them" },
+              ]}
+            />
+          </DisplayRow>
+        )}
         <div className="border-t border-line pt-2.5" role="group" aria-label="Show">
           <p className="mb-1.5 text-[11px] font-medium tracking-wide text-subtle uppercase">Show</p>
           {HIDEABLE.map((h) => (

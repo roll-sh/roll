@@ -223,7 +223,8 @@ pub(crate) struct Engine {
     timed_out_channels: HashSet<ChannelId>,
     next_timeout_check: Instant,
     deleted: bool,
-    stopped: bool,
+    /// Who asked it to stop: told once the log isn't touched any more.
+    stopped: Option<oneshot::Sender<()>>,
     /// Ready keys of messages published with a TTL of 0 in this batch: unless a consumer takes
     /// them right away they expire (RabbitMQ semantics).
     zero_ttl: Vec<(u8, u64)>,
@@ -303,7 +304,7 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Option<Arc<dyn Log
         timed_out_channels: HashSet::new(),
         next_timeout_check: Instant::now() + CONSUMER_TIMEOUT_CHECK,
         deleted: false,
-        stopped: false,
+        stopped: None,
         zero_ttl: Vec::new(),
     };
     engine.recover().await?;
@@ -442,7 +443,7 @@ impl Engine {
                 Woke::Settles => {
                     self.take_settles().await;
                     self.after_batch().await;
-                    if self.deleted || self.stopped {
+                    if self.deleted || self.stopped.is_some() {
                         break;
                     }
                     continue;
@@ -450,7 +451,7 @@ impl Engine {
                 Woke::Letter((seq, a)) => {
                     self.letter_arrived(seq, a);
                     self.after_batch().await;
-                    if self.deleted || self.stopped {
+                    if self.deleted || self.stopped.is_some() {
                         break;
                     }
                     continue;
@@ -458,7 +459,7 @@ impl Engine {
                 Woke::Timer | Woke::Opened => {
                     self.on_timer();
                     self.after_batch().await;
-                    if self.deleted || self.stopped {
+                    if self.deleted || self.stopped.is_some() {
                         break;
                     }
                     continue;
@@ -468,7 +469,7 @@ impl Engine {
             self.take_settles().await;
             self.handle(cmd).await;
             let mut n = 0;
-            while n < BATCH && !self.deleted && !self.stopped {
+            while n < BATCH && !self.deleted && self.stopped.is_none() {
                 match rx.try_recv() {
                     Ok(cmd) => {
                         self.take_settles().await;
@@ -478,9 +479,12 @@ impl Engine {
                 }
                 n += 1;
             }
+            if self.stopped.is_some() {
+                break;
+            }
             self.take_settles().await;
             self.after_batch().await;
-            if self.deleted || self.stopped {
+            if self.deleted || self.stopped.is_some() {
                 break;
             }
         }
@@ -497,6 +501,9 @@ impl Engine {
             while let Ok(cmd) = rx.try_recv() {
                 self.reject_after_delete(cmd);
             }
+        }
+        if let Some(asked) = self.stopped.take() {
+            let _ = asked.send(());
         }
     }
 
@@ -798,8 +805,7 @@ impl Engine {
                 for c in self.consumers.drain(..) {
                     c.spec.sink.cancelled(&c.spec.tag);
                 }
-                self.stopped = true;
-                let _ = reply.send(());
+                self.stopped = Some(reply);
             }
         }
     }
@@ -1113,7 +1119,7 @@ impl Engine {
         if oldest_live <= first {
             return false;
         }
-        if let Ok(f) = log.truncate_prefix(oldest_live).await
+        if let Some(Ok(f)) = super::cut(log.as_ref(), &self.shared, oldest_live).await
             && f != first
         {
             self.shared.log_bytes.store(log.bytes(), Ordering::Relaxed);

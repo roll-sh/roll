@@ -156,7 +156,7 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   curves, not the layout's orthogonal edges: they join two columns, they aren't part of the tree.
 - **Labels:** only for what needs attention ("connecting…", "disconnecting…", "couldn't join"): in
   the gap between the column and the machines, a mono 11px pill on `bg-canvas` with a hairline, pushed apart where
-  two meet and hidden when the canvas is zoomed out (`data-brief`). Pending ones shimmer. A line
+  two meet, at every zoom. Pending ones shimmer. A line
   that's on has none: what it carries ("claude and codex", "claude, codex and 3 more", whole words
   only) shows on hover beside its Disconnect.
 - **Dragging a port:** a dashed accent curve follows the pointer, with a glass hint behind it
@@ -235,20 +235,14 @@ The rules are in agents.md, "Canvas" › "At scale". How it looks:
   (none over a plan), a plan folded to three lines with "Show the whole plan", the buttons in reach. The fold card is a cell of the same size, its project's last: "15 more
   threads", its summary and the newest two titles, two sheets under it.
 - **Card tools** float above the card's top-right corner on the popover fill, never over its status.
-- **Far out**: never bigger type. Below 55 % (`[data-brief]`) a card keeps its frame, identity
-  (tile whole, edge, header tint, status strip, a plan's box), title and status marks; each other
-  row is a bar as long as its text in the row's own colour at 42 % (`data-line`: a failed line is a
-  red bar, a waiting pill an accent one), a row of chips is filled bars, each whole (`data-chips`),
-  and buttons, inputs, radios, icons, lone dots and chip outlines go (hidden, so sizes hold). Below
-  40 % (`[data-greek]`) a card is its frame, its identity, its marks and its title as one even bar
-  per line, as long as the line (`--fg` at 22 %, 28 % in light mode, a band 0.62 em high, cut per
-  line in both engines). Waiting, busy and failed cards draw their tone 1 px inside the border below
-  55 %, 2 px below 40 % and 3 px below 30 % (about a screen pixel); below 40 % only waiting and
-  failed keep it (80 running cards far out read as a sea of blue; running still shows in its
-  section's dot and the minimap); a section header keeps its dot.
-  In light mode the frames go to `--fg` 26 % below 55 % and 38 % below 40 % (faint, an identity edge
-  alone read as a "["), and done text mixes `--ok` with `--fg` for contrast. The identity edge
-  widens to 6 px world below 40 % and 10 px below 30 %, so it stays about 2 screen px.
+- **Far out**: never bigger type, and never bars for text (the user's rule: a sharp display still
+  reads it). Every word, chip, button and icon stays at every zoom, shrinking with its card. Only the
+  frames get firmer, so cards keep their edges: waiting, busy and failed cards draw their tone 1 px
+  inside the border below 55 % (`[data-brief]`), 2 px below 40 % (`[data-greek]`) and 3 px below 30 %
+  (`[data-far]`), about a screen pixel; below 40 % only waiting and failed keep it (80 running cards
+  far out read as a sea of blue; running still shows in its section's dot and the minimap). In light
+  mode the frames go to `--fg` 26 % below 55 % and 38 % below 40 %. The identity edge widens to 6 px
+  world below 40 % and 10 px below 30 %, so it stays about 2 screen px.
 - **Minimap**: 168 × 112, glass like the zoom bar, 12 px above it; blocks are `--muted` for
   machines and projects, the line colour for the rest, accent for requests and busy work; the
   frame is a 1 px `--fg` line at 55 %. Each axis is scaled on its own to fill the box (never more
@@ -309,7 +303,40 @@ state, or draw a project's logo inline (only in an `<img>`).
 
 ## Chrome
 
-- **Header (48px):** flush on the base, with no rule under it. It holds the sidebar toggle, the
+- **The space** (the dashboard on a desktop; it's called Workspaces, `SPACE` in `lib/agents-surface.ts`).
+  Opening it slides the dashboard's sidebar to its own places (`space-sidebar.tsx`), and "Home" slides
+  back. It has, top to bottom: Everything (the canvas), Needs you (accent count), Running, Machines and
+  Automations; the projects, each with its threads (its name opens its place, its arrow folds
+  it); the sandboxes and your computers, each a row with its state, and wake, new agent and "…" on
+  hover (`space-lists.tsx`); and Tools (model access,
+  integrations, shared links, settings), folded in a low window with the gear still in reach. The page
+  puts its lists in the sidebar through a slot (`lib/agents-space.ts`), so the sidebar never loads the
+  agents' client.
+- **The space's places** (`space-place.tsx`): every page is the canvas with only what it's about, never
+  a list page (the user's rule). Needs you has the threads waiting on you with their requests, answered
+  in place; Running the ones working; Machines every machine beside the model access cards, with its
+  projects (no threads), the ones with work first;
+  one machine its access, projects, threads and terminals; one project (`/dashboard/agents/project/<id>`)
+  its machine, threads by state and terminals. A card, or a name in the sidebar, goes into its place.
+  In a place the views bar has the way back, the name, how it's doing and its controls (Stop or Wake,
+  a terminal, "…") where the views' tabs were; Escape goes one up. A conversation, settings or
+  automations open beside it, and closing them returns to it. Needs you and Running fit themselves again
+  as work comes and goes and remember no frame. The built-in Waiting and Running views aren't in the
+  bar: they are places.
+- **Everything is by project** (the user's rule): a project's card says which machine it's on, its
+  threads beside it. Everything has everything, read left to right: model access, the machines it
+  serves, the projects on each, their agents.
+- **Which machine, through what** (the user's rule: never a card connected to nothing). A project is
+  joined to its machine by a line in the project's colour, on every page, so Needs you, Running and a
+  project's own page show the machines their projects run on and the access cards those go through. A
+  machine's card says it in words too: "via Model gateway, CLIProxyAPI" (`ViaChips`; each goes to its
+  card, red when it couldn't join, dashed while it joins), or "Its own sign-ins". Pointing at a card
+  draws its lines firmer.
+- **What's open is known** (`where.ts`): the tab's title names it, a bot asked beside it is told
+  (bots.md §10.2), and the prompt bar says the project ("What should the agents get done in roll?").
+- The space's sidebar has the Bots section too, above its lists. It scrolls as one, from Home to the
+  last project, as every sidebar does; Tools stay at its foot, over the account.
+- **Header (48px; phones and the desktop app's window):** flush on the base, with no rule under it. It holds the sidebar toggle, the
   Horizon mark (22px, the shared state), "Agents" (14px, weight 590), a divider, the status
   (a dot plus "2 running"), and an accent pill with the waiting count. A small uppercase
   "Demo" tag shows in the demo. On the right: the palette field (a hairline field with a ⌘K
@@ -338,18 +365,17 @@ state, or draw a project's logo inline (only in an `<img>`).
   the row. The roll project a project is in sits at the end of its branch line. Shared projects have
   one card with an edge from each machine. The extra lines run in the gap between columns.
 - **Keyboard focus on the canvas:** a focused card gets the 2px accent outline offset by 2px,
-  like any focus; the focus-a-project chip is a raised chip (`bg-panel-2`, highlight) in the
-  views bar with the project's name and an ×.
+  like any focus.
 - **Canvas panel:** `mx-2 mb-2 rounded-xl border border-line bg-canvas`. On a phone it's full
   bleed.
 - **Zoom bar:** glass, `rounded-[10px]`, `shadow-pop`, highlight, 28px buttons, the zoom in
   tabular mono. Fit (`fitPlan`, `fitTo`) shows everything if that reads at 55 % or more (a phone
-  100 %); else, framed from the top, it zooms out as far as 55 % (never further on its own: below it details turn to bars) to keep
+  100 %); else, framed from the top, it zooms out as far as 55 % (never further on its own: below it details are too small for most screens) to keep
   everything running, waiting on you or failed in view, clear of the prompt bar and the minimap's
   corner, and no card ends just above the bar. The layout is planned for that zoom (`planWraps`)
   with constraints first (see "The canvas at scale"). Fit again, when the first couldn't show
   everything, lays the canvas out for everything at once and frames it (a phone stops at 55 %:
-  two columns of titles, never bars); when everything shows, it only refits. Zooming never lays
+  two columns); when everything shows, it only refits. Zooming never lays
   the canvas out again: cards keep the size they have at full detail while zoomed out.
 - **The layout-quality checker** (`apps/dashboard/scripts/canvas-check.mjs`): after any change to
   the canvas's layout, Fit, cards' sizes or chrome over the canvas, run it. It loads a matrix of
@@ -402,13 +428,15 @@ state, or draw a project's logo inline (only in an `<img>`).
   subtle line; the dash goes accent on hover and focus), which opens "Add a machine". An empty view is one calm sentence with a text link back.
 
 - **The sidebar** (`components/workspace/sidebar.tsx`, 240px) is as little as it can be: the logo,
-  the org and a search icon (⌘K); Home, Inbox and Agents (32px, 13px, 16px icons); then two
+  the org and a search icon (⌘K); Home, Inbox and Workspaces (32px, 13px, 16px icons); then two
   sections, Bots and Projects, each an 11px subtle heading with a +
   (`components/workspace/side-section.tsx`). Everything the viewer has is in them: no "N more", no
   picker of what shows. A heading's click folds its section (kept per browser), and folded it still
   shows the row the viewer is in and a dot when something in it needs them. The account on one line.
-  Every name starts on the same line: icons sit in a 26px slot, a bot's face width. The sections
-  share one scroller that fades out over its last 20px. The month's spend is on Home and in the
+  Every name starts on the same line: icons sit in a 26px slot, a bot's face width. Everything
+  between the logo's line and the account scrolls as one (`SideScroll`, the user's request), Home and
+  Inbox too, here and in an opened thing's places; it fades out over its last 20px, and at the top
+  once it has moved, and the next page's sidebar starts where this one was. The month's spend is on Home and in the
   account's menu; here, one danger line only when a payment failed or the usage ran out. Before
   adding a row, a count or a second line here, find where else it belongs.
 - **Projects:** rows the height of a bot's (36px), the icon at 24px, the name at 13px/medium, and at

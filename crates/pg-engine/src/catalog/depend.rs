@@ -2533,9 +2533,10 @@ impl Walk<'_> {
             }
             match d.kind {
                 // A member of the extension whose script is running may go (its update
-                // scripts drop objects of their own).
+                // scripts drop objects of their own), and a session's temporary object at its end.
                 'e' if other.0 == EXTENSION
-                    && crate::session::ddl::extension::creating_extension() == Some(other.1) => {}
+                    && (crate::session::ddl::extension::creating_extension() == Some(other.1)
+                        || crate::session::ddl::keeps_extensions()) => {}
                 'i' | 'e' => {
                     if stack.is_empty() {
                         if self.pending.contains(&other) {

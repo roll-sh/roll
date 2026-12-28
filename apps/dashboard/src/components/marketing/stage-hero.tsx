@@ -28,7 +28,7 @@ const LIVE = IDLE - 1;
 const PLANS: { name: string; Icon: Glyph; ink: string; side: "left" | "right"; x: string; y: string; size: number; tilt: number }[] = [
   { name: "Meta", Icon: MuseLogo, ink: "text-(--logo-meta)", side: "left", x: "1%", y: "-14%", size: 3.5, tilt: 7 },
   { name: "Claude", Icon: ClaudeLogo, ink: "text-(--logo-claude)", side: "left", x: "6.5%", y: "46%", size: 5.25, tilt: -8 },
-  { name: "Gemini", Icon: GeminiLogo, ink: "text-(--logo-gemini)", side: "left", x: "20%", y: "80%", size: 4, tilt: 6 },
+  { name: "Gemini", Icon: GeminiLogo, ink: "text-(--logo-google) [&_path]:fill-current", side: "left", x: "20%", y: "80%", size: 4, tilt: 6 },
   { name: "GitHub Copilot", Icon: GitHubMark, ink: "text-fg", side: "right", x: "20%", y: "80%", size: 4, tilt: -6 },
   { name: "ChatGPT", Icon: OpenAILogo, ink: "text-(--logo-chatgpt)", side: "right", x: "6.5%", y: "46%", size: 5.25, tilt: 8 },
   { name: "Grok", Icon: GrokLogo, ink: "text-fg", side: "right", x: "1%", y: "-14%", size: 3.5, tilt: -7 },

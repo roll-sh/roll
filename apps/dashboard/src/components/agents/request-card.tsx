@@ -227,7 +227,7 @@ function ApprovalForm({
         </span>
         <span className="min-w-0 flex-1 pt-0.5 leading-snug font-medium">
           {/* What it asks is the request card's title: it reads, then is a bar, as a thread's does. */}
-          <span data-title data-bar>
+          <span data-title>
             {approval.title}
           </span>
         </span>
@@ -463,7 +463,7 @@ export function QuestionsPanel({ flow, context, children }: { flow: QuestionFlow
       <div className="flex items-center gap-2 text-[12px] text-muted">
         <MessageCircleQuestion className="size-3.5 shrink-0 text-accent" />
         <span className="min-w-0 flex-1 truncate">
-          <span data-line>{q.header}</span>
+          <span>{q.header}</span>
         </span>
         {flow.questions.length > 1 && (
           <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">
@@ -472,7 +472,7 @@ export function QuestionsPanel({ flow, context, children }: { flow: QuestionFlow
         )}
       </div>
       <p className="mt-1.5 text-[13.5px] leading-snug text-fg/85">
-        <span data-title data-bar>
+        <span data-title>
           {q.question}
         </span>
       </p>
@@ -504,7 +504,7 @@ export function QuestionsPanel({ flow, context, children }: { flow: QuestionFlow
                 {on && (q.multi ? <Check className="size-3 text-white" strokeWidth={2.5} /> : <span className="size-1.5 rounded-full bg-white" />)}
               </span>
               <span className="min-w-0 flex-1">
-                <span data-line className="block text-[13px] font-medium">
+                <span className="block text-[13px] font-medium">
                   {o.label}
                 </span>
                 {o.description && <span className="block text-[11.5px] text-muted">{o.description}</span>}

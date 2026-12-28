@@ -297,12 +297,12 @@ pub enum StreamCmd {
 }
 
 impl QueueHandle {
-    async fn stream_send(&self, cmd: StreamCmd) -> Result<()> {
+    pub(super) async fn stream_send(&self, cmd: StreamCmd) -> Result<()> {
         let tx = self
             .stream_tx
             .as_ref()
             .ok_or_else(|| AmqpError::precondition(format!("queue '{}' in vhost '{}' is not a stream", self.meta.name, self.meta.vhost)))?;
-        tx.send(cmd).await.map_err(|_| gone(&self.meta))
+        tx.send(cmd).await.map_err(|_| self.gone())
     }
 
     /// Whether this queue accepts stream-protocol commands.
@@ -318,7 +318,7 @@ impl QueueHandle {
     pub async fn stream_subscribe(&self, sub: ChunkSubscription) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
         self.stream_send(StreamCmd::Subscribe { sub, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn stream_unsubscribe(&self, id: ChannelId) {
@@ -328,19 +328,19 @@ impl QueueHandle {
     pub async fn stream_resolve(&self, offset: StreamOffset) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
         self.stream_send(StreamCmd::Resolve { offset, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn stream_writer_sequence(&self, writer: &str, seed: u64) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
         self.stream_send(StreamCmd::WriterSequence { writer: writer.to_string(), seed, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn stream_stats(&self) -> Result<StreamStats> {
         let (reply, rx) = oneshot::channel();
         self.stream_send(StreamCmd::Stats { reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 }
 
@@ -1013,7 +1013,7 @@ impl Stream {
             if self.log.roll().await.is_ok() {
                 self.since_roll = 0;
             }
-            if let Ok(new_first) = self.log.truncate_prefix(cut).await {
+            if let Some(Ok(new_first)) = super::cut(self.log.as_ref(), &self.shared, cut).await {
                 while self.ts_index.front().is_some_and(|(o, _)| *o < new_first) {
                     self.ts_index.pop_front();
                 }

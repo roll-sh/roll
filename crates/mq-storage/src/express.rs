@@ -381,6 +381,10 @@ async fn list(store: &dyn ObjectStore, dir: &Path) -> anyhow::Result<Listing> {
     Ok(l)
 }
 
+/// How often opening a log looks again while its last writer still runs. Then the open fails, and
+/// its caller tries again later.
+const LOOKS: usize = 50;
+
 async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc<Shared>> {
     let store = ctx.cfg.store.clone();
     let dir = tier::log_dir(&ctx.cfg.prefix, key)?;
@@ -390,53 +394,58 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         Err(object_store::Error::NotFound { .. }) => Marker::default(),
         Err(e) => return Err(e).context("read epoch marker"),
     };
-    ctx.requests.list();
-    let mut listing = list(store.as_ref(), &dir).await?;
-    // Entries may be waiting in a stream the last writer linked: drain it first (twice at most:
-    // a drained stream stays drained).
-    for _ in 0..2 {
-        let Some(stream) = undrained_link(&ctx, &listing).await? else { break };
-        drain_stream(&ctx, stream).await.with_context(|| format!("drain stream {stream:016x} for {key}"))?;
-        ctx.requests.list();
-        listing = list(store.as_ref(), &dir).await?;
-    }
-    let mut tail = listing.segs.values().map(|(b, _, _)| *b).max().unwrap_or(0).max(marker.first);
-    let mut last_epoch = marker.epoch;
-    if let Some((&i, (path, _))) = listing.batches.last_key_value() {
-        let (e, _, count) = read_header(store.as_ref(), path).await?;
-        tail = tail.max(i + (count as u64).max(1));
-        last_epoch = last_epoch.max(e);
-    }
     if lease >= 1 << 47 {
         bail!("lease epoch {lease} is too large");
     }
-    let mut epoch = (last_epoch + 1).max(lease << 16);
     let writer = mq_core::rand_u64();
-    // Claim the tail with a fence marker; anyone who wrote there first pushes us further.
-    let mut claimed = false;
-    for _ in 0..10_000 {
-        if lease > 0 && last_epoch >> 16 > lease {
-            return Err(FencedError { log: key.to_string(), epoch: lease << 16, current: last_epoch }.into());
+    let mut last_epoch = marker.epoch;
+    let mut claimed = None;
+    // The last writer may still run: look again as long as it goes on.
+    'look: for _ in 0..LOOKS {
+        ctx.requests.list();
+        let listing = list(store.as_ref(), &dir).await?;
+        // Entries may be waiting in the stream the last writer linked: drain it first. Not a later
+        // owner's: then it's this open that comes too late.
+        if let Some((stream, by)) = undrained_link(&ctx, &listing).await? {
+            if lease > 0 && by >> 16 > lease {
+                return Err(FencedError { log: key.to_string(), epoch: lease << 16, current: by }.into());
+            }
+            drain_stream(&ctx, stream).await.with_context(|| format!("drain stream {stream:016x} for {key}"))?;
+            continue;
         }
-        let path = dir.clone().join(format!("{tail:020}"));
-        let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-        match store.put_opts(&path, encode_batch(epoch, writer, &[]).into(), opts).await {
-            Ok(_) => {
-                claimed = true;
-                break;
+        let mut tail = listing.segs.values().map(|(b, _, _)| *b).max().unwrap_or(0).max(marker.first);
+        if let Some((&i, (path, _))) = listing.batches.last_key_value() {
+            let (e, _, count) = read_header(store.as_ref(), path).await?;
+            tail = tail.max(i + (count as u64).max(1));
+            last_epoch = last_epoch.max(e);
+        }
+        // Claim the tail with a fence marker; anyone who wrote there first pushes us further.
+        for _ in 0..10_000 {
+            if lease > 0 && last_epoch >> 16 > lease {
+                return Err(FencedError { log: key.to_string(), epoch: lease << 16, current: last_epoch }.into());
             }
-            Err(e) if is_already_exists(&e) => {
-                let (e, _, count) = read_header(store.as_ref(), &path).await?;
-                last_epoch = last_epoch.max(e);
-                epoch = epoch.max(e + 1);
-                tail += (count as u64).max(1);
+            let epoch = (last_epoch + 1).max(lease << 16);
+            let path = dir.clone().join(format!("{tail:020}"));
+            let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
+            match store.put_opts(&path, encode_batch(epoch, writer, &[]).into(), opts).await {
+                Ok(_) => {
+                    claimed = Some((tail, epoch));
+                    break 'look;
+                }
+                Err(e) if is_already_exists(&e) => {
+                    let h = store.get_range(&path, 0..LINK_LEN as u64).await.with_context(|| format!("read {path}"))?;
+                    let (e, _, count) = decode_header(&h)?;
+                    last_epoch = last_epoch.max(e);
+                    if count == 0 && h.len() == LINK_LEN {
+                        continue 'look;
+                    }
+                    tail += (count as u64).max(1);
+                }
+                Err(e) => return Err(e).context("write fence marker"),
             }
-            Err(e) => return Err(e).context("write fence marker"),
         }
     }
-    if !claimed {
-        bail!("could not claim the tail of {key}");
-    }
+    let Some((tail, epoch)) = claimed else { bail!("could not claim the tail of {key}") };
     let marker = Marker { epoch, first: marker.first };
     store.put(&marker_path, serde_json::to_vec(&marker)?.into()).await.context("write epoch marker")?;
     // Re-list: everything up to our marker is now final.
@@ -517,8 +526,9 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     }))
 }
 
-/// The stream of the log's last link, unless a clean close or a drain says it holds nothing more.
-async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<u64>> {
+/// The stream of the log's last link and the epoch of who put it, unless a clean close or a drain
+/// says it holds nothing more.
+async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<(u64, u64)>> {
     let store = ctx.cfg.store.as_ref();
     for (_, (path, size)) in listing.batches.iter().rev() {
         match *size as usize {
@@ -528,7 +538,8 @@ async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<u
                 ctx.requests.get();
                 let b = store.get(path).await.with_context(|| format!("read {path}"))?.bytes().await?;
                 anyhow::ensure!(b.len() == LINK_LEN, "bad link {path}");
-                if decode_header(&b)?.2 != 0 {
+                let (by, _, count) = decode_header(&b)?;
+                if count != 0 {
                     // A batch of one 8-byte entry is as long as a link.
                     continue;
                 }
@@ -536,7 +547,7 @@ async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<u
                 ctx.requests.get();
                 return match store.head(&group::stream_dir(&ctx.streams, stream).join("drained")).await {
                     Ok(_) => Ok(None),
-                    Err(object_store::Error::NotFound { .. }) => Ok(Some(stream)),
+                    Err(object_store::Error::NotFound { .. }) => Ok(Some((stream, by))),
                     Err(e) => Err(e.into()),
                 };
             }
@@ -552,48 +563,7 @@ async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<u
 async fn drain_stream(ctx: &Ctx, stream: u64) -> anyhow::Result<()> {
     let store = ctx.cfg.store.as_ref();
     let dir = group::stream_dir(&ctx.streams, stream);
-    let depth = dir.parts().count();
-    ctx.requests.list();
-    let metas: Vec<_> = store.list(Some(&dir)).try_collect().await.with_context(|| format!("list {dir}"))?;
-    let mut objects: BTreeMap<u64, u64> = BTreeMap::new();
-    for m in metas {
-        let name: Vec<String> = m.location.parts().skip(depth).map(|p| p.as_ref().to_string()).collect();
-        match name.as_slice() {
-            [n] if n == "drained" => return Ok(()),
-            [n] => {
-                if let Ok(seq) = n.parse() {
-                    objects.insert(seq, m.size);
-                }
-            }
-            _ => {}
-        }
-    }
-    // The fence: an existing one, or ours right after the last object (further on if the writer
-    // gets there first). Nothing at or after it was ever confirmed.
-    let mut fence = match objects.iter().find(|(_, size)| **size as usize == group::STREAM_HEADER) {
-        Some((seq, _)) => *seq,
-        None => objects.keys().next_back().map(|s| s + 1).unwrap_or(0),
-    };
-    if !objects.get(&fence).is_some_and(|size| *size as usize == group::STREAM_HEADER) {
-        let nonce = mq_core::rand_u64();
-        loop {
-            ctx.requests.put();
-            let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-            match store.put_opts(&group::object_path(&ctx.streams, stream, fence), group::encode_fence(stream, nonce).into(), opts).await {
-                Ok(_) => break,
-                Err(e) if is_already_exists(&e) => {
-                    ctx.requests.get();
-                    let h = store.get_range(&group::object_path(&ctx.streams, stream, fence), 0..group::STREAM_HEADER as u64).await?;
-                    if group::decode_object(h).is_ok_and(|(_, recs)| recs.is_empty()) {
-                        break;
-                    }
-                    objects.insert(fence, 0);
-                    fence += 1;
-                }
-                Err(e) => return Err(e).context("fence stream"),
-            }
-        }
-    }
+    let Some((objects, fence)) = fence_stream(ctx, stream).await? else { return Ok(()) };
     // A busy stream holds an object per group commit since its logs last flushed (thousands):
     // the new owner waits for this, so the requests go DRAIN_PARALLEL at a time.
     let mut by_log: BTreeMap<String, Vec<Record>> = BTreeMap::new();
@@ -617,6 +587,55 @@ async fn drain_stream(ctx: &Ctx, stream: u64) -> anyhow::Result<()> {
     futures_util::stream::iter(paths.into_iter().map(|path| delete_stream_object(ctx, path))).buffer_unordered(DRAIN_PARALLEL).collect::<()>().await;
     info!(stream = format!("{stream:016x}"), fence, logs, "drained stream");
     Ok(())
+}
+
+/// Fence `stream`: returns its objects (sequence number and size) and the fence, before which is
+/// all its writer ever confirmed there. `None`: it's drained already.
+///
+/// A fence counts once a listing shows it right behind the writer's newest object, which is
+/// always there while the writer uses the stream (`Group::release`). This takes a listing in key
+/// order, as S3's is (a directory bucket's has none).
+async fn fence_stream(ctx: &Ctx, stream: u64) -> anyhow::Result<Option<(BTreeMap<u64, u64>, u64)>> {
+    let store = ctx.cfg.store.as_ref();
+    let dir = group::stream_dir(&ctx.streams, stream);
+    let depth = dir.parts().count();
+    let nonce = mq_core::rand_u64();
+    for look in 0..LOOKS as u32 {
+        ctx.requests.list();
+        let metas: Vec<_> = store.list(Some(&dir)).try_collect().await.with_context(|| format!("list {dir}"))?;
+        let mut objects: BTreeMap<u64, u64> = BTreeMap::new();
+        for m in metas {
+            let name: Vec<String> = m.location.parts().skip(depth).map(|p| p.as_ref().to_string()).collect();
+            match name.as_slice() {
+                [n] if n == "drained" => return Ok(None),
+                [n] => {
+                    if let Ok(seq) = n.parse() {
+                        objects.insert(seq, m.size);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let is_fence = |size: &u64| *size as usize == group::STREAM_HEADER;
+        let next = objects.iter().rev().find(|(_, size)| !is_fence(size)).map_or(0, |(seq, _)| seq + 1);
+        if objects.get(&next).is_some_and(is_fence) {
+            return Ok(Some((objects, next)));
+        }
+        // A writer that runs goes on meanwhile: get more and more ahead of it.
+        let puts = (next..next + (1 << (2 * look).min(5))).map(|seq| {
+            ctx.requests.put();
+            let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
+            let path = group::object_path(&ctx.streams, stream, seq);
+            async move { store.put_opts(&path, group::encode_fence(stream, nonce).into(), opts).await }
+        });
+        for r in futures_util::future::join_all(puts).await {
+            match r {
+                Err(e) if !is_already_exists(&e) => return Err(e).context("fence stream"),
+                _ => {}
+            }
+        }
+    }
+    bail!("the writer of stream {stream:016x} is always further on")
 }
 
 /// A stream object's bytes, `None` if its writer already materialized and deleted it.

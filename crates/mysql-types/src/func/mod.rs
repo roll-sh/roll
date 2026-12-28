@@ -138,6 +138,8 @@ pub struct Call {
     pub text: String,
     /// What binding prepared: a pattern, a path, a comparator.
     pub(crate) data: Option<Arc<dyn Any + Send + Sync>>,
+    /// It goes through documents level by level.
+    deep: bool,
 }
 
 impl fmt::Debug for Call {
@@ -196,6 +198,7 @@ pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
     let mut call = Call {
         def, args, ty: Type::new(Kind::Null), coercibility: Coercibility::Numeric, nullable,
         collation: env.collation, text: name.to_string(), data: None,
+        deep: def.name.contains("json") || matches!(def.name, "->" | "->>" | "member of"),
     };
     (def.bind)(&mut call, env)?;
     Ok(call)
@@ -252,6 +255,12 @@ impl Call {
     }
 
     pub fn eval(&self, args: &[Value], env: &mut Env) -> Result<Value> {
+        // A document has 100 levels, of up to 2 KB each unoptimised, and nobody knows what is left where this is called.
+        if self.deep { stacker::maybe_grow(256 << 10, 1 << 20, || self.eval_here(args, env)) } else { self.eval_here(args, env) }
+    }
+
+    #[inline]
+    fn eval_here(&self, args: &[Value], env: &mut Env) -> Result<Value> {
         if self.def.null_in && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
