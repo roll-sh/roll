@@ -199,12 +199,16 @@ fn datediff(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     })
 }
 
-/// A result past 838 hours is the end, with a warning.
-fn clamp_time(t: i64, env: &mut Env) -> Value {
+/// A result past 838 hours is the end, with a warning; a strict change ends with it.
+fn clamp_time(t: i64, env: &mut Env) -> Result<Value> {
+    past_the_end(t, env, || Time(t).text(if t % MICROS == 0 { 0 } else { 6 }))
+}
+
+fn past_the_end(t: i64, env: &mut Env, shown: impl FnOnce() -> String) -> Result<Value> {
     if t.abs() > MAX_TIME {
-        env.warn(1292, format!("Truncated incorrect time value: '{}'", Time(t).text(if t % MICROS == 0 { 0 } else { 6 })));
+        env.strict(1292, format!("Truncated incorrect time value: '{}'", shown()))?;
     }
-    Value::Time(Time(t.clamp(-MAX_TIME, MAX_TIME)))
+    Ok(Value::Time(Time(t.clamp(-MAX_TIME, MAX_TIME))))
 }
 
 /// Whether a value is a date and time: a text or number decides by what it says. A DATE isn't.
@@ -230,10 +234,10 @@ fn timediff(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     if full[0] || day[0] || day[1] {
         let (Some(x), Some(y)) = (day_of(c, a, 0, env, Zeros::Refused)?, day_of(c, a, 1, env, Zeros::Refused)?) else { return Ok(Value::Null) };
-        return Ok(clamp_time(x.linear() - y.linear(), env));
+        return clamp_time(x.linear() - y.linear(), env);
     }
     let (Some(x), Some(y)) = (cast::to_time(&a[0], c.arg(0), env)?, cast::to_time(&a[1], c.arg(1), env)?) else { return Ok(Value::Null) };
-    Ok(clamp_time(x.0 - y.0, env))
+    clamp_time(x.0 - y.0, env)
 }
 
 /// A number of seconds in microseconds.
@@ -245,11 +249,11 @@ fn seconds(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<i64> {
 
 fn sec_to_time(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = seconds(c, a, 0, env)?;
-    if s.abs() > MAX_TIME {
-        let shown = cast::shown(&cast::to_text(&a[0], c.arg(0), env), c.arg(0));
-        env.warn(1292, format!("Truncated incorrect time value: '{shown}'"));
-    }
-    Ok(Value::Time(Time(s.clamp(-MAX_TIME, MAX_TIME))))
+    let shown = match &a[0] {
+        Value::Real(_) => cast::to_decimal(&a[0], c.arg(0), env)?.to_string(),
+        v => cast::shown(&cast::to_text(v, c.arg(0), env), c.arg(0)),
+    };
+    past_the_end(s, env, || shown)
 }
 
 fn makedate(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -271,7 +275,9 @@ fn maketime(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Null);
     }
     let t = h.unsigned_abs().min(1 << 30) as i64 * 3600 * MICROS + m * 60 * MICROS + s;
-    Ok(clamp_time(if h < 0 { -t } else { t }, env))
+    // (All of its hours are shown.)
+    let rest = Time(m * 60 * MICROS + s).text(c.ty.scale);
+    past_the_end(if h < 0 { -t } else { t }, env, || format!("{}{:02}{}", if h < 0 { "-" } else { "" }, h.unsigned_abs(), &rest[2..]))
 }
 
 /// Months since year 0 of `YYMM` or `YYYYMM`.
@@ -704,7 +710,7 @@ fn addtime(c: &Call, a: &[Value], env: &mut Env, sign: i64) -> Result<Value> {
         return Ok(if c.ty.is_string() { made(c, &r.text(if r.micros == 0 { 0 } else { 6 })) } else { Value::DateTime(r) });
     }
     let Some(t) = cast::to_time(&a[0], c.arg(0), env)? else { return Ok(Value::Null) };
-    let r = clamp_time(t.0 + by.0 * sign, env);
+    let r = clamp_time(t.0 + by.0 * sign, env)?;
     Ok(match r {
         Value::Time(t) if c.ty.is_string() => made(c, &t.text(if t.0 % MICROS == 0 { 0 } else { 6 })),
         r => r,
