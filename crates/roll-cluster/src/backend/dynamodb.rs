@@ -518,22 +518,24 @@ impl DynamoDb {
             Some(l) => Some(l),
             None => self.get("lease", k)?,
         };
-        let (r, took) = self.take_one(k, cur.as_ref(), old)?;
+        let new = token();
+        let (r, took) = self.take_one(k, cur.as_ref(), old, &new)?;
         if r != Outcome::Refused {
             return Ok(took);
         }
         // Somebody else was first. Or it was this write, whose answer was lost, and which was sent again.
         let now = self.get("lease", k).inspect_err(|_| _ = self.state.lock().doubt.insert(k.to_string()))?;
-        if let Some(l) = now.as_ref().filter(|l| self.is_mine(l, &self.inc())) {
+        let ours = now.as_ref().filter(|l| self.is_mine(l, &self.inc()));
+        if let Some(l) = ours.filter(|l| get_s(l, "rvn") == new) {
             let epoch = get_n(l, "epoch");
-            self.state.lock().mine.insert(k.to_string(), (epoch, get_s(l, "rvn")));
+            self.state.lock().mine.insert(k.to_string(), (epoch, new));
             return Ok(Some((epoch, took.is_some_and(|t| t.1), cur.is_none())));
         }
         // What the sweep read had changed since: once more, as it is now.
-        if !old {
+        if !old && ours.is_none() {
             return Ok(None);
         }
-        match self.take_one(k, now.as_ref(), false)? {
+        match self.take_one(k, now.as_ref(), false, &token())? {
             (Outcome::Done, took) => Ok(took),
             _ => {
                 self.state.lock().doubt.insert(k.to_string());
@@ -543,8 +545,9 @@ impl DynamoDb {
     }
 
     /// Take `k`, of which `cur` was read, if we may: what came of the write, and what [`DynamoDb::acquire_one`] answers.
-    /// `swept`: whoever holds it is looked at only if this node hasn't watched it for long enough.
-    fn take_one(&self, k: &str, cur: Option<&Item>, swept: bool) -> Result<(Outcome, Option<Taken>)> {
+    /// `swept`: whoever holds it is looked at only if this node hasn't watched it for long enough. `new`: the `rvn` it
+    /// writes. It always writes one, also if the lease is this node's already: from then on it's the only one to go by.
+    fn take_one(&self, k: &str, cur: Option<&Item>, swept: bool, new: &str) -> Result<(Outcome, Option<Taken>)> {
         let inc = self.inc();
         // (rvn read, new epoch, a silent holder whose hb the takeover checks)
         let (rvn, epoch, silent, took) = match cur {
@@ -552,10 +555,6 @@ impl DynamoDb {
             Some(l) => {
                 let (holder, linc, epoch, free) = (get_s(l, "holder"), get_s(l, "inc"), get_n(l, "epoch"), get_b(l, "free"));
                 let ours = holder == self.id() && linc == inc;
-                if ours && !free {
-                    self.state.lock().mine.insert(k.to_string(), (epoch, get_s(l, "rvn")));
-                    return Ok((Outcome::Done, Some((epoch, false, false))));
-                }
                 let next = if ours { epoch } else { epoch + 1 };
                 let rvn = Some(get_s(l, "rvn"));
                 // A holder whose `hb` was watched for long enough: the takeover checks that it's still that one.
@@ -590,8 +589,7 @@ impl DynamoDb {
                 }
             }
         };
-        let new = token();
-        let (set, cond, vals) = self.take(rvn.as_deref(), &inc, epoch, &new);
+        let (set, cond, vals) = self.take(rvn.as_deref(), &inc, epoch, new);
         let r = match silent {
             None => self.update("lease", k, &set, &cond, vals, &[("#f", "free")]),
             Some((holder, hinc, hb)) => {
@@ -623,7 +621,7 @@ impl DynamoDb {
         let mut st = self.state.lock();
         match r {
             Ok(Outcome::Done) => {
-                st.mine.insert(k.to_string(), (epoch, new));
+                st.mine.insert(k.to_string(), (epoch, new.to_string()));
                 st.doubt.remove(k);
                 Ok((Outcome::Done, Some((epoch, took, cur.is_none()))))
             }
