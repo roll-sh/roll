@@ -61,7 +61,7 @@ impl Session {
         (slots.is_empty() || temporary_objects(&cat, |s| slots.contains(&s)).is_empty()).then_some(cat.version)
     }
 
-    /// `empty_at`, made so. Nothing but the end of the server stops it: whoever has a lock there is waited for, as a session's
+    /// `empty_at`, made so. Nothing but the end of the server, or of the database by a failed sync, stops it: whoever has a lock there is waited for, as a session's
     /// end does in PostgreSQL, and a cancel or pg_terminate_backend has ended the session already.
     fn empty_slots(&mut self, slots: &[i32]) -> Option<u64> {
         // (This clears the flag itself, below.)
@@ -69,9 +69,10 @@ impl Session {
         let (mut tries, mut failed) = (0, 0);
         loop {
             let empty = self.empty_at(slots);
-            // (First the flag, then the question: a shutdown says that it is one, then sets the flag, which ends the wait.)
+            // (First the flag, then the questions: a shutdown says that it is one, then sets the flag, which ends the wait.
+            // So does a failed sync; the database opens again only without this session.)
             self.cancel.store(false, Ordering::SeqCst);
-            if empty.is_some() || failed == 20 || self.state.cluster.is_stopping() {
+            if empty.is_some() || failed == 20 || self.state.cluster.is_stopping() || self.state.db.store.fenced() {
                 return empty;
             }
             // (A login waits for `temp_cleanups`, so that its first statements don't meet this one's DDL: for the first
@@ -207,5 +208,40 @@ mod tests {
         let other = e.connect(2, "postgres", "postgres", "").unwrap();
         assert!(!held.contains(&other.state.proc.number()));
         db.temp_slots.lock().clear();
+    }
+
+    /// A session's end waits for a table a prepared transaction has. A failed sync closes the database, which opens again
+    /// once nobody is there: it doesn't wait on.
+    #[test]
+    fn a_failed_sync_ends_the_wait_of_a_sessions_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), max_prepared_transactions: 5, ..EngineOptions::default() }).unwrap();
+        let connect = |e: &Arc<Engine>| e.connect(e.register_backend(None, None, 4).0, "postgres", "postgres", "").unwrap();
+        let mut other = connect(&e);
+        let (tell, told) = std::sync::mpsc::channel();
+        let (go, end) = std::sync::mpsc::channel::<()>();
+        let engine = e.clone();
+        std::thread::spawn(move || {
+            let mut ends = connect(&engine);
+            ends.query("CREATE TYPE pg_temp.y AS ENUM ('a'); CREATE TABLE t (a int, b pg_temp.y)").unwrap();
+            tell.send(()).unwrap();
+            end.recv().unwrap();
+            drop(ends);
+            tell.send(())
+        });
+        told.recv().unwrap();
+        other.query("BEGIN; SELECT a FROM t; PREPARE TRANSACTION 'p'").unwrap();
+        go.send(()).unwrap();
+        assert!(told.recv_timeout(Duration::from_millis(500)).is_err(), "it didn't wait");
+        other.state.db.store.fail_next_wal_sync();
+        other.query("CREATE TABLE z ()").unwrap_err();
+        drop(other);
+        told.recv_timeout(Duration::from_secs(20)).expect("it waits on");
+        let mut s = connect(&e);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), "[[Int8(1)]]");
+        s.query("ROLLBACK PREPARED 'p'").unwrap();
+        drop(s);
+        let mut s = connect(&e);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_type WHERE typname = 'y'"), "[[Int8(0)]]");
     }
 }
