@@ -361,16 +361,18 @@ impl Session {
     /// longer than for a row, until there is as much room as it lacked and it is its turn.
     pub(crate) async fn waits_where_it_is(&self, waits: &mut Waits<'_>, since: Instant, e: Error) -> Result<()> {
         let place = self.killer.place();
+        let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
+        let room = room.hold();
+        waits.was_refused(room.fits(lacks));
         loop {
-            let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
-            let left = room.hold().left();
-            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, left, &self.engine.held) {
+            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, room.left(), &self.engine.held) {
                 return Err(e);
             }
-            if waits.is_its_turn(place, lacks, left) {
+            // (First: whoever was refused with room there would try without a pause.)
+            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+            if waits.is_its_turn(place, lacks, |n| room.fits(n)) {
                 return Ok(());
             }
-            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
         }
     }
 
