@@ -1100,10 +1100,10 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let lkeys = lk.iter().zip(&keys).map(|(e, k)| SortKey { expr: e.clone(), ..k.clone() }).collect();
                     // (An order only the planner's word gives isn't counted on: `sorted_for`,
                     // `merge_passed`, `in_merge_order`.)
-                    if comes_sorted(left, ctx) && keys_by_value(left, lk, ctx) == lk.len() {
+                    if comes_sorted(left, ctx) && keys_by_value(left, lk, &meta.merge_dirs, ctx) == lk.len() {
                         super::widths::expect(left, "a merge join's outer side", lkeys, &lnorm, ctx);
                     }
-                    if comes_sorted(right, ctx) && keys_by_value(right, rk, ctx) == rk.len() {
+                    if comes_sorted(right, ctx) && keys_by_value(right, rk, &meta.merge_dirs, ctx) == rk.len() {
                         super::widths::expect(right, "a merge join's inner side", keys, &rnorm, ctx);
                     }
                 }
@@ -1128,7 +1128,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 );
                 join.filter_key = Arc::as_ptr(plan) as usize;
                 if meta.method == Some(crate::sql::plan::JoinMethod::Merge) {
-                    join.outer_by_value = keys_by_value(left, lk, ctx);
+                    join.outer_by_value = keys_by_value(left, lk, &meta.merge_dirs, ctx);
                 }
                 Box::new(join)
             } else if *kind == JoinKind::Full
@@ -9346,8 +9346,9 @@ impl Node for NestLoopNode {
         }
         crate::sql::explain::param_equalities(&self.right_plan)
             .into_iter()
-            .filter_map(|(j, k)| match self.params.get(k) {
-                Some(Expr::Col(i, _)) if j < self.nright => Some((self.at(*i)?, self.at(self.nleft + j)?)),
+            // (Not where other strings are equal too, `x COLLATE ci = y`.)
+            .filter_map(|(j, k, under)| match self.params.get(k) {
+                Some(Expr::Col(i, _)) if j < self.nright && under.is_none() => Some((self.at(*i)?, self.at(self.nleft + j)?)),
                 _ => None,
             })
             .collect()
@@ -9678,7 +9679,7 @@ struct HashJoinNode {
     nbuckets: Option<u32>,
     merge: bool,
     /// A merge join's key directions (`JoinMeta::merge_dirs`).
-    merge_dirs: Vec<(bool, bool)>,
+    merge_dirs: Vec<(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)>,
     /// A merge join: how many of its keys, from the first, its outer rows come by the values of (`keys_by_value`), the order it
     /// compares by. (A key in an ICU collation's order isn't one, nor is one after it.)
     outer_by_value: usize,
@@ -9945,13 +9946,15 @@ fn sorted_for(node: BoxNode, plan: &Arc<Plan>, mut keys: Vec<SortKey>, ctx: &Exe
 /// How many of `keys`, a merge join's, from the first, `p`'s rows come sorted by the values of: the order the join compares by. A
 /// key of an index or a Sort in another order, a made operator class's, a collation's that doesn't sort by bytes, an enum's, isn't
 /// one; nor is one whose order isn't known. (The column's own order counts as well: a Sort by value may be left out over rows that
-/// come in that, `sort_elided`.)
-fn keys_by_value(p: &Plan, keys: &[Expr], ctx: &ExecCtx) -> usize {
+/// come in that, `sort_elided`. A key the join compares under a collation, `dirs`, isn't one.)
+fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)], ctx: &ExecCtx) -> usize {
     let sorted = comes_sorted(p, ctx);
-    let by_value = |k: &&Expr| {
-        matches!(column_order(p, k, ctx), Some(None)) && (!sorted || ordered_by_value(p, k, ctx) == Some(true))
+    let by_value = |&(i, k): &(usize, &Expr)| {
+        dirs.get(i).is_none_or(|d| d.2.is_none())
+            && matches!(column_order(p, k, ctx), Some(None))
+            && (!sorted || ordered_by_value(p, k, ctx) == Some(true))
     };
-    keys.iter().take_while(by_value).count()
+    keys.iter().enumerate().take_while(by_value).count()
 }
 
 /// Whether what `p` says of its order agrees with `keys`, which the plan takes it to come sorted by: each by the values, or neither.
@@ -10153,10 +10156,10 @@ fn in_merge_order(rows: Vec<Row>, keys: Vec<Vec<Value>>, cmp: &dyn Fn(&[Value], 
 
 /// A merge join's keys in its inputs' order: the inner input's sort, when it is a Sort (else
 /// ascending).
-fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool)]) -> Vec<SortKey> {
+fn merge_sort_keys(rkeys: &[Expr], right: &Plan, dirs: &[(bool, bool, Option<Arc<crate::sql::func::FuncDef>>)]) -> Vec<SortKey> {
     let key = |(i, k): (usize, &Expr)| {
         let found = match (right, dirs.get(i)) {
-            (_, Some(&(desc, nulls_first))) => Some(SortKey { expr: k.clone(), desc, nulls_first, using: None }),
+            (_, Some((desc, nulls_first, using))) => Some(SortKey { expr: k.clone(), desc: *desc, nulls_first: *nulls_first, using: using.clone() }),
             (Plan::Sort { keys, .. }, None) => keys.iter().find(|s| s.expr.same_as(k)).cloned(),
             _ => None,
         };
@@ -10420,7 +10423,7 @@ impl HashJoinNode {
             let mut keys = self.merge_keys();
             keys.truncate(by_value);
             let t = self.table.as_ref().unwrap();
-            let sorted = comes_sorted(&self.right_plan, ctx) && keys_by_value(&self.right_plan, &self.rkeys, ctx) >= by_value;
+            let sorted = comes_sorted(&self.right_plan, ctx) && keys_by_value(&self.right_plan, &self.rkeys, &self.merge_dirs, ctx) >= by_value;
             let mut last: Option<Vec<Value>> = None;
             for j in (0..t.rows.len()).rev() {
                 let ik = normed(eval_all(&self.rkeys, &t.inner(j).to_row(), ctx)?, &self.rnorm);
