@@ -2810,7 +2810,8 @@ impl Binder<'_, '_> {
                             _ => None,
                         })
                         .collect();
-                    having_to_where(h, &groups, sets.as_deref(), &colls)
+                    let key = |k: usize| Some(optimize::nondeterministic(&self.cat, colls.get(k)?.clone()));
+                    having_to_where(h, &groups, sets.as_deref(), &key)
                 };
                 having = keep;
                 if let Some(w) = push {
@@ -8862,7 +8863,7 @@ fn having_to_where(
     h: Expr,
     groups: &[Expr],
     sets: Option<&[Vec<usize>]>,
-    key_colls: &[Option<String>],
+    key: &dyn Fn(usize) -> Option<Option<String>>,
 ) -> (Option<Expr>, Option<Expr>) {
     let ng = groups.len();
     let mut parts = Vec::new();
@@ -8883,13 +8884,9 @@ fn having_to_where(
             }
         });
         let nullable = |k: &usize| sets.is_some_and(|ss| ss.iter().any(|s| !s.contains(k)));
-        // (A key grouped under a nondeterministic collation: a clause over it may tell
-        // apart rows of its group.)
-        let coll_conflict = optimize::grouping_conflict(&p, &|k| {
-            (k < ng).then(|| key_colls.get(k).cloned().flatten())
-        });
+        // (A key grouped under a nondeterministic collation: a clause over it may tell apart rows of its group.)
         if sub
-            || coll_conflict
+            || optimize::grouping_conflict(&p, key)
             || p.is_volatile()
             // (A volatile key is one value for the group's row: in WHERE it would be another.)
             || cols.iter().any(|&k| k >= ng || nullable(&k) || groups[k].is_volatile())
