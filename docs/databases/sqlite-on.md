@@ -17,7 +17,7 @@ already end uploads and write under the whole bucket.
 ## To decide first
 
 1. **Larger instances, about twice the price.** rolld refuses to start with roll sqlite on less than 8 GB, and the template's
-   nodes have 4 (t4g.medium). Three t4g.large are about $150 a month instead of $75 (list prices from memory, to be checked).
+   nodes have 4 (t4g.medium). Three t4g.large are $147.17 a month instead of $73.58 (Amazon's list on 2026-12-28, the instances only).
    `ROLL_DATABASES_ON_SMALL_NODES` would start it on 4 GB. It's there for trying things out: don't use it here.
 2. **When it opens to everybody.** Steps 1 to 4 are a trial with our own databases. Step 5 opens it, once the trial's numbers are
    good: a decision of its own.
@@ -29,12 +29,26 @@ already end uploads and write under the whole bucket.
 
 | What | How it's checked |
 | --- | --- |
-| The security review is done, and the release that is to be switched on is on every node and settled. **It has to know `ROLL_SQLITE_TRIAL`** (the first with this page in it, or a later one): an older one takes no notice of it and opens roll sqlite to everybody | `deploy/cloud/deploy.sh status`: the same commit on each, no deploy under way; `/v1/info` has a `trial`, empty as yet |
-| Workers start and are confined on arm64. **Everything so far ran on x86-64** | `gh workflow run fleet.yml --ref <branch>`, then the job `databases` is green |
+| The security review is done, and the release that is to be switched on is on every node and settled. **It has to know `ROLL_SQLITE_TRIAL`** (the first with this page in it, or a later one): an older one takes no notice of it and opens roll sqlite to everybody | `deploy/cloud/deploy.sh status`: the same commit on each, no deploy under way. Then `nodes`, below |
+| Workers start and are confined on arm64, in the fleet's own image too | `gh workflow run fleet.yml --ref <branch>`, all of its jobs for roll sqlite are green |
 | No owner is called `sqlite` | `https://roll.sh/sqlite` is a 404 |
 | The stack's parameters of today are written down: the way back needs them | `aws cloudformation describe-stacks --region us-east-1 --stack-name roll-cloud --query 'Stacks[0].Parameters'` |
 | So are the bucket's rules | `aws s3api get-bucket-lifecycle-configuration --bucket <bucket>` |
 | Nothing else waits in the template | the change set of step 1 shows it |
+
+**The trial's whole promise rests on one of these: every node knows `ROLL_SQLITE_TRIAL`.** A single older one would give roll sqlite to
+everybody who reaches it. Twenty answers can all be one node's, so count the nodes that answered:
+
+```sh
+nodes() {
+  for i in $(seq 40); do curl -s -m 5 https://api.roll.sh/v1/info; echo; done \
+    | jq -r '[.node, .commit[0:10], "trial: \(.trial)", "sqlite for everybody: \(.products | index("sqlite") != null)"] | join("  ")' | sort | uniq -c
+}
+nodes
+```
+
+One line for each node, as many lines as `deploy.sh status` has nodes (3 today), all with the same commit and `trial: []`. `trial: null` is a build
+that doesn't know it. A node that is missing hasn't said anything: ask again until all have.
 
 Then pause deploys, and let one that runs finish: `gh workflow disable deploy.yml`.
 
@@ -72,6 +86,19 @@ Checks:
   ```
 - `deploy/cloud/deploy.sh status` is healthy, and every alarm is OK. Give it an hour before step 3.
 
+**Memory, and two rolld on one node.** `NodeMemory` is what ECS sets aside for a task when it looks for an instance
+(`MemoryReservation`). It's no limit: rolld may use what the instance has.
+
+- **An ordinary deploy starts no further instance, and takes no longer than today.** It's a swap: the second rolld is a process in the
+  same task, and ECS doesn't see it. Its supervisor starts it if the instance has as much memory free as the serving rolld holds, and 1 GB at
+  least. (That doesn't count SQLite's workers, which are processes of their own: up to 1 GB on such a node if 125 databases are in use.)
+- **If there isn't so much free**, or the image's base or the swap's protocol changed, `deploy.sh` replaces the tasks instead, as it does today.
+  Two such tasks never fit one instance, neither today nor then. So one further instance is there at a time, first for the canary and then for
+  the roll, and it goes afterwards. The last time that was measured it took about 22 minutes for three nodes.
+- **A stack update** that changes the task definition replaces the tasks too, without the canary: steps 1, 3 and 5.
+- **rolld's own look at 8 GB** reads the machine's memory, or the container's hard limit if that is less. The template sets none, so it sees
+  the instance's. **Don't add one below 7,000 MB** (`Memory` in the task's container): rolld would refuse to start with roll sqlite.
+
 **Back:** `update` with the instance types and `NodeMemory` that were written down. The bucket's rule can stay: it touches nothing but
 unfinished uploads under `dblog/t/sqlite/`.
 
@@ -104,8 +131,8 @@ deploy's alarms. For these minutes some nodes run it and some don't, so `/v1/sql
 
 Checks, in this order:
 
-1. `curl -s https://api.roll.sh/v1/info` has `sqlite` under `trial` and not among `products`, asked twenty times (another node may
-   answer each time). **If it's among `products`, everybody has it: go back.**
+1. `nodes` (step 0): a line for every node, each with `trial: ["sqlite"]` and `sqlite for everybody: false`. **If one says `true`, everybody
+   who reaches it has it: go back.**
 2. The certificate, ordered by the first node that runs it. It takes some minutes, and from then on public logs show the names
    `*.sqlite.us-east-1.roll.sh` **and `*.mysql.us-east-1.roll.sh`**: they're on one certificate.
 
@@ -184,7 +211,7 @@ Its own decision, by the numbers of step 4. Before it: tokens with `*` are annou
 update SqliteTrial=false
 ```
 
-Checks: `/v1/info` has `sqlite` among `products`, twenty times; a person who isn't an admin makes a database in a project of theirs,
+Checks: `nodes` says `sqlite for everybody: true` for every node; a person who isn't an admin makes a database in a project of theirs,
 and a second person who isn't in it can't see it. **Back:** `update SqliteTrial=true`. Then nobody but admins reaches databases in the
 dashboard and the API, and nothing is deleted. **Their applications go on**: a database's own token still works.
 
@@ -199,8 +226,10 @@ Afterwards:
 
 - Tried on 2026-12-28: rolld with roll sqlite in a Docker container with the fleet's user (uid 10001), Docker's own seccomp profile
   and no added rights, on x86-64. Its workers start, have their own filter besides Docker's, and answer.
+- On arm64 the same day, on GitHub's machines: `sqlite-worker/tests/confined.rs`, 17 of 17, on the machine itself and in such a container.
+  **Open:** a look at a worker in the fleet's own image there, and any of it on Graviton with ECS's kernel, which step 3 looks at.
 - `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
 - `rolld/tests/databases.rs`, `what_is_tried_out_is_there_for_admins_alone`: an admin, a person's session and a token of theirs
   with `*`, against a real rolld.
 - **Not tried:** anything on AWS. No change set was made, and the stack's parameters of today weren't read (the sign-in had
-  expired), so step 0 comes first. Neither were arm64, the certificate's order for these names, and a swap with roll sqlite on the fleet.
+  expired), so step 0 comes first. Neither were the certificate's order for these names, and a swap with roll sqlite on the fleet.

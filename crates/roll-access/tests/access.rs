@@ -4801,6 +4801,9 @@ async fn what_is_tried_out_is_off_to_a_person_in_every_answer() {
         let check = json!({ "method": "GET", "path": format!("/v1/{kind}/databases/{r}") });
         let (_, v) = d.call(token, Method::POST, "/v1/access/check", Some(check)).await;
         assert_eq!(v["decision"], if on { "allow" } else { "deny" }, "{kind}: {v}");
+        let reach = format!("/v1/access/reach?product={kind}&resource={r}&action=read");
+        let (s, v) = d.as_user("usr_bob", Method::GET, &reach, None).await;
+        assert_eq!(s, if on { StatusCode::OK } else { StatusCode::NOT_FOUND }, "who reaches {kind}: {v}");
     }
 }
 

@@ -302,14 +302,14 @@ async fn what_is_tried_out_is_there_for_admins_alone() {
     ok(ask(&ada, Method::GET, "/v1/mysql/databases", None, Value::Null).await);
     // Not even where an admin made her project its home: a link in roll secrets would hand her its credentials. (The other's does.)
     let m = ok(ask(&root, Method::POST, "/v1/mysql/databases", None, json!({ "name": "ours" })).await);
-    for (kind, r, field, on) in [("sqlite", id, "token", false), ("mysql", m["id"].as_str().unwrap(), "url", true)] {
+    for (kind, r, field, mode, on) in [("sqlite", id, "token", "managed", false), ("sqlite", id, "url", "live", false), ("mysql", m["id"].as_str().unwrap(), "url", "managed", true)] {
         ok(ask(&root, Method::PUT, &format!("/v1/workspace/projects/{hers}/homes/{kind}/{r}"), None, Value::Null).await);
         ok(ask(&root, Method::PUT, &format!("/v1/workspace/projects/{hers}/resources/{kind}/{r}"), None, json!({ "x": 0, "y": 0 })).await);
-        let link = json!({ "ops": [{ "op": "set", "key": "DB", "link": { "kind": kind, "ref": r, "field": field, "mode": "managed" } }] });
+        let link = json!({ "ops": [{ "op": "set", "key": "DB", "link": { "kind": kind, "ref": r, "field": field, "mode": mode } }] });
         let changes = format!("/v1/secrets/projects/{hers}/environments/development/changes");
         let (status, v) = ask(&ada, Method::POST, &changes, None, link).await;
-        assert_eq!(status.is_success(), on, "{kind}: {status} {v}");
-        assert!(on || status == StatusCode::FORBIDDEN, "{status} {v}");
+        assert_eq!(status.is_success(), on, "{kind} {field}: {status} {v}");
+        assert!(on || status == StatusCode::FORBIDDEN, "{kind} {field}: {status} {v}");
     }
     let (status, no) = ask(&ada, Method::PUT, &format!("/v1/workspace/projects/{hers}/resources/sqlite/sq-1"), None, json!({ "x": 0, "y": 0 })).await;
     assert!(status.is_client_error(), "{status} {no}");

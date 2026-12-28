@@ -32,7 +32,7 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
 - It joins the listeners that two processes of a node share while one takes over from the other
   (`rolld supervise`): try a swap with MySQL clients connected.
 - Nodes need 8 GB, **and rolld doesn't start on less** (the template's have 4), and the room of README.md, "What a node needs".
-  None of it was tried on an instance, nor on arm64, which the fleet is.
+  None of it was tried on an instance of the fleet.
 
 ## The bucket's rule for unfinished uploads
 
