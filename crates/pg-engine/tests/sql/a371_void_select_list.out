@@ -1,0 +1,170 @@
+> create table vl(n serial, v text)
+-- CREATE TABLE
+
+> create function vnote(text) returns int language plpgsql as $$begin insert into vl(v) values ($1); return 1; end$$
+-- CREATE FUNCTION
+
+> create function vset(text) returns setof int language plpgsql as $$begin insert into vl(v) values ($1); return next 1; return next 2; end$$
+-- CREATE FUNCTION
+
+> create function va(int) returns void language sql as $$select vnote('a' || generate_series(1, $1))$$
+-- CREATE FUNCTION
+
+> create function vb(int) returns void language sql as $$select generate_series(1, $1), vnote('b')$$
+-- CREATE FUNCTION
+
+> create function vc(int) returns void language sql as $$select vnote('c' || (vset('s') + $1))$$
+-- CREATE FUNCTION
+
+> create function vd(int) returns setof void language sql as $$select vnote('d' || unnest(array[1, $1]))$$
+-- CREATE FUNCTION
+
+> create function ve(int) returns void language sql as $$select vnote('e' || 10 / (2 - generate_series(1, $1)))$$
+-- CREATE FUNCTION
+
+> create function vf(int) returns void language sql as $$select vnote('f' || $1)$$
+-- CREATE FUNCTION
+
+> select va(3)
+va:void
+NULL
+-- SELECT 1
+
+> select vb(2) is null
+?column?:bool
+t
+-- SELECT 1
+
+> select vc(1)
+vc:void
+NULL
+-- SELECT 1
+
+> select vd(5)
+vd:void
+-- SELECT 0
+
+> select * from va(2)
+va:void
+NULL
+-- SELECT 1
+
+> select * from vd(6)
+vd:void
+-- SELECT 0
+
+> select vf(x) from generate_series(1, 2) x
+vf:void
+NULL
+NULL
+-- SELECT 2
+
+> select v from vl order by n
+v:text
+a1
+a2
+a3
+b
+b
+b
+s
+c2
+c3
+d1
+d5
+a1
+a2
+d1
+d6
+f1
+f2
+-- SELECT 17
+
+> truncate vl
+-- TRUNCATE TABLE
+
+> select ve(3)
+ERROR 22012: division by zero
+CONTEXT: SQL function "ve" statement 1
+
+> select v from vl
+v:text
+-- SELECT 0
+
+> select count(va(x)) from generate_series(1, 2) x
+count:int8
+0
+-- SELECT 1
+
+> select v, count(*) from vl group by v order by v
+v:text | count:int8
+a1 | 2
+a2 | 1
+-- SELECT 2
+
+> create function v0(int) returns void language sql as ''
+-- CREATE FUNCTION
+
+> create function v1(int) returns setof void language sql as ' -- nothing'
+-- CREATE FUNCTION
+
+> create function v2(int) returns void language sql as ' ; '
+-- CREATE FUNCTION
+
+> select v0(1), v0(1) is null
+v0:void | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> select * from v0(1)
+v0:void
+NULL
+-- SELECT 1
+
+> select v1(1)
+v1:void
+-- SELECT 0
+
+> select * from v1(1)
+v1:void
+-- SELECT 0
+
+> select v2(1)
+v2:void
+NULL
+-- SELECT 1
+
+> select count(v0(x)) from generate_series(1, 3) x
+count:int8
+0
+-- SELECT 1
+
+> select x, v1(x) from generate_series(1, 2) x
+x:int4 | v1:void
+-- SELECT 0
+
+> create view vv as select v0(1) is null as a, va(1) is null as b
+-- CREATE VIEW
+
+> truncate vl
+-- TRUNCATE TABLE
+
+> select * from vv
+a:bool | b:bool
+t | t
+-- SELECT 1
+
+> select v from vl
+v:text
+a1
+-- SELECT 1
+
+> drop view vv
+-- DROP VIEW
+
+> drop function va, vb, vc, vd, ve, vf, v0, v1, v2, vnote, vset
+-- DROP FUNCTION
+
+> drop table vl
+-- DROP TABLE
+
