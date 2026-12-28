@@ -10,6 +10,7 @@ use crate::json::Doc;
 use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::{Value, timestamp_local};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// How strongly an expression holds on to its collation: the lower wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,8 +115,9 @@ pub enum As {
 #[derive(Clone, Debug)]
 pub struct Comparator {
     pub by: As,
-    a: Type,
-    b: Type,
+    /// (Shared where many compare alike: [`Comparator::share`].)
+    a: Arc<Type>,
+    b: Arc<Type>,
     /// That side is a constant: a text there that is no date is an error, not just before all dates.
     constant: [bool; 2],
     /// That side isn't the same in every row. What is no date or time there ends a change (a constant was looked at before).
@@ -129,7 +131,7 @@ pub struct Comparator {
 impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
     pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
-        Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()], key: None, query: [false; 2] }
+        Comparator { by: by(a, b, collation), a: Arc::new(a.ty.clone()), b: Arc::new(b.ty.clone()), constant: [a.value.is_some(), b.value.is_some()], varies: [a.value.is_none(), b.value.is_none()], key: None, query: [false; 2] }
     }
 
     /// `x BETWEEN low AND high`: as the three are compared together. Numbers among texts make all of
@@ -159,6 +161,16 @@ impl Comparator {
         Comparator { constant: [false; 2], ..self }
     }
 
+    /// Have the types that are the same there once: they are most of what a comparison takes, and a long list has one for
+    /// each of its values.
+    pub fn share(&mut self, with: &Comparator) {
+        for (mine, its) in [(&mut self.a, &with.a), (&mut self.b, &with.b)] {
+            if *mine == *its {
+                *mine = its.clone();
+            }
+        }
+    }
+
     /// Both sides of one type: ORDER BY, GROUP BY, DISTINCT, MIN and MAX.
     pub fn same(t: &Type) -> Comparator {
         let by = match t.kind {
@@ -172,7 +184,8 @@ impl Comparator {
             _ if t.is_string() || t.kind == Kind::Geometry => As::Str(t.collation),
             _ => As::Int,
         };
-        Comparator { by, a: t.clone(), b: t.clone(), constant: [false; 2], varies: [false; 2], key: None, query: [false; 2] }
+        let t = Arc::new(t.clone());
+        Comparator { by, a: t.clone(), b: t, constant: [false; 2], varies: [false; 2], key: None, query: [false; 2] }
     }
 
     /// `None` when a side is NULL.
