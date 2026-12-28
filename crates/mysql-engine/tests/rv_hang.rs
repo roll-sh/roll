@@ -1,0 +1,123 @@
+//! Review rv-engine: a client that hangs up in the middle of a statement, over TCP: how soon its statement ends, its
+//! locks are free, and what it hadn't committed is gone. In each case with a connection that is closed and one that is
+//! reset, and while another connection asks.
+//!
+//! `cargo test --profile fleet -p mysql-engine --test rv_hang -- --nocapture`
+
+#[path = "compat/ours.rs"]
+mod ours;
+#[allow(dead_code)]
+#[path = "compat/target.rs"]
+mod target;
+
+use mysql_async::prelude::Queryable;
+use mysql_async::{Conn, Opts, OptsBuilder};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// One connection's way to the server, that breaks off when it's told to.
+async fn relay(to: String, reset: bool) -> (u16, oneshot::Sender<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (cut, told) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut a, _) = l.accept().await.unwrap();
+        let mut b = TcpStream::connect(to).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+            _ = told => {}
+        }
+        if reset {
+            // Nothing is waited for: the other side hears a reset.
+            #[allow(deprecated)]
+            b.set_linger(Some(Duration::ZERO)).unwrap();
+        }
+    });
+    (port, cut)
+}
+
+async fn plain(url: &str) -> Conn {
+    let mut c = Conn::new(Opts::from_url(url).unwrap()).await.unwrap();
+    c.query_drop("USE test").await.unwrap();
+    c
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h1_a_client_hangs_up() {
+    let server = ours::Server::start().await;
+    let address = server.url.rsplit('@').next().unwrap().to_string();
+    let mut c = plain(&server.url).await;
+    for q in ["SET cte_max_recursion_depth = 1000000", "CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 7500) SELECT n, n % 1000, CONCAT('some text of row ', n) FROM q",
+        "INSERT INTO t SELECT id + 7500, n, s FROM t", "INSERT INTO t SELECT id + 15000, n, s FROM t", "INSERT INTO t SELECT id + 30000, n, s FROM t", "CREATE TABLE k (id INT PRIMARY KEY, n INT)", "INSERT INTO k VALUES (1, 0), (2, 0)", "CREATE TABLE into_it (id INT PRIMARY KEY, n INT)",
+        "CREATE PROCEDURE ever() BEGIN LOOP SET @a = 1; END LOOP; END", "CREATE PROCEDURE ever_caught() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @b = 1; LOOP SET @a = (SELECT MAX(id) FROM k); END LOOP; END", "CREATE FUNCTION slow(x INT) RETURNS INT NO SQL BEGIN DO SLEEP(0.01); RETURN x; END"] {
+        c.query_drop(q).await.unwrap();
+    }
+    let mut blocks = plain(&server.url).await;
+    let mut wrong = Vec::new();
+    for reset in [false, true] {
+        for (what, q) in [
+            ("a sleep", "SELECT SLEEP(600)"), ("a join of all pairs", "SELECT COUNT(*) FROM t a JOIN t b ON a.s < b.s"), ("a loop for ever", "CALL ever()"), ("a loop that catches", "CALL ever_caught()"), ("a function for each row", "SELECT SUM(slow(id)) FROM t"),
+            ("a pattern", "SELECT COUNT(*) FROM t a JOIN t b WHERE CONCAT(a.s, b.s) REGEXP '(t|e|x)+q(o|f)+$'"), ("long texts", "SELECT SUM(LENGTH(SHA2(REPEAT(s, 100000), 512))) FROM t"), ("a sort", "SELECT COUNT(*) FROM (SELECT a.s, b.id FROM t a JOIN t b ON b.id < 60 ORDER BY CONCAT(a.s, b.s) LIMIT 5000000) q"),
+            ("rows that nobody takes", "SELECT a.s, b.s FROM t a JOIN t b ON a.id <> b.id"), ("an insert", "INSERT INTO into_it SELECT a.id * 1000 + b.id, slow(1) FROM t a JOIN t b ON b.id < 500"), ("a wait for a lock", "UPDATE k SET n = 2 WHERE id = 2"), ("a user lock", "SELECT GET_LOCK('held', 600)"), ("two statements", "SELECT SLEEP(1); SELECT SLEEP(600)"),
+        ] {
+            if what == "a wait for a lock" {
+                blocks.query_drop("BEGIN").await.unwrap();
+                blocks.query_drop("UPDATE k SET n = 1 WHERE id = 2").await.unwrap();
+            }
+            if what == "a user lock" {
+                blocks.query_drop("DO GET_LOCK('held', 0)").await.unwrap();
+            }
+            let (port, cut) = relay(address.clone(), reset).await;
+            let opts = OptsBuilder::from_opts(Opts::from_url(&server.url).unwrap()).ip_or_hostname("127.0.0.1").tcp_port(port).prefer_socket(false).max_allowed_packet(Some(64 << 20)).wait_timeout(Some(28_800));
+            let mut far = Conn::new(opts).await.unwrap();
+            far.query_drop("USE test").await.unwrap();
+            let id: u64 = far.query_first("SELECT CONNECTION_ID()").await.unwrap().unwrap();
+            // It holds a row, and has changed it.
+            far.query_drop("BEGIN").await.unwrap();
+            far.query_drop("UPDATE k SET n = 77 WHERE id = 1").await.unwrap();
+            let q = q.to_string();
+            let nobody = what == "rows that nobody takes";
+            let j = tokio::spawn(async move {
+                if nobody {
+                    // The first row is taken, and then none.
+                    let mut r = far.query_iter(q).await?;
+                    let _ = r.next().await?;
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    return Ok::<_, mysql_async::Error>(());
+                }
+                far.query_drop(q).await
+            });
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let runs: Option<(String, Option<String>)> = c.exec_first("SELECT command, state FROM information_schema.processlist WHERE id = ?", (id,)).await.unwrap();
+            let done = j.is_finished();
+            let began = Instant::now();
+            let _ = cut.send(());
+            let (mut gone, mut free, mut slowest) = (None, None, Duration::ZERO);
+            while began.elapsed() < Duration::from_secs(20) && (gone.is_none() || free.is_none()) {
+                let asked = Instant::now();
+                let there: u64 = c.exec_first("SELECT COUNT(*) FROM information_schema.processlist WHERE id = ?", (id,)).await.unwrap().unwrap();
+                let row: Vec<u64> = c.query("SELECT n FROM k WHERE id = 1 FOR UPDATE SKIP LOCKED").await.unwrap();
+                slowest = slowest.max(asked.elapsed());
+                if there == 0 { gone.get_or_insert(began.elapsed()); }
+                if let Some(n) = row.first() {
+                    free.get_or_insert(began.elapsed());
+                    if *n != 0 { wrong.push(format!("{what}: the row has {n}, which nobody committed")); }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if what == "a wait for a lock" { blocks.query_drop("ROLLBACK").await.unwrap(); }
+            if what == "a user lock" { blocks.query_drop("DO RELEASE_ALL_LOCKS()").await.unwrap(); }
+            if !done { j.abort(); }
+            let how = if reset { "reset" } else { "closed" };
+            println!("{how}, {what}: it ran as {runs:?}{}; gone after {gone:.1?}, its row free after {free:.1?}, others waited up to {slowest:.0?}", if done { " AND WAS OVER" } else { "" });
+            if done { wrong.push(format!("{how}, {what}: it was over before: {:?}", j.await)); }
+            if gone.is_none_or(|t| t > Duration::from_secs(3)) || free.is_none_or(|t| t > Duration::from_secs(3)) {
+                wrong.push(format!("{how}, {what}: gone after {gone:?}, its row free after {free:?}"));
+            }
+        }
+        let left: u64 = c.query_first("SELECT COUNT(*) FROM into_it").await.unwrap().unwrap();
+        if left > 0 { wrong.push(format!("{left} rows of the insert are there")); }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

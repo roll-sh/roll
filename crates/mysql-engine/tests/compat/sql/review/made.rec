@@ -1,0 +1,3503 @@
+>>> 79789aeb s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, v VARCHAR(5), KEY (g))
+  ok 0
+>>> 044da740 s1 INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 30, 'a'), (4, 2, NULL, 'c'), (5, 3, 50
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 950c38fb s1 CREATE TABLE u (id INT PRIMARY KEY, g INT, m INT)
+  ok 0
+>>> 3fff1712 s1 INSERT INTO u VALUES (1, 1, 5), (2, 1, 7), (3, 2, 5), (4, 4, 9), (5, NULL, 1)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 20fd24af s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, COUNT(*) AS c FROM t GROUP BY a ORDER BY a
+# a longlong(11) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 2
+  5 | 2
+  7 | 2
+  rows 3
+>>> 56c4f1cd s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, COUNT(*) AS c FROM t GROUP BY 1 ORDER BY 2, 1
+# a longlong(11) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 2
+  5 | 2
+  7 | 2
+  rows 3
+>>> 2b7a9263 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, SUM(n) FROM t GROUP BY a HAVING a IS NOT NULL 
+# a longlong(11) charset 63 num
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  7 | 30
+  5 | 30
+  rows 2
+>>> 24ed3056 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, COUNT(*) FROM t GROUP BY a WITH ROLLUP
+# a longlong(20) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  5 | 2
+  7 | 2
+  \N | 2
+  \N | 6
+  rows 4
+>>> 4d6ad9c8 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, v, COUNT(*) FROM t GROUP BY a, v WITH ROLLUP
+# a longlong(20) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  5 | \N | 2
+  5 | a | 1
+  5 | c | 1
+  7 | \N | 2
+  7 | a | 1
+  7 | b | 1
+  \N | \N | 1
+  \N | \N | 2
+  \N | \N | 6
+  \N | b | 1
+  rows 10
+>>> 36615e2b s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, GROUPING(a), COUNT(*) FROM t GROUP BY a WITH R
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> 37e396e7 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a FROM t HAVING a > 0 ORDER BY a, id
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+  = id | a
+  3 | 5
+  4 | 5
+  1 | 7
+  2 | 7
+  rows 4
+>>> 3591507e s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a FROM t HAVING a + 1 > 2 AND a <> 9 ORDER BY
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a long(11) charset 63 binary
+  = id | a
+  1 | 7
+  3 | 5
+  2 | 7
+  4 | 5
+  rows 4
+>>> 09195181 s1 SELECT DISTINCT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a FROM t ORDER BY a
+# a longlong(11) charset 63 num
+  = a
+  \N
+  5
+  7
+  rows 3
+>>> 47884138 s1 SELECT DISTINCT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, g FROM t ORDER BY a DESC, g
+# a longlong(11) charset 63 num
+# g long(11) charset 63 num from test.t
+  = a | g
+  7 | 1
+  5 | 2
+  \N | \N
+  \N | 3
+  rows 4
+>>> 86f92d80 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a FROM t ORDER BY a DESC, id LIMIT 3
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+  = id | a
+  1 | 7
+  2 | 7
+  3 | 5
+  rows 3
+>>> 53e3acd4 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a long(11) charset 63 binary
+  = id | a
+  5 | \N
+  6 | \N
+  1 | 7
+  2 | 7
+  3 | 5
+  4 | 5
+  rows 6
+>>> 5693fa2b s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) A
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a long(11) charset 63 binary
+# b long(11) charset 63 binary
+  = id | a | b
+  1 | 7 | 7
+  2 | 7 | 7
+  3 | 5 | 5
+  4 | 5 | 5
+  5 | \N | \N
+  6 | \N | \N
+  rows 6
+>>> 97d40349 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, MAX(id), MIN((SELECT MAX(u.m) FROM u WHERE u.g
+# a longlong(11) charset 63 num
+# MAX(id) long(11) charset 63 no_default_value
+# MIN((SELECT MAX(u.m) FROM u WHERE u.g = t.g)) longlong(11) charset 63
+  = a | MAX(id) | MIN((SELECT MAX(u.m) FROM u WHERE u.g = t.g))
+  \N | 6 | \N
+  5 | 4 | 5
+  7 | 2 | 7
+  rows 3
+>>> 55e573bb s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS n FROM t ORDER BY n, id
+# id long(11) charset 63 no_default_value from test.t
+# n longlong(11) charset 63
+  = id | n
+  5 | \N
+  6 | \N
+  3 | 5
+  4 | 5
+  1 | 7
+  2 | 7
+  rows 6
+>>> b015f921 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS n FROM t HAVING n > 5 ORDER BY id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# n long(11) charset 63 binary
+  = id | n
+  1 | 7
+  2 | 7
+  rows 2
+>>> 775a7953 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*), 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 2f0d57b8 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS g, COUNT(*) FROM t GROUP BY g ORDER BY 1, 2
+# g longlong(11) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  \N | 1
+  \N | 1
+  5 | 2
+  7 | 2
+  rows 4
+  warning 1052 Column 'g' in group statement is ambiguous
+>>> f1f49775 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, COUNT(*) FROM t GROUP BY (SELECT MAX(u.m) FROM
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> a275b942 s1 SELECT COUNT(*) FROM t GROUP BY (SELECT MAX(u.m) FROM u WHERE u.g = t.g) ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  2
+  2
+  rows 3
+>>> 810dc2d5 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, SUM((SELECT MAX(u.m) FROM u WHERE u.g = t.
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+# s newdecimal(33) charset 63
+  = id | a | s
+  1 | 7 | 7
+  2 | 7 | 14
+  3 | 5 | 19
+  4 | 5 | 24
+  5 | \N | 24
+  6 | \N | 24
+  rows 6
+>>> 0ac12064 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, RANK() OVER (ORDER BY (SELECT MAX(u.m) FRO
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  3 | 5 | 1
+  4 | 5 | 1
+  1 | 7 | 3
+  2 | 7 | 3
+  rows 4
+>>> d6127170 s1 SELECT x.a, COUNT(*) FROM (SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a FROM t) x GROUP BY x
+# a longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  5 | 2
+  7 | 2
+  rows 2
+>>> 14f10d30 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, (SELECT COUNT(*) FROM u WHERE u.m = a) AS b FR
+# a longlong(11) charset 63
+# b longlong(21) charset 63
+  = a | b
+  \N | 0
+  \N | 0
+  5 | 2
+  5 | 2
+  7 | 1
+  7 | 1
+  rows 6
+>>> 66b5bf76 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, COUNT(*) FROM t GROUP BY a HAVING (SELECT COUN
+# a longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  5 | 2
+  7 | 2
+  rows 2
+>>> b7715054 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) AS a, COUNT(DISTINCT v) FROM t WHERE id < 6 GROUP BY
+# a longlong(11) charset 63
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  5 | 2
+  7 | 2
+  rows 2
+>>> e39e33aa s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, COUNT(*) AS c FROM t GROUP BY a ORDER BY a
+# a longlong(21) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  0 | 6
+  rows 1
+>>> 4632dc46 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, COUNT(*) AS c FROM t GROUP BY 1 ORDER BY 2, 1
+# a longlong(21) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  0 | 6
+  rows 1
+>>> 539855a0 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, SUM(n) FROM t GROUP BY a HAVING a IS NOT NULL 
+# a longlong(21) charset 63 num
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  0 | 170
+  rows 1
+>>> ade31a07 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, COUNT(*) FROM t GROUP BY a WITH ROLLUP
+# a longlong(21) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 6
+  \N | 6
+  rows 2
+>>> f6f049bd s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, v, COUNT(*) FROM t GROUP BY a, v WITH ROLLUP
+# a longlong(21) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  0 | \N | 1
+  0 | \N | 6
+  0 | a | 2
+  0 | b | 2
+  0 | c | 1
+  \N | \N | 6
+  rows 6
+>>> 54d5508e s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, GROUPING(a), COUNT(*) FROM t GROUP BY a WITH R
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> e48fa7c0 s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a FROM t HAVING a > 0 ORDER BY a, id
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(21) charset 63
+  = id | a
+  rows 0
+>>> eab86a09 s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a FROM t HAVING a + 1 > 2 AND a <> 9 ORDER BY
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  rows 0
+>>> 19dff010 s1 SELECT DISTINCT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a FROM t ORDER BY a
+# a longlong(21) charset 63 num
+  = a
+  0
+  rows 1
+>>> e36e4e6b s1 SELECT DISTINCT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, g FROM t ORDER BY a DESC, g
+# a longlong(21) charset 63 num
+# g long(11) charset 63 num from test.t
+  = a | g
+  0 | \N
+  0 | 1
+  0 | 2
+  0 | 3
+  rows 4
+>>> 3ce4bd5f s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a FROM t ORDER BY a DESC, id LIMIT 3
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(21) charset 63
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  rows 3
+>>> be88096b s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+  = id | a
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 94a99349 s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, (SELECT COUNT(*) FROM u WHERE u.m > t.n) A
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(21) charset 63 binary
+# b longlong(21) charset 63 binary
+  = id | a | b
+  1 | 0 | 0
+  2 | 0 | 0
+  3 | 0 | 0
+  4 | 0 | 0
+  5 | 0 | 0
+  6 | 0 | 0
+  rows 6
+>>> fe0d22c1 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, MAX(id), MIN((SELECT COUNT(*) FROM u WHERE u.m
+# a longlong(21) charset 63 num
+# MAX(id) long(11) charset 63 no_default_value
+# MIN((SELECT COUNT(*) FROM u WHERE u.m > t.n)) longlong(21) charset 63
+  = a | MAX(id) | MIN((SELECT COUNT(*) FROM u WHERE u.m > t.n))
+  0 | 6 | 0
+  rows 1
+>>> 338295e2 s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS n FROM t ORDER BY n, id
+# id long(11) charset 63 no_default_value from test.t
+# n longlong(21) charset 63
+  = id | n
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> bbde9cc4 s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS n FROM t HAVING n > 5 ORDER BY id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# n longlong(21) charset 63 binary
+  = id | n
+  rows 0
+>>> be6754bc s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*), 
+# n longlong(21) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = n | COUNT(*)
+  0 | 1
+  0 | 1
+  0 | 1
+  0 | 1
+  0 | 1
+  0 | 1
+  rows 6
+  warning 1052 Column 'n' in group statement is ambiguous
+>>> 7b3c9485 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS g, COUNT(*) FROM t GROUP BY g ORDER BY 1, 2
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> f0a97345 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, COUNT(*) FROM t GROUP BY (SELECT COUNT(*) FROM
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 60f88953 s1 SELECT COUNT(*) FROM t GROUP BY (SELECT COUNT(*) FROM u WHERE u.m > t.n) ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  6
+  rows 1
+>>> 6fab455f s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, SUM((SELECT COUNT(*) FROM u WHERE u.m > t.
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(21) charset 63
+# s newdecimal(43) charset 63
+  = id | a | s
+  1 | 0 | 0
+  2 | 0 | 0
+  3 | 0 | 0
+  4 | 0 | 0
+  5 | 0 | 0
+  6 | 0 | 0
+  rows 6
+>>> d7adebfa s1 SELECT id, (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, RANK() OVER (ORDER BY (SELECT COUNT(*) FRO
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(21) charset 63
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  1 | 0 | 1
+  2 | 0 | 1
+  3 | 0 | 1
+  4 | 0 | 1
+  5 | 0 | 1
+  6 | 0 | 1
+  rows 6
+>>> 945f8437 s1 SELECT x.a, COUNT(*) FROM (SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a FROM t) x GROUP BY x
+# a longlong(21) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  rows 0
+>>> 1ec58d95 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, (SELECT COUNT(*) FROM u WHERE u.m = a) AS b FR
+# a longlong(21) charset 63
+# b longlong(21) charset 63
+  = a | b
+  0 | 0
+  0 | 0
+  0 | 0
+  0 | 0
+  0 | 0
+  0 | 0
+  rows 6
+>>> 1d2b67a3 s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, COUNT(*) FROM t GROUP BY a HAVING (SELECT COUN
+# a longlong(21) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 6
+  rows 1
+>>> a1d0a73d s1 SELECT (SELECT COUNT(*) FROM u WHERE u.m > t.n) AS a, COUNT(DISTINCT v) FROM t WHERE id < 6 GROUP BY
+# a longlong(21) charset 63
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  0 | 3
+  rows 1
+>>> a83335c0 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, COUNT(*) AS c FROM t GROUP BY a ORDER BY a
+# a longlong(11) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 1
+  1 | 1
+  5 | 2
+  7 | 1
+  9 | 1
+  rows 5
+>>> ae601004 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, COUNT(*) AS c FROM t GROUP BY 1 ORDER BY 2, 1
+# a longlong(11) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 1
+  1 | 1
+  7 | 1
+  9 | 1
+  5 | 2
+  rows 5
+>>> 31874506 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, SUM(n) FROM t GROUP BY a HAVING a IS NOT NULL ORD
+# a longlong(11) charset 63 num
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  9 | \N
+  7 | 20
+  5 | 40
+  1 | 50
+  rows 4
+>>> e2321419 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, COUNT(*) FROM t GROUP BY a WITH ROLLUP
+# a longlong(20) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  1 | 1
+  5 | 2
+  7 | 1
+  9 | 1
+  \N | 1
+  \N | 6
+  rows 6
+>>> 6e988e27 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, v, COUNT(*) FROM t GROUP BY a, v WITH ROLLUP
+# a longlong(20) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  1 | \N | 1
+  1 | b | 1
+  5 | \N | 2
+  5 | a | 2
+  7 | \N | 1
+  7 | b | 1
+  9 | \N | 1
+  9 | c | 1
+  \N | \N | 1
+  \N | \N | 1
+  \N | \N | 6
+  rows 11
+>>> 5d82e4fc s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, GROUPING(a), COUNT(*) FROM t GROUP BY a WITH ROLL
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> bb64b948 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a FROM t HAVING a > 0 ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(11) charset 63
+  = id | a
+  5 | 1
+  1 | 5
+  3 | 5
+  2 | 7
+  4 | 9
+  rows 5
+>>> 832b8d41 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a FROM t HAVING a + 1 > 2 AND a <> 9 ORDER BY a 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 binary
+  = id | a
+  1 | 5
+  3 | 5
+  2 | 7
+  rows 3
+>>> 544dfb6e s1 SELECT DISTINCT (SELECT u.m FROM u WHERE u.id = t.id) AS a FROM t ORDER BY a
+# a longlong(11) charset 63 num
+  = a
+  \N
+  1
+  5
+  7
+  9
+  rows 5
+>>> 8f8bf7d5 s1 SELECT DISTINCT (SELECT u.m FROM u WHERE u.id = t.id) AS a, g FROM t ORDER BY a DESC, g
+# a longlong(11) charset 63 num
+# g long(11) charset 63 num from test.t
+  = a | g
+  9 | 2
+  7 | 1
+  5 | 1
+  5 | 2
+  1 | 3
+  \N | \N
+  rows 6
+>>> 04d839c7 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a FROM t ORDER BY a DESC, id LIMIT 3
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(11) charset 63
+  = id | a
+  4 | 9
+  2 | 7
+  1 | 5
+  rows 3
+>>> 05f7de43 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 binary
+  = id | a
+  6 | \N
+  4 | 9
+  2 | 7
+  1 | 5
+  3 | 5
+  5 | 1
+  rows 6
+>>> 5f2305f9 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a, (SELECT u.m FROM u WHERE u.id = t.id) AS b FR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a long(11) charset 63 binary
+# b long(11) charset 63 binary
+  = id | a | b
+  1 | 5 | 5
+  2 | 7 | 7
+  3 | 5 | 5
+  4 | 9 | 9
+  5 | 1 | 1
+  6 | \N | \N
+  rows 6
+>>> 3a8fe899 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, MAX(id), MIN((SELECT u.m FROM u WHERE u.id = t.id
+# a longlong(11) charset 63 num
+# MAX(id) long(11) charset 63 no_default_value
+# MIN((SELECT u.m FROM u WHERE u.id = t.id)) longlong(11) charset 63
+  = a | MAX(id) | MIN((SELECT u.m FROM u WHERE u.id = t.id))
+  \N | 6 | \N
+  1 | 5 | 1
+  5 | 3 | 5
+  7 | 2 | 7
+  9 | 4 | 9
+  rows 5
+>>> ce1d8b9a s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS n FROM t ORDER BY n, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# n longlong(11) charset 63
+  = id | n
+  6 | \N
+  5 | 1
+  1 | 5
+  3 | 5
+  2 | 7
+  4 | 9
+  rows 6
+>>> dc7ce4cc s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS n FROM t HAVING n > 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 binary
+  = id | n
+  2 | 7
+  4 | 9
+  rows 2
+>>> c574cc96 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*), MAX
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> dc3378df s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS g, COUNT(*) FROM t GROUP BY g ORDER BY 1, 2
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 8bc8e88d s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, COUNT(*) FROM t GROUP BY (SELECT u.m FROM u WHERE
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> cb78f5e1 s1 SELECT COUNT(*) FROM t GROUP BY (SELECT u.m FROM u WHERE u.id = t.id) ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  1
+  1
+  1
+  1
+  2
+  rows 5
+>>> bdd26059 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a, SUM((SELECT u.m FROM u WHERE u.id = t.id)) OV
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(11) charset 63
+# s newdecimal(33) charset 63
+  = id | a | s
+  1 | 5 | 5
+  2 | 7 | 12
+  3 | 5 | 17
+  4 | 9 | 26
+  5 | 1 | 27
+  6 | \N | 27
+  rows 6
+>>> 59db71aa s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) AS a, RANK() OVER (ORDER BY (SELECT u.m FROM u WHER
+# id long(11) charset 63 not_null no_default_value from test.t
+# a longlong(11) charset 63
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  5 | 1 | 1
+  1 | 5 | 2
+  3 | 5 | 2
+  2 | 7 | 4
+  4 | 9 | 5
+  rows 5
+>>> 3378e67f s1 SELECT x.a, COUNT(*) FROM (SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a FROM t) x GROUP BY x.a 
+# a longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  1 | 1
+  5 | 2
+  7 | 1
+  9 | 1
+  rows 4
+>>> af448caf s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, (SELECT COUNT(*) FROM u WHERE u.m = a) AS b FROM 
+# a longlong(11) charset 63
+# b longlong(21) charset 63
+  = a | b
+  \N | 0
+  1 | 1
+  5 | 2
+  5 | 2
+  7 | 1
+  9 | 1
+  rows 6
+>>> f0de6ead s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, COUNT(*) FROM t GROUP BY a HAVING (SELECT COUNT(*
+# a longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  1 | 1
+  5 | 2
+  7 | 1
+  9 | 1
+  rows 4
+>>> 74e5add7 s1 SELECT (SELECT u.m FROM u WHERE u.id = t.id) AS a, COUNT(DISTINCT v) FROM t WHERE id < 6 GROUP BY a 
+# a longlong(11) charset 63
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  5 | 1
+  7 | 1
+  rows 2
+>>> dccb525b s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, COUNT(*) AS c FROM t GROUP BY a ORDER BY a
+# a long(1) charset 63 not_null
+# c longlong(21) charset 63 not_null
+  = a | c
+  0 | 2
+  1 | 4
+  rows 2
+>>> 77027649 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, COUNT(*) AS c FROM t GROUP BY 1 ORDER BY 2, 1
+# a long(1) charset 63 not_null
+# c longlong(21) charset 63 not_null
+  = a | c
+  0 | 2
+  1 | 4
+  rows 2
+>>> d265fd5f s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, SUM(n) FROM t GROUP BY a HAVING a IS NOT NULL 
+# a long(1) charset 63 not_null
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  1 | 60
+  0 | 110
+  rows 2
+>>> 3caea37a s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, COUNT(*) FROM t GROUP BY a WITH ROLLUP
+# a longlong(11) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 2
+  1 | 4
+  \N | 6
+  rows 3
+>>> 7e81317c s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, v, COUNT(*) FROM t GROUP BY a, v WITH ROLLUP
+# a longlong(11) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  0 | \N | 1
+  0 | \N | 2
+  0 | b | 1
+  1 | \N | 4
+  1 | a | 2
+  1 | b | 1
+  1 | c | 1
+  \N | \N | 6
+  rows 8
+>>> 22a0f907 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, GROUPING(a), COUNT(*) FROM t GROUP BY a WITH R
+  error 1054 42S22 Unknown column 'a' in 'EXISTS subquery'
+>>> 271f8793 s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a FROM t HAVING a > 0 ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63 not_null
+  = id | a
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  rows 4
+>>> d4660a42 s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a FROM t HAVING a + 1 > 2 AND a <> 9 ORDER BY
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 not_null binary
+  = id | a
+  rows 0
+>>> baa6924d s1 SELECT DISTINCT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a FROM t ORDER BY a
+# a long(1) charset 63 not_null
+  = a
+  0
+  1
+  rows 2
+>>> 5073faac s1 SELECT DISTINCT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, g FROM t ORDER BY a DESC, g
+# a long(1) charset 63 not_null
+# g long(11) charset 63 num from test.t
+  = a | g
+  1 | 1
+  1 | 2
+  0 | \N
+  0 | 3
+  rows 4
+>>> 347b8964 s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a FROM t ORDER BY a DESC, id LIMIT 3
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63 not_null
+  = id | a
+  1 | 1
+  2 | 1
+  3 | 1
+  rows 3
+>>> cf27e338 s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 not_null binary
+  = id | a
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 0
+  6 | 0
+  rows 6
+>>> 48e9ca8b s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) A
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 not_null binary
+# b longlong(1) charset 63 not_null binary
+  = id | a | b
+  1 | 1 | 1
+  2 | 1 | 1
+  3 | 1 | 1
+  4 | 1 | 1
+  5 | 0 | 0
+  6 | 0 | 0
+  rows 6
+>>> 4b748bc5 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, MAX(id), MIN(EXISTS (SELECT 1 FROM u WHERE u.g
+# a long(1) charset 63 not_null
+# MAX(id) long(11) charset 63 no_default_value
+# MIN(EXISTS (SELECT 1 FROM u WHERE u.g = t.g)) longlong(1) charset 63
+  = a | MAX(id) | MIN(EXISTS (SELECT 1 FROM u WHERE u.g = t.g))
+  0 | 6 | 0
+  1 | 4 | 1
+  rows 2
+>>> 164ef9df s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS n FROM t ORDER BY n, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# n long(1) charset 63 not_null
+  = id | n
+  5 | 0
+  6 | 0
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  rows 6
+>>> bb9470b5 s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS n FROM t HAVING n > 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 not_null binary
+  = id | n
+  rows 0
+>>> b67d871f s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(*), 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4c0b05cc s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS g, COUNT(*) FROM t GROUP BY g ORDER BY 1, 2
+# g long(1) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 1
+  0 | 1
+  1 | 2
+  1 | 2
+  rows 4
+  warning 1052 Column 'g' in group statement is ambiguous
+>>> bf4001e5 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, COUNT(*) FROM t GROUP BY EXISTS (SELECT 1 FROM
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 11b82d2e s1 SELECT COUNT(*) FROM t GROUP BY EXISTS (SELECT 1 FROM u WHERE u.g = t.g) ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  4
+  rows 2
+>>> 19bb946d s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, SUM(EXISTS (SELECT 1 FROM u WHERE u.g = t.
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63 not_null
+# s newdecimal(24) charset 63
+  = id | a | s
+  1 | 1 | 0
+  2 | 1 | 0
+  3 | 1 | 0
+  4 | 1 | 0
+  5 | 0 | 0
+  6 | 0 | 0
+  rows 6
+>>> 160a33cc s1 SELECT id, EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, RANK() OVER (ORDER BY EXISTS (SELECT 1 FRO
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63 not_null
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  5 | 0 | 1
+  6 | 0 | 1
+  1 | 1 | 3
+  2 | 1 | 3
+  3 | 1 | 3
+  4 | 1 | 3
+  rows 6
+>>> 63d819d4 s1 SELECT x.a, COUNT(*) FROM (SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a FROM t) x GROUP BY x
+# a long(1) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  1 | 4
+  rows 1
+>>> 65cfa534 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, (SELECT COUNT(*) FROM u WHERE u.m = a) AS b FR
+# a long(1) charset 63 not_null
+# b longlong(21) charset 63
+  = a | b
+  0 | 0
+  0 | 0
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  rows 6
+>>> 431c82d2 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, COUNT(*) FROM t GROUP BY a HAVING (SELECT COUN
+# a long(1) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 2
+  1 | 4
+  rows 2
+>>> 8c972550 s1 SELECT EXISTS (SELECT 1 FROM u WHERE u.g = t.g) AS a, COUNT(DISTINCT v) FROM t WHERE id < 6 GROUP BY
+# a long(1) charset 63 not_null
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  1 | 3
+  rows 1
+>>> b2b0b18c s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, COUNT(*) AS c FROM t GROUP BY a ORDER BY a
+# a long(1) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 1
+  0 | 1
+  1 | 4
+  rows 3
+>>> 80066240 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, COUNT(*) AS c FROM t GROUP BY 1 ORDER BY 2
+# a long(1) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 1
+  0 | 1
+  1 | 4
+  rows 3
+>>> 8b343182 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, SUM(n) FROM t GROUP BY a HAVING a IS NOT N
+# a long(1) charset 63 num
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  1 | 60
+  0 | 50
+  rows 2
+>>> aba7e8cd s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, COUNT(*) FROM t GROUP BY a WITH ROLLUP
+# a longlong(11) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 1
+  1 | 4
+  \N | 1
+  \N | 6
+  rows 4
+>>> d4f4480b s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, v, COUNT(*) FROM t GROUP BY a, v WITH ROLL
+# a longlong(11) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  0 | \N | 1
+  0 | b | 1
+  1 | \N | 4
+  1 | a | 2
+  1 | b | 1
+  1 | c | 1
+  \N | \N | 1
+  \N | \N | 1
+  \N | \N | 6
+  rows 9
+>>> c6dd7298 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, GROUPING(a), COUNT(*) FROM t GROUP BY a WI
+  error 1054 42S22 Unknown column 'a' in 'IN/ALL/ANY subquery'
+>>> 2ef5e3ce s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a FROM t HAVING a > 0 ORDER BY a, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63
+  = id | a
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  rows 4
+>>> 8b36edbb s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a FROM t HAVING a + 1 > 2 AND a <> 9 ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  rows 0
+>>> 8ce69d9a s1 SELECT DISTINCT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a FROM t ORDER BY a
+# a long(1) charset 63 num
+  = a
+  \N
+  0
+  1
+  rows 3
+>>> 5337c789 s1 SELECT DISTINCT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, g FROM t ORDER BY a DESC, g
+# a long(1) charset 63 num
+# g long(11) charset 63 num from test.t
+  = a | g
+  1 | 1
+  1 | 2
+  0 | 3
+  \N | \N
+  rows 4
+>>> 520a5c91 s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a FROM t ORDER BY a DESC, id LIMIT 3
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63
+  = id | a
+  1 | 1
+  2 | 1
+  3 | 1
+  rows 3
+>>> 09842a69 s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+  = id | a
+  6 | \N
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 0
+  rows 6
+>>> 4e3539f5 s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, t.g IN (SELECT g FROM u WHERE g IS NOT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a longlong(1) charset 63 binary
+# b longlong(1) charset 63 binary
+  = id | a | b
+  1 | 1 | 1
+  2 | 1 | 1
+  3 | 1 | 1
+  4 | 1 | 1
+  5 | 0 | 0
+  6 | \N | \N
+  rows 6
+>>> 8d2ce915 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, MAX(id), MIN(t.g IN (SELECT g FROM u WHERE
+# a long(1) charset 63 num
+# MAX(id) long(11) charset 63 no_default_value
+# MIN(t.g IN (SELECT g FROM u WHERE g IS NOT NULL)) longlong(1) charset 63
+  = a | MAX(id) | MIN(t.g IN (SELECT g FROM u WHERE g IS NOT NULL))
+  \N | 6 | \N
+  0 | 5 | 0
+  1 | 4 | 1
+  rows 3
+>>> a7a7394c s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS n FROM t ORDER BY n, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# n long(1) charset 63
+  = id | n
+  6 | \N
+  5 | 0
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  rows 6
+>>> 9e590646 s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS n FROM t HAVING n > 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(1) charset 63 binary
+  = id | n
+  rows 0
+>>> ac021a12 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> f64627e3 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS g, COUNT(*) FROM t GROUP BY g ORDER BY 1, 2
+# g long(1) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  \N | 1
+  0 | 1
+  1 | 2
+  1 | 2
+  rows 4
+  warning 1052 Column 'g' in group statement is ambiguous
+>>> 604c0b95 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, COUNT(*) FROM t GROUP BY t.g IN (SELECT g 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> fe2e8a7d s1 SELECT COUNT(*) FROM t GROUP BY t.g IN (SELECT g FROM u WHERE g IS NOT NULL) ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  1
+  1
+  4
+  rows 3
+>>> fd87d91f s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, SUM(t.g IN (SELECT g FROM u WHERE g IS
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63
+# s newdecimal(24) charset 63
+  = id | a | s
+  1 | 1 | 1
+  2 | 1 | 2
+  3 | 1 | 3
+  4 | 1 | 4
+  5 | 0 | 4
+  6 | \N | 4
+  rows 6
+>>> f5de2bae s1 SELECT id, t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, RANK() OVER (ORDER BY t.g IN (SELECT g
+# id long(11) charset 63 not_null no_default_value from test.t
+# a long(1) charset 63
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  5 | 0 | 1
+  1 | 1 | 2
+  2 | 1 | 2
+  3 | 1 | 2
+  4 | 1 | 2
+  rows 5
+>>> 4a101a25 s1 SELECT x.a, COUNT(*) FROM (SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a FROM t) x GROUP 
+# a long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  1 | 4
+  rows 1
+>>> 3ac99363 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, (SELECT COUNT(*) FROM u WHERE u.m = a) AS 
+# a long(1) charset 63
+# b longlong(21) charset 63
+  = a | b
+  \N | 0
+  0 | 0
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  rows 6
+>>> 1bad9c39 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, COUNT(*) FROM t GROUP BY a HAVING (SELECT 
+# a long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 1
+  1 | 4
+  rows 2
+>>> ac396fa3 s1 SELECT t.g IN (SELECT g FROM u WHERE g IS NOT NULL) AS a, COUNT(DISTINCT v) FROM t WHERE id < 6 GROU
+# a long(1) charset 63
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  1 | 3
+  rows 1
+>>> 99c55f39 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COUNT(*) AS c FROM t GROUP
+# a longlong(11) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  0 | 1
+  1 | 1
+  5 | 2
+  7 | 2
+  rows 4
+>>> cd784997 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COUNT(*) AS c FROM t GROUP
+# a longlong(11) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  0 | 1
+  1 | 1
+  5 | 2
+  7 | 2
+  rows 4
+>>> 63391ffd s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, SUM(n) FROM t GROUP BY a H
+# a longlong(11) charset 63 num
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  7 | 30
+  5 | 30
+  1 | 50
+  0 | 60
+  rows 4
+>>> 5f2a7224 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COUNT(*) FROM t GROUP BY a
+# a longlong(20) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 1
+  1 | 1
+  5 | 2
+  7 | 2
+  \N | 6
+  rows 5
+>>> 5a1948fe s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, v, COUNT(*) FROM t GROUP B
+# a longlong(20) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  0 | \N | 1
+  0 | \N | 1
+  1 | \N | 1
+  1 | b | 1
+  5 | \N | 2
+  5 | a | 1
+  5 | c | 1
+  7 | \N | 2
+  7 | a | 1
+  7 | b | 1
+  \N | \N | 6
+  rows 11
+>>> a2bc6f65 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, GROUPING(a), COUNT(*) FROM
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> 4d968ec1 s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a FROM t HAVING a > 0 ORD
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+  = id | a
+  5 | 1
+  3 | 5
+  4 | 5
+  1 | 7
+  2 | 7
+  rows 5
+>>> d83f3784 s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a FROM t HAVING a + 1 > 2
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(11) charset 63 binary
+  = id | a
+  1 | 7
+  3 | 5
+  2 | 7
+  4 | 5
+  rows 4
+>>> ccaf4713 s1 SELECT DISTINCT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a FROM t ORDER BY a
+# a longlong(11) charset 63 num
+  = a
+  0
+  1
+  5
+  7
+  rows 4
+>>> 4b3fc3fe s1 SELECT DISTINCT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, g FROM t ORDER BY
+# a longlong(11) charset 63 num
+# g long(11) charset 63 num from test.t
+  = a | g
+  7 | 1
+  5 | 2
+  1 | 3
+  0 | \N
+  rows 4
+>>> 3f92a6ce s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a FROM t ORDER BY a DESC,
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+  = id | a
+  1 | 7
+  2 | 7
+  3 | 5
+  rows 3
+>>> d73b1656 s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(11) charset 63 binary
+  = id | a
+  1 | 7
+  2 | 7
+  3 | 5
+  4 | 5
+  5 | 1
+  6 | 0
+  rows 6
+>>> 872337e3 s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COALESCE((SELECT MAX(u
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(11) charset 63 binary
+# b longlong(11) charset 63 binary
+  = id | a | b
+  1 | 7 | 7
+  2 | 7 | 7
+  3 | 5 | 5
+  4 | 5 | 5
+  5 | 1 | 1
+  6 | 0 | 0
+  rows 6
+>>> f79f6909 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, MAX(id), MIN(COALESCE((SEL
+# a longlong(11) charset 63 num
+# MAX(id) long(11) charset 63 no_default_value
+# MIN(COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2)) longlong(11) charset 63
+  = a | MAX(id) | MIN(COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2))
+  0 | 6 | 0
+  1 | 5 | 1
+  5 | 4 | 5
+  7 | 2 | 7
+  rows 4
+>>> 1f7336a1 s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS n FROM t ORDER BY n, id
+# id long(11) charset 63 no_default_value from test.t
+# n longlong(11) charset 63
+  = id | n
+  6 | 0
+  5 | 1
+  3 | 5
+  4 | 5
+  1 | 7
+  2 | 7
+  rows 6
+>>> b69089af s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS n FROM t HAVING n > 5 ORD
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# n longlong(11) charset 63 binary
+  = id | n
+  1 | 7
+  2 | 7
+  rows 2
+>>> 8028e571 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS n, COUNT(*) FROM t GROUP BY n
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> bb96a5c6 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS g, COUNT(*) FROM t GROUP BY g
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 71ef11ad s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COUNT(*) FROM t GROUP BY C
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> c8a7d9cc s1 SELECT COUNT(*) FROM t GROUP BY COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) ORDER B
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  1
+  1
+  2
+  2
+  rows 4
+>>> 5dbb36d5 s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, SUM(COALESCE((SELECT M
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+# s newdecimal(33) charset 63
+  = id | a | s
+  1 | 7 | 7
+  2 | 7 | 14
+  3 | 5 | 19
+  4 | 5 | 24
+  5 | 1 | 25
+  6 | 0 | 25
+  rows 6
+>>> d8c4a8ec s1 SELECT id, COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, RANK() OVER (ORDER BY 
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(11) charset 63
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  6 | 0 | 1
+  5 | 1 | 2
+  3 | 5 | 3
+  4 | 5 | 3
+  1 | 7 | 5
+  2 | 7 | 5
+  rows 6
+>>> 4d5d30ea s1 SELECT x.a, COUNT(*) FROM (SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a 
+# a longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  1 | 1
+  5 | 2
+  7 | 2
+  rows 3
+>>> 0d487516 s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, (SELECT COUNT(*) FROM u WH
+# a longlong(11) charset 63
+# b longlong(21) charset 63
+  = a | b
+  0 | 0
+  1 | 1
+  5 | 2
+  5 | 2
+  7 | 1
+  7 | 1
+  rows 6
+>>> 26cc32ec s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COUNT(*) FROM t GROUP BY a
+# a longlong(11) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  0 | 1
+  1 | 1
+  5 | 2
+  7 | 2
+  rows 4
+>>> 8a02e19a s1 SELECT COALESCE((SELECT MAX(u.m) FROM u WHERE u.g = t.g), t.id % 2) AS a, COUNT(DISTINCT v) FROM t W
+# a longlong(11) charset 63
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  5 | 2
+  7 | 2
+  rows 2
+>>> 89deffe1 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, COUNT(*) AS c FROM t GROUP BY a ORDER BY a
+# a longlong(12) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 2
+  6 | 2
+  8 | 2
+  rows 3
+>>> e5ab0b7f s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, COUNT(*) AS c FROM t GROUP BY 1 ORDER BY 2
+# a longlong(12) charset 63 num
+# c longlong(21) charset 63 not_null
+  = a | c
+  \N | 2
+  6 | 2
+  8 | 2
+  rows 3
+>>> ded24d35 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, SUM(n) FROM t GROUP BY a HAVING a IS NOT N
+# a longlong(12) charset 63 num
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  8 | 30
+  6 | 30
+  rows 2
+>>> be37c01c s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, COUNT(*) FROM t GROUP BY a WITH ROLLUP
+# a longlong(20) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  6 | 2
+  8 | 2
+  \N | 2
+  \N | 6
+  rows 4
+>>> 9b722b76 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, v, COUNT(*) FROM t GROUP BY a, v WITH ROLL
+# a longlong(20) charset 63
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  6 | \N | 2
+  6 | a | 1
+  6 | c | 1
+  8 | \N | 2
+  8 | a | 1
+  8 | b | 1
+  \N | \N | 1
+  \N | \N | 2
+  \N | \N | 6
+  \N | b | 1
+  rows 10
+>>> e7bffa2d s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, GROUPING(a), COUNT(*) FROM t GROUP BY a WI
+  error 1054 42S22 Unknown column 'a' in 'field list'
+>>> 8059f2e9 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a FROM t HAVING a > 0 ORDER BY a, id
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(12) charset 63
+  = id | a
+  3 | 6
+  4 | 6
+  1 | 8
+  2 | 8
+  rows 4
+>>> 115f551c s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a FROM t HAVING a + 1 > 2 AND a <> 9 ORDE
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(12) charset 63 binary
+  = id | a
+  1 | 8
+  3 | 6
+  2 | 8
+  4 | 6
+  rows 4
+>>> fff4e7bb s1 SELECT DISTINCT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a FROM t ORDER BY a
+# a longlong(12) charset 63 num
+  = a
+  \N
+  6
+  8
+  rows 3
+>>> 3c64fbb6 s1 SELECT DISTINCT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, g FROM t ORDER BY a DESC, g
+# a longlong(12) charset 63 num
+# g long(11) charset 63 num from test.t
+  = a | g
+  8 | 1
+  6 | 2
+  \N | \N
+  \N | 3
+  rows 4
+>>> 8c92b116 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a FROM t ORDER BY a DESC, id LIMIT 3
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(12) charset 63
+  = id | a
+  1 | 8
+  2 | 8
+  3 | 6
+  rows 3
+>>> 27d15c2e s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(12) charset 63 binary
+  = id | a
+  5 | \N
+  6 | \N
+  1 | 8
+  2 | 8
+  3 | 6
+  4 | 6
+  rows 6
+>>> f62c5e3f s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, (SELECT MAX(u.m) FROM u WHERE u.g = t.
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# a longlong(12) charset 63 binary
+# b longlong(12) charset 63 binary
+  = id | a | b
+  1 | 8 | 8
+  2 | 8 | 8
+  3 | 6 | 6
+  4 | 6 | 6
+  5 | \N | \N
+  6 | \N | \N
+  rows 6
+>>> 01112011 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, MAX(id), MIN((SELECT MAX(u.m) FROM u WHERE
+# a longlong(12) charset 63 num
+# MAX(id) long(11) charset 63 no_default_value
+# MIN((SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1) longlong(12) charset 63
+  = a | MAX(id) | MIN((SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1)
+  \N | 6 | \N
+  6 | 4 | 6
+  8 | 2 | 8
+  rows 3
+>>> 6cb4fa39 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS n FROM t ORDER BY n, id
+# id long(11) charset 63 no_default_value from test.t
+# n longlong(12) charset 63
+  = id | n
+  5 | \N
+  6 | \N
+  3 | 6
+  4 | 6
+  1 | 8
+  2 | 8
+  rows 6
+>>> 54f43ab7 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS n FROM t HAVING n > 5 ORDER BY id
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# n longlong(12) charset 63 binary
+  = id | n
+  1 | 8
+  2 | 8
+  3 | 6
+  4 | 6
+  rows 4
+>>> 893a10f9 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS n, COUNT(*) FROM t GROUP BY n ORDER BY COUNT(
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 9c201f7e s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS g, COUNT(*) FROM t GROUP BY g ORDER BY 1, 2
+# g longlong(12) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  \N | 1
+  \N | 1
+  6 | 2
+  8 | 2
+  rows 4
+  warning 1052 Column 'g' in group statement is ambiguous
+>>> d64f8fd9 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, COUNT(*) FROM t GROUP BY (SELECT MAX(u.m) 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4970a9f4 s1 SELECT COUNT(*) FROM t GROUP BY (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  2
+  2
+  rows 3
+>>> e5a623c9 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, SUM((SELECT MAX(u.m) FROM u WHERE u.g 
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(12) charset 63
+# s newdecimal(34) charset 63
+  = id | a | s
+  1 | 8 | 8
+  2 | 8 | 16
+  3 | 6 | 22
+  4 | 6 | 28
+  5 | \N | 28
+  6 | \N | 28
+  rows 6
+>>> 505bc090 s1 SELECT id, (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, RANK() OVER (ORDER BY (SELECT MAX(u.m)
+# id long(11) charset 63 no_default_value from test.t
+# a longlong(12) charset 63
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  3 | 6 | 1
+  4 | 6 | 1
+  1 | 8 | 3
+  2 | 8 | 3
+  rows 4
+>>> f63332fa s1 SELECT x.a, COUNT(*) FROM (SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a FROM t) x GROUP 
+# a longlong(12) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  6 | 2
+  8 | 2
+  rows 2
+>>> 3fabdb3e s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, (SELECT COUNT(*) FROM u WHERE u.m = a) AS 
+# a longlong(12) charset 63
+# b longlong(21) charset 63
+  = a | b
+  \N | 0
+  \N | 0
+  6 | 0
+  6 | 0
+  8 | 0
+  8 | 0
+  rows 6
+>>> 949e0564 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, COUNT(*) FROM t GROUP BY a HAVING (SELECT 
+# a longlong(12) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  6 | 2
+  8 | 2
+  rows 2
+>>> 1ba3a7c2 s1 SELECT (SELECT MAX(u.m) FROM u WHERE u.g = t.g) + 1 AS a, COUNT(DISTINCT v) FROM t WHERE id < 6 GROU
+# a longlong(12) charset 63
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  6 | 2
+  8 | 2
+  rows 2
+>>> d8ee9606 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, COUNT(*) AS c FROM t GROUP BY a 
+# a var_string(4) charset 255 not_null
+# c longlong(21) charset 63 not_null
+  = a | c
+  n | 2
+  y | 4
+  rows 2
+>>> 197c9652 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, COUNT(*) AS c FROM t GROUP BY 1 
+# a var_string(4) charset 255 not_null
+# c longlong(21) charset 63 not_null
+  = a | c
+  n | 2
+  y | 4
+  rows 2
+>>> 8870297c s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, SUM(n) FROM t GROUP BY a HAVING 
+# a var_string(4) charset 255 not_null
+# SUM(n) newdecimal(33) charset 63
+  = a | SUM(n)
+  y | 60
+  n | 110
+  rows 2
+>>> 9e21b45b s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, COUNT(*) FROM t GROUP BY a WITH 
+# a var_string(4) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  \N | 6
+  n | 2
+  y | 4
+  rows 3
+>>> a4d8ff21 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, v, COUNT(*) FROM t GROUP BY a, v
+# a var_string(4) charset 255
+# v var_string(20) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | v | COUNT(*)
+  \N | \N | 6
+  n | \N | 1
+  n | \N | 2
+  n | b | 1
+  y | \N | 4
+  y | a | 2
+  y | b | 1
+  y | c | 1
+  rows 8
+>>> dcdedd7a s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, GROUPING(a), COUNT(*) FROM t GRO
+  error 1054 42S22 Unknown column 'a' in 'EXISTS subquery'
+>>> bedfdb68 s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a FROM t HAVING a > 0 ORDER BY 
+# id long(11) charset 63 not_null no_default_value from test.t
+# a var_string(4) charset 255 not_null
+  = id | a
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> 6b220821 s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a FROM t HAVING a + 1 > 2 AND a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(4,31) charset 255 not_null
+  = id | a
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> 3eb6ea4c s1 SELECT DISTINCT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a FROM t ORDER BY a
+# a var_string(4) charset 255 not_null
+  = a
+  n
+  y
+  rows 2
+>>> dcd3727f s1 SELECT DISTINCT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, g FROM t ORDER BY a DES
+# a var_string(4) charset 255 not_null
+# g long(11) charset 63 num from test.t
+  = a | g
+  y | 1
+  y | 2
+  n | \N
+  n | 3
+  rows 4
+>>> a947c6a7 s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a FROM t ORDER BY a DESC, id LI
+# id long(11) charset 63 not_null no_default_value from test.t
+# a var_string(4) charset 255 not_null
+  = id | a
+  1 | y
+  2 | y
+  3 | y
+  rows 3
+>>> ae7648e3 s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a FROM t ORDER BY -a, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(4,31) charset 255 not_null
+  = id | a
+  1 | y
+  2 | y
+  3 | y
+  4 | y
+  5 | n
+  6 | n
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> c3eb5619 s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, IF(EXISTS (SELECT 1 FROM u W
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(4,31) charset 255 not_null
+# b var_string(4,31) charset 255 not_null
+  = id | a | b
+  1 | y | y
+  2 | y | y
+  3 | y | y
+  4 | y | y
+  5 | n | n
+  6 | n | n
+  rows 6
+>>> 9420f9d9 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, MAX(id), MIN(IF(EXISTS (SELECT 1
+# a var_string(4) charset 255 not_null
+# MAX(id) long(11) charset 63 no_default_value
+# MIN(IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n')) var_string(4) charset 255
+  = a | MAX(id) | MIN(IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n'))
+  n | 6 | n
+  y | 4 | y
+  rows 2
+>>> 0bf1d53a s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS n FROM t ORDER BY n, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# n var_string(4) charset 255 not_null
+  = id | n
+  5 | n
+  6 | n
+  1 | y
+  2 | y
+  3 | y
+  4 | y
+  rows 6
+>>> b6895dec s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS n FROM t HAVING n > 5 ORDER BY 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n var_string(4,31) charset 255 not_null
+  = id | n
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> 4bc683a8 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS n, COUNT(*) FROM t GROUP BY n ORDER
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> be945f09 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS g, COUNT(*) FROM t GROUP BY g ORDER
+# g var_string(4) charset 255 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  n | 1
+  n | 1
+  y | 2
+  y | 2
+  rows 4
+  warning 1052 Column 'g' in group statement is ambiguous
+>>> 197d669d s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, COUNT(*) FROM t GROUP BY IF(EXIS
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4117faaf s1 SELECT COUNT(*) FROM t GROUP BY IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  4
+  rows 2
+>>> be8736fb s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, SUM(IF(EXISTS (SELECT 1 FROM
+# id long(11) charset 63 not_null no_default_value from test.t
+# a var_string(4) charset 255 not_null
+# s double(23,31) charset 63
+  = id | a | s
+  1 | y | 0
+  2 | y | 0
+  3 | y | 0
+  4 | y | 0
+  5 | n | 0
+  6 | n | 0
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> e33e7d4a s1 SELECT id, IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, RANK() OVER (ORDER BY IF(EXI
+# id long(11) charset 63 not_null no_default_value from test.t
+# a var_string(4) charset 255 not_null
+# r longlong(21) charset 63 not_null unsigned
+  = id | a | r
+  5 | n | 1
+  6 | n | 1
+  1 | y | 3
+  2 | y | 3
+  3 | y | 3
+  4 | y | 3
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+>>> 2c895c7f s1 SELECT x.a, COUNT(*) FROM (SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a FROM t
+# a var_string(4) charset 255 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+>>> e5d881a9 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, (SELECT COUNT(*) FROM u WHERE u.
+# a var_string(4) charset 255 not_null
+# b longlong(21) charset 63
+  = a | b
+  n | 0
+  n | 0
+  y | 0
+  y | 0
+  y | 0
+  y | 0
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> 62e7306f s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, COUNT(*) FROM t GROUP BY a HAVIN
+# a var_string(4) charset 255 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = a | COUNT(*)
+  n | 2
+  y | 4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+>>> 508c2bf9 s1 SELECT IF(EXISTS (SELECT 1 FROM u WHERE u.g = t.g), 'y', 'n') AS a, COUNT(DISTINCT v) FROM t WHERE i
+# a var_string(4) charset 255 not_null
+# COUNT(DISTINCT v) longlong(21) charset 63 not_null binary
+  = a | COUNT(DISTINCT v)
+  y | 3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'n'
+>>> ad4916a2 s1 SELECT (SELECT SUM(t.n)) AS s FROM t
+# s newdecimal(33) charset 63 binary
+  = s
+  170
+  rows 1
+>>> dab421df s1 SELECT (SELECT SUM(t.n) FROM u LIMIT 1) AS s FROM t
+# s newdecimal(33) charset 63 binary
+  = s
+  170
+  rows 1
+>>> 596ce946 s1 SELECT g, (SELECT SUM(t.n)) AS s FROM t GROUP BY g ORDER BY s
+# g long(11) charset 63 from test.t
+# s newdecimal(33) charset 63 binary
+  = g | s
+  1 | 30
+  2 | 30
+  3 | 50
+  \N | 60
+  rows 4
+>>> 55aecd2a s1 SELECT g, (SELECT MAX(t.n) + MAX(u.m) FROM u) AS s FROM t GROUP BY g HAVING s > 20 ORDER BY s
+# g long(11) charset 63 from test.t
+# s longlong(12) charset 63 binary
+  = g | s
+  1 | 29
+  2 | 39
+  3 | 59
+  \N | 69
+  rows 4
+>>> 8600b78a s1 SELECT (SELECT COUNT(t.id) FROM u WHERE u.id = 1) AS a, (SELECT COUNT(u.id) FROM u WHERE u.id > MAX(
+# a longlong(21) charset 63 binary
+# b longlong(21) charset 63 binary
+  = a | b
+  6 | 0
+  rows 1
+>>> a9ada8af s1 SELECT (SELECT (SELECT SUM(t.n))) AS s FROM t
+# s newdecimal(33) charset 63 binary
+  = s
+  170
+  rows 1
+>>> a04a864d s1 SELECT (SELECT (SELECT SUM(t.n) + COUNT(u.id)) FROM u) AS s FROM t
+# s newdecimal(34) charset 63 binary
+  = s
+  175
+  rows 1
+>>> 43c316e5 s1 SELECT x.s FROM (SELECT (SELECT SUM(t.n)) AS s FROM t) x JOIN (SELECT n FROM t) y ON y.n < x.s ORDER
+# s newdecimal(33) charset 63
+  = s
+  170
+  170
+  170
+  170
+  170
+  rows 5
+>>> ff3f0cff s1 SELECT id FROM t WHERE n > (SELECT AVG(n) FROM t x WHERE x.g = t.g HAVING COUNT(*) > (SELECT COUNT(*
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d2092b40 s1 SELECT (SELECT (SELECT (SELECT SUM(t.n)))) AS s, COUNT(*) FROM t
+# s newdecimal(33) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = s | COUNT(*)
+  170 | 6
+  rows 1
+>>> f9f3fbda s1 CREATE FUNCTION bump() RETURNS INT NO SQL BEGIN SET @k = @k + 1; RETURN @k; END
+  ok 0
+>>> 58144c78 s1 CREATE FUNCTION cnt() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM t)
+  ok 0
+>>> 7c52e406 s1 SET @k = 0
+  ok 0
+>>> 8fbdc516 s1 WITH a AS (SELECT g, COUNT(*) AS c FROM t GROUP BY g), b AS (SELECT * FROM a), c AS (SELECT * FROM b
+# g long(11) charset 63 part_key from test.x (t.g)
+# c longlong(21) charset 63 not_null
+# c longlong(21) charset 63 not_null
+  = g | c | c
+  1 | 2 | 2
+  2 | 2 | 2
+  3 | 1 | 1
+  rows 3
+>>> f5c8be6d s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 7d52e599 s1 SET @k = 0
+  ok 0
+>>> 1c350db0 s1 WITH a AS (SELECT id, n FROM t) SELECT id, (SELECT COUNT(*) FROM a WHERE a.n < t.n) AS s, (SELECT MA
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# s longlong(21) charset 63 binary
+# m long(11) charset 63 binary
+  = id | s | m
+  1 | 0 | 6
+  2 | 1 | 6
+  3 | 2 | 6
+  4 | 0 | 6
+  5 | 3 | 6
+  6 | 4 | 6
+  rows 6
+>>> f4c8bcda s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 7a52e0e0 s1 SET @k = 0
+  ok 0
+>>> fae14d89 s1 SELECT id, (WITH a AS (SELECT MAX(m) AS m FROM u) SELECT m FROM a) AS m FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# m long(11) charset 63 binary
+  = id | m
+  1 | 9
+  2 | 9
+  3 | 9
+  4 | 9
+  5 | 9
+  6 | 9
+  rows 6
+>>> f3c8bb47 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 7b52e273 s1 SET @k = 0
+  ok 0
+>>> 5f0f5736 s1 SELECT id, (WITH a AS (SELECT m, g FROM u) SELECT MAX(m) FROM a WHERE a.g = t.g) AS m FROM t ORDER B
+# id long(11) charset 63 pri_key no_default_value part_key from test.t
+# m long(11) charset 63 binary
+  = id | m
+  1 | 7
+  2 | 7
+  3 | 5
+  4 | 5
+  5 | \N
+  6 | \N
+  rows 6
+>>> f2c8b9b4 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 8052ea52 s1 SET @k = 0
+  ok 0
+>>> a399fa13 s1 WITH a AS (SELECT RAND() AS r) SELECT (SELECT r FROM a) = (SELECT r FROM a) AS same, COUNT(*) FROM a
+# same longlong(1) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = same | COUNT(*)
+  1 | 1
+  rows 1
+>>> f1c8b821 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 8152ebe5 s1 SET @k = 0
+  ok 0
+>>> 525ab706 s1 WITH a AS (SELECT RAND() AS r), b AS (SELECT r FROM a) SELECT COUNT(*) FROM a JOIN b USING (r)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> f0c8b68e s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 7e52e72c s1 SET @k = 0
+  ok 0
+>>> 65f9fcee s1 WITH a AS (SELECT UUID() AS r), b AS (SELECT r FROM a) SELECT COUNT(*) FROM b x JOIN b y USING (r)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> efc8b4fb s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 7f52e8bf s1 SET @k = 0
+  ok 0
+>>> c41d63bc s1 WITH a AS (SELECT bump() AS k) SELECT x.k, y.k FROM a x, a y
+# k long(11) charset 63
+# k long(11) charset 63
+  = k | k
+  1 | 1
+  rows 1
+>>> eec8b368 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  1
+  rows 1
+>>> 8452f09e s1 SET @k = 0
+  ok 0
+>>> d576cfc7 s1 WITH a AS (SELECT bump() AS k), b AS (SELECT k FROM a) SELECT x.k, y.k, z.k FROM a x, b y, b z
+# k long(11) charset 63
+# k long(11) charset 63
+# k long(11) charset 63
+  = k | k | k
+  1 | 1 | 1
+  rows 1
+>>> edc8b1d5 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  1
+  rows 1
+>>> 8552f231 s1 SET @k = 0
+  ok 0
+>>> fc99349e s1 WITH a AS (SELECT @k := @k + 1 AS k) SELECT x.k, y.k FROM a x, a y
+# k longlong(22) charset 63
+# k longlong(22) charset 63
+  = k | k
+  1 | 1
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> ecc8b042 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  1
+  rows 1
+>>> f27f890b s1 SET @k = 0
+  ok 0
+>>> 0977e8d1 s1 WITH a AS (SELECT cnt() AS k) SELECT x.k, y.k FROM a x, a y
+# k long(11) charset 63
+# k long(11) charset 63
+  = k | k
+  6 | 6
+  rows 1
+>>> 4201645e s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> f17f8778 s1 SET @k = 0
+  ok 0
+>>> 578d4223 s1 WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM a WHERE n < 4), b AS (SELECT n FROM a
+# n longlong(2) charset 63
+# n longlong(2) charset 63
+  = n | n
+  2 | 1
+  3 | 2
+  4 | 3
+  rows 3
+>>> 430165f1 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> f47f8c31 s1 SET @k = 0
+  ok 0
+>>> 82dd5158 s1 WITH RECURSIVE c AS (SELECT MAX(m) AS top FROM u), a AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM a
+# COUNT(*) longlong(21) charset 63 not_null binary
+# MAX(n) longlong(20) charset 63 binary
+  = COUNT(*) | MAX(n)
+  9 | 9
+  rows 1
+>>> 40016138 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> f37f8a9e s1 SET @k = 0
+  ok 0
+>>> 135a13c9 s1 WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT n + (SELECT MIN(m) FROM (WITH z AS (SELECT m FRO
+# n longlong(2) charset 63
+  = n
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 410162cb s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> f67f8f57 s1 SET @k = 0
+  ok 0
+>>> f06dec20 s1 WITH a AS (SELECT id FROM t LIMIT 2), b AS (SELECT id FROM a UNION ALL SELECT id FROM a) SELECT COUN
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  4 | 14
+  rows 1
+>>> 46016aaa s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> f57f8dc4 s1 SET @k = 0
+  ok 0
+>>> 7541c976 s1 SELECT id FROM t WHERE id IN (WITH a AS (SELECT id FROM u WHERE m > 5) SELECT id FROM a) AND EXISTS 
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  2
+  4
+  rows 2
+>>> 47016c3d s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> d5134e06 s1 UPDATE t SET n = (WITH a AS (SELECT MAX(m) AS m FROM u) SELECT m FROM a) WHERE id < 3
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3f9107e5 s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+  = id | n
+  1 | 9
+  2 | 9
+  3 | 30
+  4 | \N
+  5 | 50
+  6 | 60
+  rows 6
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 679f2c83 s1 WITH a AS (SELECT id FROM u WHERE m = 5) UPDATE t JOIN a USING (id) SET t.n = 0
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3e910652 s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+  = id | n
+  1 | 0
+  2 | 20
+  3 | 0
+  4 | \N
+  5 | 50
+  6 | 60
+  rows 6
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> bb921a81 s1 WITH a AS (SELECT id FROM u WHERE m = 5) DELETE FROM t WHERE id IN (SELECT id FROM a)
+  ok 2
+>>> 3d9104bf s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+  = id | n
+  2 | 20
+  4 | \N
+  5 | 50
+  6 | 60
+  rows 4
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> b1c8fa51 s1 INSERT INTO t (id, n) WITH a AS (SELECT COUNT(*) AS c FROM t) SELECT id + 10, (SELECT c FROM a) FROM
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 3c91032c s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+  = id | n
+  1 | 10
+  2 | 20
+  3 | 30
+  4 | \N
+  5 | 50
+  6 | 60
+  11 | 6
+  12 | 6
+  13 | 6
+  14 | 6
+  15 | 6
+  rows 11
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> d9b8df43 s1 INSERT INTO t (id, n) SELECT id + 10, (WITH a AS (SELECT COUNT(*) AS c FROM t) SELECT c FROM a) FROM
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 3b910199 s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+  = id | n
+  1 | 10
+  2 | 20
+  3 | 30
+  4 | \N
+  5 | 50
+  6 | 60
+  11 | 6
+  12 | 6
+  13 | 6
+  14 | 6
+  15 | 6
+  rows 11
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> 2415eaf2 s1 INSERT INTO t (id, n) WITH a AS (SELECT cnt() AS c) SELECT u.id + 10, a.c FROM u, a
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 3a910006 s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+  = id | n
+  1 | 10
+  2 | 20
+  3 | 30
+  4 | \N
+  5 | 50
+  6 | 60
+  11 | 6
+  12 | 6
+  13 | 6
+  14 | 6
+  15 | 6
+  rows 11
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 18dd6738 s1 SELECT id, n BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 3e770c2b s1 SELECT id, NOT n BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> 436083f3 s1 SELECT id, n NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  rows 6
+>>> 6f8e1953 s1 SELECT id, n BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 067af387 s1 SELECT id, n BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> c7b0d12b s1 SELECT id, n BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> 46801b6e s1 SELECT id, (n, id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 15a29849 s1 SELECT id, (n, v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 1
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> bd0c2374 s1 SELECT id, (n, v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> e2352a63 s1 SELECT id, (id, n) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> cdffa1c1 s1 SELECT id, (n, n) IN ((1, 2), (5, 5), (2, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> d68602eb s1 SELECT id, id BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 1
+  6 | 1
+  rows 6
+>>> 3796ae3a s1 SELECT id, NOT id BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 0
+  6 | 0
+  rows 6
+>>> 1a194d2c s1 SELECT id, id NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | 1
+  rows 6
+>>> 5d695cb0 s1 SELECT id, id BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  rows 6
+>>> f01926a4 s1 SELECT id, id BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 1
+  6 | 1
+  rows 6
+>>> 4dc7a4f8 s1 SELECT id, id BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> e0614043 s1 SELECT id, (id, id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 1
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> ce1f16ec s1 SELECT id, (id, v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> 3ae02a65 s1 SELECT id, (id, v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | 1
+  rows 6
+>>> ae445b66 s1 SELECT id, (id, id) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 1ad4c2b9 s1 SELECT id, (id, id) IN ((1, 2), (5, 5), (2, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 1
+  6 | 0
+  rows 6
+>>> 49acd6e4 s1 SELECT id, n * 2 + id BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> d2fa7909 s1 SELECT id, NOT n * 2 + id BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> 43d8fe07 s1 SELECT id, n * 2 + id NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  rows 6
+>>> 9a1951af s1 SELECT id, n * 2 + id BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> e3eb8403 s1 SELECT id, n * 2 + id BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 48bdbd5f s1 SELECT id, n * 2 + id BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 631bdbda s1 SELECT id, (n * 2 + id, id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 4a703b05 s1 SELECT id, (n * 2 + id, v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> 3ae4b248 s1 SELECT id, (n * 2 + id, v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> 86f30235 s1 SELECT id, (id, n * 2 + id) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 965a7051 s1 SELECT id, (n * 2 + id, n * 2 + id) IN ((1, 2), (5, 5), (2, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 007e8881 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 0
+  6 | \N
+  rows 6
+>>> a18f8b3a s1 SELECT id, NOT (SELECT u.m FROM u WHERE u.id = t.id) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 1
+  6 | \N
+  rows 6
+>>> b4c37b5e s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | \N
+  rows 6
+>>> 6afa559a s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | 0
+  3 | \N
+  4 | 0
+  5 | \N
+  6 | \N
+  rows 6
+>>> 2fa418d6 s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 0
+  6 | \N
+  rows 6
+>>> 55e563fe s1 SELECT id, (SELECT u.m FROM u WHERE u.id = t.id) BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> 2cade8f1 s1 SELECT id, ((SELECT u.m FROM u WHERE u.id = t.id), id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 5da8c5ae s1 SELECT id, ((SELECT u.m FROM u WHERE u.id = t.id), v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FRO
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> bb75130f s1 SELECT id, ((SELECT u.m FROM u WHERE u.id = t.id), v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 1
+  3 | 0
+  4 | 1
+  5 | 1
+  6 | \N
+  rows 6
+>>> e31ad5b6 s1 SELECT id, (id, (SELECT u.m FROM u WHERE u.id = t.id)) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 1
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 371ecd63 s1 SELECT id, ((SELECT u.m FROM u WHERE u.id = t.id), (SELECT u.m FROM u WHERE u.id = t.id)) IN ((1, 2)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 1
+  4 | 0
+  5 | 0
+  6 | \N
+  rows 6
+>>> f87f927d s1 SET @k = 0
+  ok 0
+>>> 84b9b287 s1 SELECT id FROM t WHERE (@k := @k + 1) BETWEEN 5 AND 30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  rows 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 44016784 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> f77f90ea s1 SET @k = 0
+  ok 0
+>>> 70d401da s1 SELECT id FROM t WHERE NOT (@k := @k + 1) BETWEEN 5 AND 30 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 45016917 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> ea7f7c73 s1 SET @k = 0
+  ok 0
+>>> 25d3e96c s1 SELECT id FROM t WHERE (@k := @k + 1) NOT BETWEEN 7 AND NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 3a0157c6 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> e97f7ae0 s1 SET @k = 0
+  ok 0
+>>> e0f46918 s1 SELECT id FROM t WHERE (@k := @k + 1) BETWEEN NULL AND 6 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 3b015959 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6077e770 s1 SET @k = 0
+  ok 0
+>>> 680a5cdc s1 SELECT id FROM t WHERE (@k := @k + 1) BETWEEN '5' AND 30.5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  rows 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 3bff1c55 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6177e903 s1 SET @k = 0
+  ok 0
+>>> 204c3d08 s1 SELECT id FROM t WHERE (@k := @k + 1) BETWEEN id AND n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  5
+  6
+  rows 5
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 3aff1ac2 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6277ea96 s1 SET @k = 0
+  ok 0
+>>> 1f8a6789 s1 SELECT id FROM t WHERE ((@k := @k + 1), id) IN ((5, 1), (10, 1), (3, 3)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 39ff192f s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6377ec29 s1 SET @k = 0
+  ok 0
+>>> 8ed70fda s1 SELECT id FROM t WHERE ((@k := @k + 1), v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 38ff179c s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6477edbc s1 SET @k = 0
+  ok 0
+>>> 389f9077 s1 SELECT id FROM t WHERE ((@k := @k + 1), v) NOT IN ((5, 'a'), (20, NULL)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 37ff1609 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6577ef4f s1 SET @k = 0
+  ok 0
+>>> f6b09650 s1 SELECT id FROM t WHERE (id, (@k := @k + 1)) IN ((1, '10'), (2, 7.0), (3, NULL)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 36ff1476 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  6
+  rows 1
+>>> 6677f0e2 s1 SET @k = 0
+  ok 0
+>>> 64587dd4 s1 SELECT id FROM t WHERE ((@k := @k + 1), (@k := @k + 1)) IN ((1, 2), (5, 5), (2, 3)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 35ff12e3 s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  12
+  rows 1
+>>> 4e15db31 s1 SELECT id, LENGTH(REPEAT(v, n)) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> f6dd8378 s1 SELECT id, NOT LENGTH(REPEAT(v, n)) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 1
+  6 | \N
+  rows 6
+>>> 78bffe8e s1 SELECT id, LENGTH(REPEAT(v, n)) NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  rows 6
+>>> e24e262a s1 SELECT id, LENGTH(REPEAT(v, n)) BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> 61b9dbe6 s1 SELECT id, LENGTH(REPEAT(v, n)) BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> b74023ce s1 SELECT id, LENGTH(REPEAT(v, n)) BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | \N
+  rows 6
+>>> 21001921 s1 SELECT id, (LENGTH(REPEAT(v, n)), id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> e2302f9e s1 SELECT id, (LENGTH(REPEAT(v, n)), v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 1
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> fc6f799f s1 SELECT id, (LENGTH(REPEAT(v, n)), v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | \N
+  rows 6
+>>> 5c533810 s1 SELECT id, (id, LENGTH(REPEAT(v, n))) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 0
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 73a4f8ed s1 SELECT id, (LENGTH(REPEAT(v, n)), LENGTH(REPEAT(v, n))) IN ((1, 2), (5, 5), (2, 3)) AS x FROM t ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> c704f758 s1 SELECT id, IF(id > 2, n, NULL) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> f8415c2b s1 SELECT id, NOT IF(id > 2, n, NULL) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 0
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> b3288b53 s1 SELECT id, IF(id > 2, n, NULL) NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  rows 6
+>>> bbfc2473 s1 SELECT id, IF(id > 2, n, NULL) BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 85729a27 s1 SELECT id, IF(id > 2, n, NULL) BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> 87a5fa4b s1 SELECT id, IF(id > 2, n, NULL) BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> 7c054ffe s1 SELECT id, (IF(id > 2, n, NULL), id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 8d492519 s1 SELECT id, (IF(id > 2, n, NULL), v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> e6daea64 s1 SELECT id, (IF(id > 2, n, NULL), v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 1
+  4 | \N
+  5 | 1
+  6 | 1
+  rows 6
+>>> 20785c23 s1 SELECT id, (id, IF(id > 2, n, NULL)) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> b3c96221 s1 SELECT id, (IF(id > 2, n, NULL), IF(id > 2, n, NULL)) IN ((1, 2), (5, 5), (2, 3)) AS x FROM t ORDER 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | 0
+  rows 6
+>>> dfba7ae8 s1 SELECT id, CONCAT(v, id) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'a1'
+  warning 1292 Truncated incorrect DOUBLE value: 'b2'
+  warning 1292 Truncated incorrect DOUBLE value: 'a3'
+  warning 1292 Truncated incorrect DOUBLE value: 'c4'
+  warning 1292 Truncated incorrect DOUBLE value: 'b5'
+>>> 8abeaadf s1 SELECT id, NOT CONCAT(v, id) BETWEEN 5 AND 30 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'a1'
+  warning 1292 Truncated incorrect DOUBLE value: 'b2'
+  warning 1292 Truncated incorrect DOUBLE value: 'a3'
+  warning 1292 Truncated incorrect DOUBLE value: 'c4'
+  warning 1292 Truncated incorrect DOUBLE value: 'b5'
+>>> c3d06fe3 s1 SELECT id, CONCAT(v, id) NOT BETWEEN 7 AND NULL AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'a1'
+  warning 1292 Truncated incorrect DOUBLE value: 'b2'
+  warning 1292 Truncated incorrect DOUBLE value: 'a3'
+  warning 1292 Truncated incorrect DOUBLE value: 'c4'
+  warning 1292 Truncated incorrect DOUBLE value: 'b5'
+>>> 00773ba3 s1 SELECT id, CONCAT(v, id) BETWEEN NULL AND 6 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'a1'
+  warning 1292 Truncated incorrect DOUBLE value: 'b2'
+  warning 1292 Truncated incorrect DOUBLE value: 'a3'
+  warning 1292 Truncated incorrect DOUBLE value: 'c4'
+  warning 1292 Truncated incorrect DOUBLE value: 'b5'
+>>> ea60c057 s1 SELECT id, CONCAT(v, id) BETWEEN '5' AND 30.5 AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'a1'
+  warning 1292 Truncated incorrect DOUBLE value: 'b2'
+  warning 1292 Truncated incorrect DOUBLE value: 'a3'
+  warning 1292 Truncated incorrect DOUBLE value: 'c4'
+  warning 1292 Truncated incorrect DOUBLE value: 'b5'
+>>> 9c14c23b s1 SELECT id, CONCAT(v, id) BETWEEN id AND n AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | \N
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'a1'
+  warning 1292 Truncated incorrect DOUBLE value: 'b2'
+  warning 1292 Truncated incorrect DOUBLE value: 'a3'
+  warning 1292 Truncated incorrect DOUBLE value: 'c4'
+  warning 1292 Truncated incorrect DOUBLE value: 'b5'
+>>> ff03cc2e s1 SELECT id, (CONCAT(v, id), id) IN ((5, 1), (10, 1), (3, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> e14ad909 s1 SELECT id, (CONCAT(v, id), v) IN ((5, 'a'), (20, 'b'), (NULL, 'c')) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | \N
+  5 | 0
+  6 | \N
+  rows 6
+>>> 6f74a6b4 s1 SELECT id, (CONCAT(v, id), v) NOT IN ((5, 'a'), (20, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | \N
+  rows 6
+>>> bdfd36af s1 SELECT id, (id, CONCAT(v, id)) IN ((1, '10'), (2, 7.0), (3, NULL)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | \N
+  4 | 0
+  5 | 0
+  6 | 0
+  rows 6
+>>> 322252d1 s1 SELECT id, (CONCAT(v, id), CONCAT(v, id)) IN ((1, 2), (5, 5), (2, 3)) AS x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  5 | 0
+  6 | \N
+  rows 6
+>>> 6920c5c7 s1 PREPARE p FROM 'SELECT id FROM t WHERE (LOWER(v), g + 0) IN ((?, ?), (''b'', 1)) ORDER BY id'
+  ok 0 Statement prepared
+>>> 08f5a304 s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 0b53707d s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 09f5a497 s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 4bedf9b5 s1 EXECUTE p USING @b, @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 0af5a62a s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 27f34ba5 s1 EXECUTE p USING @c, @c
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+>>> 1fe94744 s1 PREPARE p FROM 'SELECT id FROM t WHERE (n * 2 + 1, v) IN ((?, ?), (?, ''a'')) ORDER BY id'
+  ok 0 Statement prepared
+>>> 0bf5a7bd s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 93ab5a06 s1 EXECUTE p USING @a, @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 04f59cb8 s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 8bb05f23 s1 EXECUTE p USING @b, @b, @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 05f59e4b s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> e4f2cc28 s1 EXECUTE p USING @c, @c, @c
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+>>> 33bd161c s1 PREPARE p FROM 'SELECT id FROM t WHERE (SELECT m FROM u WHERE u.id = t.id) BETWEEN ? AND ? ORDER BY 
+  ok 0 Statement prepared
+>>> 06f59fde s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 0a536eea s1 EXECUTE p USING @a, @a
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> 07f5a171 s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 4aedf822 s1 EXECUTE p USING @b, @b
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 00f5966c s1 SET @a = 1, @b = '21', @c = 'a'
+  ok 0
+>>> 26f34a12 s1 EXECUTE p USING @c, @c
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+  warning 1292 Truncated incorrect INTEGER value: 'a'
+>>> 92548b1c s1 SET max_execution_time = 20000
+  ok 0
+>>> 36472fca s1 SELECT (SELECT (SELECT (SELECT 1 GROUP BY 1 HAVING 1) GROUP BY 1 HAVING 1) GROUP BY 1 HAVING 1) AS a
+# a longlong(2) charset 63 binary
+  = a
+  1
+  rows 1
+>>> bede2e6b s1 SELECT (1, 2) IN (((1, 2) IN (((1, 2) IN ((1, 2), (3, 4)), 2), (3, 4)), 2), (3, 4)) AS a
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 2374d9d4 s1 SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT 1), 2), (3, 4))), 2), (3, 4))), 2
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 9d31b4b3 s1 SELECT (((id BETWEEN 0 AND 5) BETWEEN 0 AND 5) BETWEEN 0 AND 5) AS a FROM t ORDER BY id
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> 5d925ae0 s1 SELECT ((((((id, 1) IN ((1, 1), (0, 1))), 1) IN ((1, 1), (0, 1))), 1) IN ((1, 1), (0, 1))) AS a FROM
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> 68ab9892 s1 SELECT ((SELECT ((SELECT ((SELECT id) BETWEEN 0 AND 5)) BETWEEN 0 AND 5)) BETWEEN 0 AND 5) AS a FROM
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> cc69c0e9 s1 SELECT (SELECT MAX(x) FROM (SELECT (SELECT MAX(x) FROM (SELECT (SELECT MAX(x) FROM (SELECT 1 AS x UN
+# a longlong(20) charset 63 binary
+  = a
+  1
+  rows 1
+>>> bf9f9cc7 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> f0ab88ac s1 WITH a0 AS (SELECT 1 AS n) , a1 AS (SELECT x.n + y.n AS n FROM a0 x, a0 y), a2 AS (SELECT x.n + y.n 
+# n longlong(14) charset 63 not_null binary
+  = n
+  8
+  rows 1
+>>> 3781baaf s1 SELECT COUNT(*) FROM (((t a0 LEFT JOIN t a1 ON a1.id = a0.id) LEFT JOIN t a2 ON a2.id = a1.id) LEFT 
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 5b535fea s1 SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELE
+# a longlong(2) charset 63 binary
+  = a
+  1
+  rows 1
+>>> 2e3554aa s1 SELECT (1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 0001aa92 s1 SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 5c58225e s1 SELECT ((((((((((((id BETWEEN 0 AND 5) BETWEEN 0 AND 5) BETWEEN 0 AND 5) BETWEEN 0 AND 5) BETWEEN 0 
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> 460ce23a s1 SELECT ((((((((((((((((((((((((id, 1) IN ((1, 1), (0, 1))), 1) IN ((1, 1), (0, 1))), 1) IN ((1, 1), 
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> 1cc5dae2 s1 SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((S
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> 464a337a s1 SELECT (SELECT MAX(x) FROM (SELECT (SELECT MAX(x) FROM (SELECT (SELECT MAX(x) FROM (SELECT (SELECT M
+# a longlong(20) charset 63 binary
+  = a
+  1
+  rows 1
+>>> be9f9b34 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 74c8135e s1 WITH a0 AS (SELECT 1 AS n) , a1 AS (SELECT x.n + y.n AS n FROM a0 x, a0 y), a2 AS (SELECT x.n + y.n 
+  error 4169 HY000 Common table expression expansion exceeded an implementation limit. Simplify the query.
+>>> 8770c64b s1 SELECT COUNT(*) FROM ((((((((((((t a0 LEFT JOIN t a1 ON a1.id = a0.id) LEFT JOIN t a2 ON a2.id = a1.
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> e0cb446a s1 SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELECT (SELE
+# a longlong(2) charset 63 binary
+  = a
+  1
+  rows 1
+>>> ecfd6aea s1 SELECT (1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN (((1, 2) IN
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> 8e19f8da s1 SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((SELECT (1, 2) IN (((
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  rows 1
+>>> bfd6ec2a s1 SELECT ((((((((((((((((((((((((id BETWEEN 0 AND 5) BETWEEN 0 AND 5) BETWEEN 0 AND 5) BETWEEN 0 AND 5
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> e120a492 s1 SELECT ((((((((((((((((((((((((((((((((((((((((((((((((id, 1) IN ((1, 1), (0, 1))), 1) IN ((1, 1), (
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> f0ef56e2 s1 SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((SELECT ((S
+# a longlong(1) charset 63 not_null binary
+  = a
+  1
+  1
+  1
+  1
+  1
+  1
+  rows 6
+>>> 2579131a s1 SELECT (SELECT MAX(x) FROM (SELECT (SELECT MAX(x) FROM (SELECT (SELECT MAX(x) FROM (SELECT (SELECT M
+# a longlong(20) charset 63 binary
+  = a
+  1
+  rows 1
+>>> c19f9fed s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 33562234 s1 WITH a0 AS (SELECT 1 AS n) , a1 AS (SELECT x.n + y.n AS n FROM a0 x, a0 y), a2 AS (SELECT x.n + y.n 
+  error 4169 HY000 Common table expression expansion exceeded an implementation limit. Simplify the query.
+>>> fba5016d s1 SELECT COUNT(*) FROM ((((((((((((((((((((t a0 LEFT JOIN t a1 ON a1.id = a0.id) LEFT JOIN t a2 ON a2.
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
