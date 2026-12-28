@@ -113,8 +113,19 @@ async fn whatever_doubles_ends_within_its_limits() {
     }
     over.store(true, Relaxed);
     println!("{ended:?}; another waited {:.1?} at most", waits.await.unwrap());
-    // By both of its limits, or this says less than it seems.
-    assert!(ended.contains_key("1041") && (ended.contains_key("3024") || ended.contains_key("1317")), "{ended:?}");
+    assert!(ended.contains_key("3024") && ended.contains_key("1317"), "{ended:?}");
+    // By memory alone, however slow the machine is: nobody's time is over here, and nobody kills.
+    let small = Server::with(|o| (o.statement_most, o.binding) = (MOST / 8, Duration::from_secs(600))).await;
+    let mut alone = small.connect(Some("test")).await;
+    alone.run("CREATE TABLE t (id INT PRIMARY KEY, n INT)").await;
+    let sums = around("(SELECT ", "id", " AS a ORDER BY a)");
+    for sql in [format!("SELECT {sums} FROM t"), format!("EXPLAIN SELECT {sums} FROM t"), format!("PREPARE s FROM 'SELECT {sums} FROM t'"), format!("UPDATE t SET n = {sums}")] {
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let said = alone.run(&sql).await;
+        let held = PEAK.load(Relaxed) - before;
+        assert!(said.starts_with("1041") && held < (MOST / 8) as isize + PAST, "{} MB, {said}: {sql}", held >> 20);
+    }
     mysql_engine::DOUBLES.store(false, Relaxed);
     // It was that statement which ended, and nothing else. What is counted of it is given back.
     assert_eq!(c.run("SELECT id FROM t WHERE id BETWEEN 1 AND 1").await, "1");
