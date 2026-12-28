@@ -6,7 +6,7 @@
 
 mod common;
 #[global_allocator]
-static ALLOC: search_painless::Counting<budget::thread::Counting<mimalloc::MiMalloc>> = search_painless::Counting(budget::thread::Counting(mimalloc::MiMalloc));
+static ALLOC: thread_heap::Counting<mimalloc::MiMalloc> = thread_heap::Counting(mimalloc::MiMalloc);
 
 use code_store::{Expect, LandError, NewChangeset};
 use common::*;
