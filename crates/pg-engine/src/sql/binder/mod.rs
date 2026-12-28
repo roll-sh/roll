@@ -2172,6 +2172,17 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
     }
 
+    /// `bind_over_table` of an index's or a partition's key; `.1`: it is of a string type and derives no collation, as its
+    /// columns' conflict.
+    pub fn bind_key(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<(Expr, bool)> {
+        let rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
+        self.apart(Scope { rels: vec![rel] }, |b| {
+            let e = b.in_clause(clause, |b| b.bind_expr(n))?;
+            let none = e.ty().collatable() && matches!(b.collation_of(&e)?, Coll::None | Coll::Conflict(..));
+            Ok((e, none))
+        })
+    }
+
     // ── coercion ──
 
     /// The columns of composite type `r` the text being bound knows: in a stored definition those it had

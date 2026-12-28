@@ -50848,3 +50848,7 @@ had asked about (`catch_up`, indexes on columns only: no function runs for a clo
 
 - ALTER TABLE ONLY .. ADD PRIMARY KEY, WITHOUT OVERLAPS too, refuses a child whose key column may be NULL, an inheriting table as a partition (`children_not_null`). A GiST exclusion constraint's entries are keyed by the sort key under a nondeterministic
   collation (index key format 6): before, each new row was compared with the whole table. Golden a371_only_primary_key.
+
+  without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`.
+- The collation of an index's expression is what its value derives (`dml::expr_collation`, by joinpath's `result_collation`): before, a COLLATE inside it (`(k COLLATE ci) || ''`) or a CASE over a column of another collation left it the default one, and a UNIQUE
+  index or an exclusion constraint took rows 18.6 refuses. A key without any (its columns' conflict) is refused, an index's and a partition's (`Binder::bind_key`). Golden a371_key_expression_collation. Such indexes made before: index key format 6. Open: a key that is a cast to a domain with a collation (`(k::d)`) is keyed by the default one, as before.
