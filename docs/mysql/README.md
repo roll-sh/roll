@@ -611,6 +611,10 @@ whole number is 20240228000000 there, too large for an INT and no YEAR, though f
 FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
 year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
 
+**A DOUBLE that is too long for a text column** isn't shortened to fit, as MySQL does it in every mode (1e10 in a VARCHAR(8) is `1e10` there,
+12345.678 is `12345.68`). In strict mode it is refused here, with 1406. Without strict mode it is cut like any other text, with warning 1265,
+and what is left is another number: 1e10 becomes `10000000`.
+
 **A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
 Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
 
