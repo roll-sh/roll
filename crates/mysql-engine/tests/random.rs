@@ -19,11 +19,18 @@
 //! ROLL_RANDOM_USUAL=1       a shop's tables and customers' queries (random/usual.rs) instead of anything
 //!                           the grammar allows (random/generate.rs)
 //! ROLL_RANDOM_WORDS=1       words in the languages' collations (random/words.rs)
+//! ROLL_RANDOM_PARAMS=texts  each query prepared, its literals as parameters: numbers as texts (PHP), or `typed` (Go, Java)
 //! ROLL_RANDOM_WORKERS=4     at once; ROLL_RANDOM_URL=a,b,c shares them among real servers
 //! ```
 
 #[path = "random/generate.rs"]
 mod generate;
+#[path = "compat/params.rs"]
+#[allow(dead_code)]
+mod params;
+#[path = "compat/script.rs"]
+#[allow(dead_code)]
+mod script;
 #[path = "compat/target.rs"]
 #[allow(dead_code)]
 mod target;
@@ -33,8 +40,9 @@ mod usual;
 mod words;
 
 use generate::{Query, Rng};
+use params::Numbers;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use target::Session;
 
@@ -66,15 +74,28 @@ impl Side {
 
     /// The answer to one statement, or to several with ";\n" between them, whose errors are codes only.
     async fn say(&mut self, sql: &str, ordered: bool) -> String {
+        self.say_with(sql, ordered, None).await
+    }
+
+    async fn say_with(&mut self, sql: &str, ordered: bool, numbers: Option<Numbers>) -> String {
         let several = sql.contains(";\n");
         let mut all = String::new();
         for one in sql.split(";\n") {
             if ["ALTER ", "CREATE ", "DROP ", "TRUNCATE "].iter().any(|w| one.trim_start_matches(SECOND).starts_with(w)) {
                 self.made = None;
             }
-            let said = match one.strip_prefix(SECOND) {
-                Some(one) => self.second.quiet(one, ordered).await,
-                None => self.session.quiet(one, ordered).await,
+            let (session, one) = match one.strip_prefix(SECOND) {
+                Some(one) => (&mut self.second, one),
+                None => (&mut self.session, one),
+            };
+            let said = match numbers.and_then(|n| params::parameters(one, n)) {
+                Some((sql, values)) => match session.execute(&sql, values, &[], ordered).await {
+                    Ok(reply) if reply.text.contains("  connection lost") => panic!("{}: {sql}", reply.text),
+                    Ok(reply) => without_zeros(&reply.text),
+                    Err(code) => format!("  error {code} 00000 can't be prepared"),
+                },
+                None if numbers.is_some() => without_zeros(&session.quiet(one, ordered).await),
+                None => session.quiet(one, ordered).await,
             };
             match said.strip_prefix("  error ") {
                 Some(e) if several => all += &format!("  refused {}\n", e.split(' ').next().unwrap()),
@@ -142,13 +163,39 @@ impl Side {
     }
 
     async fn ask(&mut self, q: &Query) -> Answer {
-        let text = self.say(&q.sql, q.ordered).await;
+        let text = self.say_with(&q.sql, q.ordered, *PARAMS.get_or_init(params)).await;
         match text.strip_prefix("  error ") {
             Some(e) => Answer::Error(e.split(' ').next().unwrap().parse().unwrap(), e.trim().to_string()),
             None if q.fold => Answer::Rows(fold(&text)),
             None => Answer::Rows(text),
         }
     }
+}
+
+static PARAMS: OnceLock<Option<Numbers>> = OnceLock::new();
+
+fn params() -> Option<Numbers> {
+    std::env::var("ROLL_RANDOM_PARAMS").ok().map(|n| Numbers::named(&n).unwrap_or_else(|| panic!("ROLL_RANDOM_PARAMS={n}")))
+}
+
+/// MySQL's alone: a place that takes no parameter (1210), two parameters that it can't know to be the same (1055 of a
+/// GROUP BY), and `-?`, which it takes for unsigned.
+fn refuses_parameters(a: &Answer) -> bool {
+    PARAMS.get().is_some_and(Option::is_some)
+        && matches!(a, Answer::Error(code, text) if *code == 1210 || text.contains("can't be prepared") || text.contains("out of range in '-(?)'"))
+}
+
+/// How many decimals a number of a parameter has isn't compared.
+fn without_zeros(text: &str) -> String {
+    let number = |cell: &str| match cell.trim_start_matches('-').split_once('.') {
+        Some((a, b)) if [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => cell.trim_end_matches('0').trim_end_matches('.').to_string(),
+        _ => cell.to_string(),
+    };
+    let line = |l: &str| match l.strip_prefix("  ") {
+        Some(l) if !l.starts_with("= ") => format!("  {}\n", l.split(" | ").map(number).collect::<Vec<_>>().join(" | ")),
+        _ => format!("{l}\n"),
+    };
+    text.lines().map(line).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -409,7 +456,7 @@ async fn minimise(sides: &mut Sides, setup: &[String], q: Query, itself: bool) -
     (setup, with(sql))
 }
 
-static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static BEGAN: OnceLock<Instant> = OnceLock::new();
 
 #[derive(Default)]
 struct Seen {
@@ -523,7 +570,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
             // (A read is asked again only if somebody differs.)
             let p = if !itself && (q.write || differ(&q, &a, &b) || differ(&q, &c, &b)) { Some(sides.plain.ask(&q).await) } else { None };
             let waited = q.write && [Some(&a), Some(&b), Some(&c), p.as_ref()].into_iter().flatten().any(Answer::waited);
-            let sure = !waited && p.as_ref().is_none_or(|p| !differ(&q, p, &a));
+            let sure = !waited && !refuses_parameters(&a) && p.as_ref().is_none_or(|p| !differ(&q, p, &a));
             if let (Answer::Rows(text), false) = (&a, q.write) {
                 let rows = text.rsplit("rows ").next().and_then(|n| n.trim().parse().ok()).unwrap_or(0);
                 let mut seen = seen.lock().unwrap();

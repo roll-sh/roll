@@ -15,7 +15,7 @@ use std::ops::Range;
 
 /// The highest column of a view that is taken into its reader; and of one whose rows are changed, which can't be a table
 /// of its own instead.
-const HIGHEST: usize = 128;
+const HIGHEST: usize = 512;
 const HIGHEST_CHANGED: usize = 1_000;
 /// The size of a column that would be too large. A view whose rows are changed can't be a table of its own instead: its
 /// other columns are there, and this one is refused to whoever reads it.
@@ -184,6 +184,7 @@ impl Binder<'_> {
     /// Why a view couldn't be bound: what it names isn't loaded yet, or isn't there any more.
     fn absent(&mut self, e: Fail, name: &Name) -> Bound<(Tree, Vec<(usize, usize)>)> {
         match e {
+            Fail::Open(ty) => Err(Fail::Open(ty)),
             Fail::Missing(more) => {
                 more.into_iter().for_each(|m| if !self.missing.contains(&m) { self.missing.push(m) });
                 Ok((Tree::Item(usize::MAX), vec![]))

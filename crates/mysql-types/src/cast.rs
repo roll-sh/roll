@@ -929,6 +929,11 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                 Value::Json(_) => json_number(v, from, "DOUBLE", name, env)?,
                 _ => to_f64(v, from, env)?,
             };
+            // Only a parameter can be one: no column holds NaN or an infinity.
+            if !r.is_finite() {
+                range(env)?;
+                r = 0.0;
+            }
             if to.unsigned && r < 0.0 {
                 range(env)?;
                 r = 0.0;

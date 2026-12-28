@@ -1,0 +1,183 @@
+>>> 4e27c5da s1 SET @i = 2, @s = '2abc', @x = 'x', @d = '2024-01-01'
+  ok 0
+>>> 6469c267 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, d DECIMAL(10,2), f DOUBLE, v VARCHAR(3
+  ok 0
+>>> 9720f0e4 s1 INSERT INTO t VALUES (1, 2, 0, 1, 2.5, '2', '2024-13-01', '1999-12-31', '2024-02-29', NULL, NULL, '2
+  ok 1
+>>> 27c68eba s1 INSERT INTO t VALUES (2, 1, 18446744073709551615, NULL, 2.5, '2024-01-01', '2024-01-01 10:00:00', '2
+  ok 1
+>>> b8abf11f s1 INSERT INTO t VALUES (3, -1, 2, 1, 0, '', 'x', '2024-01-01', '2024-01-01', '00:00:01', NULL, 'a', NU
+  ok 1
+>>> 0bbdd4bf s1 INSERT INTO t VALUES (4, 20240101, 0, NULL, 2.5, '1', 'x', '2024-01-01 10:00:00', NULL, NULL, 2001, 
+  ok 1
+>>> 36582f25 s1 INSERT INTO t VALUES (5, 1, 18446744073709551615, 0, 2.5, NULL, '2024-01-01 10:00:00', NULL, '2024-0
+  ok 1
+>>> 7f15a9a5 s1 INSERT INTO t VALUES (6, -1, 2, 0, 2.5, '2024-01-01', 'x', '2024-01-01', '2024-01-01', '10:00:00', 2
+  ok 1
+>>> 45390748 s1 INSERT INTO t VALUES (7, 1, NULL, 1, 0, '2024-01-01', 'x', '2024-01-01 10:00:00', '2024-02-29', '00:
+  ok 1
+>>> 4810d6bf s1 CREATE TABLE o (id INT PRIMARY KEY, i INT, u BIGINT UNSIGNED, d DECIMAL(10,2), f DOUBLE, v VARCHAR(3
+  ok 0
+>>> 6c0ef611 s1 INSERT INTO o VALUES (1, -1, 18446744073709551615, NULL, NULL, '2abc', '2024-01-01 10:00:00', '1999-
+  ok 1
+>>> b76c42c4 s1 INSERT INTO o VALUES (2, 2, 0, 2.50, NULL, '', NULL, '2024-01-01 10:00:00', NULL, NULL, 2001, 'a', 2
+  ok 1
+>>> d8614e8c s1 INSERT INTO o VALUES (3, 1, 0, NULL, 0, '2024-01-01', '1', NULL, NULL, NULL, 0, '2024-01-01', 2, NUL
+  ok 1
+>>> 5bf3c3d1 s1 INSERT INTO o VALUES (4, -1, 2, 1, 0, '2024-01-01', NULL, '1999-12-31', NULL, '10:00:00', 2001, 'a',
+  ok 1
+>>> 11f83ce3 s1 INSERT INTO o VALUES (5, NULL, 1, 1, NULL, '', 'x', '2024-01-01', NULL, '00:00:01', 2024, NULL, 2, N
+  ok 1
+>>> ff648bf2 s1 INSERT INTO o VALUES (6, 1, 0, 1, 1, '1', '2024-13-01', NULL, '2024-02-29', '-01:00:00', 0, 'a', 255
+  ok 1
+>>> 133507ba s1 INSERT INTO o VALUES (7, 0, NULL, 1, 2.5, '2', '2024-13-01', '2024-01-01', '2024-01-01', '00:00:01',
+  ok 1
+>>> 89e920c6 s1 CREATE TABLE e LIKE t
+  ok 0
+>>> 640a1acb s1 CREATE TABLE x LIKE t
+  ok 0
+>>> 67d08347 s1 CREATE TRIGGER xb BEFORE INSERT ON x FOR EACH ROW SET NEW.i = IFNULL(NEW.i, 0) + 1
+  ok 0
+>>> d2c4a841 s1 ANALYZE TABLE t, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 2
+>>> 54a20b2b s1 SET @none = 'x', @date = '2024-01-01', @day = '2024-02-30', @time = '10:00:00', @txt = '2abc', @num 
+  ok 0
+>>> 58aafac1 s1 PREPARE p FROM 'UPDATE e SET vb = ''hit'' WHERE NOT (? = ?)'
+  ok 0 Statement prepared
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> d92e28f4 s1 EXECUTE p USING @int, @late
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-13-45'
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> bea7e999 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.id > 4 AND t.y BETWEEN ? AND t.en'
+  ok 0 Statement prepared
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 34728b5b s1 EXECUTE p USING @dbl
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> bf233137 s1 PREPARE p FROM 'DELETE FROM t WHERE (t.w IN (?) AND t.dt = 0x32)'
+  error 1292 22007 Incorrect datetime value: '2' for column 'dt' at row 1
+>>> bbb5d184 s1 PREPARE p FROM 'DELETE FROM t WHERE EXISTS (SELECT 1 FROM o q WHERE q.da = ?)'
+  ok 0 Statement prepared
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 9267c0bf s1 EXECUTE p USING @day
+  ok 7
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> a66de8f2 s1 PREPARE p FROM 'DELETE FROM t WHERE t.id = 99 AND (SELECT MAX(q.en) FROM o q) <> (? + ?)'
+  ok 0 Statement prepared
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> e72ec9bc s1 EXECUTE p USING @time, @dbl
+  error 1292 22007 Truncated incorrect DOUBLE value: '10:00:00'
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 4683855a s1 PREPARE p FROM 'DELETE FROM t WHERE t.w >= GREATEST((? + t.y), ?)'
+  ok 0 Statement prepared
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 100d5c7e s1 EXECUTE p USING @null, @num
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-13-01'
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 697c80f1 s1 PREPARE p FROM 'DELETE FROM t WHERE t.id = 99 AND t.da NOT IN (NULL, ?, ?)'
+  ok 0 Statement prepared
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> b2999bc3 s1 EXECUTE p USING @late, @txt
+  error 1292 22007 Incorrect datetime value: '2024-13-45'
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 7309d275 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE ? IN (SELECT q.da FROM o q) ORDER BY t.d, t.id LIMIT
+  ok 0 Statement prepared
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> d9497c41 s1 EXECUTE p USING @num
+  error 1292 22007 Incorrect date value: '20241345' for column 'da' at row 1
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> d4650aee s1 PREPARE p FROM 'DELETE t FROM t LEFT JOIN o ON o.id = t.id WHERE ? IN (COALESCE(NULLIF(?, ?), COALES
+  ok 0 Statement prepared
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 59fdc954 s1 EXECUTE p USING @null, @none, @date
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 1492577f s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.y BETWEEN ? AND CAST(-1 AS DATE) ORDER BY t.v, t.i
+  error 1292 22007 Incorrect datetime value: '-1'
+>>> 7cfc5ca5 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE (t.i, t.da) = (?, -1)'
+  error 1292 22007 Incorrect date value: '-1' for column 'da' at row 1
+>>> 30e512bb s1 PREPARE p FROM 'UPDATE t JOIN o ON t.da NOT BETWEEN ? AND 2.5 SET t.vb = ''hit'''
+  error 1292 22007 Incorrect date value: '2.5' for column 'da' at row 1
+>>> 50d2bc61 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.id = 99 AND (t.en IN (?, t.y, t.d, 100000) AND (t.
+  ok 0 Statement prepared
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 4753cd34 s1 EXECUTE p USING @num, @empty
+  error 1292 22007 Incorrect datetime value: '' for column 'dt' at row 1
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 20f0e48e s1 PREPARE p FROM 'DELETE FROM t WHERE NOT (t.y <= ?)'
+  ok 0 Statement prepared
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> d8497aae s1 EXECUTE p USING @num
+  ok 4
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> 00c6142a s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND NULLI
+  ok 0 Statement prepared
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> 9167bf2c s1 EXECUTE p USING @day
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 'ti' at row 3
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> aae8c465 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.u BETWEEN CASE WHEN t.u NOT IN (SELECT q.da FROM o
+  ok 0 Statement prepared
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> e65bec0d s1 EXECUTE p USING @empty, @int
+  error 1292 22007 Incorrect date value: '18446744073709551615' for column 'da' at row 1
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> 20f7bdc0 s1 PREPARE p FROM 'DELETE FROM t WHERE t.u BETWEEN 1/0 AND ?'
+  error 1365 22012 Division by 0
+>>> 623d6bdd s1 PREPARE p FROM 'INSERT INTO x (id, i) SELECT t.id + 100, 1 FROM t WHERE t.y >= ?'
+  ok 0 Statement prepared
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> d749791b s1 EXECUTE p USING @num
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> cc6b858d s1 PREPARE p FROM 'DELETE FROM t WHERE t.id = 99 AND (t.u NOT IN (?, t.i) AND t.dt LIKE CURDATE() - INT
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '- INTERVAL 1000 DAY)' at line 1
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 0b9402ee s1 EXECUTE p USING @null
+  error 1243 HY000 Unknown prepared statement handler (p) given to EXECUTE
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> 1d69ce37 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.y <> ?'
+  ok 0 Statement prepared
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 337289c8 s1 EXECUTE p USING @dbl
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> 0cff379a s1 PREPARE p FROM 'UPDATE t SET vb = IF(? < CASE WHEN t.da > 1e30 THEN ? ELSE ? END, ''y'', ''n'')'
+  error 1292 22007 Incorrect date value: '1e30' for column 'da' at row 1

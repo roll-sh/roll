@@ -502,7 +502,7 @@ impl<E: Engine> Conn<E> {
         })?;
         // From here on it is the database that answers, also that there is no such schema.
         self.wire.output.tenure = lease.tenure();
-        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, charset: 0, schema: None };
+        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, charset: 0, schema: None };
         let mut session = match &self.life {
             Life::Asleep(asleep) => lease.wake(start, asleep.state()).await?,
             Life::New { charset, schema, attributes } => {
