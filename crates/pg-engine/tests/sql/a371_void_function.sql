@@ -1,0 +1,28 @@
+-- a SQL function that returns void runs its query to the end, whatever number of rows it has, wherever it is called
+create table vt(a int); insert into vt values (1), (2), (3); create table vlog(a int); create sequence vs;
+create function v_seq() returns void language sql as $$select nextval('vs') from vt$$;
+create function v_none() returns void language sql as $$select from vt$$;
+create function v_int() returns int language sql as $$select nextval('vs')::int from vt$$;
+create function v_ins() returns void language sql as $$insert into vlog select a from vt returning a$$;
+create function v_arg(int) returns void language sql stable as $$select a from vt where a >= $1$$;
+create function v_union() returns void language sql as $$select nextval('vs') union all select nextval('vs')$$;
+create function v_srf() returns void language sql as $$select generate_series(1, 3)$$;
+create function v_bad() returns void language sql as $$select 1 / (a - 3) from vt$$;
+create function v_empty() returns void language sql as $$select a from vt where a > 5$$;
+select v_seq(); select last_value from vs;
+select v_none() is null; select 1 from (select v_none()) x;
+select v_int(); select last_value from vs;
+select v_ins(); select count(*) from vlog;
+select a, v_arg(a) is null from vt order by a;
+select v_union(); select last_value from vs;
+select v_srf(); select v_empty() is null; select v_bad();
+select * from v_seq(); select last_value from vs; select count(*) from v_arg(1); select count(*) from v_empty();
+do $$begin perform v_seq(); end$$; select last_value from vs;
+create function v_pl() returns int language plpgsql as $$begin perform v_seq(); return 1; end$$; select v_pl(); select last_value from vs;
+select v_seq() from vt; select last_value from vs;
+create function s_two(int) returns setof void language sql as $$select v_seq() from generate_series(1, $1)$$; create function s_ins(int) returns setof void language sql as $$insert into vlog values ($1) returning a$$;
+create function s_stmts() returns setof void language sql as $$select nextval('vs'); select nextval('vs') from vt$$; create function s_pl() returns setof void language plpgsql as $$begin perform nextval('vs'); end$$;
+select count(*) from s_two(2); select last_value from vs; select count(*) from s_ins(9); select count(*) from vlog; select count(*) from s_stmts(); select last_value from vs; select count(*) from s_pl(); select last_value from vs;
+select s_two(1); select last_value from vs; select s_ins(9); select count(*) from vlog; select s_stmts(); select s_pl(); select last_value from vs;
+select count(*) from vt, lateral s_two(a); select last_value from vs; select * from s_two(1) as q; select last_value from vs;
+drop function s_two, s_ins, s_stmts, s_pl; drop function v_seq, v_none, v_int, v_ins, v_arg, v_union, v_srf, v_bad, v_empty, v_pl; drop table vt, vlog; drop sequence vs;

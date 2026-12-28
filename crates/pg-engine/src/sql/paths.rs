@@ -843,7 +843,7 @@ fn key_operand(e: &Expr) -> &Expr {
         Expr::Relabel(x, _) => key_operand(x),
         Expr::Cast(x, from, to, false) if family(from) == family(to) => key_operand(x),
         // A cast to the same type without a typmod (`char(16)::bpchar`) is a relabeling.
-        Expr::Cast(x, from, to, true) if from.same_base(to) && to.typmod() < 0 => key_operand(x),
+        Expr::Cast(x, from, to, true) if from.same_base(to) && to.catalog_typmod() < 0 => key_operand(x),
         // Binary-coercible casts there and back (`(x::oid)::integer`): RelabelTypes, which
         // eval_const_expressions collapses into one over the column.
         Expr::Cast(inner, from, to, _)

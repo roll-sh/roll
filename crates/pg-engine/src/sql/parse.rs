@@ -290,6 +290,20 @@ pub fn body_runs_by_statement(f: &crate::catalog::Function) -> bool {
     })
 }
 
+/// Whether SQL function `f` returns nothing and its one statement is a query that may have several rows: it isn't bound
+/// into the calling query, which would read one row, but runs to its end (fmgr_sql), for every row's effects:
+/// `SELECT pg_notify('c', x) FROM t`. So does a SETOF void function's, whatever it is, which returns no rows.
+pub fn void_query(f: &crate::catalog::Function) -> bool {
+    use pg_query::NodeEnum as N;
+    f.ret == crate::types::DataType::Void
+        && f.language == "sql"
+        && parse_body_quiet(f).is_ok_and(|s| {
+            let one = s.first().filter(|_| s.len() == 1).and_then(|r| r.stmt.as_deref()).and_then(|n| n.node.as_ref());
+            f.returns_set && one.is_some()
+                || matches!(one, Some(N::SelectStmt(s)) if !s.from_clause.is_empty() || s.values_lists.len() > 1 || s.larg.is_some())
+        })
+}
+
 /// Whether 1-based character position `pos` of `sql` is inside a `U&'...'` literal.
 fn in_unicode_literal(sql: &str, pos: c_int) -> bool {
     let at = char_to_byte(sql, pos.max(1) as usize);

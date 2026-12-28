@@ -50922,3 +50922,10 @@ the scan asks every condition of the rows again.
 - `b = box1 AND b = box2` was a contradiction though box's `=` compares areas (circle, path and lseg are alike): `const_conflict` leaves out types without a btree family.
 - `n IN ('1.1'::float4, ..)` of a numeric or an integer compared float4s; 18.6 resolves `=` for the left side's own type, which compares float8s.
 - `cast_keeps` knows the casts 18.6 simplifies away for numeric (same scale), time, interval, varbit and cidr to inet: partitions are pruned through them.
+
+### Void SQL functions, array columns, casts of a column (a371-43)
+
+- **A `RETURNS void LANGUAGE sql` function whose query has several rows** (`SELECT pg_notify('c', x) FROM t`) failed with 21000, and in FROM ran for the first row only. fmgr_sql runs such a query to its end: the call isn't bound into the
+  calling query (`parse::void_query`) but runs as a function of several statements does. Any other SQL function still stops after its first row, as in 18.6.
+- **Rows were lost** through an index on an array column: `k::varchar(1)[] = '{a}'` over a `varchar[]` column was searched as `k = '{a}'`. `key_operand` and `costs::relabels` look at the element's modifier.
+- An index on `((k::varchar))` of a varchar column is an index on the column, as DefineIndex has it (`cast_column`: casts as written, not a function that comes down to a column).

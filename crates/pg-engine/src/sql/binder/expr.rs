@@ -8970,6 +8970,7 @@ impl Binder<'_, '_> {
             || !fdef.config.is_empty()
             || (fdef.security_definer && !by_statement && self.owner_path_differs(fdef))
             || (fdef.language == "sql" && crate::sql::parse::body_runs_by_statement(fdef))
+            || (!by_statement && crate::sql::parse::void_query(fdef))
             || (!by_statement && fdef.language == "sql" && self.body_writes_ruled_table(fdef))
             || (fdef.language == "sql" && !inline && self.bodies.contains(&fdef.oid))
         {
@@ -9922,8 +9923,19 @@ impl Binder<'_, '_> {
             } else {
                 Expr::Const(v, DataType::Void)
             };
+            // (One row, whatever a select list's set-returning function gives; a body that reads
+            // tables runs to its end, `void_query`.)
             Plan::Project {
-                input: Arc::new(plan),
+                input: Arc::new(match cols.is_empty() {
+                    true => plan,
+                    false => Plan::Limit {
+                        input: Arc::new(plan),
+                        limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
+                        offset: None,
+                        with_ties: None,
+                        sorted: false,
+                    },
+                }),
                 exprs: vec![e],
             }
         } else if cols.len() > 1 {
@@ -10044,7 +10056,7 @@ impl Binder<'_, '_> {
             });
         };
         // (Run when called, it says itself where it is.)
-        if crate::sql::parse::body_runs_by_statement(f) || self.body_writes_ruled_table(f) {
+        if crate::sql::parse::body_runs_by_statement(f) || crate::sql::parse::void_query(f) || self.body_writes_ruled_table(f) {
             return None;
         }
         let body = stmts.first().and_then(|s| s.stmt.as_deref());
