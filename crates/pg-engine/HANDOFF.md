@@ -50847,3 +50847,8 @@ the scan asks every condition of the rows again.
 - A folded `ARRAY[..]` keeps the collation its elements derive (`const_colls`); an array cast to names has name's C beside its own. Golden a371_name_arrays.
 - Two tables are joined partition by partition only when their keys' collations are the same (`same_colls`): the same bounds hold other rows under others. Golden a371_partitionwise_collation.
 - A void SQL function with a set-returning function in its select list, or with an empty body, runs by its call (`void_query`). Golden a371_void_select_list.
+
+- Keys (GROUP BY, DISTINCT, a partition's) take an explicit COLLATE inside them too (`nondeterministic_key`); a sorted set operation sorts by the collation it compares by, whatever gives the column (`output_collation` reads `nondet`: before, equal rows
+  stayed apart); a cast to a domain goes under a COLLATE (`collate_under_casts`); a SQL function's string parameters all have the collation its arguments derive together (`Level::input_coll`), their types' own when those conflict; `IN (SELECT ..)`
+  without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
+  an index on an expression is keyed by the default collation when its columns have several (`dml::expr_collation`), a UNIQUE one too.
