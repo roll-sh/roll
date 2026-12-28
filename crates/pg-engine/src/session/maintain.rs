@@ -37,7 +37,16 @@ impl<'a> AsOwner<'a> {
         sess.definer.borrow_mut().push(owner);
         crate::scoped::checkpoint("session::definer");
         sess.sro.set(sess.sro.get() + 1);
-        AsOwner { sess, level: sess.settings.borrow_mut().restrict_search_path() }
+        // (RestrictSearchPath is for whoever runs the command. An upgrade is nobody's command: what it looks at again was
+        // computed by sessions that had a path, and their functions may find each other by it.)
+        let own = sess.upkeep.get().then(|| sess.path_of(owner));
+        let mut settings = sess.settings.borrow_mut();
+        let level = match own {
+            Some(path) => settings.restrict_search_path_to(&path),
+            None => settings.restrict_search_path(),
+        };
+        drop(settings);
+        AsOwner { sess, level }
     }
 }
 

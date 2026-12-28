@@ -118,6 +118,8 @@ pub struct FormatCtx {
     pub client_encoding: i32,
     /// server_encoding: the database's (what text inside is codes of, mbconv::server).
     pub server_encoding: i32,
+    /// How a literal of a stored definition is read.
+    pub literals: Option<Arc<crate::sql::binder::decisions::Literals>>,
 }
 
 impl FormatCtx {
@@ -149,6 +151,7 @@ impl Default for FormatCtx {
             settings: 0,
             client_encoding: super::mbconv::UTF8,
             server_encoding: super::mbconv::UTF8,
+            literals: None,
         }
     }
 }
@@ -2055,6 +2058,11 @@ pub fn parse_value(s: &str, ty: &DataType, ctx: &FormatCtx) -> Result<Value> {
 
 pub fn parse_value_ex(s: &str, ty: &DataType, ctx: &FormatCtx, explicit: bool) -> Result<Value> {
     use DataType as T;
+    if let Some(literals) = &ctx.literals
+        && let Some(v) = literals.read(s, ty, ctx)?
+    {
+        return Ok(v);
+    }
     Ok(match ty {
         T::Bool => Value::Bool(parse_bool(s)?),
         T::Int2 => Value::Int2(parse_int(s, "smallint", i16::MIN as i64, i16::MAX as i64)? as i16),
@@ -2616,17 +2624,19 @@ pub fn format_value(v: &Value, ty: &DataType, ctx: &FormatCtx) -> String {
         (Value::Oid(o), T::Regdictionary) => {
             ts_name(*o, ctx, crate::catalog::tsearch::TsKind::Dict)
         }
+        // (A user's, or a built-in one whose name a user's hides.)
+        (Value::Oid(o), T::Regoper | T::Regoperator)
+            if let Some(shown) = ctx.names.as_ref().and_then(|n| n.oper_display(*o, matches!(ty, T::Regoperator))) =>
+        {
+            shown
+        }
         (Value::Oid(o), T::Regoper) => match crate::sql::func::operator_by_oid(*o) {
             // Qualified when the name alone is ambiguous.
             Some(op) if crate::sql::func::operators_named(op.name).len() == 1 => {
                 op.name.to_string()
             }
             Some(op) => format!("pg_catalog.{}", op.name),
-            None => ctx
-                .names
-                .as_ref()
-                .and_then(|n| n.oper_display(*o, false))
-                .unwrap_or_else(|| o.to_string()),
+            None => o.to_string(),
         },
         (Value::Oid(o), T::Regoperator) => match crate::sql::func::operator_by_oid(*o) {
             Some(op) => format!(
@@ -2635,11 +2645,7 @@ pub fn format_value(v: &Value, ty: &DataType, ctx: &FormatCtx) -> String {
                 op.left.as_ref().map_or("NONE".into(), |t| t.display()),
                 op.right.display()
             ),
-            None => ctx
-                .names
-                .as_ref()
-                .and_then(|n| n.oper_display(*o, true))
-                .unwrap_or_else(|| o.to_string()),
+            None => o.to_string(),
         },
         (Value::Oid(0), T::Regcollation) => "-".into(),
         (Value::Oid(o), T::Regcollation) => match ctx

@@ -101,12 +101,12 @@ impl Ddl<'_, '_> {
         };
         let at = |e| with_pos(e, cc.location);
         let cn = names(&cc.collname);
-        coll::resolve(&self.cat, self.search_path(), &cn).map_err(at)?.ok_or_else(|| at(coll::no_such_collation(&cn)))?;
+        let named = coll::named(&self.cat, self.search_path(), &cn).map_err(at)?.ok_or_else(|| at(coll::no_such_collation(&cn)))?;
         if !ty.collatable() {
             let msg = format!("collations are not supported by type {}", ty.display());
             return Err(at(Error::new(code::DATATYPE_MISMATCH, msg)));
         }
-        Ok(cn.last().cloned())
+        Ok(Some(named))
     }
 
     /// A collation an ALTER / DROP / COMMENT names (None: missing, with `missing_ok`).

@@ -1,0 +1,27 @@
+-- Definitions that name row types, enum labels and sequences, after those and their columns are renamed.
+create schema q; set search_path = q;
+create table a(x int, y text); insert into a values (1, 'k');
+create view v1 as select row(1, 'z')::a as r, (row(2, 'w')::q.a).y;
+create view v2 as select null::a[] is null as n;
+create table w(z int, c a, d a default row(5, 'dd')::a, check ((c::a).x > 0));
+create function f(p a) returns text language sql return (p).y || (row(3, 'b')::a).y;
+create function g() returns a language sql begin atomic select a from a; end;
+create view v3 as select f(row(1, 'q')::a), f(a) from a; create view v4 as select a from a; create view v5 as select a.*::a from a;
+create policy p on a using (a is not null and (a).x > 0 and row(1,'z')::a is not null);
+create index on a ((row(x, y)::a is null)) ;
+alter table a rename to b;
+select pg_get_viewdef('v1'); select pg_get_viewdef('v2'); select pg_get_viewdef('v3'); select pg_get_viewdef('v4'); select pg_get_viewdef('v5');
+select pg_get_functiondef('f'::regproc); select pg_get_functiondef('g'::regproc); select qual from pg_policies;
+select column_default from information_schema.columns where table_name = 'w' and column_name = 'd';
+select * from v1; select * from v2; select * from v3; select * from v4; select * from v5; select g();
+insert into w values (1, row(1, 'a')) returning *;
+create table a(x text); select * from v1; select * from v3; select g();
+alter table b rename column y to yy; select pg_get_viewdef('v1'); select * from v1; select pg_get_viewdef('v3'); select * from v3; select pg_get_functiondef('f'::regproc);
+alter table b add column z int; select * from v1; select * from v4; select f(b) from b;
+alter table b set schema public; select pg_get_viewdef('v1'); select pg_get_viewdef('v4'); select * from v3;
+create view v6 as select 1 as k; create view v7 as select v6 from v6; create view v8 as select row(1)::v6 as l; alter view v6 rename to vv6; select pg_get_viewdef('v7'), pg_get_viewdef('v8'); select * from v7, v8;
+create type ct as (a int); create view v9 as select row(1)::ct as c, (null::ct).a; alter type ct rename attribute a to aa; alter type ct rename to ctt; select pg_get_viewdef('v9'); select * from v9;
+create sequence s; create view v10 as select s.last_value, row(1, 0, false)::s as r from s; alter sequence s rename to s2; select pg_get_viewdef('v10'); select * from v10;
+create domain dm as int check (value > 0); create view v11 as select 1::dm as a, array[1]::dm[] as b; alter domain dm rename to dn; select pg_get_viewdef('v11'); select * from v11;
+create type en as enum ('a', 'b'); create view v12 as select 'a'::en e, '{a}'::en[] f, 'a'::en = 'b' g; alter type en rename value 'a' to 'aa'; alter type en rename to en2; select pg_get_viewdef('v12'); select * from v12;
+drop table public.b cascade; drop schema q cascade;
