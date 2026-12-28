@@ -436,7 +436,10 @@ fn flatten_tree(p: &Plan, nulled: u32, anulled: u32, cx: &mut Cx, semi: bool) ->
         j => (j, None),
     };
     // (A LATERAL subquery's scans' clauses over its lateral references: its WHERE's.)
-    let (hoisted_join, hoisted) = if frame.is_some() { hoist_frame_quals(join) } else { (join.clone(), Vec::new()) };
+    let (mut hoisted_join, mut hoisted) = if frame.is_some() { hoist_frame_quals(join) } else { (join.clone(), Vec::new()) };
+    if nulled != 0 {
+        relate_hoisted(&mut hoisted_join, &mut hoisted);
+    }
     if frame.is_some() && frame_quals_left(&hoisted_join) {
         return None;
     }
@@ -847,6 +850,54 @@ fn hoist_frame_quals(p: &Plan) -> (Plan, Vec<Expr>) {
         }
         p => (p.clone(), Vec::new()),
     }
+}
+
+/// Of the clauses `quals` `hoist_frame_quals` took out of the inner join `join`, two equalities with the same value from outside
+/// say what the sub-select's level had made of `u.id = w.id` and `u.id = r.id`: the second one is `u.id = w.id` again, a condition
+/// of that join. Under an outer join no equivalence class would find it: its tables were joined without a condition.
+fn relate_hoisted(join: &mut Plan, quals: &mut Vec<Expr>) {
+    let Plan::Join { kind: JoinKind::Inner, cond, .. } = join else { return };
+    // (The side of the sub-select, the value from outside.)
+    let sides = |e: &Expr| {
+        let Expr::Call(d, args, _) = e else { return None };
+        if !crate::sql::binder::optimize::ec_clause(e) || args.len() != 2 || args[0].ty().without_typmod() != args[1].ty().without_typmod() {
+            return None;
+        }
+        let own = |e: &Expr| !e.columns().is_empty() && outer_refs(e).is_empty();
+        let outside = |e: &Expr| e.columns().is_empty() && !outer_refs(e).is_empty();
+        match (&args[0], &args[1]) {
+            (a, b) if own(a) && outside(b) => Some((d.clone(), a.clone(), b.clone())),
+            (a, b) if own(b) && outside(a) => Some((d.clone(), b.clone(), a.clone())),
+            _ => None,
+        }
+    };
+    let mut first: Vec<(std::sync::Arc<crate::sql::func::FuncDef>, Expr, Expr)> = Vec::new();
+    let mut back = Vec::new();
+    quals.retain(|q| {
+        let Some((d, own, outside)) = sides(q) else { return true };
+        match first.iter().find(|(f, a, v)| f.oid == d.oid && f.coll.as_ref().map(|c| &c.name) == d.coll.as_ref().map(|c| &c.name) && a.ty().without_typmod() == own.ty().without_typmod() && v.same_as(&outside)) {
+            Some((_, a, _)) => {
+                back.push(match q {
+                    Expr::Call(d, _, ty) => Expr::Call(d.clone(), vec![a.clone(), own], ty.clone()),
+                    _ => unreachable!("an equality"),
+                });
+                false
+            }
+            None => {
+                first.push((d, own, outside));
+                true
+            }
+        }
+    });
+    if back.is_empty() {
+        return;
+    }
+    let mut all = Vec::new();
+    if let Some(c) = cond.take() {
+        conjuncts(c, &mut all);
+    }
+    all.extend(back);
+    *cond = and_all(all);
 }
 
 /// jointree_contains_lateral_outer_refs of a LATERAL subquery's join tree: whether a clause of

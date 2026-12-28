@@ -3651,7 +3651,7 @@ fn ec_order_clause(e: &Expr) -> bool {
     subs && !other && (!args[0].columns().is_empty() || !args[1].columns().is_empty())
 }
 
-fn ec_clause(e: &Expr) -> bool {
+pub(crate) fn ec_clause(e: &Expr) -> bool {
     let Expr::Call(def, args, _) = e else {
         return false;
     };

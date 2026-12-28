@@ -1,0 +1,20 @@
+-- A LATERAL sub-select with a join in it under an outer join: its tables are joined by their own condition, not by the row outside alone.
+CREATE TABLE lji_r (id int, x int, t text);
+CREATE TABLE lji_u (id int, x int, t varchar(9));
+CREATE TABLE lji_w (id bigint, y int, t text);
+INSERT INTO lji_r SELECT i, i % 40, 't' || i % 30 FROM generate_series(1, 400) i;
+INSERT INTO lji_u SELECT CASE WHEN i % 9 = 0 THEN i - 1 ELSE nullif(i, 50) END, i % 11, 't' || i % 50 FROM generate_series(40, 500) i;
+INSERT INTO lji_w SELECT nullif(i * 2, 60), i % 13, 't' || i % 45 FROM generate_series(1, 260) i;
+ANALYZE lji_r, lji_u, lji_w;
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, v.x AS y FROM lji_u u JOIN lji_u v ON v.id = u.id WHERE u.id = r.id) l ON true;
+SELECT count(*), sum(r.id), count(l.id), sum(l.y) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, v.x AS y FROM lji_u u JOIN lji_u v ON v.id = u.id WHERE u.id = r.id) l ON true;
+SELECT count(*), sum(r.id), count(l.id), sum(l.y) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, w.y FROM lji_u u JOIN lji_w w ON w.id = u.id WHERE u.id = r.id) l ON l.y > 3;
+SELECT count(*), sum(r.id), count(l.id), sum(l.y) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, w.y FROM lji_u u JOIN lji_w w ON w.t = u.t WHERE u.t = r.t AND u.id < 90) l ON true;
+SELECT count(*), sum(r.id), count(l.id), sum(l.y) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, a.x + b.x AS y FROM lji_u u JOIN lji_u a ON a.id = u.id JOIN lji_u b ON b.id = a.id WHERE u.id = r.id) l ON true;
+SELECT count(*), sum(r.id), count(l.id), sum(l.y) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, w.y FROM lji_u u JOIN lji_w w ON w.y = u.x WHERE u.x = r.x AND w.id = r.id) l ON true;
+SELECT count(*), sum(r.id), count(l.id) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, v.x AS y FROM lji_u u JOIN lji_u v ON v.id = u.id WHERE u.id = r.id) l ON true WHERE l.id IS NULL;
+SELECT count(*), sum(r.id), count(l.id) FROM lji_r r LEFT JOIN LATERAL (SELECT u.id, v.x AS y FROM lji_u u JOIN lji_u v ON v.id = u.id WHERE u.id = r.id) l ON true WHERE r.x IN (SELECT z.x FROM lji_u z WHERE z.id = r.id);
+SELECT count(*), sum(q.id), count(q.i) FROM lji_w d LEFT JOIN (SELECT r.id, l.id AS i FROM lji_r r LEFT JOIN LATERAL (SELECT u.id FROM lji_u u, lji_u v WHERE u.id = r.id AND v.id = r.id) l ON true) q ON q.id = d.id;
+RESET max_parallel_workers_per_gather;
+DROP TABLE lji_r, lji_u, lji_w;
