@@ -64,6 +64,9 @@ async fn h1_a_client_hangs_up() {
             ("a pattern", "SELECT COUNT(*) FROM t a JOIN t b WHERE CONCAT(a.s, b.s) REGEXP '(t|e|x)+q(o|f)+$'"), ("long texts", "SELECT SUM(LENGTH(SHA2(REPEAT(s, 100000), 512))) FROM t"), ("texts of 20 MB", "SELECT SUM(LENGTH(SHA2(REPEAT(s, 900000), 512))) FROM t"),
             ("a sort", "SELECT COUNT(*) FROM (SELECT a.s, b.id FROM t a JOIN t b ON b.id < 60 ORDER BY CONCAT(a.s, b.s) LIMIT 5000000) q"),
             ("rows that nobody takes", "SELECT a.s, b.s FROM t a JOIN t b ON a.id <> b.id"), ("an insert", "INSERT INTO into_it SELECT a.id * 1000 + b.id, takes_long(1) FROM t a JOIN t b ON b.id < 500"), ("a wait for a lock", "UPDATE k SET n = 2 WHERE id = 2"), ("a user lock", "SELECT GET_LOCK('held', 600)"), ("two statements", "SELECT SLEEP(1); SELECT SLEEP(600)"),
+            // Work that isn't a query's: a long text that is read and planned, a table that is changed, much that is stored.
+            ("a long text", "@long"), ("an index that is made", "ALTER TABLE t ADD KEY rv (s, n), ADD KEY rv2 (n, s), ADD KEY rv3 ((CONCAT(s, REPEAT('x', 200))))"), ("a table that is copied", "ALTER TABLE t MODIFY n BIGINT, ADD c VARCHAR(400) AS (REPEAT(s, 10)) STORED"),
+            ("a check of a table", "CHECK TABLE t, t, t, t, t, t, t, t, t, t"), ("texts put together", "SELECT LENGTH(GROUP_CONCAT(a.s, b.s ORDER BY b.s, a.s)) FROM t a JOIN t b ON b.id < 200"), ("a window", "SELECT SUM(x) FROM (SELECT SUM(a.n) OVER (PARTITION BY b.id ORDER BY a.s, a.id ROWS BETWEEN 200 PRECEDING AND CURRENT ROW) AS x FROM t a JOIN t b ON b.id < 100) q"),
         ] {
             if !what.contains(&only) {
                 continue;
@@ -83,7 +86,8 @@ async fn h1_a_client_hangs_up() {
             // It holds a row, and has changed it.
             far.query_drop("BEGIN").await.unwrap();
             far.query_drop("UPDATE k SET n = 77 WHERE id = 1").await.unwrap();
-            let q = q.to_string();
+            // (30 MB of small conditions.)
+            let q = if q == "@long" { format!("SELECT COUNT(*) FROM t WHERE {}", (0..1_500_000).map(|i| format!("n <> {}", i + 5_000)).collect::<Vec<_>>().join(" AND ")) } else { q.to_string() };
             let nobody = what == "rows that nobody takes";
             let j = tokio::spawn(async move {
                 if nobody {
