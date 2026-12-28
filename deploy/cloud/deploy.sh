@@ -556,11 +556,13 @@ wait_nodes() (
 
 # The alarms $1 (`alarming`), without the latency one while the release that serves since epoch $2
 # doesn't meet its rule by itself (3 slow minutes): it looks 5 minutes back, and minutes from before
-# the switch aren't the release's (50eb76e5, 2026-12-25: two of its three were).
+# the switch aren't the release's (50eb76e5, 2026-12-25: two of its three were). Before $2 it has no
+# minute of its own, and CloudWatch refuses an empty range: asking undid 23c75d3 (2026-12-28).
 own_alarms() {
   local name slow
   for name in $1; do
     if [ "$name" = "$STACK-latency" ]; then
+      (( $(date -u +%s) > $2 )) || continue
       slow=$(ALARMS=$name breaches "$2" | sed -nE 's/.*: ([0-9]+) breaching minute.*/\1/p') || return 1
       [[ $slow =~ ^[0-9]+$ ]] || return 1
       (( slow >= 3 )) || continue
