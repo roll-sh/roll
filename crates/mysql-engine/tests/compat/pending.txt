@@ -896,6 +896,17 @@ types/functions 6afee2ba columns
 types/functions 985632cf answer
 types/functions ac536575 answer
 types/functions f3bda3c5 columns
+types/hex_beside 1534dcaf answer
+types/hex_beside 1d2594a6 answer
+types/hex_beside 2331a959 answer
+types/hex_beside 2751982c answer
+types/hex_beside 27923be0 answer
+types/hex_beside 443c5bc5 answer
+types/hex_beside 6110dd5a answer
+types/hex_beside 784b4e80 answer
+types/hex_beside 9726e278 answer
+types/hex_beside 9927548a answer
+types/hex_beside b5ca8f79 answer
 types/json 0e96ace5 columns
 types/json 12e9df56 answer
 types/json 1823e4c6 answer
