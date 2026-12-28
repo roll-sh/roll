@@ -198,7 +198,11 @@ fn pow(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 fn log_of(x: f64, f: fn(f64) -> f64, env: &mut Env) -> Result<Value> {
     if x <= 0.0 {
-        env.warn(3020, "Invalid argument for logarithm");
+        if env.mode.error_for_division_by_zero {
+            env.strict(3020, "Invalid argument for logarithm")?;
+        } else {
+            env.warn(3020, "Invalid argument for logarithm");
+        }
         return Ok(Value::Null);
     }
     Ok(Value::Real(f(x)))

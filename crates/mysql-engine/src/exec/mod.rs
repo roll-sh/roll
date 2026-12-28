@@ -743,6 +743,11 @@ pub fn hashes(by: &By, a: &Type, b: &Type) -> bool {
     matches!(by.0.by, As::Int | As::Str(_)) || a == b
 }
 
+/// A text beside numbers: both are DOUBLEs, which are equal just when their keys are.
+pub fn is_text_in_numbers(by: &By, a: &Type, b: &Type) -> bool {
+    by.0.by == As::Real && a.is_string() && !a.literal_bits && a.charset().is_ascii_based() && b.is_numeric()
+}
+
 /// One side of a comparison as bytes that are equal when the sides are: see [`hashes`].
 pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> Result<()> {
     if v.is_null() {
@@ -760,6 +765,7 @@ pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>)
             let n = (out.len() - from - 4) as u32;
             out[from..from + 4].copy_from_slice(&n.to_be_bytes());
         }
+        As::Real => out.extend_from_slice(&(cast::to_f64(v, ty, env)? + 0.0).to_be_bytes()),
         _ => one_key(v, ty, out)?,
     }
     Ok(())

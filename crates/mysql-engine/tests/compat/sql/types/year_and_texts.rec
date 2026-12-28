@@ -1,0 +1,95 @@
+>>> 7d8d3a0f s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, h TIME, y YEAR, z INT DEFAULT 0)
+  ok 0
+>>> 7c95e51c s1 INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', '10:00:00', 2024, 0), (2, '1999-12-31'
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6918551e s1 UPDATE a SET z = z + 1 WHERE y = '2024-01-01'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 15f769fd s1 UPDATE a SET z = z + 1 WHERE y = '2024-xx'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 01bb6887 s1 UPDATE a SET z = z + 1 WHERE y <> '1999abc'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 70ba4429 s1 UPDATE a SET z = z + 1 WHERE y > '1999abc'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 226eaa3a s1 UPDATE a SET z = z + 1 WHERE y IN ('2024-01-01', '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f03b650a s1 UPDATE a SET z = z + 1 WHERE y NOT IN ('2x', '2024-01-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 55fee0a0 s1 UPDATE a SET z = z + 1 WHERE y BETWEEN '1999-01-01' AND '2024-01-01'
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 9089ecc0 s1 UPDATE a SET z = z + 1 WHERE EXISTS (SELECT 1 FROM (SELECT 2024 n) q WHERE a.y = '2024-01-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9f4af9c2 s1 UPDATE a SET z = z + 1 WHERE y = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 367727d4 s1 UPDATE a SET z = z + 1 WHERE y = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 7
+  2 | 3
+  3 | 0
+  rows 3
+>>> c7e0c988 s1 UPDATE a SET z = z + 1 WHERE y = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7acfbdf7 s1 UPDATE a SET z = z + 1 WHERE y <> d
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> fc710901 s1 UPDATE a SET z = z + 1 WHERE t > y
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 27041912 s1 UPDATE a SET z = z + 1 WHERE (d, id) = (y, id)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f161c3e6 s1 DELETE FROM a WHERE y IN (d, 2)
+  ok 0
+>>> 5bbb9f0d s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 9
+  2 | 5
+  3 | 0
+  rows 3
+>>> c74f7a74 s1 SELECT id FROM a WHERE d < CAST(2024 AS YEAR) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+>>> ffed40d1 s1 SELECT id FROM a WHERE d >= CAST(2024 AS YEAR) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+>>> 14c7d6b5 s1 SELECT id FROM a WHERE d = CAST(2024 AS YEAR) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+>>> 39d73f43 s1 SELECT id FROM a WHERE t < (SELECT CAST(2024 AS YEAR)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 9d00882f s1 UPDATE a SET z = z + 1 WHERE d < CAST(2024 AS YEAR)
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 90da988e s1 SELECT id, h = y, h <> y, h < y FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# h = y longlong(1) charset 63 binary
+# h <> y longlong(1) charset 63 binary
+# h < y longlong(1) charset 63 binary
+  = id | h = y | h <> y | h < y
+  1 | 0 | 1 | 0
+  2 | 0 | 1 | 1
+  3 | \N | \N | \N
+  rows 3
+>>> 58bb9a54 s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 9
+  2 | 5
+  3 | 0
+  rows 3
+>>> 18fea8da s1 DROP TABLE a
+  ok 0

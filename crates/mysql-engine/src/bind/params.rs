@@ -197,6 +197,10 @@ impl Binder<'_> {
         let text = cast::to_text(v, &sent.ty, &env);
         let digits = text.trim_ascii();
         let digits = digits.strip_prefix(b"-").or(digits.strip_prefix(b"+")).unwrap_or(digits);
+        // (To a query a fraction is one, and lies between two years.)
+        if want.kind == Kind::Year && !self.types.env.writing && sent.ty.is_string() && let (r, true) = cast::parse_real(&text) && r.fract() != 0.0 {
+            return Ok(typing::constant(Value::Real(r), Type::new(Kind::Double)));
+        }
         if sent.ty.is_string() && (digits.is_empty() || !digits.iter().all(u8::is_ascii_digit)) {
             let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(&text));
             if self.types.env.writing && self.types.env.mode.strict {
