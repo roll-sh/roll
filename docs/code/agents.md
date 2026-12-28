@@ -2071,6 +2071,13 @@ It never reads or logs a command's output or a file.
   (without `.git`, `.env` files and what git ignores), runs the command, brings back what `--get`
   names, and deletes it. When the command fails, the sandbox is stopped and kept for its hour, to
   look inside. If the caller vanishes at any point, the sandbox still goes by itself.
+- **It answers before a proxy gives up.** A request waits at most 75 s for its sandbox to wake
+  (`Code::wake_for_request`), then answers `503`: the sandbox goes on waking, and asked again it's
+  likely up (the CLI asks again by itself).
+- **An older sandbox says so.** A daemon that answers these streams names `sandbox.runs` among its
+  features. One without it gets 15 s to answer (those from before 27 December 2026 leave a stream they
+  don't know unanswered), then the caller is told to update the sandbox: `roll sandbox update`,
+  `agents_update_sandbox` or its menu in the dashboard. Its files stay.
 - **An agent's sandbox is temporary unless a person wants it kept.** `roll sandbox create` and
   `agents_create_sandbox` make one that's deleted once nobody has used it for 3 days (`--keep`, `keep`), or after 30 idle
   minutes (`--temporary`, `temporary`);

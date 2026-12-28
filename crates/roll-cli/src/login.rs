@@ -913,6 +913,7 @@ async fn finish(api: &str, http: &reqwest::Client, json_out: bool, saved: Saved)
         println!("It waits for an admin's approval (they're mailed): commands work once one approves it.");
     }
     println!("Commands use it when ROLL_TOKEN, ROLL_IDENTITY and ROLL_ADMIN_TOKEN aren't set, and go to {api} when ROLL_API_URL isn't. `roll logout` ends it.");
+    println!("Agents here learn to use it with `roll skill install`.");
     Ok(())
 }
 
