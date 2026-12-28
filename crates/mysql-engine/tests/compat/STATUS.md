@@ -10,13 +10,13 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 31 | 101 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 32 | 92 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 12 | 29 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 16 | 102 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 18 | 105 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -42,9 +42,9 @@ In capitals: rows that are wrong.
 | 2 | 2 | 4 | column definitions: charset, extra binary, extra no_default_value, … | apps/hibernate: `SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(D` |
 | 2 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/hibernate: `select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_0.id rows ` |
 | 2 | 2 | 2 | answer: ORDER OF ROWS | apps/hibernate: `SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD` |
+| 1 | 15 | 480 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 13 | 51 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 12 | 17 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
-| 1 | 10 | 159 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 6 | 37 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
@@ -96,29 +96,32 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 12 | 150 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
-| 0 | 11 | 246 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
-| 0 | 11 | 102 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
-| 0 | 10 | 141 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
-| 0 | 7 | 104 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
-| 0 | 6 | 92 | 1292 22007 Incorrect date value: '…' | review/refused: `UPDATE t JOIN o ON EXISTS (SELECT 1 FROM o q WHERE q.da = o.bi) SET t.vb = 'hit'` |
-| 0 | 4 | 41 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
-| 0 | 4 | 21 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
+| 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
+| 0 | 13 | 245 | answer: affected rows, id or info | query/day_of_a_query: `UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE id = 1)` |
+| 0 | 13 | 229 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
+| 0 | 11 | 185 | answer: no warning 1292 | query/day_of_a_query: `SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id` |
+| 0 | 11 | 119 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
+| 0 | 8 | 116 | 1292 22007 Incorrect date value: '…' | query/day_of_a_query: `UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.y)` |
+| 0 | 8 | 44 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
+| 0 | 5 | 53 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
+| 0 | 3 | 60 | 1292 22007 Truncated incorrect DOUBLE value: '' | session/changes_refused: `UPDATE t SET k=k WHERE y BETWEEN 90 AND ''` |
+| 0 | 3 | 26 | answer: extra warning 1292 | query/orphans_loose: `DELETE FROM sessions WHERE user_ref NOT IN (SELECT id FROM users)` |
 | 0 | 3 | 17 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 3 | 14 | 1292 22007 Incorrect time value: '…' | types/numbers_beside_dates: `UPDATE a JOIN k o ON a.i = o.h SET a.z = a.z` |
+| 0 | 3 | 10 | 1292 22007 Truncated incorrect time value: '…' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
+| 0 | 3 | 9 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
 | 0 | 3 | 6 | column definitions: extra binary, extra part_key, extra pri_key | query/enum_in_expressions: `SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id` |
-| 0 | 2 | 16 | 1292 22007 Truncated incorrect DOUBLE value: '' | session/changes_refused: `UPDATE t SET k=k WHERE y BETWEEN 90 AND ''` |
-| 0 | 2 | 9 | 1292 22007 Truncated incorrect time value: '…' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
+| 0 | 2 | 17 | 1292 22007 Truncated incorrect datetime value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL` |
 | 0 | 2 | 8 | answer: no warning 1585 | ddl/routines: `SELECT abs(-5), test.abs(-5)` |
-| 0 | 2 | 6 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 2 | 7 | 1292 22007 Incorrect datetime value: '…' for column '…' at row 1 | types/beside_timestamps: `UPDATE a SET z = z + 1 WHERE ts BETWEEN '0000-00-00' AND 20300101` |
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 5 | 1292 22007 Incorrect time value: ' ' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9` |
 | 0 | 2 | 5 | column definitions: extra binary, type longlong is long | query/made_once: `SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m ORDER BY m` |
 | 0 | 2 | 4 | 1292 22007 Truncated incorrect INTEGER value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN z AND 'x'` |
+| 0 | 2 | 3 | 1292 22007 Incorrect date value: '' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE d BETWEEN 5 AND ''` |
 | 0 | 2 | 3 | 1292 22007 Truncated incorrect DECIMAL value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = CONCAT('x')` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
-| 0 | 2 | 3 | answer: extra warning 1292 | query/orphans_loose: `DELETE FROM sessions WHERE user_ref NOT IN (SELECT id FROM users)` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
 | 0 | 2 | 3 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
@@ -131,8 +134,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
 | 0 | 2 | 2 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
 | 0 | 1 | 25 | 1292 22007 Truncated incorrect DOUBLE value: '  ' | types/words_of_every_length: `UPDATE w SET z = z WHERE id = 12 AND s = 2` |
-| 0 | 1 | 18 | answer: extra warning 4095 | types/chosen_dates: `SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 'x') = DATE '1999-12-31'` |
-| 0 | 1 | 15 | 1292 22007 Truncated incorrect datetime value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL` |
+| 0 | 1 | 20 | answer: extra warning 4095 | types/chosen_dates: `SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE COALESCE(h, 'x') = DATE '1999-12-31'` |
 | 0 | 1 | 8 | 1264 22003 Out of range value for column '…' at row 1 | types/stored_and_looked_up: `UPDATE t, s SET t.n = s.v WHERE s.id = 5` |
 | 0 | 1 | 6 | 1412 HY000 Table definition has changed, please retry transaction | txn/snapshots: `SELECT COUNT(*), MAX(v) FROM u` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
@@ -142,7 +144,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 4 | column definitions: length of var_string, no num | query/any_value: `SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n` |
 | 0 | 1 | 3 | 1292 22007 Truncated incorrect date value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END` |
 | 0 | 1 | 3 | 1525 HY000 Incorrect TIMESTAMP value: '…' | review/random_finds: `SELECT t.id FROM t WHERE t.ts <> @x ORDER BY t.id` |
-| 0 | 1 | 2 | 1292 22007 Incorrect date value: '' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE d BETWEEN 5 AND ''` |
+| 0 | 1 | 2 | 1292 22007 Incorrect datetime value: ' ' | types/least_of_no_dates: `UPDATE a SET z = z + 1 WHERE LEAST(' ', d) = d` |
 | 0 | 1 | 2 | 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed | ddl/partitions_by: `CREATE TABLE p (d DATE) PARTITION BY HASH (DATEDIFF(d, CURDATE())) PARTITIONS 2` |
 | 0 | 1 | 2 | 1564 HY000 This partition function is not allowed | ddl/partitions_by: `CREATE TABLE p (i INT) PARTITION BY HASH (i + CONNECTION_ID()) PARTITIONS 2` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
@@ -163,6 +165,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'an enabled event: this database sleeps while nobody uses it, and nothing would wake it for the event'…' | ddl/programs: `CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM l` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'spatial types' | basic/defaults: `CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL, g CHAR, h` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
+| 0 | 1 | 1 | 1292 22007 Incorrect datetime value: '' for column '…' at row 1 | types/unfit_among_rows: `UPDATE o SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('', 2)))` |
 | 0 | 1 | 1 | 1292 22007 Truncated incorrect INTEGER value: '' | session/times_refused: `UPDATE t SET k = k WHERE ti BETWEEN '' AND TIME '10:00:00'` |
 | 0 | 1 | 1 | 1292 22007 Truncated incorrect time value: '' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
 | 0 | 1 | 1 | 1356 HY000 View '…' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them | session/function_names: `SELECT * FROM w` |
@@ -216,7 +219,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 12063 of 13488 answers right (867 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 14216 of 16571 answers right (867 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -225,9 +228,6 @@ What applications meet first comes first (`before_on.txt`).
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
 | 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
-| 12 | 30 | d BETWEEN ? AND ? on a DATE with '' (or a text that is no date) and a text with a time sent, as an empty field of a filter form: finds nothing | query/date_ranges_sent |
-| 7 | 16 | GREATEST and LEAST of a date and a number, in a comparison: wrong rows (LEAST(90, d) = d) | types/greatest_of_dates |
-| 8 | 14 | COALESCE(d, 'x') IN (d, ...) with a NULL among the dates: changes rows where MySQL ends with 1292 | types/chosen_in_lists |
 
 ### What the applications' wrong answers are
 
@@ -308,6 +308,8 @@ Known, and left as they are (whoever finds them again needn't report them):
     1292, seems to change with an index there. Here it's the same with and without one.
   - A word in a TEXT column where a function wants a whole number, in a change: x | 0, x << 1, LEFT('abc', x), ELT(x, 'a', 'b') and
     '2024-01-01' + INTERVAL x DAY are 1292 here and done there. (Of a VARCHAR both refuse it.) Nothing is changed.
+  - d BETWEEN '2024-02-30' AND '2024-02-29 12:00' of a DATE, both sent: with an index on d nothing there, and what is up to the end without
+    one. Here always that. (query/date_ranges_sent)
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
@@ -399,7 +401,8 @@ Known, and left as they are (whoever finds them again needn't report them):
 | ddl/views_write | 129 | 130 | 5 |
 | meta/show | 35 | 41 | 24 |
 | query/any_value | 17 | 17 | 8 |
-| query/date_ranges_sent | 18 | 30 | 0 |
+| query/date_ranges_sent | 26 | 30 | 0 |
+| query/day_of_a_query | 35 | 91 | 0 |
 | query/distinct_windows | 10 | 10 | 7 |
 | query/enum_in_expressions | 24 | 24 | 7 |
 | query/group_by_queries | 13 | 13 | 8 |
@@ -416,8 +419,8 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/texts_as_keys | 609 | 619 | 3 |
 | query/with_changes | 23 | 23 | 1 |
 | review/random_finds | 22 | 83 | 1 |
-| review/refused | 128 | 162 | 1 |
-| review/refused_heavy | 136 | 208 | 0 |
+| review/refused | 129 | 162 | 1 |
+| review/refused_heavy | 148 | 208 | 0 |
 | review/refused_places | 122 | 160 | 0 |
 | review/refused_sent | 68 | 88 | 1 |
 | session/calc_found_rows | 74 | 74 | 1 |
@@ -444,7 +447,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | session/table_locks | 96 | 96 | 0 |
 | session/times_refused | 192 | 201 | 0 |
 | session/unasked | 236 | 237 | 63 |
-| session/unreached | 333 | 365 | 0 |
+| session/unreached | 334 | 365 | 0 |
 | session/user_locks | 51 | 53 | 0 |
 | txn/changed_twice | 421 | 421 | 0 |
 | txn/deadlock | 11 | 11 | 0 |
@@ -454,9 +457,10 @@ Known, and left as they are (whoever finds them again needn't report them):
 | txn/sessions | 50 | 50 | 0 |
 | txn/snapshots | 452 | 470 | 6 |
 | txn/unchanged | 291 | 291 | 0 |
+| types/beside_timestamps | 817 | 921 | 0 |
 | types/choices | 11 | 11 | 0 |
 | types/chosen_dates | 560 | 889 | 188 |
-| types/chosen_in_lists | 6 | 14 | 0 |
+| types/chosen_in_lists | 7 | 14 | 0 |
 | types/collations | 37 | 38 | 1 |
 | types/compare | 20 | 25 | 3 |
 | types/dates | 114 | 114 | 0 |
@@ -466,10 +470,15 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/json | 21 | 29 | 13 |
 | types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
+| types/least_of_no_dates | 25 | 157 | 0 |
+| types/null_beside_unfit | 41 | 55 | 0 |
 | types/numbers_beside_dates | 137 | 151 | 0 |
 | types/refused_changes | 29 | 68 | 0 |
+| types/sent_bounds | 759 | 998 | 0 |
 | types/stored_and_looked_up | 942 | 1054 | 0 |
 | types/strict | 47 | 49 | 0 |
+| types/texts_among_dates | 78 | 276 | 0 |
+| types/unfit_among_rows | 375 | 585 | 0 |
 | types/words_by_length | 219 | 254 | 0 |
 | types/words_of_every_length | 508 | 569 | 0 |
 | types/year_and_texts | 23 | 27 | 0 |
