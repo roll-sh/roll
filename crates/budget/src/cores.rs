@@ -135,10 +135,11 @@ impl Line {
     }
 
     /// Where it stands, unless all have begun anew since then: `last` is where the last one stood who was let in.
-    fn stands(&mut self, percent: u8, last: f64, era: u64) -> f64 {
+    fn stands(&mut self, percent: u8, last: f64, era: u64, now: Instant) -> f64 {
         self.look(percent);
         if self.era != era {
-            (self.at, self.era, self.let_in) = (last, era, None);
+            // (What runs counts from here on: when it's over all of it is added, and this makes up for that.)
+            (self.at, self.era, self.let_in) = (last - self.with_open(0.0, percent, now), era, None);
         }
         self.at
     }
@@ -151,20 +152,20 @@ impl Line {
 
     /// And if it may be from before.
     fn stands_in(&mut self, percent: u8, last: f64, era: u64, now: Instant) -> f64 {
-        let at = self.stands(percent, last, era);
+        let at = self.stands(percent, last, era, now);
         self.with_open(at, percent, now)
     }
 
     /// It asks, and doesn't wait yet.
     fn asks(&mut self, percent: u8, last: f64, era: u64, now: Instant) {
-        let at = self.stands(percent, last, era);
+        let at = self.stands(percent, last, era, now);
         let rested = self.let_in.is_none_or(|(then, had)| now.saturating_duration_since(then) > Duration::from_micros(self.seen.wrapping_sub(had)) + REST);
-        self.at = at.max(if rested { last } else { last - OWED });
+        self.at = at.max(if rested { last } else { last - OWED } - self.with_open(0.0, percent, now));
     }
 
     /// It is let in. Where it stands.
     fn goes(&mut self, percent: u8, now: Instant) -> f64 {
-        let at = self.look(percent);
+        let at = self.stands_now(percent, now);
         self.let_in = Some((now, self.seen));
         self.counted(None, Some(now));
         at
@@ -382,6 +383,8 @@ impl Cores {
             state.free.push((turn, now));
         } else if now.saturating_duration_since(turn) < ROUND {
             state.grant(turn, now);
+            // (Who still waits is kept from it now.)
+            state.short |= state.waiting > 0 && state.held >= self.places;
         } else {
             drop(state);
             self.pass();
@@ -1218,6 +1221,30 @@ mod tests {
         assert!(longest < 200, "a command of 4 ms took {longest}");
     }
 
+    /// A long piece that began when nobody else was there counts from when others are, for its owner's other statements too. (Found
+    /// by rv-wire.)
+    #[tokio::test]
+    async fn a_long_piece_from_before_isnt_owed_for() {
+        let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+        let (sorts, small) = (cores.runs(&who("a", "d")), cores.runs(&who("a", "d")));
+        let sort = tokio::spawn(async move {
+            let _place = sorts.beside().await;
+            tokio::time::sleep(1500 * MS).await;
+        });
+        tokio::time::sleep(1300 * MS).await;
+        for n in 0..6 {
+            sleepers(&cores, &format!("o{n}"), 2, 20, &over);
+        }
+        tokio::time::sleep(10 * MS).await;
+        // (0.2 s of it are beside the others, and by about 0.5 s later they have had as much.)
+        let began = Instant::now();
+        drop(tokio::time::timeout(Duration::from_secs(10), small.beside()).await.expect("it has a turn"));
+        let waited = began.elapsed();
+        over.store(true, Relaxed);
+        sort.await.unwrap();
+        assert!(waited < 2000 * MS, "{waited:?}");
+    }
+
     /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.
     #[tokio::test]
     async fn who_rested_comes_back_as_one_of_the_others() {
@@ -1314,8 +1341,13 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(20), t).await.expect("nobody goes on").unwrap();
             }
             assert!(!cores.wanted());
-            let state = cores.state.lock();
-            assert_eq!((state.free.len(), state.held), (places, 0));
+            // (The runtime may still have its turn.)
+            let began = Instant::now();
+            while cores.state.lock().free.len() < places {
+                assert!(began.elapsed() < Duration::from_secs(5), "a place is lost");
+                tokio::time::sleep(MS).await;
+            }
+            assert_eq!(cores.state.lock().held, 0);
         }
     }
 
