@@ -282,7 +282,9 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
         return Err(own().into());
     }
     let mut room = (cfg.answer_bytes as u64).min(c.limits().answer_bytes);
-    let mut until = start + cfg.statement_time;
+    // (All of them together end later for others' turns by their time once more at most.)
+    let (mut until, mut later) = (start + cfg.statement_time, cfg.statement_time);
+    c.may_wait(later);
     let bounds = |until: Instant, room| Bounds { read_only: q.read_only, time_ms: until.saturating_duration_since(Instant::now()).as_millis() as u64, answer_bytes: room, truncate: true };
     let plain = |sql: &str| sqlite_worker::Statement::new(sql, vec![]);
     if q.transaction {
@@ -293,7 +295,9 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
     for (i, s) in q.statements.into_iter().enumerate() {
         let Params(args, named) = s.params;
         let a = c.execute(sqlite_worker::Statement { sql: s.sql, args, named, want_rows: true }, bounds(until, room)).await.map_err(at(i))?;
-        until += c.waited();
+        let waited = c.waited();
+        (until, later) = (until + waited, later.saturating_sub(waited));
+        c.may_wait(later);
         if c.state().autocommit == q.transaction {
             // (What isn't committed is rolled back with the connection.)
             return Err(match c.committed() {

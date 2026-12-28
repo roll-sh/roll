@@ -7,63 +7,97 @@
 //! still (SIGSTOP) until its next turn. Nothing of this needs the worker's help, or asks it anything.
 //!
 //! An owner who has been the only one for a while takes no turns: the kernel shares among their databases. The statements of one
-//! database always share what it has that way. Nothing runs for a worker that has nothing to do.
+//! database always share what it has that way. A worker without statements
+//! stands still too: whatever a tenant's code would do there, nobody asked for.
 
+use crate::control::Order;
 use crate::process::Worker;
 use budget::Who;
 use budget::cores::{Beside, Cores, Runs};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// How long a worker computes before somebody else may have its place, and how often it's looked at.
 const SLICE: Duration = Duration::from_millis(5);
 
-/// Told of processor time as it's seen, in microseconds.
-pub(crate) type Tell = Arc<dyn Fn(u64) + Send + Sync>;
+/// How often it's asked who pays, while there is always something to do.
+const ASKED: Duration = Duration::from_secs(1);
 
-/// A statement at work. Its worker has turns while there are any.
-pub(crate) struct Working(Weak<Worker>);
+/// Who pays for a database now, unless it's gone.
+type Payer = Box<dyn Fn() -> Option<Who> + Send + Sync>;
+
+/// A statement at work, for as long as this is kept. Its worker is looked after from the first one on.
+pub(crate) struct Working(Weak<Worker>, u64);
 
 impl Working {
-    pub fn new(worker: &Arc<Worker>, who: impl FnOnce() -> Who, tell: impl FnOnce() -> Tell) -> Self {
-        if worker.at_work.lock().begins() {
-            tokio::spawn(turns(Arc::downgrade(worker), worker.seats.clone(), who(), tell()));
+    /// Of the connection `id`, whose request `request` ends at `stop_at`, or as much later as its worker stood still, but no more than
+    /// `most` later.
+    pub fn new(worker: &Arc<Worker>, id: u64, request: u64, stop_at: Instant, most: Duration, payer: impl FnOnce() -> Payer) -> Self {
+        let statement = Statement { request, stop_at, stood: worker.stood(), most, told: false };
+        let mut w = worker.at_work.lock();
+        w.statements.insert(id, statement);
+        // (It goes on at once, unless it needs a place for that.)
+        if let Some(free) = w.rests.take() {
+            if free {
+                worker.stand(false);
+            }
+            worker.awaken.notify_one();
         }
-        Working(Arc::downgrade(worker))
+        if !std::mem::replace(&mut w.looked_after, true) {
+            tokio::spawn(turns(Arc::downgrade(worker), worker.awaken.clone(), worker.seats.clone(), payer()));
+        }
+        drop(w);
+        Working(Arc::downgrade(worker), id)
     }
 }
 
 impl Drop for Working {
     fn drop(&mut self) {
         if let Some(w) = self.0.upgrade() {
-            w.at_work.lock().statements -= 1;
+            let mut s = w.at_work.lock();
+            s.statements.remove(&self.1);
+            if s.exact && s.statements.is_empty() {
+                w.awaken.notify_one();
+            }
         }
     }
 }
 
-/// How many statements a worker has, and whether somebody looks after its turns.
+/// A worker's statements, by their connections, and whether somebody looks after its turns.
 #[derive(Default)]
 pub(crate) struct AtWork {
-    statements: usize,
+    statements: HashMap<u64, Statement>,
     looked_after: bool,
+    /// There were none at the last look: it stands still until one begins, and goes on then without a place (true), or once it has one.
+    rests: Option<bool>,
+    /// Its owner had much lately: it gives its place back as soon as there is none.
+    exact: bool,
+}
+
+struct Statement {
+    request: u64,
+    stop_at: Instant,
+    stood: Duration,
+    most: Duration,
+    /// It was told to stop.
+    told: bool,
 }
 
 impl AtWork {
-    /// One more. Whether it's the first in a while.
-    fn begins(&mut self) -> bool {
-        self.statements += 1;
-        !std::mem::replace(&mut self.looked_after, true)
-    }
-
-    /// Whether nobody has to look after it any more.
-    fn ends(&mut self) -> bool {
-        self.looked_after = self.statements > 0;
-        !self.looked_after
+    /// Those whose time is over, once each. (Whoever waits for one's answer does the same, but a cursor may have nobody.)
+    fn over(&mut self, now: Instant, stood: Duration) -> Vec<Order> {
+        let over = |s: &Statement| !s.told && now >= s.stop_at + stood.saturating_sub(s.stood).min(s.most);
+        self.statements.iter_mut().filter(|(_, s)| over(s)).map(|(id, s)| {
+            s.told = true;
+            Order::Interrupt { id: *id, request: s.request }
+        }).collect()
     }
 }
 
@@ -178,44 +212,101 @@ impl Drop for Places {
     }
 }
 
-/// Look after a worker's turns until it has nothing to do any more.
-async fn turns(worker: Weak<Worker>, seats: Arc<Seats>, who: Who, tell: Tell) {
+/// Look after a worker's turns for as long as it lives.
+async fn turns(worker: Weak<Worker>, awaken: Arc<Notify>, seats: Arc<Seats>, payer: Payer) {
     let mut places: Option<Places> = None;
-    let Some(mut before) = worker.upgrade().map(|w| w.had()) else { return };
-    let mut began = Instant::now();
+    let (mut before, mut began) = (0, Instant::now());
+    let (mut who, mut asked, mut exact) = (payer(), began, false);
     loop {
         // (Another place counts as soon as it's there.)
         while let Some(p) = places.as_mut().filter(|p| !p.asks.is_empty())
             && tokio::time::timeout_at(began + SLICE, p.take(p.has.len() + 1)).await.is_ok()
         {
             let Some(w) = worker.upgrade() else { return };
-            let statements = w.at_work.lock().statements;
+            let statements = w.at_work.lock().statements.len();
             p.bind(&w, p.has.len(), statements);
         }
-        tokio::time::sleep_until(began + SLICE).await;
-        let Some(w) = worker.upgrade() else { return };
+        if exact {
+            let _ = tokio::time::timeout_at(began + SLICE, awaken.notified()).await;
+        } else {
+            tokio::time::sleep_until(began + SLICE).await;
+        }
+        let Some(w) = worker.upgrade().filter(|w| !w.dead()) else { return };
         // (Without a clock nobody can say who works: then there are no turns, and it's looked after by nobody from now on.)
         let Some(new) = w.look() else { return };
-        if new > 0 {
-            tell(new);
-        }
-        let (now, had, statements) = (Instant::now(), w.had(), w.at_work.lock().statements);
-        let (worked, passed) = (Duration::from_micros(had - before), now - began);
-        (before, began) = (had, now);
-        if places.is_none() && worked * 10 >= passed {
-            places = Some(Places { runs: seats.cores.runs(&who), seats: seats.clone(), has: vec![], asks: vec![], on: vec![], bound: vec![] });
-        }
-        let p = match &mut places {
-            Some(p) => p,
-            None if w.at_work.lock().ends() => return,
-            None => continue,
+        w.tell(new);
+        let (now, had, stood) = (Instant::now(), w.had(), w.stood());
+        let (statements, over) = {
+            let mut s = w.at_work.lock();
+            (s.statements.len(), s.over(now, stood))
         };
-        p.runs.had(worked);
-        // One that waits for its storage or for its client needs none, nor does small work of an owner who hadn't much lately.
-        // While its owner is the only one, the kernel shares: turns would cost some of the cores, and gain nobody anything.
-        let works = !p.runs.is_alone() && (worked * 4 >= passed || (p.runs.is_heavy() && worked * 10 >= passed));
-        let wants = if works { p.useful(worked.as_secs_f32() / passed.as_secs_f32(), statements) } else { 0 };
+        over.into_iter().for_each(|order| _ = w.order(order, None));
+        let (worked, passed) = (Duration::from_micros(had - before), (now - began).max(Duration::from_micros(1)));
+        (before, began) = (had, now);
+        if now - asked >= ASKED {
+            let now_who = payer();
+            if now_who != who && let Some(mut p) = places.take() {
+                p.bind(&w, 0, 0);
+            }
+            (who, asked) = (now_who, now);
+        }
+        if places.is_none() && !worked.is_zero() && let Some(who) = &who {
+            places = Some(Places { runs: seats.cores.runs(who), seats: seats.clone(), has: vec![], asks: vec![], on: vec![], bound: vec![] });
+        }
+        if let Some(p) = &places {
+            // (All of it counts for its owner: many databases that each do a little do much. But that doesn't make others take turns.)
+            if worked * 10 >= SLICE { p.runs.had(worked) } else { p.runs.did(worked) }
+        }
+        // (While its owner is the only one, the kernel shares: turns would cost some of the cores, and gain nobody anything.)
+        let shares = places.as_ref().is_some_and(|p| !p.runs.is_alone());
+        exact = shares && places.as_ref().is_some_and(|p| p.runs.is_heavy());
+
+        // Nothing to do: it stands still, and has no place, until there is a statement.
         let mut still = None;
+        if statements == 0 {
+            let mut s = w.at_work.lock();
+            if s.statements.is_empty() {
+                (s.rests, s.exact) = (Some(!exact), false);
+                still = Some(Still::new(&w));
+            }
+        }
+        if still.is_some() {
+            match &mut places {
+                Some(p) if exact => p.want(0),
+                // (What it had isn't kept for one that rests.)
+                Some(p) => {
+                    p.bind(&w, 0, 0);
+                    places = None;
+                }
+                None => {}
+            }
+            drop(w);
+            awaken.notified().await;
+            let Some(w) = worker.upgrade().filter(|w| !w.dead()) else { return };
+            if exact && let Some(p) = places.as_mut().filter(|p| p.runs.is_heavy() && !p.runs.is_alone()) {
+                drop(w);
+                p.seats.choose(&mut p.on, 0);
+                p.want(1);
+                p.take(1).await;
+                let Some(w) = worker.upgrade() else { return };
+                let mut s = w.at_work.lock();
+                s.exact = true;
+                let statements = s.statements.len();
+                drop(s);
+                p.bind(&w, 1, statements);
+            }
+            drop(still);
+            began = Instant::now();
+            if began - asked >= ASKED {
+                (who, asked) = (payer(), began);
+            }
+            continue;
+        }
+        w.at_work.lock().exact = exact;
+        let Some(p) = &mut places else { continue };
+        // One that waits for its storage or for its client needs none, nor does small work of an owner who hadn't much lately.
+        let works = shares && (worked * 4 >= passed || (exact && !worked.is_zero()));
+        let wants = if works { p.useful(worked.as_secs_f32() / passed.as_secs_f32(), statements) } else { 0 };
         if !p.has.is_empty() && p.runs.yields(SLICE) {
             // (First it leaves the core, and then the place: whoever has that next looks for a core.)
             match p.has.len() - 1 {
@@ -242,9 +333,6 @@ async fn turns(worker: Weak<Worker>, seats: Arc<Seats>, who: Who, tell: Tell) {
         p.bind(&w, p.has.len(), if wants > 0 { statements } else { 0 });
         if still.take().is_some() {
             began = Instant::now();
-        }
-        if wants == 0 && w.at_work.lock().ends() {
-            return;
         }
     }
 }

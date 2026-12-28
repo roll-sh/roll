@@ -258,47 +258,52 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   (`ROLL_DATABASES_ON_SMALL_NODES=true`, for trying them out), and says so in its log then.
 - **Who computes, when several want to** (`sqlite-worker/src/turns.rs`, places from `budget::cores`). A worker is a
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
-  work would have nearly all of it. So rolld looks at a worker every 5 ms while statements run there for longer than that.
-  One that works a quarter of the time or more needs places, of which the node has as many as cores: one for each of its
-  statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then by
-  database, it gives one back. With fewer places than statements, or beside others of whom that is true, it's bound to as many cores; with none it stands still
-  (`SIGSTOP`) until its next turn. Nothing of this asks the worker anything, so it holds for one that a tenant's code is in
-  too. Shorter statements need no place. An owner who has been the only one for ten seconds takes no turns: the kernel shares
-  among their databases.
+  work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
+  - **Places.** One that works a quarter of the time or more needs places, of which the node has as many as cores: one for
+    each of its statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then
+    by database, it gives one back.
+  - **How.** With fewer places than statements, or beside others of whom that is true, it's bound to as many cores. With none
+    it stands still (`SIGSTOP`) until its next turn. rolld signals it by a handle of the process (a pidfd), so no signal can
+    reach another. Nothing of this asks the worker anything: it holds for one that a tenant's code is in too.
+  - **Little work** needs no place, but all of it counts for its owner. One who had much lately needs a place for any of it, for
+    as long as a statement runs: many databases that each do a little don't get around it.
+  - **Without a statement** a worker stands still. Whatever a tenant's code would do there, nobody asked for.
+  - **An owner who has been the only one** for ten seconds takes no turns: the kernel shares among their databases.
 - **Within a database**, long statements take turns as well, so that a short one doesn't wait behind them
   (`sqlite-worker/src/worker/turns.rs`). After its first 5 ms a statement goes on only as one of as many as the database has
-  cores, for 5 ms at a time, and it has no turn while it waits for pages, for the write lock or for its client. That is the worker's own
-  doing. If it doesn't keep to it, that costs nobody but its own database.
+  cores, for 5 ms at a time. It has no turn while it waits for pages, for the write lock or for its client, and whoever stood in
+  line for a second has one all the same. That is the worker's own doing. If it doesn't keep to it, that costs nobody but its own
+  database.
 
-  Measured on Linux 7.0 (GitHub's machines, 2026-12-28, `sqlite-worker/tests/turns.rs`, one to four runs each). A query of B's that
-  works for some tens of milliseconds, beside eight databases of A with four long statements each. In multiples of the time it takes alone
-  on the same machine, p50:
+  Measured on Linux 7.0 (GitHub's machines, 2026-12-28, `sqlite-worker/tests/turns.rs`, two to four runs each): a query of B's
+  that works for some tens of milliseconds, beside databases of A. In multiples of the time it takes alone on the same machine,
+  p50:
 
-  | | without turns among databases | with them |
-  | --- | ---: | ---: |
-  | arm64, two cores | 7 to 9 | 1.0 |
-  | arm64, four cores | 4 to 8 | 1.0 |
-  | x86-64, two threads of one core | 15 to 19 | 1.9 to 2.0 |
-  | x86-64, four threads of two cores | 6 to 13 | 1.6 to 1.7 |
+  | | 8 databases with 4 long statements each: without turns | with | 31 that each do a little: without | with |
+  | --- | ---: | ---: | ---: | ---: |
+  | arm64, two cores | 7 to 10 | 1.1 | 15 to 17 | 1.4 |
+  | arm64, four cores | 4 to 7 | 1.1 | 1.8 | 1.5 |
+  | x86-64, two threads | 7 to 17 | 1.1 to 1.7 | 12 to 29 | 1.4 to 1.8 |
+  | x86-64, four threads | 7 to 14 | 1.6 | 2.8 | 2.1 |
 
-  (Two threads of one core are each slower when both are busy: it can't be much better there.) A small query of B's has a p99 of 2 to 7 ms
-  with turns and without, longest 11 and 24 ms.
+  (Two threads of one core are each slower when both are busy: there it can't be much better.) A small query of B's has a p99 of 2
+  to 8 ms, and of up to 15 ms beside statements that are in each other's way.
 
-  `SELECT 1` of A's, beside 28 long statements in its own database, on two cores, p99: 2 to 4 ms if nobody else is there, 11 to 20 ms
-  beside another owner with as many, and 24 to 32 ms beside three. That is the price of turns, for it stands still with its
-  database: without them it's 3 to 7 and 4 to 11 ms.
+  `SELECT 1` of A's, beside 28 long statements in its own database, on two cores, p99: 1 to 4 ms if nobody else is there, 8 to 19 ms
+  beside another owner with as many, and 23 to 32 ms beside three. That is the price of turns, for it stands still with its
+  database: without them it's 3 to 7 and 3 to 13 ms.
 
   What else it costs: nothing while an owner is alone (1.99 of 2 cores, 3.98 of 4). While others are there A has 1.7 to 1.9 of 2 cores,
-  or 3.3 to 3.6 of 4, beside somebody who asks for little. A small statement takes 0.5 µs of 43 longer on x86-64; on arm64
-  the runs differ by more than that. The fleet's own machines weren't measured ([sqlite-on.md](sqlite-on.md), step 4).
+  or 3.3 to 3.5 of 4, beside somebody who asks for little, and with 31 small databases 1.3 to 1.5 of 2. A small statement takes about 2 %
+  longer. The fleet's own machines weren't measured ([sqlite-on.md](sqlite-on.md), step 4).
 - **What waits for its turn keeps what it has.** 28 statements that sort a million rows each held 36 to 177 MB in their worker, all
   together, and 28 that count held 5 MB. It's never more than the worker's `Limits` (168 MB, and some for its threads), the same as while they work.
   A reader keeps its version of the database meanwhile, which costs memory and holds nobody up: the writer goes on, and what is replaced
   in storage is deleted a day later. A statement can keep it for 60 s instead of 30. A transaction that only reads could always
   keep it for as long as its client went on asking.
   - **Standing still is no work and takes nothing off a statement's time**, which ends later by that, but never later than
-    after its time twice. The same goes for the 120 s of a request. It does count for the write lock's 30 s and for the 5 s
-    that a write waits for it: others wait for those.
+    after its time twice. The same goes for all statements of a request together, 30 s or 120 s. It does count for the write lock's 30 s
+    and for the 5 s that a write waits for it: others wait for those.
   - roll mysql isn't in it yet. Its statements are to take their places from the same count, so that an owner has one share
     of a node, not one in each product.
 - **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.
@@ -715,7 +720,7 @@ The record is `usage_days` in each product's catalog: a database has a row for a
 which what it stores or who pays for it changed. A row holds until the next one, so a database that sleeps has none, and
 costs nothing for it.
 
-- **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
+- **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, and its next close says the number.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
@@ -773,7 +778,7 @@ two products only once there are prices.
 - **Working time is counted and has no price**, as nothing has one yet. It is the processor time that a database's statements had on
   roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
   client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
-  merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
+  merges, uploads. Both products mean the same by it, but roll mysql doesn't count it yet and says 0. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
   aren't in it.
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is

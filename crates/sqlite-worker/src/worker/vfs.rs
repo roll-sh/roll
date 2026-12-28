@@ -308,6 +308,9 @@ impl Connection {
     }
 
     fn call(&self, message: &FromWorker, pages: &[u32]) -> std::io::Result<(ToWorker, Vec<u8>)> {
+        // (Also while it writes: rolld may have no room for that yet.)
+        self.turn.leave();
+        let began = Instant::now();
         let mut to = std::io::BufWriter::with_capacity(if pages.is_empty() { 0 } else { 256 << 10 }, &*self.socket);
         to.write_all(&wire::header(message, pages.len() * PAGE)?)?;
         for n in pages {
@@ -315,8 +318,9 @@ impl Connection {
         }
         to.flush()?;
         drop(to);
-        self.turn.leave();
-        wire::receive(&mut &*self.socket)
+        let answer = wire::receive(&mut &*self.socket);
+        self.turn.waited(began);
+        answer
     }
 
     /// Hand what the transaction changed so far over to rolld. (Page 1 stays: it tells a commit from a rollback.)

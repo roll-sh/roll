@@ -64,6 +64,8 @@ pub struct Stream {
     /// How much the answers of the request being served may still take, and until when it may run.
     room: usize,
     until: Instant,
+    /// How much later that may still become, for what the database stood still while others had their turn.
+    later: Duration,
     pub last_used: Instant,
     memory: Arc<Budget>,
     /// Its place among the streams of its database.
@@ -73,7 +75,7 @@ pub struct Stream {
 impl Stream {
     pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
         let now = Instant::now();
-        Stream { caller, stored: Stored::default(), conn: None, counts: Counts::default(), told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
+        Stream { caller, stored: Stored::default(), conn: None, counts: Counts::default(), told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, later: Duration::ZERO, last_used: now, memory, _place: place }
     }
 
     /// The same, for a client whose last one, which left nothing else behind, had come to these counts.
@@ -90,7 +92,7 @@ impl Stream {
 
     /// The same for one that goes on with what an earlier one began: a cursor.
     pub fn go_on(&mut self, room: usize, cfg: &Config) {
-        self.until = Instant::now() + cfg.request_time;
+        (self.until, self.later) = (Instant::now() + cfg.request_time, cfg.request_time);
         self.restore(room);
     }
 
@@ -207,6 +209,8 @@ impl Stream {
             }
             until = until.min(since + cfg.writer_time);
         }
+        // (The write lock's time is others': it doesn't become longer.)
+        let later = self.writing.map_or(self.later, |since| self.later.min((since + cfg.writer_time).saturating_duration_since(until)));
         if let Some(why) = &self.dead {
             return Err(why.clone());
         }
@@ -230,7 +234,9 @@ impl Stream {
         let bounds = Bounds { read_only: self.caller.read_only, time_ms: until.saturating_duration_since(now).as_millis() as u64, answer_bytes: self.room as u64, truncate: false };
         // (What it runs may take the write lock at once.)
         self.last_used = now;
-        Ok((self.conn.as_mut().expect("just set"), bounds))
+        let conn = self.conn.as_mut().expect("just set");
+        conn.may_wait(later);
+        Ok((conn, bounds))
     }
 
     /// After each statement, however it ended.
@@ -242,7 +248,8 @@ impl Stream {
             self.dead = Some(closed());
         }
         // (What it stood still for others' turns isn't the request's.)
-        self.until += self.conn.as_mut().map_or(Duration::ZERO, Conn::waited);
+        let waited = self.conn.as_mut().map_or(Duration::ZERO, Conn::waited);
+        (self.until, self.later) = (self.until + waited, self.later.saturating_sub(waited));
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
         self.writing = if writing { self.writing.or(Some(self.last_used)) } else { None };
         self.last_used = Instant::now();

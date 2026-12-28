@@ -9,10 +9,10 @@ use crate::turns::{AtWork, Seats};
 use crate::worker::READY;
 use crate::{Limits, MARK};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -202,7 +202,8 @@ impl Pool {
         self.running.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn take(self: &Arc<Self>, who: &Who) -> Result<Worker, Error> {
+    /// `tell` hears of the working time that nobody asked about when the worker ends.
+    pub(crate) async fn take(self: &Arc<Self>, who: &Who, tell: Tell) -> Result<Worker, Error> {
         let slot = self.workers.wait(who, 1, Instant::now() + self.cfg.wait).await.map_err(Error::Full)?;
         let mut kept = self.nursery.lock().await;
         kept.started += 1;
@@ -239,7 +240,7 @@ impl Pool {
                 });
             }
         }
-        worker.slot = Some(slot);
+        (worker.slot, worker.tell) = (Some(slot), Some(tell));
         Ok(worker)
     }
 }
@@ -293,7 +294,14 @@ struct Nursery {
 struct Processes {
     of: HashMap<u64, u32>,
     said: Vec<u8>,
+    /// Workers that ended before it said theirs.
+    over: HashSet<u64>,
+    /// It's gone, and its workers with it: their numbers may be anybody's.
+    ended: bool,
 }
+
+/// Told of processor time, in microseconds.
+pub(crate) type Tell = Arc<dyn Fn(u64) + Send + Sync>;
 
 impl Nursery {
     fn start(cfg: &Config, running: Arc<AtomicUsize>) -> io::Result<Self> {
@@ -327,13 +335,18 @@ impl Nursery {
         self.running.fetch_add(1, Ordering::Relaxed);
         // (So that what it says is never too much for its socket.)
         drop(self.hear());
-        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, worked: Mutex::default(), at_work: Mutex::default(), seats: seats.clone() })
+        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, worked: Mutex::default(), at_work: Mutex::default(), awaken: Arc::default(), seats: seats.clone(), tell: None })
     }
 
     fn hear(&self) -> parking_lot::MutexGuard<'_, Processes> {
         let mut p = self.processes.lock();
-        let more = control::processes(&self.orders, &mut p.said);
-        p.of.extend(more);
+        let (more, ended) = control::processes(&self.orders, &mut p.said);
+        for (id, pid) in more {
+            if !p.over.remove(&id) {
+                p.of.insert(id, pid);
+            }
+        }
+        p.ended |= ended;
         p
     }
 }
@@ -378,8 +391,10 @@ pub(crate) struct Worker {
     dead: AtomicBool,
     slot: Option<Hold>,
     worked: Mutex<Worked>,
-    /// Its statements, which [`crate::turns`] looks after.
+    tell: Option<Tell>,
+    /// Its statements, which [`crate::turns`] looks after, and what wakes that when one begins.
     pub at_work: Mutex<AtWork>,
+    pub awaken: Arc<tokio::sync::Notify>,
     pub seats: Arc<Seats>,
 }
 
@@ -388,6 +403,8 @@ struct Worked {
     /// Its process, and how much of its processor time is counted, in microseconds, once somebody looked. The process's number is its
     /// own while this is held and the worker isn't `dead`.
     clock: Option<(u32, u64)>,
+    /// The process itself, whatever becomes of its number: signals go there. (Without it, it never stands still.)
+    handle: Option<OwnedFd>,
     /// What was counted of it altogether.
     had: u64,
     /// For how long it was made to stand still, and since when it does.
@@ -400,44 +417,45 @@ impl Worker {
     /// that crashed: it's reaped only when it's told to end.) Its start isn't in it: that belongs to the wake. Several statements that
     /// run at once are one count: whoever looks has what is new for all of them.
     ///
-    /// Where the kernel doesn't say, it's `passed`, the time since whoever asks began: too much rather than nothing.
+    /// What isn't known yet is in the next look: which process it is, or what its start took. Whoever ends it looks last
+    /// ([`Worker::kill`]). Where the kernel doesn't say, it's `passed`, the time since whoever asks began: too much rather than nothing.
     pub fn worked(&self, passed: Duration) -> u64 {
-        if self.dead() {
-            return 0;
-        }
-        self.count(true).unwrap_or_else(|| {
+        self.look().unwrap_or_else(|| {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("this system doesn't say how much processor time SQLite's processes had: working time (work_ms) counts the time that statements took instead, their waiting too, and no database makes room for others"));
             passed.as_micros() as u64
         })
     }
 
-    /// The same while its statements run. Nothing: the kernel doesn't say.
+    /// The same, or nothing where the kernel doesn't say.
     pub fn look(&self) -> Option<u64> {
-        self.count(false)
+        let mut w = self.worked.lock();
+        if self.dead() { Some(0) } else { self.count(&mut w) }
     }
 
-    /// `answered`: it has begun, so what it said of its start is there. (If not, that counts too.)
-    fn count(&self, answered: bool) -> Option<u64> {
-        let mut w = self.worked.lock();
-        if self.dead() {
+    fn count(&self, w: &mut Worked) -> Option<u64> {
+        if w.clock.is_none() {
+            let Some(pid) = self.nursery.hear().of.get(&self.id).copied() else { return Some(0) };
+            let Some(start) = control::start(&self.orders) else { return Some(0) };
+            (w.clock, w.handle) = (Some((pid, start)), handle(pid));
+        }
+        let (pid, before) = w.clock.as_mut()?;
+        let now = processor_us(*pid);
+        // (Its socket ends before its workers do, so as long as it's there the number was the worker's.)
+        if self.nursery.hear().ended {
+            w.handle = None;
             return Some(0);
         }
-        if w.clock.is_none() {
-            // (The nursery says which process it is only after it's there: a worker can be quicker. What it did until then is counted
-            // the next time.)
-            let Some(pid) = self.nursery.hear().of.get(&self.id).copied() else { return Some(0) };
-            let start = control::start(&self.orders);
-            if start.is_none() && !answered {
-                return Some(0);
-            }
-            w.clock = Some((pid, start.unwrap_or(0)));
-        }
-        let (pid, mut before) = w.clock?;
-        let new = more(&mut before, processor_us(pid)?);
-        w.clock = Some((pid, before));
+        let new = more(before, now?);
         w.had += new;
         Some(new)
+    }
+
+    /// Whoever pays for it hears of so much working time.
+    pub fn tell(&self, work_us: u64) {
+        if work_us > 0 && let Some(tell) = &self.tell {
+            tell(work_us);
+        }
     }
 
     /// All that was counted of it so far, in microseconds.
@@ -451,9 +469,7 @@ impl Worker {
         if self.dead() || still == w.still.is_some() {
             return;
         }
-        // (One that nobody looked at yet has done nothing.)
-        let Some((pid, _)) = w.clock else { return };
-        if unsafe { libc::kill(pid as libc::pid_t, if still { libc::SIGSTOP } else { libc::SIGCONT }) } == 0 {
+        if w.handle.as_ref().is_some_and(|h| signal(h, still)) {
             let since = std::mem::replace(&mut w.still, still.then(Instant::now));
             w.stood += since.map_or(Duration::ZERO, |s| s.elapsed());
         }
@@ -470,6 +486,7 @@ impl Worker {
         let w = self.worked.lock();
         if !self.dead()
             && let Some((pid, _)) = w.clock
+            && !self.nursery.hear().ended
         {
             bind(pid, cores);
         }
@@ -487,18 +504,28 @@ impl Worker {
         tokio::net::UnixStream::from_std(ours)
     }
 
-    /// End it, now. Nothing it says counts any more.
+    /// End it, now. Nothing it says counts any more. What it worked since the last look does, for whoever its database's meter tells.
     pub fn kill(&self) {
         let mut w = self.worked.lock();
-        if self.dead.swap(true, Ordering::Relaxed) {
+        if self.dead() {
             return;
         }
+        let rest = self.count(&mut w).unwrap_or(0);
+        self.dead.store(true, Ordering::Relaxed);
         let since = w.still.take();
         w.stood += since.map_or(Duration::ZERO, |s| s.elapsed());
+        let began = w.clock.is_some();
         drop(w);
-        self.nursery.hear().of.remove(&self.id);
-        // (It says something only if it couldn't begin.)
-        if self.orders.set_nonblocking(true).is_ok()
+        self.tell(rest);
+        self.awaken.notify_one();
+        let mut p = self.nursery.hear();
+        if p.of.remove(&self.id).is_none() && !p.ended {
+            p.over.insert(self.id);
+        }
+        drop(p);
+        // (Why it couldn't begin. What one says that has begun is a tenant's word, and nobody's to read.)
+        if !began
+            && self.orders.set_nonblocking(true).is_ok()
             && let Ok(why) = line(&self.orders)
             && !why.is_empty()
             && !why.starts_with('\0')
@@ -544,6 +571,31 @@ pub(crate) fn allowed() -> Vec<usize> {
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     let read = unsafe { libc::sched_getaffinity(0, size_of_val(&set), &mut set) } == 0;
     (0..libc::CPU_SETSIZE as usize).filter(|core| read && unsafe { libc::CPU_ISSET(*core, &set) }).collect()
+}
+
+/// What names the process `pid` for as long as this is kept, and nobody else once it's gone.
+#[cfg(target_os = "linux")]
+fn handle(pid: u32) -> Option<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// Stop a process, or let it go on. Whether it's there.
+#[cfg(target_os = "linux")]
+fn signal(process: &OwnedFd, still: bool) -> bool {
+    let signal = if still { libc::SIGSTOP } else { libc::SIGCONT };
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) == 0 }
+}
+
+/// Development only.
+#[cfg(not(target_os = "linux"))]
+fn handle(_: u32) -> Option<OwnedFd> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal(_: &OwnedFd, _: bool) -> bool {
+    false
 }
 
 /// Every thread of the process `pid`. (It has all it will ever have.)

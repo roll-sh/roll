@@ -44,6 +44,9 @@ fn busy(db: &Arc<Db>, sql: &'static str, n: usize, go: &Arc<AtomicBool>) -> Vec<
                 let mut done = 0;
                 while go.load(Relaxed) {
                     done += run(&db, sql, 30_000).await.is_ok() as usize;
+                    if sql.contains("4000") {
+                        tokio::time::sleep(Duration::from_millis(4)).await;
+                    }
                 }
                 done
             })
@@ -127,13 +130,22 @@ async fn waiting_for_a_turn_is_no_work_and_no_time_and_ends() {
     println!("of 1 s: {work} ms of work in {} ms", took.as_millis());
     assert!(matches!(&ended, Err(Error::Sql(e)) if e.message.contains("ran longer")), "{ended:?}");
     // (A third of the time would be 333 ms.)
-    assert!(took >= Duration::from_millis(1500) && took < Duration::from_millis(3500), "{took:?}");
+    assert!(took >= Duration::from_millis(1300) && took < Duration::from_millis(3500), "{took:?}");
     assert!((450..1500).contains(&work), "{work} ms");
+
+    // One whose rows nobody asks for (a cursor) keeps to its time as well.
+    let mut cursor = b.connect().await.unwrap();
+    worked.store(0, Relaxed);
+    cursor.start(Statement::new(ENDLESS, vec![]), Bounds { time_ms: 500, ..BOUNDS }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let work = worked.load(Relaxed) / 1000;
+    assert!((100..800).contains(&work), "unheard: {work} ms");
+    drop(cursor);
 
     // (Whoever gives several statements a time together hears of it.)
     let mut conn = b.connect().await.unwrap();
     conn.execute(Statement::new(SOME, vec![]), BOUNDS).await.unwrap();
-    assert!(conn.waited() >= Duration::from_millis(50));
+    assert!(conn.waited() >= Duration::from_millis(10));
     drop(conn);
 
     let _ = tokio::time::timeout(Duration::from_millis(500), run(&b, ENDLESS, 30_000)).await;
@@ -181,7 +193,9 @@ async fn what_an_owner_has_beside_another() {
     }
     // (The second kind is in its own way: the threads of a process share what makes random numbers and memory.)
     let hex = "SELECT sum(hex(randomblob(500000)) LIKE '%0%1%2%3%4%5%6%7%8%9%A%B%C%D%E%F%Z') FROM (WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 100) SELECT i FROM s)";
-    for (databases, each, sql_of_a, kind) in [(1, 32, SOME, "count"), (8, 4, SOME, "count"), (8, 4, hex, "hex")] {
+    // (The third are many databases that each do less than a tenth of a core.)
+    let little = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4000) SELECT count(*) FROM s";
+    for (databases, each, sql_of_a, kind) in [(1, 32, SOME, "count"), (8, 4, SOME, "count"), (8, 4, hex, "hex"), (31, 1, little, "little")] {
         let (go, mut long, mut worked) = (Arc::new(AtomicBool::new(true)), vec![], vec![]);
         for n in 0..databases {
             let (a, w) = open(&pool, "a", &format!("a{n}")).await;

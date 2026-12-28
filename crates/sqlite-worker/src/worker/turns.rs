@@ -13,9 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
+/// Whoever waited this long for pages (or for its client) starts anew, as one that begins: it doesn't stand in line for each of them.
+const WAITED: Duration = Duration::from_millis(1);
 /// So long a statement runs without a turn, and then with one before it's the next one's.
 const SLICE: Duration = Duration::from_millis(5);
-/// Whoever waited for so long goes on without: something is in the way that this doesn't know of.
+/// Whoever waited for so long has a turn all the same: the line is long and the process stands still a lot, or something is in the way that
+/// this doesn't know of.
 const ENOUGH: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -68,8 +71,8 @@ impl Turns {
         self.waiting.store(s.line.len(), Ordering::Relaxed);
         loop {
             let first = s.line.front().is_some_and(|(n, _)| *n == me);
-            let turn = first && s.has_room();
-            if turn || stop() || began.elapsed() >= ENOUGH {
+            let turn = (first && s.has_room()) || began.elapsed() >= ENOUGH;
+            if turn || stop() {
                 s.line.retain(|(n, _)| *n != me);
                 self.waiting.store(s.line.len(), Ordering::Relaxed);
                 if turn {
@@ -119,6 +122,13 @@ impl Turn {
     pub fn begin(&self) {
         self.leave();
         self.began.set(Instant::now());
+    }
+
+    /// It waited since then for something that isn't here.
+    pub fn waited(&self, since: Instant) {
+        if since.elapsed() >= WAITED {
+            self.began.set(Instant::now());
+        }
     }
 
     /// In the middle of work: go on, or wait here until it's its turn again, or it's to `stop`.

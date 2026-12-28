@@ -394,6 +394,11 @@ impl Runs {
         }
     }
 
+    /// The same for so little that nobody has to take turns for it: it counts, but its owner doesn't count as being there.
+    pub fn did(&self, worked: Duration) {
+        self.add(worked, Instant::now());
+    }
+
     /// Whether its owner takes more than what is taken for granted while others are there.
     pub fn is_heavy(&self) -> bool {
         let now = Instant::now();
