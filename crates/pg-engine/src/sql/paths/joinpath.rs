@@ -4941,7 +4941,8 @@ impl Search<'_, '_, '_> {
             // (compute_semijoin_info's semi_rhs_exprs are the right-hand operands of the
             // semi join's quals as written, not the class member a clause made of them
             // equates: `t2.x` of `t3.p = t2.x AND t2.x = t1.a`.)
-            let Some(g) = key_col(rhs).filter(|&g| self.phv(g).is_none()).map(|g| self.written_rhs(g, rset).unwrap_or(g)) else {
+            // (`t.x::bpchar` of a text column: unique by that, not by the column.)
+            let Some(g) = key_col(rhs).filter(|&g| self.phv(g).is_none() && !crate::sql::binder::optimize::blank_trims(rhs)).map(|g| self.written_rhs(g, rset).unwrap_or(g)) else {
                 let ok = !rhs.columns().is_empty()
                     && rhs.columns().iter().all(|&g| in_side(g) && self.phv(g).is_none())
                     && !rhs.is_volatile()
@@ -4959,10 +4960,11 @@ impl Search<'_, '_, '_> {
                 }
                 continue;
             };
-            // (A column equated to a constant needs no unique-ifying.)
+            // (A column equated to a constant needs no unique-ifying: where that says it is one value, not one of several its
+            // collation takes for equal.)
             let gl = self.leaf_of[g];
             let constant = match &self.leaves[gl].scan {
-                Some((_, rel)) => rel.quals.iter().any(|q| const_equality(q, g - self.leaves[gl].off)),
+                Some((_, rel)) => rel.quals.iter().any(|q| const_equality(q, g - self.leaves[gl].off) == Some(None)),
                 None => false,
             };
             match cols.iter().position(|&x| x == g) {
@@ -5104,7 +5106,7 @@ impl Search<'_, '_, '_> {
             let l = self.leaf_of[g];
             let leaf = &self.leaves[l];
             match &leaf.scan {
-                Some((_, rel)) => rel.quals.iter().any(|q| const_equality(q, g - leaf.off)),
+                Some((_, rel)) => rel.quals.iter().any(|q| const_equality(q, g - leaf.off).is_some()),
                 None => false,
             }
         };
@@ -5153,7 +5155,7 @@ impl Search<'_, '_, '_> {
                             // match_eclasses_to_foreign_key_col: both columns in one class
                             // with a constant (nconst_ec), which made no join clause.
                             let konst = |leaf: &Leaf, rel: &Rel, g: usize| {
-                                rel.quals.iter().find(|q| const_equality(q, g - leaf.off)).and_then(|q| {
+                                rel.quals.iter().find(|q| const_equality(q, g - leaf.off).is_some()).and_then(|q| {
                                     let Expr::Call(_, a, _) = q else { return None };
                                     let k = if key_col(&a[0]) == Some(g - leaf.off) { &a[1] } else { &a[0] };
                                     Some((q.clone(), k.clone()))
@@ -5378,6 +5380,7 @@ impl Search<'_, '_, '_> {
                         if *xl == inner
                             && *yl & inner == 0
                             && let Some(g) = key_col(x).filter(|&g| column(g))
+                            && !crate::sql::binder::optimize::blank_trims(x)
                         {
                             cols.push(g - leaf.off);
                         }
@@ -5432,6 +5435,7 @@ impl Search<'_, '_, '_> {
                     if *xl == inner
                         && *yl & inner == 0
                         && let Some(g) = key_col(x).filter(|&g| column(g))
+                        && !crate::sql::binder::optimize::blank_trims(x)
                     {
                         let col = match proj {
                             None => g - leaf.off,
@@ -5440,12 +5444,7 @@ impl Search<'_, '_, '_> {
                                 _ => continue,
                             },
                         };
-                        if let Some(n) = &nondet
-                            && t.columns.get(col).and_then(|c| c.collation.as_ref()) != Some(n)
-                        {
-                            continue;
-                        }
-                        cols.push(col);
+                        cols.push((col, nondet.clone()));
                     }
                 }
             }
@@ -5454,9 +5453,7 @@ impl Search<'_, '_, '_> {
         // count too.)
         if let Some((_, rel)) = leaf.scan.as_ref().filter(|_| !restrict.is_empty()) {
             for k in 0..t.columns.len() {
-                if !cols.contains(&k) && rel.quals.iter().any(|q| const_equality(q, k)) {
-                    cols.push(k);
-                }
+                cols.extend(rel.quals.iter().filter_map(|q| Some((k, const_equality(q, k)?))));
             }
         }
         let cat = &self.pl.cat;
@@ -5464,10 +5461,11 @@ impl Search<'_, '_, '_> {
             .iter()
             .chain(t.pkey_index.and_then(|o| cat.index(o)))
             .any(|ix| {
-                cat.proves_unique(t, ix)
-                    && ix.columns.iter().all(|c| {
-                        matches!(c.key, crate::catalog::IndexKey::Column(k) if cols.contains(&k))
-                    })
+                let by = |c: &crate::catalog::IndexColumn, k: usize| {
+                    let own = crate::sql::binder::optimize::key_column_collation(t, c);
+                    cols.iter().any(|(i, under)| *i == k && (under.is_none() || *under == own))
+                };
+                cat.proves_unique(t, ix) && ix.columns.iter().all(|c| matches!(c.key, crate::catalog::IndexKey::Column(k) if by(c, k)))
             })
     }
 
@@ -5673,17 +5671,16 @@ fn under(nondet: &[Option<String>], k: usize, e: Expr) -> Expr {
     }
 }
 
-/// `col = constant` on column `col` of a scan's row.
-fn const_equality(q: &Expr, col: usize) -> bool {
-    let Expr::Call(d, args, _) = q else {
-        return false;
-    };
+/// `col = constant` on column `col` of a scan's row, as its own type compares: the nondeterministic collation it compares under, if
+/// it does.
+fn const_equality(q: &Expr, col: usize) -> Option<Option<String>> {
+    use crate::sql::binder::optimize::{blank_trims, pseudo_constant};
+    let Expr::Call(d, args, _) = q else { return None };
     if d.name != "=" || args.len() != 2 {
-        return false;
+        return None;
     }
-    let is_col = |e: &Expr| key_col(e) == Some(col);
-    (is_col(&args[0]) && crate::sql::binder::optimize::pseudo_constant(&args[1]))
-        || (is_col(&args[1]) && crate::sql::binder::optimize::pseudo_constant(&args[0]))
+    let by = |e: &Expr, k: &Expr| key_col(e) == Some(col) && pseudo_constant(k) && !blank_trims(e);
+    (by(&args[0], &args[1]) || by(&args[1], &args[0])).then(|| d.coll.as_ref().filter(|c| !c.deterministic).map(|c| c.name.clone()))
 }
 
 // ── the three join methods ──
