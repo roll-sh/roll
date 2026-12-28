@@ -234,3 +234,38 @@ async fn who_waits_for_long_calls_or_sends_ahead_isnt_taken_for_gone() {
     let tls = with_tls(TcpStream::connect(node.addr).await.unwrap(), connector, "app.my-1", None).await;
     tokio::join!(waits(Client::connect(node.addr, "app.my-1").await), waits(tls));
 }
+
+/// Somebody waits in the middle of a statement for more memory than there is, and there is some: another one's command of 1 MB is
+/// read all the same and answered. It stands in the same queue, but isn't one that begins again with a larger place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_command_is_read_while_a_statement_waits_for_memory() {
+    let _alone = ALONE.lock().await;
+    let node = alone(None).await;
+    let mut c = [(); 3].map(|()| None);
+    for one in &mut c {
+        *one = Some(Client::connect(node.addr, "app.my-1").await);
+    }
+    let [a, b, s] = c.map(Option::unwrap);
+    let (mut a, mut b, mut s) = (a, b, s);
+    let list = (0..70_000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    for sql in ["CREATE DATABASE d".to_string(), "CREATE TABLE d.plain (id INT PRIMARY KEY, s LONGTEXT)".into(), "CREATE TABLE d.fires (id INT PRIMARY KEY, s INT)".into(), format!("CREATE TRIGGER d.fires_i BEFORE INSERT ON d.fires FOR EACH ROW SET NEW.s = NEW.id IN ({list})")] {
+        s.query(&sql).await.unwrap();
+    }
+    // 12 MB are left for all, and the trigger needs twice that.
+    let mut others = node.memory.nothing(&budget::Who::new("others", "others"));
+    others.must_grow(node.memory.share().node - node.memory.held() - (12 << 20));
+    let waits = tokio::spawn(async move { a.query("INSERT INTO d.fires VALUES (1, 0)").await });
+    let began = Instant::now();
+    while !s.query("SELECT COUNT(*) FROM information_schema.processlist WHERE state = 'Waiting for memory'").await.unwrap().contains(&"1".to_string()) {
+        if waits.is_finished() {
+            panic!("it doesn't wait: {:?}", waits.await);
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "it isn't in the list");
+    }
+    let began = Instant::now();
+    b.query(&format!("INSERT INTO d.plain VALUES (1, '{}')", "x".repeat(1 << 20))).await.unwrap();
+    let took = began.elapsed();
+    assert!(!waits.is_finished() && took < Duration::from_secs(3), "the command was read and answered after {took:?}");
+    drop(others);
+    waits.await.unwrap().unwrap();
+}

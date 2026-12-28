@@ -481,3 +481,32 @@ async fn who_wants_a_row_of_one_that_waits_gets_it_afterwards() {
         drop(others);
     }
 }
+
+/// Somebody in the middle has its memory, and finds that a table its trigger reads is locked. That can take long: whoever stands
+/// in the queue meanwhile gets a place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_a_lock_holds_up_nobody_in_the_queue() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let made = format!("CREATE TABLE locked (id INT PRIMARY KEY); CREATE TABLE fires (id INT PRIMARY KEY, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.id IN ({})) + (SELECT COUNT(*) FROM locked)", list(60_000));
+    assert_eq!(run(&mut s, &made).await, "");
+    // Somebody has most of the database's memory, for a second and a half.
+    let (mut holds, mut a, mut c) = (n.session(Some("test")).await, n.session(Some("test")).await, n.session(Some("test")).await);
+    let long = format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", list(180_000));
+    let holds = tokio::spawn(async move { run(&mut holds, &long).await });
+    while n.room.0.held() < 85 << 20 {
+        assert!(!holds.is_finished());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waits = tokio::spawn(async move { run(&mut a, "INSERT INTO fires VALUES (1, 0)").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waits.is_finished());
+    assert_eq!(run(&mut s, "LOCK TABLES locked WRITE").await, "");
+    let began = Instant::now();
+    assert_eq!(run(&mut c, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(120_000))).await, "2\n");
+    println!("the one in the queue was answered after {:.1?}; the other one is through: {}", began.elapsed(), waits.is_finished());
+    assert!(!waits.is_finished() && began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+    assert_eq!(run(&mut s, "UNLOCK TABLES").await, "");
+    assert_eq!(waits.await.unwrap(), "");
+    assert_eq!(holds.await.unwrap(), "1\n");
+}

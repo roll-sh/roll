@@ -203,7 +203,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                         let asks = line.asks(refused, &s.has, theirs - before + text);
                         let room = node.nothing(&s.who);
                         let until = tokio::time::Instant::now() + Duration::from_secs_f64((IN_ALL - s.waited).min(ONE));
-                        s.does = Does::Queues { waits: line.queue(text, asks), got: Box::pin(async move { room.wait_more(asks, until).await }), since: t, looks: t };
+                        s.does = Does::Queues { waits: line.queue(text, asks), got: Box::pin(async move { room.wait_for_place(asks, until).await }), since: t, looks: t };
                     }
                 }
                 Does::Queues { got, waits, since, looks } => match got.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
