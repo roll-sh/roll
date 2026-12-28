@@ -50800,3 +50800,8 @@ the scan asks every condition of the rows again.
 
 - A merge join's sort claimed more than it did where a class was equated with an expression over two tables (`z = coalesce(p.a, q.c)`): such an expression is no member of the class, no join below makes it equal to the others, so it has an order of
   its own (`side_ec`) and is never the one a class is sorted by (`ec_expr_in`). Found by the farm's checked build (seedplan.py rebuilds a seed's tables).
+
+### WITH TIES and stored record calls (a371-45)
+
+- **Too many rows**: `INSERT INTO t SELECT 1 FROM (SELECT s FROM b ORDER BY s FETCH FIRST 3 ROWS WITH TIES) q` took every row where an index gave the order: nothing above read `s`, so it came as NULL and every row tied. `child_needs` counts the ties' keys.
+- `(f(x)).*` of a function with OUT parameters failed in CREATE VIEW and in SQL functions (42809): a stored call has its OUT parameters as its columns (`stored_result`).
