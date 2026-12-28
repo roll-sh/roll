@@ -1594,25 +1594,6 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     *u |= x;
                 }
             }
-            // (qual_is_pushdown_safe: an operator of another btree family than the
-            // grouping's equality — record_image_ops, text_pattern_ops — can tell apart
-            // rows the subquery's DISTINCT or GROUP BY merged.)
-            // (So can it tell apart rows a window's partition holds together.)
-            let grouped = !secure && (grouping_level(&input) || window_unsafe(&input).is_some());
-            // (Nor a clause comparing a column the level groups under a nondeterministic
-            // collation other than by that collation: it can tell apart rows the grouping
-            // merged.)
-            let nondet: Vec<Option<String>> = if grouped {
-                (0..width(&input))
-                    .map(|c| {
-                        output_collation(&input, c).filter(|n| {
-                            crate::types::collation::by_name(cat, n).is_some_and(|c| !c.deterministic)
-                        })
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
             let (down, up): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| {
                 !fence
                     && (secure || !reads_lateral_var(p))
@@ -1621,8 +1602,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     } else {
                         !crate::sql::paths::expr_volatile_deep(p)
                             && p.columns().iter().all(|c| !unsafe_out.get(*c).copied().unwrap_or(false))
-                            && !(grouped && foreign_family_op(p))
-                            && same_collation_tests(p, &nondet)
+                            && !merged_apart(cat, &input, p)
                     }
             });
             let input = if down.is_empty() {
@@ -1757,9 +1737,14 @@ pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Pl
         }
         Plan::Agg { input, groups, sets: None, aggs } if !groups.is_empty() => {
             let ng = groups.len();
+            // (Nor does one that can tell apart rows of a group: create_agg_plan's HAVING keeps it.)
+            let key = |c: usize| match groups.get(c)? {
+                Expr::Collate(_, name, _) => Some(nondeterministic(cat, Some(name.clone()))),
+                _ => Some(None),
+            };
             let (below, above): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| {
                 let cols = p.columns();
-                !cols.is_empty() && cols.iter().all(|&c| c < ng)
+                !cols.is_empty() && cols.iter().all(|&c| c < ng) && !tells_grouped_apart(p, &key)
             });
             let below: Vec<Expr> = below
                 .into_iter()
@@ -1803,11 +1788,11 @@ pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Pl
     }
 }
 
-/// A query level that merges rows (DISTINCT, DISTINCT ON, GROUP BY) at its top, or a set
-/// operation with one that does (anything but UNION ALL) among its arms.
+/// A query level that merges rows by DISTINCT or DISTINCT ON at its top, or a set
+/// operation that does (anything but UNION ALL) among its arms.
 fn grouping_level(p: &Plan) -> bool {
     match p {
-        Plan::Distinct { .. } | Plan::Agg { .. } | Plan::SetOp { .. } => true,
+        Plan::Distinct { .. } | Plan::SetOp { .. } => true,
         Plan::Append { inh: None, inputs, .. } => inputs.iter().any(|i| grouping_level(i)),
         Plan::Project { input, .. }
         | Plan::Sort { input, .. }
@@ -1925,28 +1910,64 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
     }
 }
 
-/// Whether every operation in `p` over a column with a nondeterministic collation (in
-/// `nondet`, by column) compares it by that collation.
-fn same_collation_tests(p: &Expr, nondet: &[Option<String>]) -> bool {
-    if nondet.iter().all(Option::is_none) {
-        return true;
-    }
-    let reads = |e: &Expr| e.columns().iter().any(|c| nondet.get(*c).is_some_and(Option::is_some));
-    let mut ok = true;
-    p.walk(&mut |x| {
-        if let Expr::Call(d, args, _) = x
-            && args.iter().any(|a| matches!(a, Expr::Col(..) | Expr::Relabel(..) | Expr::Collate(..)) && reads(a))
-        {
-            let same = args.iter().all(|a| {
-                a.columns().iter().all(|c| match nondet.get(*c) {
-                    Some(Some(n)) => d.coll.as_ref().is_some_and(|k| k.name == *n),
-                    _ => true,
-                })
-            });
-            ok &= same;
+/// `name`, where that collation is nondeterministic (`grouping_conflict`'s key).
+pub(crate) fn nondeterministic(cat: &Catalog, name: Option<String>) -> Option<String> {
+    name.filter(|n| crate::types::collation::by_name(cat, n).is_some_and(|c| !c.deterministic))
+}
+
+/// The collation, where it isn't by bytes, that output column `c` of `p` is told apart under by what merges rows in it: a DISTINCT, a
+/// set operation, a grouping, a window's partitions.
+fn grouped_collation(p: &Plan, c: usize) -> Option<String> {
+    let of_key = |k: &Expr| match k {
+        Expr::Collate(x, n, _) if matches!(**x, Expr::Col(j, _) if j == c) => Some(n.clone()),
+        _ => None,
+    };
+    match p {
+        Plan::Project { input, exprs } => match exprs.get(c)? {
+            Expr::Col(j, _) => grouped_collation(input, *j),
+            _ => None,
+        },
+        Plan::Distinct { input, on, nondet, .. } => nondet
+            .get(c)
+            .cloned()
+            .flatten()
+            .or_else(|| on.iter().flatten().find_map(of_key))
+            .or_else(|| grouped_collation(input, c)),
+        Plan::SetOp { left, right, nondet, .. } => {
+            nondet.get(c).cloned().flatten().or_else(|| grouped_collation(left, c)).or_else(|| grouped_collation(right, c))
         }
-    });
-    ok
+        Plan::Append { inh: None, inputs, .. } => inputs.iter().find_map(|i| grouped_collation(i, c)),
+        Plan::Window { input, calls } => {
+            calls.iter().flat_map(|w| &w.partition_by).find_map(|k| of_key(&k.expr)).or_else(|| grouped_collation(input, c))
+        }
+        Plan::Agg { groups, .. } => match groups.get(c)? {
+            Expr::Collate(_, n, _) => Some(n.clone()),
+            _ => None,
+        },
+        Plan::Sort { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Context { input, .. } => grouped_collation(input, c),
+        Plan::With { body, .. } => grouped_collation(body, c),
+        _ => None,
+    }
+}
+
+/// Whether the clause `e` over `p`'s output could tell apart rows that `p` merges, by its columns.
+pub(crate) fn merged_tells_apart(cat: &Catalog, p: &Plan, e: &Expr) -> bool {
+    tells_grouped_apart(e, &|c| Some(nondeterministic(cat, grouped_collation(p, c))))
+}
+
+/// Whether `level` merges rows (qual_is_pushdown_safe: by DISTINCT, or holds them together in a window's partition) that `e` could tell
+/// apart. What a GROUP BY merges `push_into_level` asks about: such a clause is its HAVING.
+pub(crate) fn merged_apart(cat: &Catalog, level: &Plan, e: &Expr) -> bool {
+    (grouping_level(level) || window_unsafe(level).is_some()) && merged_tells_apart(cat, level, e)
+}
+
+/// Whether `e` may not go below a grouping by the keys `key` says.
+fn tells_grouped_apart(e: &Expr, key: &dyn Fn(usize) -> Option<Option<String>>) -> bool {
+    foreign_family_op(e) || grouping_conflict(e, key)
 }
 
 /// expression_has_grouping_conflict (Postgres 18.6): whether `e` could tell apart rows a
@@ -1959,7 +1980,16 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
     fn strip(e: &Expr) -> &Expr {
         match e {
             Expr::Relabel(x, _) | Expr::Collate(x, ..) => strip(x),
+            // (varchar as text is a RelabelType.)
+            Expr::Cast(x, a, b, _) if a.collatable() && !matches!(b, DataType::Array(_)) && crate::sql::costs::binary_coercible(a, b) => strip(x),
             e => e,
+        }
+    }
+    fn written(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Collate(_, n, _) => Some(n.clone()),
+            Expr::Relabel(x, _) | Expr::Cast(x, ..) => written(x),
+            _ => None,
         }
     }
     let coll_of = |d: &crate::sql::func::FuncDef| d.coll.as_ref().map(|c| c.name.clone());
@@ -1970,11 +2000,17 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
         if let Expr::Col(k, _) = a
             && let Some(nd) = key(*k)
         {
-            if matches!(d.name, "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=" | "~<~" | "~<=~" | "~>=~" | "~>~") {
+            // (text_pattern_ops' `~<~` is of a family with text's `=`.)
+            if matches!(d.name, "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=") {
                 return true;
             }
+            // (`~<~` runs by bytes and says no collation of its own: it is called under its operand's.)
+            let under = match d.name.starts_with('~') {
+                true => written(arg).or_else(|| nd.clone()),
+                false => coll_of(d),
+            };
             if let Some(n) = nd
-                && coll_of(d).as_deref() != Some(n.as_str())
+                && under.as_deref() != Some(n.as_str())
             {
                 return true;
             }
@@ -1994,7 +2030,10 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
                 conflict |= operand(a, d, &mut handled);
             }
         }
-        Expr::ArrayOp { left, op, .. } if cmp(op) => conflict |= operand(left, op, &mut handled),
+        // (An array key itself: its elements' operator isn't the arrays'.)
+        Expr::ArrayOp { left, op, right, .. } if cmp(op) => {
+            conflict |= operand(left, op, &mut handled) || matches!(&**right, Expr::Col(k, _) if key(*k).is_some());
+        }
         Expr::InList(left, items, _) => {
             for (_, d) in items {
                 conflict |= operand(left, d, &mut handled);
@@ -2033,15 +2072,14 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
     conflict
 }
 
-/// A clause using an operator of a btree family other than its type's default one
-/// (record_image_ops' `*=`, text_pattern_ops' `~<~`, …).
+/// A clause using an operator of a btree family without its type's `=` (record_image_ops' `*=`, …).
 fn foreign_family_op(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
         if let Expr::Call(d, args, _) = x
             && args.len() == 2
         {
-            found |= matches!(d.name, "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=" | "~<~" | "~<=~" | "~>=~" | "~>~");
+            found |= matches!(d.name, "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=");
         }
     });
     found
@@ -2159,12 +2197,10 @@ pub(crate) fn window_unsafe(p: &Plan) -> Option<Vec<bool>> {
         | Plan::Limit { input, .. }
         | Plan::Context { input, .. } => window_unsafe(input),
         Plan::Window { input, calls } => {
-            // (As `window_pushable`: a key compared under a collation of its own, the
-            // binder's `collated_key` of a nondeterministic one, is no such column: a clause
-            // comparing it otherwise could tell apart rows the partition holds together.)
+            // (A key that carries its column's collation, the binder's `collated_key`, is that column.)
             let key = |e: &Expr, j: usize| {
                 let mut e = e;
-                while let Expr::Relabel(x, _) = e {
+                while let Expr::Relabel(x, _) | Expr::Collate(x, _, -1) = e {
                     e = x;
                 }
                 matches!(e, Expr::Col(k, _) if *k == j)
@@ -2342,7 +2378,9 @@ fn window_pushable(p: &Expr, exprs: &[Expr], window: &Plan) -> bool {
     let cols = p.columns();
     let mut plain = !p.is_volatile() && !cols.is_empty();
     p.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..)));
+    // (A key under a collation that counts here is wrapped, and none of these.)
     plain
+        && !tells_grouped_apart(p, &|_| Some(None))
         && cols.iter().all(|&c| match exprs.get(c) {
             Some(Expr::Col(j, _)) if *j < iw => calls.iter().all(|w| {
                 w.partition_by.iter().any(|k| {

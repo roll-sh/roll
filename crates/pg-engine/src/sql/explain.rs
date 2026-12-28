@@ -24437,7 +24437,11 @@ pub(crate) fn distinct_keys_fixed(input: &Plan) -> bool {
             Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 => {
                 let is_col = |e: &Expr| matches!(strip_relabel(e), Expr::Col(i, _) if *i == c);
                 let is_const = |e: &Expr| matches!(strip_relabel(e), Expr::Const(..));
-                (is_col(&args[0]) && is_const(&args[1])) || (is_col(&args[1]) && is_const(&args[0]))
+                // (What a nondeterministic collation finds equal is one value only to a DISTINCT under the same one: `c COLLATE ci = 'aa'`
+                // leaves 'AA' and 'aa' of a plain c.)
+                let own = || scan.table.columns.get(c).and_then(|x| x.collation.as_deref());
+                d.coll.as_ref().is_none_or(|k| k.deterministic || own() == Some(k.name.as_str()))
+                    && ((is_col(&args[0]) && is_const(&args[1])) || (is_col(&args[1]) && is_const(&args[0])))
             }
             _ => false,
         })
