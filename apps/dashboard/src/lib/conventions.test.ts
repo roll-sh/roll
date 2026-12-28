@@ -382,6 +382,8 @@ const ENTRY_ALLOWED = new Set([
   // Skeletons small enough to show before the page's chunk.
   "@/components/repo/table-skeleton",
   "@/components/repo/public-header",
+  // Whose frame a public page has: loads the signed-in one, holds nothing of it.
+  "@/components/sheet/frame",
   "@roll/brand",
 ]);
 const OUTSIDE_COMPONENT = new Set(["loader", "beforeLoad", "head", "pendingComponent", "validateSearch", "context", "loaderDeps"]);

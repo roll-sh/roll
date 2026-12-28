@@ -32,8 +32,11 @@ export function OwnerPanels({
   info,
   onChanged,
   manages,
+  place,
 }: {
   owner: string;
+  /** Which place of the settings: its panels only (`OwnerSettings`). */
+  place: string;
   repos: Repo[];
   info: CodeInfo;
   onChanged: () => Promise<unknown>;
@@ -44,25 +47,23 @@ export function OwnerPanels({
   const { busy, error, run } = useAction(onChanged);
   const manage = manages || canWrite(info, { owner });
   return (
-    <div className="space-y-4">
+    <>
       <ErrorNote error={error} />
-      <GithubConnection owner={owner} />
-      {manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
-      <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
-      {manage && <AccessTokens owner={owner} reload={tokensTick} />}
-      {manage && <OwnerRunners owner={owner} />}
-      <div id="review-apps" className="scroll-mt-36">
-        <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />
-      </div>
-      {manage && (
-        <div id="billing" className="scroll-mt-36 space-y-4">
+      {place === "git" && <GithubConnection owner={owner} />}
+      {place === "git" && manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
+      {place === "agents" && <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />}
+      {place === "agents" && manage && <AccessTokens owner={owner} reload={tokensTick} />}
+      {place === "ci" && manage && <OwnerRunners owner={owner} />}
+      {place === "review-apps" && <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />}
+      {place === "spending" && manage && (
+        <>
           <BillingUsage owner={owner} busy={busy} run={run} />
           <CiUsagePanel owner={owner} />
           <ProviderCard owner={owner} busy={busy} run={run} />
-        </div>
+        </>
       )}
-      <PricingPanel />
-    </div>
+      {place === "spending" && <PricingPanel />}
+    </>
   );
 }
 
