@@ -42466,6 +42466,16 @@ Golden a365_set_functions.
 - An expression that isn't NULL for NULL, in a sub-select an outer join nulls, is a PlaceHolderVar: computed at the lowest join of what it reads, but not below an outer join of its own sub-select that nulls that (`force` in `outerjoins.rs`' `walk`, its varnullingrels). That was looked at for a table's columns only. Where it read another PlaceHolderVar, a constant or a computed column of a sub-select further in, it was computed where that one is, below the join: `coalesce(y.v, 5)`, y the nullable side of a LEFT JOIN with `1 AS v`, came out NULL. The item it stands for is where the other is evaluated (`phv_eval_at`, `leaves_of`).
 - Random sub-selects with outer joins in each other, two to four deep, with such expressions at every level: 28 of 14,400 gave other rows than 18.6, none now.
 Golden a365_nulled_columns.
+- **By relation, not by column** (find_nonnullable_rels; `nonnull_rels` in `reducejoins.rs`): `u.a = 1 OR u.b = 2` needs a row of `u`, though neither column to be non-null. Such an OR left the LEFT JOIN as it was. An anti join still goes by columns (`nonnull_cols`).
+  - Which relations those are goes down the plan in a set of its own (`rels`, `or_rels`), each as a column that is a plain column of it. That column may be NULL, so it is never counted among the non-null ones. At a column that is computed, a barrier view, a WITH or a function's statement it ends: a sub-select with a join of its own has a row though one side of that join has none.
+- **A user-defined function's call** is a `Subquery` with `call` set, a STRICT one's in a CASE that tests its arguments. What asks about an expression's strictness looks at `explain::planned_call(e)`, the call as the planner has it (or the body put in its place). The estimate of a STRICT one (a third of the rows) and a STRICT operator's name in EXPLAIN were lost to that CASE too.
+- **`explain::estimate_rel`**: a relation of a join group is costed without the level's InitPlans, which the level's top node pays for (SS_charge_for_initplans). With them a side computed by a sub-select seemed dear to start, so a hash join didn't read its first row before the build, and lost its error.
+- An operator without a RESTRICT function holds for half the rows, also where another operator of the same function has one.
+- **A function in FROM that isn't SETOF is no outer join** (cand/a365-68), though its plan is one (`JoinMeta::from_call`, a LEFT JOIN of nothing with its body: a row of NULLs where the body has none). Made an inner join under a strict condition, it gave no row, and what it is joined with was never read: a function that writes, or fails, wasn't called. Golden a365_function_row.
+Golden a365_reduced_joins.
+- An operator without a RESTRICT function holds for half the rows.
+- **The part of an OR that restricts one relation** (extract_restriction_or_clauses, `Search::or_restrictions`) goes to its scan with what a sub-select in place of its name computes, not its column (cand/a365-65): that was past the scan's own ("column out of range"), or another one where the scan gives more, its ctid.
+Goldens a365_reduced_joins, a365_or_computed.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
