@@ -97,6 +97,7 @@ jobs:
           uname -a && docker info -f '{{.SecurityOptions}}'
           in_one() { docker run --rm --user 10001:10001 -v "$confined:/confined:ro" "$image" "$@"; }
           in_one /confined --nocapture --test-threads=2
+          # shellcheck disable=SC2016 # the shell in the container expands them
           in_one bash -c '
             for i in $(seq 50); do /confined --exact a_worker_as_the_kernel_sees_it --nocapture >/tmp/said 2>&1 || { cat /tmp/said; echo "red in run $i"; exit 1; }; done; echo "50 of 50"'
       # roll mysql runs SQL in rolld itself. What bounds it is what it counts, and how deep a statement
