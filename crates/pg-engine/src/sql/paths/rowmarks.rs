@@ -103,6 +103,8 @@ fn opaque(p: &Plan, adds: Adds) -> bool {
         | Plan::CteScan { .. }
         | Plan::WorkScan { .. }
         | Plan::EnrScan { .. } => true,
+        // (UNION, INTERSECT, EXCEPT: a subquery. A UNION ALL is merged into the query: `union_all`.)
+        Plan::SetOp { kind, all, .. } => !(*all && *kind == crate::sql::plan::SetOpKind::Union),
         Plan::One
         | Plan::Empty { .. }
         | Plan::Scan(_)
@@ -134,6 +136,9 @@ thread_local! {
     /// marks however its locks went (into FROM subqueries planned apart, whose whole rows it
     /// then marks), so it gets a LockRows (grouping_planner's `if (parse->rowMarks)`).
     pub(crate) static OWN_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Planning a sub-select whose tables and conditions a level with row marks takes in (an UPDATE's, DELETE's or MERGE's,
+    /// or one that locks rows): its relations are marked as that level's, before it is planned with them.
+    pub(crate) static MARKED_LEVEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The level's plan with a LockRows at its top (below its LIMITs) when its scans have row
@@ -193,7 +198,7 @@ fn hoist_level(plan: &mut Plan, own: bool) {
     // preprocess_rowmarks's ROW_MARK_COPY / ROW_MARK_REFERENCE.)
     let copies = own && {
         let (mut semi, mut copies) = (Vec::new(), Vec::new());
-        crate::sql::explain::lock_level_marks(plan, false, &mut semi, &mut copies);
+        crate::sql::explain::level_marks(plan, false, false, &mut semi, &mut copies);
         copies.iter().any(|(_, c)| matches!(c, Plan::Barrier { .. }))
     };
     if !has_marks(plan) && !copies {
@@ -257,6 +262,20 @@ fn hoist_level(plan: &mut Plan, own: bool) {
     };
 }
 
+/// `f` of each query level under `p` that is planned apart: what a level's planner drops of a plan it drops in those too,
+/// so it has to know their marks.
+fn nested_levels(p: &Plan, f: &mut dyn FnMut(&Plan)) {
+    if let Plan::With { ctes, .. } = p {
+        ctes.iter().for_each(|(_, c)| nested_levels(c, f));
+    }
+    for c in crate::sql::explain::plan_inputs(p) {
+        if matches!(p, Plan::Barrier { .. }) {
+            f(c);
+        }
+        nested_levels(c, f);
+    }
+}
+
 /// The range table indexes of the scans whose rows a row mark will re-read by key
 /// (ROW_MARK_REFERENCE, preprocess_rowmarks): an UPDATE / DELETE / MERGE's relations other
 /// than its target, and a locking level's relations it doesn't lock. They return their ctid,
@@ -285,19 +304,24 @@ pub(super) fn referenced(plan: &Plan) -> std::collections::HashSet<usize> {
             }
             Plan::Append { inputs, inh: None, .. } => inputs.iter().for_each(|i| go(i, out)),
             Plan::Limit { input, .. } | Plan::Project { input, .. } | Plan::Context { input, .. } => go(input, out),
+            Plan::LockRows { input, .. } => level(input, out),
             p if has_marks(p) => level(p, out),
             _ => {}
         }
     }
     let mut out = std::collections::HashSet::new();
+    if MARKED_LEVEL.get() {
+        level(plan, &mut out);
+    }
     go(plan, &mut out);
+    nested_levels(plan, &mut |p| go(p, &mut out));
     out
 }
 
 /// The range table indexes of the level's sources of no table's rows that get a whole-row
 /// mark (ROW_MARK_COPY, preprocess_rowmarks): a FROM subquery planned apart, a function,
 /// VALUES, a CTE, of an UPDATE / DELETE / MERGE (not a subquery holding the target: a view
-/// written through) or a locking level (not on a semi join's inner side). Their whole row
+/// written through) or a locking level. Their whole row
 /// goes up the plan (preprocess_targetlist), so the paths count its width
 /// (set_rel_width) and a subquery's scan of it is no trivial one.
 pub(super) fn copied(plan: &Plan) -> std::collections::HashSet<usize> {
@@ -315,35 +339,42 @@ pub(super) fn copied(plan: &Plan) -> std::collections::HashSet<usize> {
                 }
             }
             Plan::Scan(_) | Plan::LockRows { .. } => {}
-            // (A data-modifying statement's pulled-up sublinks' relations are in its join
-            // tree, get_relids_in_jointree: marked too.)
-            Plan::Join { kind: JoinKind::Semi | JoinKind::Anti, left, .. } if !dml => level(left, dml, out),
+            // (A pulled-up sublink's relations are in the join tree, get_relids_in_jointree: marked too.)
             p => crate::sql::explain::plan_inputs(p).into_iter().for_each(|c| level(c, dml, out)),
         }
     }
     fn has_key(p: &Plan) -> bool {
         match p {
             Plan::Scan(s) => s.with_key,
+            // (The keys of a locking level of its own are for its locks: the target isn't there.)
+            Plan::LockRows { .. } => false,
             p => crate::sql::explain::plan_inputs(p).into_iter().any(|c| has_key(c)),
         }
     }
-    fn go(p: &Plan, out: &mut std::collections::HashSet<usize>) {
+    fn go(p: &Plan, top: bool, out: &mut std::collections::HashSet<usize>) {
         match p {
             Plan::Update(u) if !matches!(&*u.source, Plan::Scan(_)) => level(&u.source, true, out),
             Plan::Delete(d) if !matches!(&*d.source, Plan::Scan(_)) => level(&d.source, true, out),
             Plan::Merge(m) => level(&m.source, true, out),
             Plan::With { ctes, body, .. } => {
-                ctes.iter().for_each(|(_, c)| go(c, out));
-                go(body, out);
+                ctes.iter().for_each(|(_, c)| go(c, top, out));
+                go(body, top, out);
             }
-            Plan::Append { inputs, inh: None, .. } => inputs.iter().for_each(|i| go(i, out)),
-            Plan::Limit { input, .. } | Plan::Project { input, .. } | Plan::Context { input, .. } => go(input, out),
-            p if !PUSHED_LEVEL.get() && (OWN_LOCK.get() || has_marks(p)) => level(p, false, out),
+            Plan::Append { inputs, inh: None, .. } => inputs.iter().for_each(|i| go(i, top, out)),
+            Plan::Limit { input, .. } | Plan::Project { input, .. } | Plan::Context { input, .. } => go(input, top, out),
+            // (A level whose LockRows was placed before.)
+            Plan::LockRows { input, .. } => level(input, false, out),
+            // (The flags are of the level being planned.)
+            p if !(top && PUSHED_LEVEL.get()) && (top && OWN_LOCK.get() || has_marks(p)) => level(p, false, out),
             _ => {}
         }
     }
     let mut out = std::collections::HashSet::new();
-    go(plan, &mut out);
+    if MARKED_LEVEL.get() {
+        level(plan, true, &mut out);
+    }
+    go(plan, true, &mut out);
+    nested_levels(plan, &mut |p| go(p, false, &mut out));
     out
 }
 
@@ -539,6 +570,31 @@ pub fn pinned(plan: &Plan, copies: &Copies, row: &[crate::types::Value]) -> Plan
 }
 
 /// Whether a scan of this query level (not of a subquery planned apart) has a row mark.
+/// An IN's sub-select over a UNION ALL of its FROM: a level of its own here (`ANY_subquery`), in PostgreSQL pulled up, so that the
+/// UNION ALL is one of the statement's relations.
+pub(super) fn taken_in(p: &Plan) -> bool {
+    fn union_all(p: &Plan) -> bool {
+        match p {
+            Plan::Project { input, .. } | Plan::Filter { input, .. } => union_all(input),
+            Plan::Append { inh: None, pw: None, alias: Some(a), .. } => !a.starts_with("*SELECT*"),
+            _ => false,
+        }
+    }
+    matches!(p, Plan::Barrier { input, alias, secure: false, .. } if alias == "ANY_subquery" && union_all(input))
+}
+
+/// Whether the relations of the query level `p` have row marks (preprocess_rowmarks), as `referenced` and `copied` find them.
+/// `top`: it is the level being planned, which the flags are of.
+pub(super) fn level_marked(p: &Plan, top: bool) -> bool {
+    match p {
+        Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) | Plan::LockRows { .. } => true,
+        Plan::Limit { input, .. } | Plan::Project { input, .. } | Plan::Context { input, .. } | Plan::With { body: input, .. } => {
+            level_marked(input, top)
+        }
+        p => top && (MARKED_LEVEL.get() || OWN_LOCK.get() && !PUSHED_LEVEL.get()) || !(top && PUSHED_LEVEL.get()) && has_marks(p),
+    }
+}
+
 fn has_marks(p: &Plan) -> bool {
     match p {
         Plan::Scan(s) => s.mark.is_some(),
@@ -717,6 +773,10 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
         // ungrouped, for EvalPlanQual), so the level's rows are locked above the join.
         // (Grouped on some of its columns too, the inner side a join: the others are passed through.)
         Plan::Distinct { input, .. } if !has_marks(input) => (p.clone(), ident(w), Vec::new()),
+        // A UNION ALL of FROM: nothing of it is locked (no locking clause may name it), so the level's rows are locked above its
+        // join, only those joined. (A recheck reads it again whole: `union_all`.)
+        Plan::Append { inputs, inh: None, pw: None, .. } if !inputs.iter().any(|i| has_marks(i)) => (p.clone(), ident(w), Vec::new()),
+        Plan::SetOp { all: true, kind: crate::sql::plan::SetOpKind::Union, .. } => (p.clone(), ident(w), Vec::new()),
         Plan::Filter { input, pred } => {
             let (i, map, keys) = key(input, adds)?;
             let pred = remap(pred, &map);

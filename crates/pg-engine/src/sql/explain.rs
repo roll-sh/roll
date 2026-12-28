@@ -1379,7 +1379,7 @@ fn rowmark_scans(root: &Arc<Plan>) -> std::collections::HashSet<usize> {
             // (A locking level's relations on a semi join's inner side: their ctids.)
             Plan::LockRows { input, .. } => {
                 let (mut semi, mut copies) = (Vec::new(), Vec::new());
-                lock_level_marks(input, false, &mut semi, &mut copies);
+                level_marks(input, false, true, &mut semi, &mut copies);
                 out.extend(semi);
             }
             _ => {}
@@ -1394,13 +1394,13 @@ fn rowmark_scans(root: &Arc<Plan>) -> std::collections::HashSet<usize> {
 }
 
 /// The whole-row-marked sources of a plan (`Explainer::copy_marks`): a locking level's
-/// (`lock_level_marks`), a data-modifying statement's other FROM items that are no table
+/// (`level_marks`), a data-modifying statement's other FROM items that are no table
 /// (`dml_copy_marks`).
 fn copy_mark_leaves(root: &Arc<Plan>) -> HashMap<usize, Option<u32>> {
     fn go(p: &Plan, out: &mut HashMap<usize, Option<u32>>) {
         let (mut semi, mut copies) = (Vec::new(), Vec::new());
         match p {
-            Plan::LockRows { input, .. } => lock_level_marks(input, false, &mut semi, &mut copies),
+            Plan::LockRows { input, .. } => level_marks(input, false, true, &mut semi, &mut copies),
             Plan::Update(u) => dml_copies(&u.source, &mut copies),
             Plan::Delete(d) => dml_copies(&d.source, &mut copies),
             Plan::Merge(m) => dml_copies(&m.source, &mut copies),
@@ -1441,16 +1441,11 @@ fn copy_widths_under(p: &Plan, marks: &HashMap<usize, Option<u32>>) -> u32 {
     plan_inputs(p).into_iter().map(|c| copy_widths_under(c, marks)).sum()
 }
 
-/// The row marks of a LockRows's query level that have no key column in the plan: the
-/// table scans on a semi / anti join's inner side (their ctids, `semi`), and the sources of
-/// no table's rows (functions, VALUES, CTEs: their whole rows, `copies`), by address.
-pub(crate) fn lock_level_marks<'p>(p: &'p Plan, inner: bool, semi: &mut Vec<usize>, copies: &mut Vec<(usize, &'p Plan)>) {
-    level_marks(p, inner, false, semi, copies)
-}
-
-/// `lock_level_marks`; `copy_inner`: a semi / anti join's inner sources of no table's
-/// rows get their whole-row marks too (a data-modifying statement's).
-fn level_marks<'p>(p: &'p Plan, inner: bool, copy_inner: bool, semi: &mut Vec<usize>, copies: &mut Vec<(usize, &'p Plan)>) {
+/// The row marks of a query level that have no key column in the plan: the table scans on a semi / anti join's inner side
+/// (their ctids, `semi`), and the sources of no table's rows (functions, VALUES, CTEs: their whole rows, `copies`), by
+/// address. `copy_inner`: those of a semi / anti join's inner side too, as preprocess_rowmarks has them (its join tree's
+/// relations); else only what the level's FROM has.
+pub(crate) fn level_marks<'p>(p: &'p Plan, inner: bool, copy_inner: bool, semi: &mut Vec<usize>, copies: &mut Vec<(usize, &'p Plan)>) {
     match p {
         Plan::Scan(_) => {
             if inner {
@@ -1855,7 +1850,7 @@ fn needed_masks_of(root: &Plan) -> HashMap<usize, Vec<bool>> {
     fn whole_marked(p: &Plan, out: &mut std::collections::HashSet<usize>) {
         let (mut semi, mut copies) = (Vec::new(), Vec::new());
         match p {
-            Plan::LockRows { input, .. } => lock_level_marks(input, false, &mut semi, &mut copies),
+            Plan::LockRows { input, .. } => level_marks(input, false, true, &mut semi, &mut copies),
             // (And a data-modifying statement's FROM subqueries: preprocess_targetlist adds
             // their whole rows to its target list.)
             Plan::Update(u) => dml_copies(&u.source, &mut copies),
@@ -2654,7 +2649,7 @@ fn shown_subqueries(root: &Plan, needed: &HashMap<usize, Vec<bool>>) -> HashMap<
     fn locked_levels(p: &Plan, out: &mut HashMap<usize, bool>) {
         if let Plan::LockRows { input, .. } = p {
             let (mut semi, mut copies) = (Vec::new(), Vec::new());
-            lock_level_marks(input, false, &mut semi, &mut copies);
+            level_marks(input, false, true, &mut semi, &mut copies);
             for (a, q) in copies {
                 if matches!(q, Plan::Barrier { secure: false, alias, .. } if !alias.is_empty()) {
                     out.insert(a, true);
@@ -10724,7 +10719,7 @@ impl Builder<'_, '_> {
                 let mut semi = Vec::new();
                 let mut copies = Vec::new();
                 if self.o.verbose {
-                    lock_level_marks(input, false, &mut semi, &mut copies);
+                    level_marks(input, false, true, &mut semi, &mut copies);
                     self.rowmarks.extend(semi.iter().copied());
                 }
                 let mut c = {
@@ -20409,6 +20404,8 @@ fn target_scans(p: &Plan) -> Vec<&Plan> {
     fn go<'p>(p: &'p Plan, out: &mut Vec<&'p Plan>) {
         match p {
             Plan::Scan(s) if s.with_key => out.push(p),
+            // (A sub-select that locks its own rows: their keys, not a target's.)
+            Plan::LockRows { .. } => {}
             _ => plan_inputs(p).into_iter().for_each(|c| go(c, out)),
         }
     }

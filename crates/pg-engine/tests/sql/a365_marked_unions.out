@@ -1,0 +1,264 @@
+> CREATE SCHEMA a365_um
+-- CREATE SCHEMA
+
+> SET search_path = a365_um
+-- SET
+
+> CREATE TABLE a AS SELECT g k, g%5 v FROM generate_series(1,20) g
+-- SELECT 20
+
+> CREATE TABLE d AS SELECT g k, g%3 v FROM generate_series(3,15) g
+-- SELECT 13
+
+> CREATE TABLE p(k int PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> INSERT INTO p SELECT g, 0 FROM generate_series(1,20) g
+-- INSERT 0 20
+
+> ANALYZE a, d, p
+-- ANALYZE
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE d SET v=1 FROM (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x ON x.k=d.k WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT d.k FROM d, (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k FOR UPDATE OF d
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT q.k FROM (SELECT d.k FROM d, (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k FOR UPDATE OF d) q
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x)
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE d SET v=1 WHERE EXISTS (SELECT FROM (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k)
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT k FROM d WHERE k IN (SELECT k FROM (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x) FOR UPDATE
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH x AS (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) DELETE FROM d USING x WHERE x.k=d.k
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d WHERE k IN (SELECT k FROM a UNION ALL SELECT 1/(v-v) FROM p)
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING a LEFT JOIN (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x ON x.k=a.k WHERE a.k=d.k
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM d, (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k
+count:int8
+26
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM d USING (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k AND x.k>90
+-- DELETE 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO d SELECT d.k, 0 FROM d, (SELECT k, 1/(v-v) w FROM a UNION ALL SELECT k, v FROM p) x WHERE x.k=d.k AND d.k=3
+-- INSERT 0 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT d.k, x.w FROM d, (SELECT k, v AS w FROM a WHERE k < 6 UNION ALL SELECT k, v FROM p WHERE k = 9) x WHERE x.k=d.k ORDER BY 1, 2 FOR UPDATE OF d
+k:int4 | w:int4
+3 | 3
+4 | 4
+5 | 0
+9 | 0
+-- SELECT 4
+
+> SELECT d.k FROM d WHERE EXISTS (SELECT 1 FROM (SELECT k FROM a WHERE k < 6 UNION ALL SELECT k FROM p WHERE k = 9) x WHERE x.k=d.k) ORDER BY 1 FOR UPDATE
+k:int4
+3
+4
+5
+9
+-- SELECT 4
+
+> SELECT d.k FROM d, (SELECT k FROM a UNION ALL SELECT k FROM p) x WHERE x.k=d.k ORDER BY 1 LIMIT 3 FOR NO KEY UPDATE OF d
+k:int4
+3
+3
+4
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT d.k FROM d, (SELECT k FROM a UNION ALL SELECT k FROM p) x WHERE x.k=d.k FOR UPDATE OF d
+QUERY PLAN:text
+LockRows
+  ->  Hash Join
+        Hash Cond: (a.k = d.k)
+        ->  Append
+              ->  Seq Scan on a
+              ->  Seq Scan on p
+        ->  Hash
+              ->  Seq Scan on d
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT d.k FROM d LEFT JOIN (SELECT k FROM a UNION ALL SELECT k FROM p) x ON x.k=d.k WHERE d.v=1 FOR SHARE OF d
+QUERY PLAN:text
+LockRows
+  ->  Hash Right Join
+        Hash Cond: (a.k = d.k)
+        ->  Append
+              ->  Seq Scan on a
+              ->  Seq Scan on p
+        ->  Hash
+              ->  Seq Scan on d
+                    Filter: (v = 1)
+-- EXPLAIN
+
+> BEGIN
+-- BEGIN
+
+> SELECT count(*) FROM (SELECT d.k FROM d, (SELECT k FROM a WHERE k < 6 UNION ALL SELECT k FROM p WHERE k = 9) x WHERE x.k=d.k FOR UPDATE OF d) q
+count:int8
+4
+-- SELECT 1
+
+> SELECT array_agg(k ORDER BY k) FROM d WHERE xmax::text = pg_current_xact_id()::text
+array_agg:int4[]
+{3,4,5,9}
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT count(*) FROM (SELECT d.k FROM d, (SELECT k FROM a WHERE k < 6 UNION SELECT k FROM p WHERE k = 9) x WHERE x.k=d.k FOR UPDATE OF d) q
+count:int8
+4
+-- SELECT 1
+
+> SELECT array_agg(k ORDER BY k) FROM d WHERE xmax::text = pg_current_xact_id()::text
+array_agg:int4[]
+{3,4,5,9}
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT count(*) FROM (SELECT d.k FROM d JOIN (SELECT k FROM a INTERSECT SELECT k FROM p WHERE k < 5) x ON x.k=d.k FOR SHARE OF d) q
+count:int8
+2
+-- SELECT 1
+
+> SELECT array_agg(k ORDER BY k) FROM d WHERE xmax::text = pg_current_xact_id()::text
+array_agg:int4[]
+{3,4}
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT count(*) FROM (SELECT d.k FROM (SELECT k FROM a EXCEPT ALL SELECT k FROM p WHERE k > 7) x LEFT JOIN a ON a.k=x.k JOIN d ON d.k=a.k FOR NO KEY UPDATE OF d) q
+count:int8
+5
+-- SELECT 1
+
+> SELECT array_agg(k ORDER BY k) FROM d WHERE xmax::text = pg_current_xact_id()::text
+array_agg:int4[]
+{3,4,5,6,7}
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT d.k FROM d, (SELECT k FROM a UNION ALL SELECT k FROM p) x WHERE x.k=d.k FOR UPDATE
+ERROR 0A000: FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_um CASCADE
+-- DROP SCHEMA
+

@@ -741,8 +741,14 @@ pub(crate) struct Written {
 impl Written {
     /// convert_EXISTS_sublink_to_join: simplify_EXISTS_query's shape, no WITH, and nothing but the WHERE clause reads the query around.
     fn exists(self, n: Option<&pb::Node>) -> Joined {
-        let with = matches!(n.and_then(ast::inner), Some(NodeEnum::SelectStmt(q)) if q.with_clause.is_some());
-        if fold::exists_query(n) && !with && !self.from_reads && !self.shaped { Joined::Merged } else { Joined::No }
+        match n.and_then(ast::inner) {
+            Some(NodeEnum::SelectStmt(q)) if self.exists_merged(q) => Joined::Merged,
+            _ => Joined::No,
+        }
+    }
+
+    fn exists_merged(self, q: &pb::SelectStmt) -> bool {
+        fold::exists_select(q) && q.with_clause.is_none() && !self.from_reads && !self.shaped
     }
 
     /// convert_ANY_sublink_to_join makes a subquery of it, always; is_simple_subquery and is_simple_union_all say whether that is pulled
@@ -848,6 +854,8 @@ pub(crate) struct CteDef {
     /// The inlined query stays a query level of its own (as a FROM subquery that isn't
     /// pulled up: `Barrier`), with its ORDER BY's length.
     pub inline_level: Option<Option<usize>>,
+    /// Its ORDER BY's length.
+    pub sorted: Option<usize>,
     /// A plan-time error of its query (`Binder::defer_plan`): raised where it is read.
     pub deferred: Option<crate::error::Error>,
     /// The recursive term's CYCLE check over its work table's row (`NOT is_cycle`): a
@@ -1033,6 +1041,15 @@ pub struct Binder<'b, 'a> {
     /// statement's top level waits only when none came before it, and an analyzed tree
     /// replans on its own (`Analyzed::replannable`) only with none.
     pub(crate) planned_in_analysis: usize,
+    /// What is bound belongs to a statement whose relations get row marks (preprocess_rowmarks): the FROM or WHERE of an UPDATE,
+    /// DELETE or MERGE, or a SELECT that locks rows. A sub-select it takes in is planned with them (`paths::MARKED_LEVEL`).
+    pub(crate) row_marks: bool,
+    /// The level of an EXISTS of such a statement, which takes it in where it can.
+    pub(crate) marked_exists: Option<usize>,
+    /// The WITH bound next is of a statement with row marks: a query of it put in place of its reference is planned as part of
+    /// that. The level of such a query while it is bound.
+    pub(crate) marked_with: bool,
+    pub(crate) marked_cte: Option<usize>,
     /// IN / ANY sub-selects as bound, before their level was planned (by subquery id):
     /// pull_up_sublinks pulls a join tree up from these (Postgres pulls sublinks up before
     /// planning anything); one that stays a SubPlan runs the plan made of it.
@@ -1273,6 +1290,10 @@ impl<'b, 'a> Binder<'b, 'a> {
             defer_top: None,
             top_step: None,
             planned_in_analysis: 0,
+            row_marks: false,
+            marked_exists: None,
+            marked_with: false,
+            marked_cte: None,
             unplanned_subs: Default::default(),
             defer_fold: false,
             defer_procs: false,

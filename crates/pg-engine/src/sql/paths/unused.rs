@@ -64,6 +64,30 @@ fn one_table(p: &Plan) -> bool {
 }
 
 impl Planner<'_, '_> {
+    /// `p` is a FROM subquery whose whole row goes up the plan, its row mark's copy (ROW_MARK_COPY: one an UPDATE, DELETE
+    /// or MERGE joins, or of a level that locks rows): all its columns are read, so each is computed and can fail.
+    pub(super) fn copy_marked(&self, p: &Plan) -> bool {
+        matches!(p, Plan::Barrier { rti, .. } if rti.0 != 0 && self.copy_marks.borrow().contains(&rti.0))
+    }
+
+    /// `p` is a UNION ALL of the FROM of a level with row marks: its mark is its whole row (`ROW(..)` in each arm), as a
+    /// subquery's planned apart is.
+    pub(super) fn whole_union(&self, p: &Plan) -> bool {
+        self.level_marked.get() && matches!(p, Plan::Append { inh: None, pw: None, alias: Some(_), .. })
+    }
+
+    /// Whether a relation of the level in `p` has a row mark: its ctid or whole row goes to the level's target list
+    /// (preprocess_targetlist), so a join to it isn't removed (join_is_removable: attr_needed).
+    pub(super) fn row_marked(&self, p: &Plan) -> bool {
+        match p {
+            Plan::Scan(s) => s.mark.is_some() || (s.rti.0 != 0 && self.ref_marks.borrow().contains(&s.rti.0)),
+            Plan::FunctionScan { rti, .. } | Plan::Values { rti, .. } | Plan::CteScan { rti, .. } | Plan::Barrier { rti, .. } => {
+                rti.0 != 0 && self.copy_marks.borrow().contains(&rti.0)
+            }
+            p => crate::sql::explain::plan_inputs(p).into_iter().any(|c| self.row_marked(c)),
+        }
+    }
+
     /// remove_unused_subquery_outputs on a query level's select list (its top projection,
     /// under a LIMIT, sort or row locking): an output nothing reads that isn't a sort or
     /// group key, volatile or set-returning is a NULL — plain columns too (`drop_unused_outputs`
@@ -105,6 +129,21 @@ impl Planner<'_, '_> {
 
     /// `needed`: the columns of `p`'s row its consumers read.
     pub(super) fn drop_unused_outputs(&self, p: &mut Plan, needed: &[bool]) {
+        let all: Vec<bool>;
+        // (Of a level planned apart: its own marks.)
+        let marked = match &*p {
+            Plan::Barrier { input, .. } => {
+                super::rowmarks::level_marked(input, false) || self.level_marked.get() && super::rowmarks::taken_in(p)
+            }
+            _ => self.level_marked.get(),
+        };
+        let _marked = FlagScope::set(&self.level_marked, marked);
+        let needed = if self.copy_marked(p) || self.whole_union(p) {
+            all = vec![true; crate::sql::binder::plan_width(p)];
+            &all
+        } else {
+            needed
+        };
         let unused = |i: usize| !needed.get(i).copied().unwrap_or(true);
         // (An aggregation returning its row as it is, a query level's top: a projection of
         // it, its unread aggregates NULL, so they aren't computed.)
@@ -361,7 +400,9 @@ impl Planner<'_, '_> {
                 }
             }
             Plan::With { body, .. } => visit(body),
-            // (A MERGE's source: what its actions read of it, `child_needs`.)
+            // (Of what a write is joined with: what it reads of it, `child_needs`.)
+            Plan::Update(u) => visit(&mut u.source),
+            Plan::Delete(d) => visit(&mut d.source),
             Plan::Merge(m) => visit(&mut m.source),
             _ => {}
         }

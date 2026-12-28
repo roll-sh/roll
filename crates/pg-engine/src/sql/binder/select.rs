@@ -123,6 +123,7 @@ impl Binder<'_, '_> {
         if s.with_clause.is_some() {
             self.count_cte_refs(NodeEnum::SelectStmt(Box::new(s.clone())));
         }
+        self.marked_with = s.with_clause.is_some() && !s.locking_clause.is_empty();
         let r = match &s.with_clause {
             Some(w) => self.with_ctes(w, |b| {
                 b.keep_unknown = keep;
@@ -214,7 +215,11 @@ impl Binder<'_, '_> {
             let (plan, cols) = self.bind_values(&s.values_lists)?;
             return self.finish_over_output(plan, cols, s);
         }
-        self.bind_simple_select(s)
+        let marks = self.row_marks;
+        self.row_marks |= !s.locking_clause.is_empty();
+        let r = self.bind_simple_select(s);
+        self.row_marks = marks;
+        r
     }
 
     // ── WITH ──
@@ -401,6 +406,7 @@ impl Binder<'_, '_> {
         let future_mark = self.future_ctes.len();
         // (The statement's references to its items: taken before their queries' own WITHs.)
         let refs = self.cte_refs.take();
+        let marks = std::mem::take(&mut self.marked_with);
         for &k in &order {
             let cte = all[k];
             if !w.recursive {
@@ -420,7 +426,14 @@ impl Binder<'_, '_> {
                 _ => None,
             };
             let mut deferred = None;
-            let (plan, mut cols) = match recursive_sel {
+            // inline_cte, as far as it is known before the query is bound: NOT MATERIALIZED or (by default) read once.
+            let wanted = match pb::CteMaterialize::try_from(cte.ctematerialized) {
+                Ok(pb::CteMaterialize::Never) => true,
+                Ok(pb::CteMaterialize::Always) => false,
+                _ => refs.as_ref().and_then(|r| r.get(&cte.ctename)) == Some(&1),
+            };
+            let marked = marks && wanted;
+            let (mut plan, mut cols) = match recursive_sel {
                 // (A WITH on the recursive UNION itself: its queries are seen by both sides.)
                 Some(s) => match &s.with_clause {
                     Some(inner_w) => {
@@ -445,7 +458,13 @@ impl Binder<'_, '_> {
                     let unread = refs.as_ref().is_some_and(|r| !r.contains_key(&cte.ctename));
                     let skip = self.skip_procs;
                     self.skip_procs |= unread;
-                    let r = self.in_sibling(|b| b.bind_select_node(q));
+                    let r = self.in_sibling(|b| {
+                        let saved = (b.marked_cte, b.row_marks);
+                        (b.marked_cte, b.row_marks) = (marked.then_some(b.levels.len()), marked);
+                        let r = b.bind_select_node(q);
+                        (b.marked_cte, b.row_marks) = saved;
+                        r
+                    });
                     self.skip_procs = skip;
                     deferred = self.defer_plan.borrow_mut().pop().flatten();
                     r?
@@ -491,11 +510,6 @@ impl Binder<'_, '_> {
             // goes in place of its reference as a subquery. (Not one reading an enclosing
             // query's values: its references may be at other levels.)
             let select = matches!(inner(q), Some(NodeEnum::SelectStmt(s)) if s.locking_clause.is_empty());
-            let wanted = match pb::CteMaterialize::try_from(cte.ctematerialized) {
-                Ok(pb::CteMaterialize::Never) => true,
-                Ok(pb::CteMaterialize::Always) => false,
-                _ => refs.as_ref().and_then(|r| r.get(&cte.ctename)) == Some(&1),
-            };
             // (contain_dml: rows locked at any of its levels count as well.)
             fn locks(p: &Plan) -> bool {
                 matches!(p, Plan::LockRows { .. })
@@ -517,6 +531,15 @@ impl Binder<'_, '_> {
                 && !crate::sql::paths::plan_volatile_deep(&plan)
                 && !crate::exec::reads_enclosing(&plan, 0))
             .then(|| Arc::new(plan.clone()));
+            // (It stays a query of its own after all: planned as one.)
+            if marked && inline.is_none() && select && recursive_sel.is_none() && !self.unplanned {
+                self.planned_in_analysis += 1;
+                self.hidden_rtes += crate::sql::paths::plan_query_limited(self.ctx, &mut plan, None);
+            }
+            let sorted = match inner(q) {
+                Some(NodeEnum::SelectStmt(s)) if !s.sort_clause.is_empty() => Some(s.sort_clause.len()),
+                _ => None,
+            };
             // (Inlined, it is a FROM subquery: one Postgres doesn't pull up keeps its level.)
             let inline_level = (inline.is_some()
                 && (grouping_sets_subquery(&plan)
@@ -525,10 +548,7 @@ impl Binder<'_, '_> {
                 && self.deps.is_none()
                 && self.refs.is_none()
                 && !self.unplanned)
-                .then(|| match inner(q) {
-                    Some(NodeEnum::SelectStmt(s)) if !s.sort_clause.is_empty() => Some(s.sort_clause.len()),
-                    _ => None,
-                });
+                .then_some(sorted);
             self.ctes.last_mut().unwrap().push(CteDef {
                 name: cte.ctename.clone(),
                 id,
@@ -539,6 +559,7 @@ impl Binder<'_, '_> {
                 no_returning,
                 inline,
                 inline_level,
+                sorted,
                 work_filter: None,
                 deferred,
                 values: matches!(inner(q), Some(NodeEnum::SelectStmt(s)) if !s.values_lists.is_empty()),
@@ -709,6 +730,7 @@ impl Binder<'_, '_> {
             no_returning: false,
             inline: None,
             inline_level: None,
+            sorted: None,
             work_filter,
             deferred: None,
             values: false,
@@ -3394,7 +3416,11 @@ impl Binder<'_, '_> {
                 return Ok((plan, cols));
             }
             self.planned_in_analysis += 1;
+            let level = Some(self.levels.len());
+            let marked = self.marked_cte == level || self.marked_exists == level && self.level().written.exists_merged(s);
+            let _marked = crate::scoped::set(&crate::sql::paths::MARKED_LEVEL, marked, "rowmarks::MARKED_LEVEL");
             self.hidden_rtes += crate::sql::paths::plan_query_limited(self.ctx, &mut plan, lim);
+            drop(_marked);
             drop(_own);
             drop(_pushed);
             if !self.unplanned
@@ -4532,7 +4558,9 @@ impl Binder<'_, '_> {
                     let _pushed = crate::scoped::set(&crate::sql::paths::PUSHED_LEVEL, pushed, "rowmarks::PUSHED_LEVEL");
                     let _own = crate::scoped::set(&crate::sql::paths::OWN_LOCK, false, "rowmarks::OWN_LOCK");
                     self.planned_in_analysis += 1;
+                    let _marked = crate::scoped::set(&crate::sql::paths::MARKED_LEVEL, self.row_marks, "rowmarks::MARKED_LEVEL");
                     self.hidden_rtes += crate::sql::paths::plan_query_limited(self.ctx, &mut plan, lim);
+                    drop(_marked);
                     drop(_pushed);
                     if let Err(e) = super::check_merge_keys(self.ctx, &mut plan) {
                         self.plan_error(e)?;
@@ -4910,7 +4938,9 @@ impl Binder<'_, '_> {
                         if c.values {
                             mark_opaque_records(&mut rel);
                         }
-                        let inline_level = c.inline_level;
+                        // (One with window functions too, where its row is marked: is_simple_subquery's hasWindowFuncs.)
+                        let windowed = self.row_marks && !self.unplanned && self.deps.is_none() && self.refs.is_none();
+                        let inline_level = c.inline_level.or_else(|| (windowed && optimize::window_unsafe(q).is_some()).then_some(c.sorted));
                         let mut q = (**q).clone();
                         self.restamp_rti(&mut q);
                         // (Its range table entry is the reference's, named as it: a subquery
@@ -5401,7 +5431,8 @@ impl Binder<'_, '_> {
                         // (One that keeps a level of its own, its Subquery Scan's: planned now.)
                         if deferred
                             && (node.as_ref().is_some_and(|n| own_query_level(n, &plan))
-                                || optimize::unsafe_outputs(&plan).iter().any(|u| *u))
+                                || optimize::unsafe_outputs(&plan).iter().any(|u| *u)
+                                || self.row_marks && optimize::window_unsafe(&plan).is_some())
                         {
                             self.planned_in_analysis += 1;
                             self.hidden_rtes += crate::sql::paths::plan_query_limited(self.ctx, &mut plan, None);
@@ -5497,7 +5528,9 @@ impl Binder<'_, '_> {
                     && !self.deparse
                     && !self.view_stack.contains(&v.oid)
                     && let Ok(node) = ast::parse_stmt(&v.query)
-                    && (own_query_level(&node, &plan) || optimize::unsafe_outputs(&plan).iter().any(|u| *u))
+                    && (own_query_level(&node, &plan)
+                        || optimize::unsafe_outputs(&plan).iter().any(|u| *u)
+                        || self.row_marks && optimize::window_unsafe(&plan).is_some())
                 {
                     // (A view Postgres keeps a query level of its own: its Subquery Scan.)
                     let sorted = match inner(&node) {
