@@ -208,8 +208,6 @@
 >>> 7787bd46 s1 INSERT IGNORE INTO u VALUES (2, '[2,3]')
   ok 0
   warning 1062 Duplicate entry '[2, 3]' for key 'u.u'
->>> 03133a61 s1 INSERT INTO u VALUES (8, '[1,8]') ON DUPLICATE KEY UPDATE id = id + 100
-  error 1032 HY000 Can't find record in 'u'
 >>> 264f8d44 s1 SELECT id, d FROM u ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
 # d json(4294967295) charset 63 blob binary from test.u
@@ -221,8 +219,6 @@
   6 | \N
   7 | 9
   rows 6
->>> 8362d276 s1 REPLACE INTO u VALUES (9, '[2,4,9]')
-  error 1062 23000 Duplicate entry '[2, 4, 9' for key 'u.u'
 >>> 274f8ed7 s1 SELECT id, d FROM u ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
 # d json(4294967295) charset 63 blob binary from test.u
@@ -234,10 +230,10 @@
   6 | \N
   7 | 9
   rows 6
->>> 6043ae4c s1 UPDATE u SET d = '[4,5]' WHERE id = 9
-  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
->>> 849c4a2a s1 UPDATE u SET d = '[5,6]' WHERE id = 9
-  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f9ac146e s1 UPDATE u SET d = '[4,5]' WHERE id = 7
+  error 1062 23000 Duplicate entry '[4, 5]' for key 'u.u'
+>>> f3fe49b0 s1 UPDATE u SET d = '[5,6]' WHERE id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
 >>> 284f906a s1 SELECT id, d FROM u ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
 # d json(4294967295) charset 63 blob binary from test.u
@@ -247,7 +243,7 @@
   4 | []
   5 | []
   6 | \N
-  7 | 9
+  7 | [5, 6]
   rows 6
 >>> 24a4a0f9 s1 CREATE TABLE c (id INT PRIMARY KEY, d JSON, KEY c ((CAST(d->'$.t' AS CHAR(5) ARRAY))))
   ok 0
@@ -275,6 +271,14 @@
   error 3751 01000 Data truncated for functional index 'a' at row 1
 >>> 871e862b s1 INSERT INTO k VALUES (3, '{"m":[12345.5]}')
   error 3752 22003 Value is out of range for functional index 'c' at row 1
+>>> e8ecf32e s1 INSERT INTO k VALUES (3, '{"d":["x"]}')
+  error 3751 01000 Data truncated for functional index 'a' at row 1
+>>> 6ae5b87e s1 INSERT INTO k VALUES (3, '{"t":["x"]}')
+  error 3751 01000 Data truncated for functional index 'b' at row 1
+>>> cef57505 s1 INSERT INTO k VALUES (3, '{"w":["2024-01-01"],"t":["99:99:99"]}')
+  error 3751 01000 Data truncated for functional index 'b' at row 1
+>>> b055cf5f s1 INSERT INTO k VALUES (4, '{"d":[20240101],"s":["7"]}')
+  ok 1
 >>> 5449053f s1 SELECT id FROM k WHERE CAST('2024-02-01' AS DATE) MEMBER OF (d->'$.d') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
   = id
@@ -332,5 +336,9 @@
   error 1235 42000 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
 >>> e0efc6b9 s1 SELECT CAST('[1,2]' AS UNSIGNED ARRAY)
   error 1235 42000 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+>>> 03133a61 s1 INSERT INTO u VALUES (8, '[1,8]') ON DUPLICATE KEY UPDATE id = id + 100
+  error 1032 HY000 Can't find record in 'u'
+>>> 8362d276 s1 REPLACE INTO u VALUES (9, '[2,4,9]')
+  error 1032 HY000 Can't find record in 'u'
 >>> 168b1966 s1 DROP TABLE t, u, c, k
   ok 0

@@ -95,7 +95,16 @@ impl Elements {
                 false => i64::try_from(n).map(Json::Int),
             }.map_err(|_| outside());
         }
-        let made = cast::cast(&one, &document, &self.ty, &mut env)?;
+        // (20240101 is a day too.)
+        let number = match j {
+            Json::Int(n) => Some((Value::Int(*n), Type::int(Kind::BigInt, false))),
+            Json::UInt(n) => Some((Value::UInt(*n), Type::int(Kind::BigInt, true))),
+            _ => None,
+        };
+        let made = match number {
+            Some((v, ty)) if self.ty.is_temporal() => cast::cast(&v, &ty, &self.ty, &mut env)?,
+            _ => cast::cast(&one, &document, &self.ty, &mut env)?,
+        };
         if made.is_null() || env.warnings.count > 0 {
             return Err(match env.warnings.kept.first().map(|w| w.code) {
                 Some(1264 | 1690) => outside(),
