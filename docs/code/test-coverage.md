@@ -185,6 +185,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `PUT /v1/code/owners/{owner}/ci/actions` | 200, 400, 401, 403, 404, 409, 503 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `ci_actions.rs::turning_it_off_takes_back_what_github_has`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/owners/{owner}/ci/actions/repos` | 200, 401, 403, 404 | `github.rs::github_actions_move_to_roll_in_one_pull_request`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}` | 200, 401, 403, 404, 409, 503 | `github.rs::github_actions_move_to_roll_in_one_pull_request`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
+| `GET /v1/code/ci/repos` | 200, 401 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `POST /v1/code/ci/actions/machines/{machine}/task` | 200, 204, 401 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `POST /v1/code/ci/actions/machines/{machine}/done` | 204, 401 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/changes/{id}` | 200, 401, 404 | `api.rs::changes_and_work`, `contract.rs::auth_matrix`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |

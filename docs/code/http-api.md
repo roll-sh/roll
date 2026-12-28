@@ -1199,6 +1199,17 @@ RepoActions = {repo /* on GitHub */, account: string, private: bool, on: bool,
                pull: {number, url} | null /* while it's open */}
 ```
 
+What ran here this month, for Home and a project's CI cards. Nothing is asked of GitHub.
+
+```
+GET /v1/code/ci/repos → {available: bool, repos: CiRepo[]}   of every owner the caller may write in; 401 anonymous
+
+CiRepo = {repo /* on GitHub */, owner /* on roll */, running: number /* jobs, now */,
+          minutes: number /* this month (UTC), of 2 vCPU, as the plan counts them */,
+          price_nanos: number | null /* null for those who don't manage the owner */,
+          last_at: number | null /* unix ms, to ten minutes */, days: {day: "YYYY-MM-DD", minutes: number}[]}
+```
+
 A job's machine calls these with its own token (rlca_…), and nobody else:
 
 ```

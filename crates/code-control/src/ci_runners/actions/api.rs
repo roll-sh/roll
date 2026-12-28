@@ -14,8 +14,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Datelike;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 type S = State<Arc<Code>>;
@@ -25,6 +27,7 @@ pub fn routes(code: &Arc<Code>) -> Router<Arc<Code>> {
         .route("/v1/code/owners/{owner}/ci/actions", get(show).put(set))
         .route("/v1/code/owners/{owner}/ci/actions/repos", get(repos))
         .route("/v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}", post(move_repo))
+        .route("/v1/code/ci/repos", get(ran))
         .route("/v1/code/ci/actions/machines/{machine}/task", post(task))
         .route("/v1/code/ci/actions/machines/{machine}/done", post(done))
         .merge(super::cache::routes(code))
@@ -171,6 +174,61 @@ async fn repos(State(code): S, caller: Caller, Path(owner): Path<String>, Query(
 async fn move_repo(State(code): S, caller: Caller, Path((owner, account, repo)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let o = mover(&code, &caller, &owner)?;
     code.move_actions(&o, &caller, &account, &repo).await.map(Json)
+}
+
+/// `GET /v1/code/ci/repos`: the GitHub repositories whose jobs ran here this month, or run now, of every owner
+/// the caller works in. What it cost is for those who manage the owner.
+async fn ran(State(code): S, caller: Caller) -> Result<Json<Value>> {
+    if caller == Caller::Anonymous {
+        return Err(Error::Unauthorized);
+    }
+    let owners: Vec<Owner> = code.db.owners()?.into_iter().filter(|o| bindings::may_import(&caller, &o.id)).collect();
+    let bound: Vec<String> = code.db.sql().query("SELECT DISTINCT owner_id FROM github_bindings ORDER BY owner_id", (), |r| r.get(0))?;
+    let bound: Vec<String> = bound.into_iter().filter(|id| owners.iter().any(|o| o.id == *id)).collect();
+    let name = |id: &str| owners.iter().find(|o| o.id == id).map(|o| o.name.clone());
+    let today = chrono::Utc::now().date_naive();
+    let from = today.with_day(1).unwrap_or(today).and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis();
+
+    /// One repository of one owner, added up.
+    #[derive(Default)]
+    struct Sum {
+        repo: String,
+        running: i64,
+        millicpu_ms: i64,
+        last_at: Option<i64>,
+        days: Vec<Value>,
+    }
+    let minutes = |millicpu_ms: i64| roll_billing::ci::minutes(roll_billing::ci::price(millicpu_ms, 1));
+    let mut sums: BTreeMap<(String, String), Sum> = BTreeMap::new();
+    for r in store::ran(code.db.sql(), &bound, from)? {
+        let s = sums.entry((r.owner_id, r.repo.to_ascii_lowercase())).or_default();
+        s.repo = r.repo;
+        s.millicpu_ms += r.millicpu_ms;
+        s.last_at = s.last_at.max(Some(r.last_at));
+        s.days.push(json!({ "day": chrono::DateTime::from_timestamp_millis(r.day * 86_400_000).map(|d| d.format("%Y-%m-%d").to_string()), "minutes": minutes(r.millicpu_ms) }));
+    }
+    for owner in &bound {
+        for (repo, n) in store::running(code.db.sql(), owner)? {
+            let s = sums.entry((owner.clone(), repo.to_ascii_lowercase())).or_default();
+            s.repo = repo;
+            s.running = n;
+        }
+    }
+    let repos: Vec<Value> = sums
+        .into_iter()
+        .map(|((owner, _), s)| {
+            json!({
+                "repo": s.repo,
+                "owner": name(&owner),
+                "running": s.running,
+                "minutes": minutes(s.millicpu_ms),
+                "price_nanos": Code::manages(&caller, &owner).then(|| roll_billing::ci::price(s.millicpu_ms, 1)),
+                "last_at": s.last_at,
+                "days": s.days,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "available": code.actions_missing().is_none(), "repos": repos })))
 }
 
 // ── a machine's own calls ──

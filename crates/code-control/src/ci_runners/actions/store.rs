@@ -311,6 +311,36 @@ pub fn finish(db: &Db, id: &str, at: i64, billed: bool) -> code_sql::Result<bool
     })
 }
 
+/// A repository's time on one day: thousandths of a vCPU by milliseconds.
+pub struct Ran {
+    pub owner_id: String,
+    pub repo: String,
+    /// Days since 1970, UTC.
+    pub day: i64,
+    pub millicpu_ms: i64,
+    /// When its last job ended, to ten minutes.
+    pub last_at: i64,
+}
+
+/// What those owners' GitHub jobs have run since `from`, a repository and a day at a time.
+pub fn ran(db: &Db, owners: &[String], from: i64) -> code_sql::Result<Vec<Ran>> {
+    const DAY: i64 = 86_400_000;
+    let mut out = Vec::new();
+    for owner in owners {
+        out.extend(db.query(
+            &format!("SELECT owner_id, MAX(repo_name), at_ms / {DAY}, SUM(millicpu_ms), MAX(at_ms) FROM ci_blocks WHERE owner_id = ? AND at_ms >= ? AND repo_id LIKE 'github:%' GROUP BY owner_id, repo_id, at_ms / {DAY} ORDER BY 3, 2"),
+            params![owner, from],
+            |r| Ok(Ran { owner_id: r.get(0)?, repo: r.get(1)?, day: r.get(2)?, millicpu_ms: r.get(3)?, last_at: r.get(4)? }),
+        )?);
+    }
+    Ok(out)
+}
+
+/// An owner's jobs that run now, by repository.
+pub fn running(db: &Db, owner_id: &str) -> code_sql::Result<Vec<(String, i64)>> {
+    db.query("SELECT repo, COUNT(*) FROM gh_runners WHERE owner_id = ? AND state = 'busy' AND repo IS NOT NULL GROUP BY repo ORDER BY repo", [owner_id], |r| Ok((r.get(0)?, r.get(1)?)))
+}
+
 /// vCPU-milliseconds an owner's jobs have run that haven't ended yet: on no bill so far.
 pub fn unbilled(db: &Db, owner_id: &str) -> code_sql::Result<i64> {
     let (vcpus, since): (i64, i64) = db.query_row(
