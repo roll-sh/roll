@@ -50575,7 +50575,7 @@ the scan asks every condition of the rows again.
 - An equality's collation is its operator's (`FuncDef::coll`); where that has none it is derived as assign_collations_walker does (`result_collation`): from what an expression's value is made of, not from what a CASE compares or `length(z)` reads.
   A clause that compares exactly is never merged by a collation that takes other strings for equal.
 - A simple CASE compares under the collation its operand derives (`Binder::case_test_coll`; before, `CASE z WHEN 'A'` ignored a nondeterministic one), and that says nothing of the result's (`collation_node`). `width_bucket` over an array takes its
-  input collation too. Golden a371_case_collation: every form of comparison over such a column. An index on such a CASE, made before, must be rebuilt.
+  input collation too. Golden a371_case_collation: every form of comparison over such a column. Indexes and stored columns made before: index key format 6.
 
 ### Collations of aggregates, C functions, arrays and partition keys (a371-47 to -50)
 - A made aggregate's functions run under the collation the call's arguments derive (`user_agg`: its state and argument columns carry it), and so does an extension's C function called by its name (`native_call`). Goldens a371_aggregate_collation, tests/locale/a371_citext.
@@ -50586,3 +50586,6 @@ the scan asks every condition of the rows again.
   stayed apart); a cast to a domain goes under a COLLATE (`collate_under_casts`); a SQL function's string parameters all have the collation its arguments derive together (`Level::input_coll`), their types' own when those conflict; `IN (SELECT ..)`
   without a collation fails as a join and in a hash set too (`no_collation`). Golden a371_collated_keys. Random: `random-queries.py --areas collated`. Open: 18.6 refuses an index or partition key whose expression has no collation (42P22), and
   an index on an expression is keyed by the default collation when its columns have several (`dml::expr_collation`), a UNIQUE one too.
+- **Index key format 6** (`Engine::recollated`): these changes give expressions other values, so a database from before gets its indexes with an expression or a predicate rebuilt at its first login, and stored generated columns that hold another value than
+  their expression gives computed again (`recompute_generated`: ALTER TABLE .. SET EXPRESSION in a session of the table's owner, only where a row differs), where a collation that isn't the bytes' own is in use anywhere in it. Not looked at: rows a CHECK
+  would refuse now, and partition keys that are such expressions (a row may be in another partition than its key says now).
