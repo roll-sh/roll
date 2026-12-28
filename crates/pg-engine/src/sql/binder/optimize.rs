@@ -1346,8 +1346,9 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             nright,
             meta,
         } => {
+            // (One that reads no column gates the join, as over an inner one: none of its sides is read where it is false.)
             let (above, push): (Vec<Expr>, Vec<Expr>) =
-                parts.into_iter().partition(|p| p.is_volatile() && p.columns().is_empty());
+                parts.into_iter().partition(|p| p.columns().is_empty() && !matches!(p, Expr::Const(..)));
             // (A semi join's clauses are equivalence classes: a left column fixed to a
             // constant fixes the right one it equals, and the clause goes.)
             let (mut cond, mut hash, mut right) = (cond, hash, right);
@@ -5198,14 +5199,14 @@ pub fn project(plan: Plan, exprs: Vec<Expr>) -> Plan {
 }
 
 /// A pseudoconstant clause that isn't a constant (RestrictInfo.pseudoconstant): no column
-/// of the query level, nothing volatile, a sub-select's only as an InitPlan's output.
-/// clause_selectivity_ext counts it 1.0: it gates the plan, filtering no rows.
+/// of the query level, nothing volatile, a sub-select that takes nothing of the level either (an InitPlan of it;
+/// a function's call is held as one). clause_selectivity_ext counts it 1.0: it gates the plan, filtering no rows.
 pub fn pseudo_gate(e: &Expr) -> bool {
     if matches!(e, Expr::Const(..)) || !e.columns().is_empty() {
         return false;
     }
     let mut ok = pseudo_constant(e);
-    e.walk(&mut |x| ok &= !matches!(x, Expr::Subquery(s) if !s.params.is_empty()));
+    e.walk(&mut |x| ok &= !matches!(x, Expr::Subquery(s) if s.params.iter().any(|p| !p.columns().is_empty())));
     ok
 }
 

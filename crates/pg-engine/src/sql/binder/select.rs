@@ -2040,7 +2040,8 @@ impl Binder<'_, '_> {
             let pred = if self.deparse {
                 Some(pred)
             } else {
-                let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, plan, pred, &self.unplanned_subs, false);
+                let (p, rest, gates) = super::sublink::pull_up(&self.cat, self.ctx, plan, pred, &self.unplanned_subs, false);
+                let rest = super::sublink::above(gates, rest);
                 plan = p;
                 // (The WHERE's join clauses' columns, a sublink's outer values too, then
                 // the semi / anti joins its pulled-up sublinks became: those wrap the FROM
@@ -7254,16 +7255,13 @@ impl Binder<'_, '_> {
                     Expr::Not(x) => matches!(&**x, Expr::Subquery(_)),
                     _ => false,
                 });
-                let stay_cond = match stay.len() {
-                    0 => None,
-                    1 => stay.into_iter().next(),
-                    _ => Some(Expr::And(stay)),
-                };
                 let pulled = (!subs.is_empty())
                     .then(|| {
-                        let j = optimize::join(&self.cat, kind, lp.clone(), rp.clone(), stay_cond, Vec::new(), nleft, nright);
-                        let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, j, Expr::And(subs), &self.unplanned_subs, true);
-                        rest.is_none().then_some(p)
+                        let j = optimize::join(&self.cat, kind, lp.clone(), rp.clone(), optimize::and_all(stay), Vec::new(), nleft, nright);
+                        let (p, rest, gates) = super::sublink::pull_up(&self.cat, self.ctx, j, Expr::And(subs), &self.unplanned_subs, true);
+                        // (What gates the joins stays a semi join's condition: this is one join of several, and the join search
+                        // puts it over all that are one domain with it.)
+                        if rest.is_none() { super::sublink::gated(p, gates) } else { None }
                     })
                     .flatten();
                 match pulled {
