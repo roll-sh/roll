@@ -12,7 +12,8 @@
 //!    something else than memory leaves the middle for so long ([`InMiddle::leaves`]). Commands that are still coming in wait in
 //!    the same queue, and not for this.
 //! 5. **Who goes.** In the middle, whoever was refused and can't be helped by those of its database who don't wait goes at once,
-//!    if somebody else in the middle would fit with the others gone. Or it waits: other databases may give something back.
+//!    if somebody else in the middle doesn't fit now and would with the others gone. Or it waits: other databases may give
+//!    something back.
 //! 6. **In the queue** the last one goes, after [`STILL`] and then every [`NEXT`], when only the texts of those who wait there are
 //!    in the way of the first. (As many are answered without that, but in twice the time.)
 //! 7. **Several databases.** Who would close a circle over databases goes at once ([`Stays`]).
@@ -148,8 +149,10 @@ impl InMiddle<'_> {
         // (The budget is asked without the lock: whoever keeps what can go is asked for it in turn.)
         // (What of the spare is in use may be by those who wait, and stays as long as they do. It is little, but what one lacks is
         // seldom much more than there is.)
-        let helped = room.could_have(statements.saturating_sub(wait + has)).saturating_sub(in_use) >= lacks;
-        if !helped && !on_their_way && others.iter().any(|(has, lacks)| room.could_have(statements.saturating_sub(*has)) >= *lacks) {
+        let fits = |goes: usize, lacks: usize| room.could_have(goes).saturating_sub(in_use) >= lacks;
+        let helped = fits(statements.saturating_sub(wait + has), lacks);
+        // (Nobody has to go for one who has room enough already, and will see it.)
+        if !helped && !on_their_way && others.iter().any(|(has, lacks)| !fits(0, *lacks) && fits(statements.saturating_sub(*has), *lacks)) {
             return false;
         }
         if !self.stays.get_or_insert_with(|| room.stays()).may(has, lacks, in_use) {
@@ -386,6 +389,24 @@ mod tests {
         let (mut a, mut b) = (line.middle(), line.middle());
         assert!(a.may(100, 90, &has, 200), "the other one doesn't wait yet");
         assert!(!b.may(100, 90, &has, 200), "with this one gone the other has enough");
+    }
+
+    /// Two with 1 each, of 300 of which another database has 210, and 20 in use: 68 are free. Neither can help the other.
+    #[test]
+    fn nobody_goes_for_one_whom_that_doesnt_help() {
+        let (node, line) = (node(), Line::default());
+        let (used, mut has, mut others) = (Arc::new(InUse), node.nothing(&Who::new("a", "a")), node.nothing(&Who::new("b", "b")));
+        let keeper: Arc<dyn crate::Spares> = used;
+        has.keeps_spares(Arc::downgrade(&keeper));
+        has.grow(2).unwrap();
+        others.must_grow(210);
+        let mut spare = node.nothing(&Who::new("a", "a")).spare();
+        spare.grow(20).unwrap();
+        for lacks in [60, 75] {
+            let (mut a, mut b) = (line.middle(), line.middle());
+            assert!(a.may(1, lacks, &has, 2));
+            assert!(b.may(1, 80, &has, 2), "the other one lacks {lacks}");
+        }
     }
 
     #[test]
