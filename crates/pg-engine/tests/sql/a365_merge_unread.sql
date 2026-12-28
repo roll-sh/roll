@@ -1,0 +1,35 @@
+-- What a MERGE computes of the sub-select it joins: only what its actions, its condition and RETURNING read, whatever the target is: partitioned, inherited from, or under row-level security.
+CREATE SCHEMA a365_mu; SET search_path = a365_mu; CREATE ROLE a365_mr; GRANT USAGE ON SCHEMA a365_mu TO a365_mr; CREATE TABLE p(k int, v int); INSERT INTO p SELECT g, g%4 FROM generate_series(1,9) g; CREATE TABLE d(k int, v int, w int DEFAULT 5) PARTITION BY RANGE (k); CREATE TABLE d1 PARTITION OF d FOR VALUES FROM (0) TO (7); CREATE TABLE d2(w int, v int, k int); ALTER TABLE d ATTACH PARTITION d2 FOR VALUES FROM (7) TO (99); INSERT INTO d SELECT g, 0 FROM generate_series(3,12) g; CREATE TABLE e(k int, v int); INSERT INTO e SELECT k, v FROM d; ALTER TABLE e ENABLE ROW LEVEL SECURITY; CREATE POLICY p1 ON e USING (k <> 4) WITH CHECK (v < 50); GRANT ALL ON ALL TABLES IN SCHEMA a365_mu TO a365_mr; ANALYZE p, d, e;
+-- Partitioned, every action.
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND d.k < 6 THEN UPDATE SET v = x.v + 10 WHEN MATCHED AND d.k = 6 THEN UPDATE SET k = d.k + 10, v = x.v WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (k, v) VALUES (x.k, x.v); SELECT tableoid::regclass, * FROM d ORDER BY k; ROLLBACK;
+-- Its RETURNING.
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND d.k < 8 THEN UPDATE SET v = x.v + 10 WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (k, v) VALUES (x.k, x.v) RETURNING merge_action(), x.v, x.k, d.*, old.v, new.v, d.tableoid::regclass; ROLLBACK;
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED THEN DELETE RETURNING x.*; ROLLBACK;
+-- The column read: fails.
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED THEN UPDATE SET v = x.w; ROLLBACK;
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND x.w > 0 THEN DELETE; ROLLBACK;
+-- Planned apart: fails, its whole row is carried.
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p OFFSET 0) x ON x.k=d.k WHEN MATCHED THEN DELETE; ROLLBACK;
+BEGIN; MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p OFFSET 0) x ON x.k=e.k WHEN MATCHED THEN DELETE; ROLLBACK;
+-- By source: fails.
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN NOT MATCHED BY SOURCE THEN DELETE; ROLLBACK;
+-- Row-level security.
+SET ROLE a365_mr;
+BEGIN; MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN MATCHED THEN UPDATE SET v = x.v WHEN NOT MATCHED AND x.k <> 4 THEN INSERT VALUES (x.k, x.v); RESET ROLE; SELECT * FROM e ORDER BY k; ROLLBACK;
+SET ROLE a365_mr; BEGIN; MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN MATCHED THEN DELETE; RESET ROLE; SELECT * FROM e ORDER BY k; ROLLBACK;
+SET ROLE a365_mr; BEGIN; MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN MATCHED AND e.k = 5 THEN UPDATE SET v = 60; ROLLBACK;
+BEGIN; MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN NOT MATCHED THEN INSERT VALUES (x.k, 60); ROLLBACK; RESET ROLE;
+-- A view over the partitioned table, WITH CHECK OPTION.
+CREATE VIEW vd AS SELECT k, v FROM d WHERE k <> 5 WITH CHECK OPTION;
+BEGIN; MERGE INTO vd USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=vd.k WHEN MATCHED THEN UPDATE SET v = x.v RETURNING vd.*; ROLLBACK;
+BEGIN; MERGE INTO vd USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=vd.k AND x.k = 6 WHEN MATCHED THEN UPDATE SET k = 5; ROLLBACK;
+-- An inherited one, a source that is a join, and NOT MATCHED alone.
+CREATE TABLE f(k int, v int); INSERT INTO f SELECT g, 0 FROM generate_series(3, 8) g; CREATE TABLE f1() INHERITS (f); INSERT INTO f1 SELECT g, 1 FROM generate_series(1, 4) g; ANALYZE f, f1;
+BEGIN; MERGE INTO f USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=f.k WHEN MATCHED THEN UPDATE SET v = x.v + 1; SELECT tableoid::regclass, * FROM f ORDER BY k, 1; ROLLBACK;
+BEGIN; MERGE INTO d USING (SELECT a.k, l.w FROM p a LEFT JOIN LATERAL (SELECT 6/(p.v-2) AS w FROM p WHERE p.k=a.k) l ON true) x ON x.k=d.k WHEN MATCHED THEN DELETE; ROLLBACK;
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN NOT MATCHED THEN DO NOTHING; ROLLBACK;
+EXPLAIN (COSTS OFF) MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED THEN DELETE;
+-- Triggers read the row.
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % %', TG_TABLE_NAME, OLD, NEW; RETURN COALESCE(NEW, OLD); END $$; CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON d FOR EACH ROW EXECUTE FUNCTION tf();
+BEGIN; MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND x.k > 5 THEN UPDATE SET v = x.v WHEN MATCHED THEN DELETE; ROLLBACK;
+SET client_min_messages = error; DROP OWNED BY a365_mr; DROP ROLE a365_mr; DROP SCHEMA a365_mu CASCADE;

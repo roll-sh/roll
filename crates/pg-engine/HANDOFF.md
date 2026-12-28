@@ -42352,6 +42352,11 @@ Golden a365_with_fails.
 - **Its body gives every column it returns, read or not** (cand/a365-62): one that isn't inlined is a statement of its own (`child_needs` of a `Plan::Context`). The columns nothing read were made NULL, so an error in one was lost and an INSERT wrote its rows. What looks for constants that fail to fold (`fold.rs`) stops at it: it is planned when the function is called, so one never called fails nothing. For whether it is volatile the function's declaration counts, not only its body (`plan_volatile`): a sub-select nothing reads that calls a volatile one runs.
 Golden a365_set_functions.
 
+## What a MERGE reads of its source (agent 365, cand/a365-72, 2026-12-28)
+
+- A source column nothing reads isn't computed (`child_needs`), but all were for a target that is partitioned, has children or is under row-level security: `MERGE INTO d USING (SELECT k, 6 / v AS w ..)` failed with the error of `w`, which 18.6 never computes. What a member's actions read of the source is what the parent's read; the checks and the routing read the target's row. A source planned apart still has its whole row carried (the section below), and one tested by WHEN NOT MATCHED BY SOURCE is read whole.
+Golden a365_merge_unread.
+
 ## What a write is joined with, and which columns of it are computed (agent 365, cand/a365-59, 2026-12-28)
 
 - **A FROM subquery planned apart gives its whole row** to an UPDATE, DELETE or MERGE, and to a level that locks rows (ROW_MARK_COPY, `Planner::copy_marked`): every column of it is computed, and can fail. The planner made those nothing reads NULL, as for a plain SELECT. The same for one in an IN or EXISTS that becomes a join, below a sub-select that is pulled up (`rowmarks::MARKED_LEVEL`: it is planned before the statement takes it in), and in a level whose LockRows is there already.

@@ -1,0 +1,364 @@
+> CREATE SCHEMA a365_mu
+-- CREATE SCHEMA
+
+> SET search_path = a365_mu
+-- SET
+
+> CREATE ROLE a365_mr
+-- CREATE ROLE
+
+> GRANT USAGE ON SCHEMA a365_mu TO a365_mr
+-- GRANT
+
+> CREATE TABLE p(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO p SELECT g, g%4 FROM generate_series(1,9) g
+-- INSERT 0 9
+
+> CREATE TABLE d(k int, v int, w int DEFAULT 5) PARTITION BY RANGE (k)
+-- CREATE TABLE
+
+> CREATE TABLE d1 PARTITION OF d FOR VALUES FROM (0) TO (7)
+-- CREATE TABLE
+
+> CREATE TABLE d2(w int, v int, k int)
+-- CREATE TABLE
+
+> ALTER TABLE d ATTACH PARTITION d2 FOR VALUES FROM (7) TO (99)
+-- ALTER TABLE
+
+> INSERT INTO d SELECT g, 0 FROM generate_series(3,12) g
+-- INSERT 0 10
+
+> CREATE TABLE e(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO e SELECT k, v FROM d
+-- INSERT 0 10
+
+> ALTER TABLE e ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p1 ON e USING (k <> 4) WITH CHECK (v < 50)
+-- CREATE POLICY
+
+> GRANT ALL ON ALL TABLES IN SCHEMA a365_mu TO a365_mr
+-- GRANT
+
+> ANALYZE p, d, e
+-- ANALYZE
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND d.k < 6 THEN UPDATE SET v = x.v + 10 WHEN MATCHED AND d.k = 6 THEN UPDATE SET k = d.k + 10, v = x.v WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (k, v) VALUES (x.k, x.v)
+-- MERGE 9
+
+> SELECT tableoid::regclass, * FROM d ORDER BY k
+tableoid:regclass | k:int4 | v:int4 | w:int4
+d1 | 1 | 1 | 5
+d1 | 2 | 2 | 5
+d1 | 3 | 13 | 5
+d1 | 4 | 10 | 5
+d1 | 5 | 11 | 5
+d2 | 10 | 0 | 5
+d2 | 11 | 0 | 5
+d2 | 12 | 0 | 5
+d2 | 16 | 2 | 5
+-- SELECT 9
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND d.k < 8 THEN UPDATE SET v = x.v + 10 WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (k, v) VALUES (x.k, x.v) RETURNING merge_action(), x.v, x.k, d.*, old.v, new.v, d.tableoid::regclass
+merge_action:text | v:int4 | k:int4 | k:int4 | v:int4 | w:int4 | v:int4 | v:int4 | tableoid:regclass
+DELETE | 0 | 8 | 8 | 0 | 5 | 0 | NULL | d2
+DELETE | 1 | 9 | 9 | 0 | 5 | 0 | NULL | d2
+INSERT | 1 | 1 | 1 | 1 | 5 | NULL | 1 | d1
+INSERT | 2 | 2 | 2 | 2 | 5 | NULL | 2 | d1
+UPDATE | 0 | 4 | 4 | 10 | 5 | 0 | 10 | d1
+UPDATE | 1 | 5 | 5 | 11 | 5 | 0 | 11 | d1
+UPDATE | 2 | 6 | 6 | 12 | 5 | 0 | 12 | d1
+UPDATE | 3 | 3 | 3 | 13 | 5 | 0 | 13 | d1
+UPDATE | 3 | 7 | 7 | 13 | 5 | 0 | 13 | d2
+-- MERGE 9
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED THEN DELETE RETURNING x.*
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED THEN UPDATE SET v = x.w
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND x.w > 0 THEN DELETE
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p OFFSET 0) x ON x.k=d.k WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p OFFSET 0) x ON x.k=e.k WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN NOT MATCHED BY SOURCE THEN DELETE
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET ROLE a365_mr
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN MATCHED THEN UPDATE SET v = x.v WHEN NOT MATCHED AND x.k <> 4 THEN INSERT VALUES (x.k, x.v)
+-- MERGE 8
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM e ORDER BY k
+k:int4 | v:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 0
+5 | 1
+6 | 2
+7 | 3
+8 | 0
+9 | 1
+10 | 0
+11 | 0
+12 | 0
+-- SELECT 12
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET ROLE a365_mr
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN MATCHED THEN DELETE
+-- MERGE 6
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM e ORDER BY k
+k:int4 | v:int4
+4 | 0
+10 | 0
+11 | 0
+12 | 0
+-- SELECT 4
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET ROLE a365_mr
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN MATCHED AND e.k = 5 THEN UPDATE SET v = 60
+ERROR 42501: new row violates row-level security policy for table "e"
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO e USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=e.k WHEN NOT MATCHED THEN INSERT VALUES (x.k, 60)
+ERROR 42501: new row violates row-level security policy for table "e"
+
+> ROLLBACK
+-- ROLLBACK
+
+> RESET ROLE
+-- RESET
+
+> CREATE VIEW vd AS SELECT k, v FROM d WHERE k <> 5 WITH CHECK OPTION
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO vd USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=vd.k WHEN MATCHED THEN UPDATE SET v = x.v RETURNING vd.*
+k:int4 | v:int4
+3 | 3
+4 | 0
+6 | 2
+7 | 3
+8 | 0
+9 | 1
+-- MERGE 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO vd USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=vd.k AND x.k = 6 WHEN MATCHED THEN UPDATE SET k = 5
+ERROR 44000: new row violates check option for view "vd"
+DETAIL: Failing row contains (5, 0, 5).
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE TABLE f(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO f SELECT g, 0 FROM generate_series(3, 8) g
+-- INSERT 0 6
+
+> CREATE TABLE f1() INHERITS (f)
+-- CREATE TABLE
+
+> INSERT INTO f1 SELECT g, 1 FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> ANALYZE f, f1
+-- ANALYZE
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO f USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=f.k WHEN MATCHED THEN UPDATE SET v = x.v + 1
+-- MERGE 10
+
+> SELECT tableoid::regclass, * FROM f ORDER BY k, 1
+tableoid:regclass | k:int4 | v:int4
+f1 | 1 | 2
+f1 | 2 | 3
+f | 3 | 4
+f1 | 3 | 4
+f | 4 | 1
+f1 | 4 | 1
+f | 5 | 2
+f | 6 | 3
+f | 7 | 4
+f | 8 | 1
+-- SELECT 10
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT a.k, l.w FROM p a LEFT JOIN LATERAL (SELECT 6/(p.v-2) AS w FROM p WHERE p.k=a.k) l ON true) x ON x.k=d.k WHEN MATCHED THEN DELETE
+-- MERGE 7
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN NOT MATCHED THEN DO NOTHING
+-- MERGE 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> EXPLAIN (COSTS OFF) MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED THEN DELETE
+QUERY PLAN:text
+Merge on d
+  Merge on d1 d_1
+  Merge on d2 d_2
+  ->  Hash Join
+        Hash Cond: (d.k = p.k)
+        ->  Append
+              ->  Seq Scan on d1 d_1
+              ->  Seq Scan on d2 d_2
+        ->  Hash
+              ->  Seq Scan on p
+-- EXPLAIN
+
+> CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % %', TG_TABLE_NAME, OLD, NEW; RETURN COALESCE(NEW, OLD); END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t1 BEFORE UPDATE OR DELETE ON d FOR EACH ROW EXECUTE FUNCTION tf()
+-- CREATE TRIGGER
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO d USING (SELECT k, v, 6/(v-2) AS w FROM p) x ON x.k=d.k WHEN MATCHED AND x.k > 5 THEN UPDATE SET v = x.v WHEN MATCHED THEN DELETE
+NOTICE 00000: d1 (3,0,5) <NULL>
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+NOTICE 00000: d1 (4,0,5) <NULL>
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+NOTICE 00000: d1 (5,0,5) <NULL>
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+NOTICE 00000: d1 (6,0,5) (6,2,5)
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+NOTICE 00000: d2 (5,0,7) (5,3,7)
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+NOTICE 00000: d2 (5,0,8) (5,0,8)
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+NOTICE 00000: d2 (5,0,9) (5,1,9)
+CONTEXT: PL/pgSQL function tf() line 1 at RAISE
+-- MERGE 7
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET client_min_messages = error
+-- SET
+
+> DROP OWNED BY a365_mr
+-- DROP OWNED
+
+> DROP ROLE a365_mr
+-- DROP ROLE
+
+> DROP SCHEMA a365_mu CASCADE
+-- DROP SCHEMA
+

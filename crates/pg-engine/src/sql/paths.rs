@@ -5711,17 +5711,8 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
                     }
                 }
             }
-            // (Members' own target lists: theirs over the same row; row-level security
-            // checks over it.)
-            let rls = m.actions.iter().any(|a| match &a.cmd {
-                crate::sql::plan::MergeCmd::Update { rls_existing, rls_new, .. } => !rls_existing.is_empty() || !rls_new.is_empty(),
-                crate::sql::plan::MergeCmd::Delete { rls_existing } => !rls_existing.is_empty(),
-                crate::sql::plan::MergeCmd::Insert { rls_new, .. } => !rls_new.is_empty(),
-                crate::sql::plan::MergeCmd::Nothing => false,
-            });
-            if !m.members.is_empty() || m.route.is_some() || rls || !m.rules.rls_checks.is_empty() {
-                n.iter_mut().for_each(|x| *x = true);
-            }
+            // (A member's actions read what the parent's do of the source; row-level security checks and partition
+            // routing read the target's row, the one there or the new one.)
             vec![n]
         }
         _ => Vec::new(),
