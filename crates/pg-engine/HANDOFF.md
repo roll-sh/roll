@@ -50973,3 +50973,6 @@ The first plan that asked for a GIN index's pages after a restart read the whole
 (`kept.rs`, key 0x2d, valid only with the marker, used once) and registered with the commit watch before any session writes (`amkeep::gin_restore`), so that later commits go into it as ever. At the close the models take the commits no plan
 had asked about (`catch_up`, indexes on columns only: no function runs for a close); one that can't isn't kept. What the build read (`RelFiles::gin_built`) isn't kept, so a VACUUM after the restart drops a model with a pending list
 (`gin_list_emptied`), and the next plan makes it from the rows, with no fewer pages than the file had (it is still smaller than 18.6's, whose tree grew by splits: 47 for 71 pages). GiST's models have entries, and aren't kept. Test: models_kept::a_gin_indexs_pages_outlive_a_clean_restart.
+
+- ALTER TABLE ONLY .. ADD PRIMARY KEY, WITHOUT OVERLAPS too, refuses a child whose key column may be NULL, an inheriting table as a partition (`children_not_null`). A GiST exclusion constraint's entries are keyed by the sort key under a nondeterministic
+  collation (index key format 6): before, each new row was compared with the whole table. Golden a371_only_primary_key.
