@@ -408,10 +408,9 @@ impl Budget {
             return Err(Full::Database);
         }
         let Some(owner) = sum(owner).filter(|n| *n <= owners) else { return Err(Full::Owner) };
-        if sum(h.all.node).is_none_or(|n| n > self.part(owner)) {
+        if sum(h.node).is_none_or(|n| n > self.part(owner)) {
             return Err(Full::Node);
         }
-        h.count(who, n, spare);
         Ok(())
     }
 
