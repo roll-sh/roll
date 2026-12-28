@@ -301,7 +301,7 @@ impl Typing<'_> {
                 (above.by, below.by) = (As::Real, As::Real);
             }
             let no_number = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1);
-            last_first = no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
+            last_first = matches!(high.kind, ExprKind::Refused(_)) || no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
             if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e)) {
                 let bad = [&low, &high].into_iter().find(|e| no_number(e)).map(|e| match &e.kind {
                     ExprKind::Const(v) => String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned(),
@@ -603,6 +603,8 @@ impl Typing<'_> {
     }
 
     pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
+        // One that doesn't fit ends a change whatever else is in the list: it's looked at first.
+        list.sort_by_key(|e| !matches!(e.kind, ExprKind::Refused(_)));
         // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
         let known = |e: &&Expr| !matches!(e.kind, ExprKind::Const(Value::Null));
         let all = |f: fn(&Expr) -> bool| list.iter().filter(known).all(f);

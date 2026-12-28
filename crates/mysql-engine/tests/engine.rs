@@ -2336,6 +2336,27 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
             wrong += &format!("a warning: {said}\n");
         }
     }
+    // A change ends when a row gets to a date, a time or bits that are none, and not before; at once for what is no number.
+    c.run("CREATE TABLE q (id INT PRIMARY KEY, n INT, d DATE, ti TIME, b BIT(8), k INT); INSERT INTO q VALUES (1, 1, '2024-01-01', '00:00:01', 1, 0), (2, 5, '2024-02-29', '10:00:00', 5, 0); CREATE TABLE qe LIKE q; CREATE TABLE qk LIKE q; ALTER TABLE qk ADD KEY (d), ADD KEY (ti); INSERT INTO qk SELECT * FROM q").await;
+    for column in ["d", "ti", "b", "n"] {
+        for (at, rows, empty) in [
+            ("{c} = ?", false, true), ("{c} <> ?", false, true), ("id = 9 AND {c} <> ?", true, true), ("{c} <> ? AND id = 9", true, true), ("id = 1 OR {c} <> ?", false, true), ("id > 0 OR {c} <> ?", true, true), ("IF(id > 0, 1, {c} <> ?)", true, true), ("{c} NOT BETWEEN '2024-01-01' AND ?", false, true),
+        ] {
+            if column == "b" && at.contains("BETWEEN") {
+                continue;
+            }
+            for (table, passes) in [("q", rows), ("qk", rows), ("qe", empty)] {
+                let sql = format!("UPDATE {table} SET k = k WHERE {}", at.replace("{c}", column));
+                let said = c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING @x")).await;
+                if said.lines().last().is_some_and(|l| l.starts_with("1292 ")) != (column == "n" || !passes) {
+                    wrong += &format!("{sql}: {said}\n");
+                }
+            }
+        }
+    }
+    if !c.run("PREPARE p FROM \"UPDATE q SET k = k WHERE d IN ('2024-01-01', ?)\"; EXECUTE p USING @x").await.lines().last().is_some_and(|l| l.starts_with("1292 ")) {
+        wrong += "a list that has the row's date and one that is none\n";
+    }
     // One too small for a decimal isn't 0.
     if c.run("SET @tiny = 1e-320; PREPARE p FROM 'SELECT 1 FROM k WHERE id - 1 = ? OR id = ?'; EXECUTE p USING @tiny, @tiny").await.contains('1') {
         wrong += "1e-320 is 0\n";
