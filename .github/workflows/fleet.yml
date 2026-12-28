@@ -35,3 +35,15 @@ jobs:
           name: fleet-logs
           path: ${{ runner.temp }}/fleet/fleet.log
           if-no-files-found: ignore
+  databases:
+    # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
+    # confine.rs), and everything before this ran on x86-64: the fleet is arm64.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control

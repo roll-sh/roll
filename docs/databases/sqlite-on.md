@@ -1,0 +1,160 @@
+# Switching roll sqlite on
+
+The steps for the day, in their order, each with its check and its way back. **None of it is done.** What must be true
+before is in [switching-on.md](switching-on.md). This page is for roll sqlite alone: roll mysql needs a port of its own.
+
+What is prepared, and does nothing until somebody applies it (a merge doesn't: the pipeline touches neither the stack nor DNS):
+
+- `deploy/cloud/aws/roll-cloud.yaml`: the bucket's rule for unfinished uploads, and the parameter `Sqlite` (`false` by default), which
+  adds `sqlite` to `ROLL_PRODUCTS`. A rule of the template refuses `Sqlite=true` with instances that are too small.
+- `deploy/cloud/cloudflare/zones.json`: the record `*.sqlite.us-east-1.roll.sh`.
+- `.github/workflows/fleet.yml`: the job `databases`, the tests of what confines a tenant's SQL on arm64.
+
+roll sqlite needs no port, security group, listener or right of its own: its clients come in on 443, and the nodes' role may
+already end uploads and write under the whole bucket.
+
+## To decide first
+
+1. **Larger instances, about twice the price.** rolld refuses to start with roll sqlite on less than 8 GB, and the template's
+   nodes have 4 (t4g.medium). Three t4g.large are about $150 a month instead of $75 (list prices from memory, to be checked).
+   `ROLL_DATABASES_ON_SMALL_NODES` would start it on 4 GB. It's there for trying things out: don't use it here.
+2. **It's open to everybody at once.** There is no trial for roll's admins alone, as roll postgres has. Once a node runs
+   it, the Add menu shows it to every signed-in person, and tokens for every product (`*`) may use it.
+3. **Connections to the system database.** A node has 7 for all products (`SystemDbConnections`), 3 or 4 for each process during a
+   swap. roll sqlite looks each request's token up there. How much that takes from the others hasn't been measured on the
+   fleet. A larger `max_connections` at the provider is wanted for other reasons too (deploy/cloud/README.md, "Deploy status").
+
+## 0. Before: nothing changes yet
+
+| What | How it's checked |
+| --- | --- |
+| The security review is done, and the release that is to be switched on is on every node and settled | `deploy/cloud/deploy.sh status`: the same commit on each, no deploy under way |
+| Workers start and are confined on arm64. **Everything so far ran on x86-64** | `gh workflow run fleet.yml --ref <branch>`, then the job `databases` is green |
+| No owner is called `sqlite` | `https://roll.sh/sqlite` is a 404 |
+| Tokens with `*` are announced in the changelog | [switching-on.md](switching-on.md), "Who can reach them from that day" |
+| The stack's parameters of today are written down: the way back needs them | `aws cloudformation describe-stacks --region us-east-1 --stack-name roll-cloud --query 'Stacks[0].Parameters'` |
+| So are the bucket's rules | `aws s3api get-bucket-lifecycle-configuration --bucket <bucket>` |
+| Nothing else waits in the template | the change set of step 1 shows it |
+
+Then pause deploys, and let one that runs finish: `gh workflow disable deploy.yml`.
+
+## 1. The bucket's rule, and larger nodes
+
+One stack update. `NodeMemory` makes the nodes move: a task that asks for 6 GB fits no instance of today, so for each
+one the capacity provider starts a larger instance, and the old one goes once it's empty. `MaxInstances` must leave room for that
+(at least `MaxNodes + 2`).
+
+```sh
+update() {
+  aws cloudformation deploy --region us-east-1 --stack-name roll-cloud \
+    --template-file deploy/cloud/aws/roll-cloud.yaml --capabilities CAPABILITY_NAMED_IAM \
+    --s3-bucket roll-cloud-templates-<account> --s3-prefix roll-cloud \
+    --parameter-overrides ImageTag=$(deploy/cloud/deploy.sh current) "$@"
+}
+LARGE="InstanceType=t4g.large InstanceType2=m6g.large InstanceType3=m7g.large NodeMemory=6144"
+update $LARGE --no-execute-changeset      # prints the command that shows the change set
+update $LARGE
+```
+
+**Read the change set before the second command.** Expected: `DataBucket` modified with `Replacement: False`, the Auto Scaling group,
+the node's task definition, the two services, and the templates of isolated work if their image is another. If it replaces or
+removes the bucket, the table, the key or the load balancer, stop.
+
+Checks:
+
+- The rule is there, and every rule of step 0 still is: the command of
+  [switching-on.md](switching-on.md), "The bucket's rule for unfinished uploads".
+- Each instance is a large one, and there are as many as before:
+
+  ```sh
+  aws ec2 describe-instances --region us-east-1 --filters Name=tag:Name,Values=roll-cloud-node Name=instance-state-name,Values=running \
+    --query 'Reservations[].Instances[].[InstanceId,InstanceType,Placement.AvailabilityZone]' --output table
+  ```
+- `deploy/cloud/deploy.sh status` is healthy, and every alarm is OK. Give it an hour before step 3.
+
+**Back:** `update` with the instance types and `NodeMemory` that were written down. The bucket's rule can stay: it touches nothing but
+unfinished uploads under `dblog/t/sqlite/`.
+
+## 2. The DNS record
+
+```sh
+export CLOUDFLARE_API_TOKEN=<the apply token>
+node deploy/cloud/cloudflare/apply.mjs --dry-run --stack roll-cloud
+node deploy/cloud/cloudflare/apply.mjs --stack roll-cloud
+```
+
+**The second command applies everything that the first one lists**, not only this record. A cache rule for roll.sh was still
+waiting there on 2026-12-20. Expected is `+ *.sqlite.us-east-1.roll.sh`, and nothing else that nobody decided.
+
+Check: `dig +short anything.sqlite.us-east-1.roll.sh` answers what `origin.us-east-1.roll.sh` does.
+
+**Back:** take the line out of `zones.json` and apply again. It does no harm while roll sqlite is off: the name leads to the edge,
+which has no certificate for it.
+
+## 3. The switch
+
+```sh
+update Sqlite=true --no-execute-changeset
+update Sqlite=true
+```
+
+Expected in the change set: the node's task definition and its services, nothing else. The nodes are replaced one at a time, **without a
+canary**. A node that doesn't start ends the update by itself: ECS puts the task definition before it back, and so do the
+deploy's alarms. For these minutes some nodes run it and some don't, so `/v1/sqlite` may answer 404: try nothing before all do.
+
+Checks, in this order:
+
+1. `curl -s https://api.roll.sh/v1/info` names `sqlite`, asked twenty times (another node may answer each time).
+2. The certificate, ordered by the first node that runs it. It takes some minutes, and from then on public logs show the names
+   `*.sqlite.us-east-1.roll.sh` **and `*.mysql.us-east-1.roll.sh`**: they're on one certificate.
+
+   ```sh
+   openssl s_client -connect x.sqlite.us-east-1.roll.sh:443 -servername x.sqlite.us-east-1.roll.sh </dev/null 2>/dev/null \
+     | openssl x509 -noout -ext subjectAltName -enddate
+   ```
+
+   In the nodes' log: `edge: ordering a certificate`, then `edge: certificate installed`, with `set=databases`. If it isn't there after
+   ten minutes, the log says why (`edge: certificate sync failed`). The other certificates aren't touched by that.
+3. A database of our own, in a project of our own:
+
+   ```sh
+   roll sqlite create switch-test
+   roll sqlite query switch-test "CREATE TABLE t (a INTEGER)"
+   roll sqlite query switch-test "INSERT INTO t VALUES (41), (1)"
+   roll sqlite query switch-test "SELECT sum(a) FROM t"          # 42
+   ```
+
+   Then the same `SELECT` with a libSQL client on the database's URL, from outside. A 503 `unavailable` means that no worker starts:
+   go back.
+4. The same `SELECT` after twenty minutes without use: it wakes. Then `roll sqlite restore switch-test --at 10m`, and
+   `roll sqlite delete switch-test --forever`.
+5. After an hour: every alarm is OK, `StoreWait` (README.md, "What to watch") is some milliseconds, no line says
+   `what is stored of it is damaged`, and the latency of the other products is as before.
+
+**Back, at any time:** `update Sqlite=false`. The nodes are replaced one at a time as before.
+
+- Nothing is deleted. Databases keep their data, cards stay on their projects, and `/v1/sqlite` answers 404. **Whoever uses one
+  can't reach it until it's on again**, so with customers on it this is for an emergency only.
+- While it's off nothing is purged from the trash, collected or billed. That goes on when it's on again.
+- The certificate isn't renewed while it's off. It's ordered anew when it's on again.
+- **Never go back to a build before #3313** once a project has a card of a database: that build can't read anybody's list of
+  projects ([switching-on.md](switching-on.md), "No way back behind the merge").
+
+## 4. Afterwards
+
+1. Turn deploys on again: `gh workflow enable deploy.yml`. Watch the first one: it's a swap, with two rolld on one node, which
+   roll sqlite has done on one machine and never on the fleet.
+2. The two alarms of README.md, "What to watch", into `deploy/cloud/aws/roll-alerts.yaml`, and that stack updated.
+3. The docs that say it isn't on roll.sh: `docs/sqlite/README.md`, and `docs/cloud/README.md` under "Hostnames", "Ownership
+   keys", "Products" and "Node settings".
+4. `UNRELEASED` in the Add menu (`components/workspace/add/items.ts`), for `sqlite`.
+5. **Not without a change: `Product::UNRELEASED`.** Once `sqlite` is out of it, every rolld whose `ROLL_PRODUCTS` isn't set runs roll
+   sqlite, and **one with less than 8 GB then refuses to start**. It has to leave the product out there, and say so, first.
+
+## What this rests on
+
+- Tried on 2026-12-28: rolld with roll sqlite in a Docker container with the fleet's user (uid 10001), Docker's own seccomp profile
+  and no added rights, on x86-64. Its workers start, have their own filter besides Docker's, and answer.
+- `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
+- **Not tried:** anything on AWS. No change set was made, and the stack's parameters of today weren't read (the sign-in had
+  expired), so step 0 comes first. Neither were arm64, the certificate's order for these names, and a swap with roll sqlite on the fleet.

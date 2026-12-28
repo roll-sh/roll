@@ -1,7 +1,8 @@
 # Before roll sqlite and roll mysql are switched on
 
 A list for the day `ROLL_PRODUCTS` on the fleet names `sqlite` or `mysql`. Until then a node has nothing of
-them (README.md). None of it is done by the merge itself.
+them (README.md). None of it is done by the merge itself. The steps for roll sqlite, one after the other, with their checks and the
+way back: [sqlite-on.md](sqlite-on.md).
 
 ## No way back behind the merge
 
@@ -30,7 +31,8 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
   `deploy/cloud/aws/roll-cloud.yaml`, its security groups, and the container's port mappings.
 - It joins the listeners that two processes of a node share while one takes over from the other
   (`rolld supervise`): try a swap with MySQL clients connected.
-- Nodes need 8 GB, and the room of README.md, "What a node needs". None of it was tried on an instance.
+- Nodes need 8 GB, **and rolld doesn't start on less** (the template's have 4), and the room of README.md, "What a node needs".
+  None of it was tried on an instance, nor on arm64, which the fleet is.
 
 ## The bucket's rule for unfinished uploads
 
@@ -39,7 +41,7 @@ that nothing lists, nothing collects and everybody pays for ([production-bucket.
 
 - The rule: end unfinished uploads after **one day**, **only under `dblog/t/sqlite/`**. Never for the whole bucket:
   customers of roll storage hold uploads open in it for as long as they like. It goes beside the bucket's other rules in
-  `deploy/cloud/aws/roll-cloud.yaml`. Don't set it with `put-bucket-lifecycle-configuration`: that replaces all of the
+  `deploy/cloud/aws/roll-cloud.yaml`, where it is written and applied with the stack's next update. Don't set it with `put-bucket-lifecycle-configuration`: that replaces all of the
   bucket's rules by those it's given.
 - Check that it's set. This only reads:
 
@@ -70,7 +72,8 @@ databases such a token can make is its account's limit (below).
 
 `*.sqlite.<region>.<domain>` and `*.mysql.<region>.<domain>` are a certificate of their own (`databases` in
 `Hostnames::cert_sets`), ordered as soon as a node of the edge runs one of the two. Public logs then show both
-names for good, so the first deploy that names a product announces it. It needs both names' DNS records.
+names for good, so the first deploy that names a product announces it. The order needs no address records: nodes prove
+the names by TXT records that they write themselves.
 
 ## Names
 
