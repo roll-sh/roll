@@ -5196,10 +5196,33 @@ pub fn pseudo_constant(e: &Expr) -> bool {
     !vars
 }
 
-/// Whether equality `d` with a constant leaves one value to an order or a grouping under the collation `own` names, the operand's:
-/// not where it takes other strings for equal and they don't.
-pub(crate) fn fixes_order(d: &crate::sql::func::FuncDef, own: impl FnOnce() -> Option<String>) -> bool {
-    d.coll.as_ref().is_none_or(|c| c.deterministic || own().as_deref() == Some(c.name.as_str()))
+/// Whether equality `d` of `operand` with a constant leaves one value to `key`, the operand but for relabelings, which is ordered,
+/// grouped or kept unique under the collation `own` names: not where it takes other values for equal than the key does, under its
+/// collation or as the comparison of another type (`t::bpchar = 'x'` holds for `x` and `x ` of a text column).
+pub(crate) fn fixes_key(d: &crate::sql::func::FuncDef, operand: &Expr, key: &Expr, own: impl FnOnce() -> Option<String>) -> bool {
+    let bpchar = |e: &Expr| matches!(e.ty(), DataType::Bpchar(_));
+    (!bpchar(operand) || bpchar(key)) && d.coll.as_ref().is_none_or(|c| c.deterministic || own().as_deref() == Some(c.name.as_str()))
+}
+
+/// Whether operand `e` is a value of another string type compared as a bpchar, without its trailing spaces.
+pub(crate) fn blank_trims(e: &Expr) -> bool {
+    let mut of = e;
+    loop {
+        of = match of {
+            Expr::Relabel(x, _) | Expr::Collate(x, ..) | Expr::CoerceToDomain(x, _) => x,
+            Expr::Cast(x, from, ..) if from.is_string() => x,
+            _ => break,
+        };
+    }
+    matches!(e.ty(), DataType::Bpchar(_)) && !matches!(of.ty(), DataType::Bpchar(_))
+}
+
+/// The collation, by name, the key column `c` of an index of `t` compares under. None: the default.
+pub(crate) fn key_column_collation(t: &Table, c: &crate::catalog::IndexColumn) -> Option<String> {
+    c.collation.clone().or_else(|| match c.key {
+        crate::catalog::IndexKey::Column(i) => t.columns.get(i).and_then(|c| c.collation.clone()),
+        crate::catalog::IndexKey::Expr(_) => None,
+    })
 }
 
 /// The collation, by name, `e` over `plan`'s output derives. None: the default, or not known.
@@ -5227,10 +5250,13 @@ pub fn fixed_columns(plan: &Plan) -> Vec<usize> {
                     },
                     _ => None,
                 };
-                if let Some(i) = col(&args[0]).filter(|_| pseudo_constant(&args[1])).or_else(|| col(&args[1]).filter(|_| pseudo_constant(&args[0])))
-                    && fixes_order(d, || own(i))
-                {
-                    out.push(i);
+                for (x, k) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+                    if let Some(i) = col(x).filter(|_| pseudo_constant(k))
+                        && !blank_trims(x)
+                        && fixes_key(d, x, x, || own(i))
+                    {
+                        out.push(i);
+                    }
                 }
             }
             _ => {}
@@ -5293,7 +5319,7 @@ fn expr_fixed(plan: &Plan, e: &Expr) -> bool {
                         && !args.iter().any(|a| matches!(a, Expr::Collate(..)))
                         && ((pseudo_constant(&args[1]) && args[0].same_as(e))
                             || (pseudo_constant(&args[0]) && args[1].same_as(e)))
-                        && fixes_order(d, || derived_over(input, e))
+                        && fixes_key(d, e, e, || derived_over(input, e))
                     {
                         return true;
                     }

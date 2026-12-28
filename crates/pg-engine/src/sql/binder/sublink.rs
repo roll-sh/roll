@@ -2111,11 +2111,12 @@ fn reduce_unique(cat: &Catalog, j: Plan) -> Plan {
     else {
         return j;
     };
-    let mut fixed: Vec<usize> = Vec::new();
+    // (Each with the equality with a constant that fixes it; None: the join's does.)
+    let mut fixed: Vec<(usize, Option<(Arc<crate::sql::func::FuncDef>, Expr)>)> = Vec::new();
     if let (Some((_, rk)), Plan::Scan(s)) = (&hash, &*right) {
         for e in rk {
             if let Expr::Col(c, _) = e {
-                fixed.push(*c);
+                fixed.push((*c, None));
             }
         }
         if let Some(f) = &s.filter {
@@ -2130,7 +2131,7 @@ fn reduce_unique(cat: &Catalog, j: Plan) -> Plan {
                         if let Expr::Col(c, _) = a
                             && super::optimize::pseudo_constant(b)
                         {
-                            fixed.push(*c);
+                            fixed.push((*c, Some((d.clone(), a.clone()))));
                         }
                     }
                 }
@@ -2144,10 +2145,12 @@ fn reduce_unique(cat: &Catalog, j: Plan) -> Plan {
                 .iter()
                 .chain(t.pkey_index.and_then(|o| cat.index(o)))
                 .any(|ix| {
-                    cat.proves_unique(t, ix)
-                        && ix.columns.iter().all(|c| {
-                            matches!(c.key, crate::catalog::IndexKey::Column(k) if fixed.contains(&k))
-                        })
+                    // (The index has to take for equal what the clause does, IndexCollMatchesExprColl.)
+                    let by = |c: &crate::catalog::IndexColumn, k: usize| {
+                        let own = || super::optimize::key_column_collation(t, c);
+                        fixed.iter().any(|(i, eq)| *i == k && eq.as_ref().is_none_or(|(d, e)| super::optimize::fixes_key(d, e, e, own)))
+                    };
+                    cat.proves_unique(t, ix) && ix.columns.iter().all(|c| matches!(c.key, crate::catalog::IndexKey::Column(k) if by(c, k)))
                 })
         }
         _ => false,
