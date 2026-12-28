@@ -468,8 +468,8 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 
 **Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
-of the last fraction of a second (for their plan), of that owner's database that had the least, and there who has waited
-longest. So a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
@@ -496,6 +496,16 @@ who fills the node gets fewer point reads done than without all this: on arm64 1
 3.6% with 1,000, on x86-64 1.0 and 1.4% (medians of 40 pairs of runs on five machines each, three measurements on arm64 and
 one on x86-64, most of them with working time counted too). Measurements of the same code differ by 1 to 2% on arm64. Of long statements it's about as many; four at once were 3 to
 4% fewer in one measurement, whose runs differed by more than that.
+
+Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
+customer's join takes 1.05 to 1.12 times as long as its fair share of two processors would let it, beside six such customers
+and beside thirty (x86-64 and arm64, medians of six runs; the node held to two processors, as the fleet's nodes have, and its
+clients on two others).
+
+**Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
+customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
+the node. Where everybody only sleeps in their places, so that processors play no part, a statement has about 0.8 of its share
+with two, four and eight places.
 
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:

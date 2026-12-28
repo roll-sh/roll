@@ -2,9 +2,18 @@
 //! there, and without this the share of each follows how many statements it has at work.
 //!
 //! **Places.** Work that takes long needs a place while it computes, and there are as many as cores. A statement has one
-//! for a slice of a few milliseconds ([`Gate`], [`Timed`]); then the next goes in: of the owner who had the least lately,
+//! for a slice of a few milliseconds ([`Gate`], [`Timed`]); then the next goes in: of the owner who had the least,
 //! for their plan, of that owner's database that had the least, and there who has waited longest. Nobody has to share
 //! with somebody who wants nothing, so one owner alone has all of them.
+//!
+//! **The least** ([`Line`]) is of all they had since somebody waits for places. Nothing of it is forgotten meanwhile: what counted
+//! less after a while would count for nothing after a long round, and then each has as many turns as the others and not as much
+//! time. When nobody has waited for a moment, nobody was kept from anything, and all begin anew. And who comes back after a rest
+//! begins where the last one stood who was let in: they haven't saved up anything, or ten who come back at once would keep
+//! everybody else waiting. What they had too much stays.
+//!
+//! What runs counts from when it was let in, or whoever asks for many places at once would have all before the first one's time is
+//! known.
 //!
 //! **Small work needs none.** The first [`FREE`] of a command run at once, unless its owner had more than a quarter of a
 //! core lately ([`HEAVY`]): or many short statements would get around it. While nobody else asks for anything ([`ALONE`])
@@ -51,6 +60,10 @@ const HALF: Duration = Duration::from_millis(200);
 const HEAVY: f32 = 72_000.0;
 /// Who had nobody beside them for so long, in milliseconds, is alone.
 const ALONE: u32 = 10_000;
+/// So much more than who was let in last, in microseconds, may somebody be owed who always asks.
+const OWED: f64 = 2_000_000.0;
+/// Who neither computed nor waited for so long since they were let in has rested. And when nobody waited for so long, all begin anew.
+const REST: Duration = Duration::from_millis(50);
 /// Less than this is nothing.
 const NOTHING: f32 = 100.0;
 
@@ -60,6 +73,112 @@ const EXACT: Duration = Duration::from_millis(1);
 const TOLD: Duration = Duration::from_secs(1);
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// What somebody had: in all, and lately.
+#[derive(Default)]
+struct Had {
+    /// Microseconds.
+    all: AtomicU64,
+    lately: Lately,
+}
+
+impl Had {
+    fn add(&self, more: Duration, now: Instant) {
+        self.all.fetch_add(more.as_micros() as u64, Relaxed);
+        self.lately.add(more, now);
+    }
+}
+
+/// Where somebody stands among others: whose number is the least is next.
+#[derive(Default)]
+struct Line {
+    had: Arc<Had>,
+    /// How much of `had` is in `at`.
+    seen: u64,
+    at: f64,
+    /// When it was let in last, and what it had by then.
+    let_in: Option<(Instant, u64)>,
+    /// Which beginning `at` is from.
+    era: u64,
+    /// So many of its places aren't counted yet, and the sum of since when, in microseconds since [`EPOCH`].
+    open: f64,
+    began: f64,
+}
+
+fn micros(at: Instant) -> f64 {
+    at.saturating_duration_since(*EPOCH).as_secs_f64() * 1e6
+}
+
+impl Line {
+    /// As whoever was let in last.
+    fn new(at: f64) -> Line {
+        Line { at, ..Line::default() }
+    }
+
+    /// With what it had since the last look; it is to have `percent` of what others have.
+    fn look(&mut self, percent: u8) -> f64 {
+        let all = self.had.all.load(Relaxed);
+        self.at += all.wrapping_sub(self.seen) as f64 * 100.0 / f64::from(percent.max(1));
+        self.seen = all;
+        self.at
+    }
+
+    /// What isn't counted yet, too.
+    fn with_open(&self, at: f64, percent: u8, now: Instant) -> f64 {
+        at + (self.open * micros(now) - self.began).max(0.0) * 100.0 / f64::from(percent.max(1))
+    }
+
+    /// A place of its isn't counted since `was`, and from here on since `from`; `None`: it has none.
+    fn counted(&mut self, was: Option<Instant>, from: Option<Instant>) {
+        for (at, n) in [(was, -1.0), (from, 1.0)] {
+            if let Some(at) = at {
+                self.open += n;
+                self.began += n * micros(at);
+            }
+        }
+        // (No rounding stays.)
+        if self.open < 0.5 {
+            (self.open, self.began) = (0.0, 0.0);
+        }
+    }
+
+    /// Where it stands, unless all have begun anew since then: `last` is where the last one stood who was let in.
+    fn stands(&mut self, percent: u8, last: f64, era: u64, now: Instant) -> f64 {
+        self.look(percent);
+        if self.era != era {
+            // (What runs counts from here on: when it's over all of it is added, and this makes up for that.)
+            (self.at, self.era, self.let_in) = (last - self.with_open(0.0, percent, now), era, None);
+        }
+        self.at
+    }
+
+    /// Where it stands by now, if it waits: then it isn't from before.
+    fn stands_now(&mut self, percent: u8, now: Instant) -> f64 {
+        let at = self.look(percent);
+        self.with_open(at, percent, now)
+    }
+
+    /// And if it may be from before.
+    fn stands_in(&mut self, percent: u8, last: f64, era: u64, now: Instant) -> f64 {
+        let at = self.stands(percent, last, era, now);
+        self.with_open(at, percent, now)
+    }
+
+    /// It asks, and doesn't wait yet.
+    fn asks(&mut self, percent: u8, last: f64, era: u64, now: Instant) {
+        let at = self.stands(percent, last, era, now);
+        let rested = self.let_in.is_none_or(|(then, had)| now.saturating_duration_since(then) > Duration::from_micros(self.seen.wrapping_sub(had)) + REST);
+        self.at = at.max(if rested { last } else { last - OWED } - self.with_open(0.0, percent, now));
+    }
+
+    /// It is let in. Where it stands.
+    fn goes(&mut self, percent: u8, now: Instant) -> f64 {
+        let at = self.stands_now(percent, now);
+        self.let_in = Some((now, self.seen));
+        self.counted(None, Some(now));
+        at
+    }
+}
 
 /// What somebody had lately, in microseconds of work. Two that add at once may lose one of the two: it's no bill.
 #[derive(Default)]
@@ -106,6 +225,15 @@ impl std::fmt::Debug for Cores {
     }
 }
 
+/// Somebody has it.
+#[derive(Clone, Copy)]
+struct Place {
+    /// When the runtime had its turn before that.
+    turn: Instant,
+    /// Since when what is done with it isn't in what its owner had. `None`: that is told by itself.
+    counted: Option<Instant>,
+}
+
 struct State {
     /// Places that nobody has: when the runtime last had its turn before them, and since when they are free. Those where
     /// it has its turn now aren't here. Whenever one is, there are at least as many of those as wait.
@@ -114,19 +242,30 @@ struct State {
     owners: HashMap<Arc<str>, Owner>,
     /// Those of them who wait: they are few, and who is connected may be many.
     asking: HashSet<Arc<str>>,
+    /// Where the last owner stood who was let in from those who waited.
+    last: f64,
+    /// So many places somebody has.
+    held: usize,
+    /// Since when nobody waits for one that somebody has, if nobody does, and how often all have begun anew. (Who waits only for
+    /// the runtime's turn isn't kept from anything.)
+    calm: Instant,
+    short: bool,
+    era: u64,
     /// Somebody looks after those who aren't there any more.
     sweeping: bool,
 }
 
 struct Owner {
-    had: Arc<Lately>,
+    line: Line,
     percent: u8,
     databases: HashMap<Arc<str>, Database>,
     asking: HashSet<Arc<str>>,
+    /// Where the last of its databases stood.
+    last: f64,
 }
 
 struct Database {
-    had: Arc<Lately>,
+    line: Line,
     /// Connections and the like.
     users: usize,
     waiting: VecDeque<Arc<Ask>>,
@@ -137,8 +276,7 @@ struct Ask(Mutex<Asked>);
 
 enum Asked {
     Waits(Waker),
-    /// And when the runtime last had its turn before it.
-    Has(Instant),
+    Has(Place),
     /// It isn't wanted any more.
     Gone,
 }
@@ -148,7 +286,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -168,15 +306,18 @@ impl Cores {
     /// For one connection, or whatever else does one thing after the other for `who`.
     pub fn runs(self: &Arc<Self>, who: &Who) -> Arc<Runs> {
         let mut state = self.state.lock();
-        let owner = state.owners.entry(who.owner.clone()).or_insert_with(|| Owner { had: Arc::default(), percent: who.percent, databases: HashMap::new(), asking: HashSet::new() });
+        let last = state.last;
+        let owner = state.owners.entry(who.owner.clone()).or_insert_with(|| Owner { line: Line::new(last), percent: who.percent, databases: HashMap::new(), asking: HashSet::new(), last: 0.0 });
+        // (What it had until now was for the plan before.)
+        owner.line.look(owner.percent);
         owner.percent = who.percent;
-        let database = owner.databases.entry(who.database.clone()).or_insert_with(|| Database { had: Arc::default(), users: 0, waiting: VecDeque::new() });
+        let database = owner.databases.entry(who.database.clone()).or_insert_with(|| Database { line: Line::new(owner.last), users: 0, waiting: VecDeque::new() });
         database.users += 1;
-        let had = [owner.had.clone(), database.had.clone()];
+        let had = [owner.line.had.clone(), database.line.had.clone()];
         drop(state);
         let mut owner = std::hash::DefaultHasher::new();
         who.owner.hash(&mut owner);
-        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, lately: had, now: Mutex::default(), tells: OnceLock::new() })
+        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default(), tells: OnceLock::new() })
     }
 
     /// Somebody waits for a place: who has one gives it back after a slice.
@@ -191,20 +332,34 @@ impl Cores {
 
     /// A place now, or in turn: then `ask` hears of it.
     /// `rested`: the runtime had its turn after that.
-    fn enter(self: &Arc<Self>, who: &Who, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Instant, Arc<Ask>> {
+    fn enter(self: &Arc<Self>, who: &Who, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Place, Arc<Ask>> {
         let now = Instant::now();
         let mut state = self.state.lock();
+        if state.waiting == 0 && now.saturating_duration_since(state.calm) > REST {
+            state.era += 1;
+        }
+        let (last, era) = (state.last, state.era);
+        let owner = state.owners.get_mut(&who.owner).expect("it is there as long as its runs are");
+        if owner.asking.is_empty() {
+            owner.line.asks(owner.percent, last, era, now);
+        }
+        let database = owner.databases.get_mut(&who.database).expect("as its owner");
+        if database.waiting.is_empty() {
+            database.line.asks(100, owner.last, era, now);
+        }
         // (Whoever took nothing for a while has let the runtime do what it wanted.)
         let place = state.free.pop().map(|(turn, since)| if now.saturating_duration_since(since) > RESTED { now } else { rested.map_or(turn, |r| r.max(turn)) });
         if state.waiting == 0
             && let Some(turn) = place
             && now.saturating_duration_since(turn) < ROUND
         {
-            return Ok(turn);
+            state.goes(&who.owner, &who.database, now);
+            return Ok(Place { turn, counted: Some(now) });
         }
+        state.short |= state.held >= self.places;
         let ask = Arc::new(Ask(Mutex::new(Asked::Waits(waker()))));
-        let owner = state.owners.get_mut(&who.owner).expect("it is there as long as its runs are");
-        owner.databases.get_mut(&who.database).expect("as its owner").waiting.push_back(ask.clone());
+        let owner = state.owners.get_mut(&who.owner).expect("as before");
+        owner.databases.get_mut(&who.database).expect("as before").waiting.push_back(ask.clone());
         owner.asking.insert(who.database.clone());
         state.asking.insert(who.owner.clone());
         state.waiting += 1;
@@ -214,9 +369,20 @@ impl Cores {
         Err(ask)
     }
 
-    /// A place is free again.
-    fn leave(self: &Arc<Self>, turn: Instant, now: Instant) {
-        self.next(self.state.lock(), turn, now);
+    /// `who` gives back a place.
+    fn leave(self: &Arc<Self>, who: &Who, place: Place, now: Instant) {
+        let mut state = self.state.lock();
+        state.counted(who, place.counted, None);
+        state.held -= 1;
+        self.next(state, place.turn, now);
+    }
+
+    /// Whether `who` keeps a place, as what it was used for is counted now: if nobody waits.
+    fn keeps(&self, who: &Who, place: &mut Place, now: Instant) -> bool {
+        let mut state = self.state.lock();
+        state.counted(who, place.counted, Some(now));
+        place.counted = Some(now);
+        state.waiting == 0
     }
 
     /// Whoever's turn it is has the place, unless it's the runtime's.
@@ -225,6 +391,8 @@ impl Cores {
             state.free.push((turn, now));
         } else if now.saturating_duration_since(turn) < ROUND {
             state.grant(turn, now);
+            // (Who still waits is kept from it now.)
+            state.short |= state.waiting > 0 && state.held >= self.places;
         } else {
             drop(state);
             self.pass();
@@ -236,7 +404,7 @@ impl Cores {
         let me = self.clone();
         let open = move || {
             let now = Instant::now();
-            me.leave(now, now);
+            me.next(me.state.lock(), now, now);
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => _ = runtime.spawn(async move {
@@ -256,11 +424,11 @@ impl Cores {
                 if let Some(d) = state.owners.get_mut(&who.owner).and_then(|o| o.databases.get_mut(&who.database)) {
                     d.waiting.retain(|a| !std::ptr::eq(&**a, ask));
                 }
-                state.one_less(&who.owner, &who.database);
+                state.one_less(&who.owner, &who.database, Instant::now());
             }
-            Asked::Has(turn) => {
+            Asked::Has(place) => {
                 drop(state);
-                self.leave(turn, Instant::now());
+                self.leave(who, place, Instant::now());
             }
             Asked::Gone => {}
         }
@@ -311,28 +479,66 @@ fn shrink<T>(map: &mut HashMap<Arc<str>, T>) {
 
 impl State {
     /// Whose turn it is of those who wait: the owner and the database.
-    fn first(&self, now: Instant) -> Option<(Arc<str>, Arc<str>)> {
-        let least = |of: &mut dyn Iterator<Item = (&Arc<str>, f32)>| of.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.clone());
-        let name = least(&mut self.asking.iter().filter_map(|n| self.owners.get(n).map(|o| (n, o.lately(now)))))?;
-        let owner = self.owners.get(&name)?;
-        let database = least(&mut owner.asking.iter().filter_map(|n| owner.databases.get(n).map(|d| (n, d.had.get(now)))))?;
+    fn first(&mut self, now: Instant) -> Option<(Arc<str>, Arc<str>)> {
+        let least = |of: &mut dyn Iterator<Item = (&Arc<str>, f64)>| of.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.clone());
+        let name = least(&mut self.asking.iter().filter_map(|n| self.owners.get_mut(n).map(|o| (n, o.line.stands_now(o.percent, now)))))?;
+        let Owner { asking, databases, .. } = self.owners.get_mut(&name)?;
+        let database = least(&mut asking.iter().filter_map(|n| databases.get_mut(n).map(|d| (n, d.line.stands_now(100, now)))))?;
         Some((name, database))
+    }
+
+    /// Whether these, who are the first of those who wait, had less than `who`, by `slice` at least.
+    fn is_next(&mut self, who: &Who, owner: &str, database: &str, slice: f64, now: Instant) -> bool {
+        let (last, era) = (self.last, self.era);
+        let mut of = |owner: &str| self.owners.get_mut(owner).map_or(0.0, |o| o.line.stands_in(o.percent, last, era, now));
+        if owner != &*who.owner {
+            return of(owner) + slice < of(&who.owner);
+        }
+        let Some(o) = self.owners.get_mut(owner) else { return false };
+        let last = o.last;
+        let mut of = |database: &str| o.databases.get_mut(database).map_or(0.0, |d| d.line.stands_in(100, last, era, now));
+        database != &*who.database && of(database) + slice < of(&who.database)
+    }
+
+    /// A place of `who` isn't counted since `was`, and from here on since `from`.
+    fn counted(&mut self, who: &Who, was: Option<Instant>, from: Option<Instant>) {
+        let Some(o) = self.owners.get_mut(&who.owner) else { return };
+        o.line.counted(was, from);
+        if let Some(d) = o.databases.get_mut(&who.database) {
+            d.line.counted(was, from);
+        }
+    }
+
+    /// This one is let in. Where it stands, and its database.
+    fn goes(&mut self, owner: &str, database: &str, now: Instant) -> Option<(f64, f64)> {
+        self.held += 1;
+        let o = self.owners.get_mut(owner)?;
+        Some((o.line.goes(o.percent, now), o.databases.get_mut(database)?.line.goes(100, now)))
     }
 
     /// A place for whoever's turn it is of those who wait.
     fn grant(&mut self, turn: Instant, now: Instant) {
         let Some((name, database)) = self.first(now) else { return };
         let Some(ask) = self.owners.get_mut(&name).and_then(|o| o.databases.get_mut(&database)).and_then(|d| d.waiting.pop_front()) else { return };
-        self.one_less(&name, &database);
+        // (Only here: whoever takes a free place may have had much more than those who come next.)
+        if let Some((at, of_database)) = self.goes(&name, &database, now)
+            && let Some(o) = self.owners.get_mut(&name)
+        {
+            (self.last, o.last) = (self.last.max(at), o.last.max(of_database));
+        }
+        self.one_less(&name, &database, now);
         // (Who goes takes its place in the queue along, under the same lock: this one is there.)
-        if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(turn)) {
+        if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, counted: Some(now) })) {
             waker.wake();
         }
     }
 
     /// One who waited for a place of `database` isn't in its queue any more.
-    fn one_less(&mut self, owner: &str, database: &str) {
+    fn one_less(&mut self, owner: &str, database: &str, now: Instant) {
         self.waiting -= 1;
+        if self.waiting == 0 && std::mem::take(&mut self.short) {
+            self.calm = now;
+        }
         let Some(o) = self.owners.get_mut(owner) else { return };
         if o.databases.get(database).is_none_or(|d| d.waiting.is_empty()) {
             o.asking.remove(database);
@@ -355,19 +561,14 @@ impl State {
 }
 
 impl Owner {
-    /// What it had, for its plan.
-    fn lately(&self, now: Instant) -> f32 {
-        self.had.get(now) * 100.0 / f32::from(self.percent.max(1))
-    }
-
     fn is_nothing(&self, now: Instant) -> bool {
-        self.databases.is_empty() && self.had.get(now) < NOTHING
+        self.databases.is_empty() && self.line.had.lately.get(now) < NOTHING
     }
 }
 
 impl Database {
     fn is_nothing(&self, now: Instant) -> bool {
-        self.users == 0 && self.had.get(now) < NOTHING
+        self.users == 0 && self.line.had.lately.get(now) < NOTHING
     }
 }
 
@@ -378,7 +579,7 @@ pub struct Runs {
     /// Its owner's name, as a number that isn't zero.
     owner: usize,
     /// What its owner had, and its database.
-    lately: [Arc<Lately>; 2],
+    had: [Arc<Had>; 2],
     now: Mutex<Now>,
     tells: OnceLock<Tells>,
 }
@@ -398,8 +599,7 @@ struct Now {
     work: Duration,
     /// Since `since`, what isn't.
     apart: Duration,
-    /// It has a place: when the runtime had its turn before that.
-    place: Option<Instant>,
+    place: Option<Place>,
     ask: Option<Arc<Ask>>,
     /// It asks for so many beside.
     beside: usize,
@@ -415,8 +615,8 @@ impl Drop for Runs {
         if let Some(ask) = now.ask {
             self.cores.forget(&self.who, &ask);
         }
-        if let Some(turn) = now.place {
-            self.cores.leave(turn, Instant::now());
+        if let Some(place) = now.place {
+            self.cores.leave(&self.who, place, Instant::now());
         }
         if let Some(tells) = self.tells.get()
             && !now.work.is_zero()
@@ -442,7 +642,7 @@ impl Runs {
     pub fn did(&self, worked: Duration) {
         let now = Instant::now();
         self.add(worked, now);
-        if self.lately[0].get(now) >= HEAVY {
+        if self.had[0].lately.get(now) >= HEAVY {
             self.asks();
         }
     }
@@ -453,7 +653,7 @@ impl Runs {
     }
 
     fn is_heavy_at(&self, now: Instant) -> bool {
-        !self.cores.alone(now) && self.lately[0].get(now) >= HEAVY
+        !self.cores.alone(now) && self.had[0].lately.get(now) >= HEAVY
     }
 
     /// Whether nobody but its owner asked for anything lately: then there is nobody to take turns with.
@@ -537,7 +737,7 @@ impl Runs {
     }
 
     fn add(&self, worked: Duration, at: Instant) {
-        self.lately.iter().for_each(|h| h.add(worked, at));
+        self.had.iter().for_each(|h| h.add(worked, at));
     }
 
     /// Its owner and its database had so much more, somewhere this doesn't see (another process, say). It takes no place.
@@ -555,8 +755,8 @@ impl Runs {
     fn pause(&self) {
         let (at, mut now) = (Instant::now(), self.now.lock());
         self.count(&mut now, at);
-        if let Some(turn) = now.place.take() {
-            self.cores.leave(turn, at);
+        if let Some(place) = now.place.take() {
+            self.cores.leave(&self.who, place, at);
         }
         let much = now.work >= TOLD;
         drop(now);
@@ -566,7 +766,7 @@ impl Runs {
     }
 
     /// The one way to a place.
-    fn enter(&self, now: &Now, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Instant, Arc<Ask>> {
+    fn enter(&self, now: &Now, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Place, Arc<Ask>> {
         debug_assert!(now.place.is_none() && now.ask.is_none(), "who has a place, or waits for one, asks for no other");
         self.cores.enter(&self.who, rested, waker)
     }
@@ -580,11 +780,11 @@ impl Runs {
         if let Some(ask) = &now.ask {
             let mut asked = ask.0.lock();
             match &mut *asked {
-                Asked::Has(turn) => {
-                    let turn = *turn;
+                Asked::Has(place) => {
+                    let place = *place;
                     *asked = Asked::Gone;
                     drop(asked);
-                    (now.place, now.ask) = (Some(turn), None);
+                    (now.place, now.ask) = (Some(place), None);
                     return true;
                 }
                 Asked::Waits(w) if !now.ends => {
@@ -609,7 +809,7 @@ impl Runs {
             return true;
         }
         match self.enter(&now, now.rested, waker) {
-            Ok(turn) => now.place = Some(turn),
+            Ok(place) => now.place = Some(place),
             Err(ask) => now.ask = Some(ask),
         }
         now.place.is_some()
@@ -621,9 +821,12 @@ impl Runs {
         {
             let (at, mut now) = (Instant::now(), self.now.lock());
             self.count(&mut now, at);
-            if self.cores.wanted()
-                && let Some(turn) = now.place.take() {
-                self.cores.leave(turn, at);
+            if let Some(mut place) = now.place.take() {
+                if self.cores.keeps(&self.who, &mut place, at) {
+                    now.place = Some(place);
+                } else {
+                    self.cores.leave(&self.who, place, at);
+                }
             }
         }
         self.told(TOLD);
@@ -657,15 +860,9 @@ impl Runs {
     /// Whether somebody waits for a place who had less than this one, by `slice` at least. (Who only looks for [`Cores::wanted`] gives
     /// its place back to whoever asks, and asks again: that shares by turns, and not by what each of them had.)
     pub fn yields(&self, slice: Duration) -> bool {
-        let (now, state) = (Instant::now(), self.cores.state.lock());
+        let (now, mut state) = (Instant::now(), self.cores.state.lock());
         let Some((owner, database)) = state.first(now) else { return false };
-        let slice = slice.as_secs_f32() * 1e6;
-        let of = |owner: &str| state.owners.get(owner).map_or(0.0, |o| o.lately(now));
-        if owner != self.who.owner {
-            return of(&owner) + slice < of(&self.who.owner);
-        }
-        let had = state.owners.get(&owner).and_then(|o| o.databases.get(&database)).map_or(0.0, |d| d.had.get(now));
-        database != self.who.database && had + slice < self.lately[1].get(now)
+        state.is_next(&self.who, &owner, &database, slice.as_micros() as f64, now)
     }
 
     /// A place for work on another thread, which is counted until it's dropped. A command that asks gives back its own.
@@ -687,17 +884,17 @@ impl Runs {
             now.place.take()
         };
         let mut asks = Asks(self, None);
-        if let Some(turn) = own {
-            self.cores.leave(turn, Instant::now());
+        if let Some(place) = own {
+            self.cores.leave(&self.who, place, Instant::now());
         }
-        let turn = std::future::poll_fn(|cx| {
+        let place = std::future::poll_fn(|cx| {
             if let Some(ask) = &asks.1 {
                 let mut asked = ask.0.lock();
                 return match &mut *asked {
-                    Asked::Has(turn) => {
-                        let turn = *turn;
+                    Asked::Has(place) => {
+                        let place = *place;
                         *asked = Asked::Gone;
-                        Poll::Ready(turn)
+                        Poll::Ready(place)
                     }
                     Asked::Waits(w) => {
                         w.clone_from(cx.waker());
@@ -708,7 +905,7 @@ impl Runs {
             }
             let entered = self.enter(&self.now.lock(), None, || cx.waker().clone());
             match entered {
-                Ok(turn) => Poll::Ready(turn),
+                Ok(place) => Poll::Ready(place),
                 Err(ask) => {
                     asks.1 = Some(ask);
                     Poll::Pending
@@ -717,7 +914,7 @@ impl Runs {
         })
         .await;
         drop(asks);
-        Beside { runs: self.clone(), turn, since: Some(Instant::now()) }
+        Beside { runs: self.clone(), place, since: Some(Instant::now()) }
     }
 }
 
@@ -745,7 +942,7 @@ impl Drop for Back<'_> {
 
 pub struct Beside {
     runs: Arc<Runs>,
-    turn: Instant,
+    place: Place,
     /// `None`: what was done with it is counted already.
     since: Option<Instant>,
 }
@@ -754,6 +951,7 @@ impl Beside {
     /// What is done with it is told as it's seen ([`Runs::had`]).
     pub fn uncounted(mut self) -> Self {
         self.since = None;
+        self.runs.cores.state.lock().counted(&self.runs.who, self.place.counted.take(), None);
         self
     }
 
@@ -778,7 +976,7 @@ impl Drop for Beside {
         if let Some(since) = self.since {
             self.runs.add(now.saturating_duration_since(since), now);
         }
-        self.runs.cores.leave(self.turn, now);
+        self.runs.cores.leave(&self.runs.who, self.place, now);
     }
 }
 
@@ -946,6 +1144,212 @@ mod tests {
         }
     }
 
+    /// One place, ten customers with pieces of 60 ms, and one with pieces of 5: it has as much time as each of them, and not as
+    /// many turns. (Nobody computes here, so a busy machine changes little.)
+    #[tokio::test]
+    async fn a_share_is_of_time_however_long_the_pieces_are() {
+        let cores = Cores::new(1);
+        let (over, mut all) = (Arc::new(AtomicBool::new(false)), vec![]);
+        for n in 0..11 {
+            // (Each has two that want a place, so that it always waits for one.)
+            let had = Arc::new(AtomicUsize::new(0));
+            for _ in 0..2 {
+                let (runs, over, had) = (cores.runs(&who(&format!("o{n}"), "d")), over.clone(), had.clone());
+                let piece = MS * if n == 0 { 5 } else { 60 };
+                tokio::spawn(async move {
+                    while !over.load(Relaxed) {
+                        let place = runs.beside().await;
+                        tokio::time::sleep(piece).await;
+                        place.end(piece);
+                        had.fetch_add(piece.as_millis() as usize, Relaxed);
+                    }
+                });
+            }
+            all.push(had);
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        over.store(true, Relaxed);
+        let had: Vec<usize> = all.iter().map(|h| h.load(Relaxed)).collect();
+        let others = had[1..].iter().sum::<usize>() / 10;
+        assert!(had[0] * 2 > others, "{had:?}");
+    }
+
+    /// Each of these asks again as soon as it had its place, for 100 ms as they say. Whose turn it was, so many times. (No time
+    /// passes for that.)
+    async fn turns(asks: &mut [(usize, Arc<Runs>)], n: usize) -> Vec<usize> {
+        let mut all: Vec<_> = asks.iter().map(|(_, r)| Box::pin(r.beside())).collect();
+        let mut turns = vec![];
+        while turns.len() < n {
+            let (k, place) = std::future::poll_fn(|cx| {
+                // (All of them, for each to ask.)
+                let mut there = Poll::Pending;
+                for (k, ask) in all.iter_mut().enumerate() {
+                    if let Poll::Ready(place) = ask.as_mut().poll(cx) {
+                        there = Poll::Ready((k, place));
+                    }
+                }
+                there
+            })
+            .await;
+            place.end(100 * MS);
+            turns.push(asks[k].0);
+            all[k] = Box::pin(asks[k].1.beside());
+        }
+        turns
+    }
+
+    /// Who had the cores alone for an hour doesn't wait for as long afterwards.
+    #[tokio::test]
+    async fn who_was_alone_isnt_behind_for_long() {
+        let cores = Cores::new(1);
+        let (busy, other) = (cores.runs(&who("busy", "d")), cores.runs(&who("other", "d")));
+        for _ in 0..100 {
+            busy.beside().await.end(Duration::from_secs(36));
+        }
+        tokio::time::sleep(REST + 30 * MS).await;
+        // (Each asks twice, so that both always wait.)
+        let had = turns(&mut [(0, busy.clone()), (0, busy), (1, other.clone()), (1, other)], 80).await;
+        let first = had[1..].iter().position(|n| *n == 0).expect("it has a turn");
+        assert!(first <= 3, "{had:?}");
+        assert!(had[40..].iter().filter(|n| **n == 0).count() >= 18, "{had:?}");
+    }
+
+    /// Four connections that ask at once are let in before the first one's time is counted, and then pause for a moment: what they
+    /// had too much isn't forgotten by that. (Found by rv-wire. The places are held by sleeping.)
+    #[tokio::test]
+    async fn a_pause_after_each_round_is_no_way_to_more() {
+        let cores = Cores::new(4);
+        let (over, had) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        for n in 0..12 {
+            let (runs, over) = (cores.runs(&who(&format!("o{n}"), "d")), over.clone());
+            tokio::spawn(async move {
+                while !over.load(Relaxed) {
+                    let place = runs.beside().await;
+                    tokio::time::sleep(10 * MS).await;
+                    drop(place);
+                }
+            });
+        }
+        let (runs, began) = (cores.runs(&who("pauses", "d")), Instant::now());
+        while began.elapsed() < 5000 * MS {
+            let mut round = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let (runs, had) = (runs.clone(), had.clone());
+                round.spawn(async move {
+                    let place = runs.beside().await;
+                    let since = Instant::now();
+                    tokio::time::sleep(100 * MS).await;
+                    drop(place);
+                    had.fetch_add(since.elapsed().as_millis() as usize, Relaxed);
+                });
+            }
+            round.join_all().await;
+            tokio::time::sleep(60 * MS).await;
+        }
+        over.store(true, Relaxed);
+        let share = had.load(Relaxed) as f64 / began.elapsed().as_millis() as f64;
+        assert!(share < 1.6 * 4.0 / 13.0, "{share} places of 4, among 13");
+    }
+
+    /// Commands of so many milliseconds one after the other, which sleep in their places: how much they had, and the longest.
+    fn sleepers(cores: &Arc<Cores>, owner: &str, connections: usize, piece: u64, over: &Arc<AtomicBool>) -> Arc<[AtomicUsize; 2]> {
+        let told = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        for _ in 0..connections {
+            let (runs, over, told) = (cores.runs(&who(owner, "d")), over.clone(), told.clone());
+            tokio::spawn(async move {
+                while !over.load(Relaxed) {
+                    let asked = Instant::now();
+                    let place = runs.beside().await;
+                    let since = Instant::now();
+                    tokio::time::sleep(piece as u32 * MS).await;
+                    drop(place);
+                    told[0].fetch_add(since.elapsed().as_millis() as usize, Relaxed);
+                    told[1].fetch_max(asked.elapsed().as_millis() as usize, Relaxed);
+                }
+            });
+        }
+        told
+    }
+
+    /// Two long pieces at once and then a pause, in which nobody waits: that is no new beginning which makes the next two free, as what
+    /// runs counts. (This and the next one found by rv-wire.)
+    #[tokio::test]
+    async fn what_runs_counts_before_it_is_over() {
+        let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+        let small = sleepers(&cores, "small", 2, 4, &over);
+        let (runs, began) = (cores.runs(&who("pauses", "d")), Instant::now());
+        while began.elapsed() < 5000 * MS {
+            let mut round = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let runs = runs.clone();
+                round.spawn(async move {
+                    let _place = runs.beside().await;
+                    tokio::time::sleep(300 * MS).await;
+                });
+            }
+            round.join_all().await;
+            tokio::time::sleep(60 * MS).await;
+        }
+        over.store(true, Relaxed);
+        let had = small[0].load(Relaxed) as f64 / began.elapsed().as_millis() as f64;
+        assert!(had > 0.25, "{had} places of 2");
+    }
+
+    /// Who took much of what nobody wanted owes nothing for that once somebody wants it.
+    #[tokio::test]
+    async fn who_took_what_was_free_owes_nothing() {
+        let (cores, over) = (Cores::new(6), Arc::new(AtomicBool::new(false)));
+        // (A statement that asks again after each slice waits for the runtime's turn now and then, though places are free.)
+        let long = |n: usize| (0..n).for_each(|_| _ = sleepers(&cores, "long", 1, 5, &over));
+        let short = sleepers(&cores, "short", 4, 4, &over);
+        long(1);
+        tokio::time::sleep(3000 * MS).await;
+        short[1].store(0, Relaxed);
+        long(40);
+        tokio::time::sleep(1500 * MS).await;
+        over.store(true, Relaxed);
+        let longest = short[1].load(Relaxed);
+        assert!(longest < 200, "a command of 4 ms took {longest}");
+    }
+
+    /// A long piece that began when nobody else was there counts from when others are, for its owner's other statements too. (Found
+    /// by rv-wire.)
+    #[tokio::test]
+    async fn a_long_piece_from_before_isnt_owed_for() {
+        let (cores, over) = (Cores::new(2), Arc::new(AtomicBool::new(false)));
+        let (sorts, small) = (cores.runs(&who("a", "d")), cores.runs(&who("a", "d")));
+        let sort = tokio::spawn(async move {
+            let _place = sorts.beside().await;
+            tokio::time::sleep(1500 * MS).await;
+        });
+        tokio::time::sleep(1300 * MS).await;
+        for n in 0..6 {
+            sleepers(&cores, &format!("o{n}"), 2, 20, &over);
+        }
+        tokio::time::sleep(10 * MS).await;
+        // (0.2 s of it are beside the others, and by about 0.5 s later they have had as much.)
+        let began = Instant::now();
+        drop(tokio::time::timeout(Duration::from_secs(10), small.beside()).await.expect("it has a turn"));
+        let waited = began.elapsed();
+        over.store(true, Relaxed);
+        sort.await.unwrap();
+        assert!(waited < 2000 * MS, "{waited:?}");
+    }
+
+    /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.
+    #[tokio::test]
+    async fn who_rested_comes_back_as_one_of_the_others() {
+        let cores = Cores::new(1);
+        let mut all: Vec<_> = (0..22).map(|n| (n / 2, cores.runs(&who(&format!("o{}", n / 2), "d")))).collect();
+        turns(&mut all, 22).await;
+        // (The 100 ms that they said, and then the rest.)
+        tokio::time::sleep(100 * MS + REST + 30 * MS).await;
+        turns(&mut all[..2], 100).await;
+        let had = turns(&mut all, 66).await;
+        let between = had.split(|n| *n == 0).map(|others| others.len()).max().unwrap();
+        assert!(between <= 22, "{between} others' turns between two: {had:?}");
+    }
+
     /// The first milliseconds of a command need no place, but of an owner who had much lately while others are there.
     #[tokio::test]
     async fn a_small_command_waits_for_nobody_unless_its_owner_had_much() {
@@ -1028,7 +1432,13 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(20), t).await.expect("nobody goes on").unwrap();
             }
             assert!(!cores.wanted());
-            assert_eq!(cores.state.lock().free.len(), places);
+            // (The runtime may still have its turn.)
+            let began = Instant::now();
+            while cores.state.lock().free.len() < places {
+                assert!(began.elapsed() < Duration::from_secs(5), "a place is lost");
+                tokio::time::sleep(MS).await;
+            }
+            assert_eq!(cores.state.lock().held, 0);
         }
     }
 
