@@ -507,7 +507,7 @@ fn index_models_keep_to_their_limit() {
             // (And the size follows the table: half as many rows again, no other index than its build's before a VACUUM. What that takes is
             // told apart: the rows alone, the same into a table without an index, are 80 arrays of 25,000.)
             if rows.contains("25000") {
-                let mut took = |s: &mut pg_engine::session::Session, what: &str| {
+                let took = |s: &mut pg_engine::session::Session, what: &str| {
                     let before = CUR.load(Relaxed);
                     PEAK.store(before, Relaxed);
                     s.query(what).unwrap();
