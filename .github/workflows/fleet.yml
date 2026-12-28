@@ -23,7 +23,9 @@ env:
 
 jobs:
   # The image, once: both parts below start from it. rolld is built outside Docker, as the deploy's
-  # is, and without debug info: inside it, that one crate took 46 of a run's 60 minutes here.
+  # is, without debug info and linked with lld. Inside Docker the system's linker takes it, and that
+  # one crate took 46 of a run's 60 minutes on this runner, whose memory it needs all of. (mold, the
+  # deploy's, ends itself on an unoptimised rolld on arm64: "thunk->size() < max_thunk_size".)
   image:
     # arm64, like the fleet (Graviton).
     runs-on: ubuntu-24.04-arm
@@ -31,7 +33,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -41,7 +43,7 @@ jobs:
       - name: Swap
         run: scripts/ci-swap.sh
       - name: Build tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld
       - name: Build rolld
         run: |
           # What memory and swap did meanwhile, a line a minute.
