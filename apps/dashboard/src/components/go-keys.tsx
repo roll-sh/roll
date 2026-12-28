@@ -16,6 +16,7 @@ const PLACES: { key: string; label: string; href: (project: string | null) => st
   { key: "h", label: "Home", href: () => "/dashboard" },
   { key: "c", label: "Repositories", href: () => "/dashboard/code" },
   { key: "n", label: "Inbox", href: () => "/dashboard/inbox" },
+  { key: "i", label: "CI", href: () => "/dashboard/ci" },
   { key: "a", label: "Connections", href: () => "/dashboard/access" },
   { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
   { key: "s", label: "The project's secrets", href: (p) => p && cardHref(p, "secrets") },

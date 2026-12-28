@@ -234,8 +234,6 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/ci/runs/{run}/cancel"),
         repo("POST", "/ci/runs/{run}/rerun"),
         repo("GET", "/ci/runners"),
-        repo("GET", "/ci/actions"),
-        repo("POST", "/ci/actions"),
         repo("GET", "/audit"),
         change("PATCH", ""),
         change("POST", "/second-look"),
@@ -401,6 +399,11 @@ async fn every_repo_route_follows_the_auth_matrix() {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/hosts", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/runners", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/actions", None, token).await, want, "{who}");
+    }
+    // Its repositories on GitHub are for those who may write here; an agent moves none of them.
+    for (who, token, list, one) in [("owner", acme, OK, NOT_FOUND), ("agent", agent, FORBIDDEN, FORBIDDEN), ("another owner", other, NOT_FOUND, NOT_FOUND), ("anonymous", None, UNAUTHORIZED, UNAUTHORIZED)] {
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/actions/repos", None, token).await, list, "{who}");
+        assert_eq!(call(a, "POST", "/v1/code/owners/acme/ci/actions/repos/acme/app", None, token).await, one, "{who}");
     }
     // A CI runner's link and its jobs' calls take only a runner's token (a job's tree only its
     // attempt's grant): no caller's token opens them, the operator's included.
@@ -871,6 +874,8 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
         ("GET", "/v1/code/owners/acme/ci/actions".into()),
+        ("GET", "/v1/code/owners/acme/ci/actions/repos".into()),
+        ("POST", "/v1/code/owners/acme/ci/actions/repos/acme/app".into()),
     ]);
     routes.extend(PROFILE_READS.map(|p| ("GET", p.to_string())));
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {

@@ -120,6 +120,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
+  { label: "CI", href: "/dashboard/ci", kind: "repo", also: "github actions runners runs-on workflows builds tests pipelines blacksmith" },
   { label: "Explore", href: "/dashboard/explore", kind: "repo", also: "feed trending discover follow people stars popular repositories" },
   { label: "Your previews", href: "/dashboard/previews", kind: "repo", also: "deployments my changes pull requests" },
   { label: "Connections", href: "/dashboard/access", also: "mcp access tokens keys oauth" },

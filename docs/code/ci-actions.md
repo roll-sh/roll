@@ -1,7 +1,8 @@
 # GitHub Actions on roll
 
-Keep your workflows. Open the repository's **CI** page in roll and press **Open the pull request**: roll
-finds the jobs it can run, changes one line of each, and opens that as a pull request on GitHub.
+Keep your workflows, and your repositories on GitHub. Open **CI** in roll's dashboard and press **Move to roll**
+beside a repository: roll finds the jobs it can run, changes one line of each, and opens that as a pull request
+on GitHub.
 
 ```yaml
 jobs:
@@ -29,16 +30,16 @@ longest ago goes, as does what nobody used for 14 days.
 
 ## Turning it on
 
-1. **Connect the GitHub organisation** to the owner ([github-app.md](github-app.md)). Importing a repository
-   does that.
-2. **Open the repository's CI page.** It lists every job, what its `runs-on` says now and would say, and what
-   a minute costs. Jobs that stay where they are say why.
-3. **Press Open the pull request.** The first one also turns roll on for the organisation, so someone who
-   manages the owner presses it.
-4. **Watch it, then merge.** Jobs that run on pull requests run at roll on this one. To go back, revert it.
+1. **Connect GitHub** on the dashboard's CI page ([github-app.md](github-app.md)). Nothing is imported: roll reads the
+   workflows on GitHub.
+2. **Pick a repository.** Each lists its jobs, what its `runs-on` says now and would say, and what a minute costs.
+   Jobs that stay where they are say why. **Move to roll** opens the pull request. The first one also turns roll on
+   for the organisation, so someone who manages the owner presses it.
+3. **Merge it.** Jobs that run on pull requests run at roll on this one, so you see them work first. To go back,
+   revert it.
 
 In a terminal it's `roll ci actions acme/web`, then the same with `--open`. Or write `runs-on: roll` yourself, and
-turn it on in the owner's settings (**GitHub Actions**) or with `roll ci actions acme on`.
+turn it on under **Machines and prices** on the CI page or with `roll ci actions acme on`.
 
 **What moves.** Each job gets a machine of the size it had:
 

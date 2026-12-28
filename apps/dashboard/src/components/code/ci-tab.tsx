@@ -13,8 +13,6 @@ import { listHead, listRow } from "@/components/repo/list-look";
 import { runHref } from "@/components/repo/paths";
 import { CiEstimate } from "./ci-estimate";
 import { CiHealth } from "./ci-health";
-import { MoveActions, offersMove, useRepoActions } from "./ci-move";
-import { More } from "./ci-receipt";
 import { OutsideChip, WarmChip } from "./ci-runs";
 import { CheckStrips } from "./ci-strips";
 import { StarterChecks } from "./ci-starter";
@@ -174,31 +172,11 @@ export function RunsTab({ repo, list, checks, counters = null, green = null, fil
   );
 }
 
-/**
- * No runs yet: the repo's GitHub Actions jobs, ready to run here, or the checks its own files
- * suggest. Either is one button that opens a pull request.
- */
+/** No runs yet: the checks its own files suggest, as one button that opens a pull request. */
 function NoRuns({ repo, hasChecks }: { repo: string; hasChecks: boolean }) {
-  const [actions, setActions] = useRepoActions(repo, !hasChecks);
-  if (actions === undefined)
-    return (
-      <div className="px-3 py-6">
-        <Connecting shape="lines" rows={4} label="Reading how this repository is tested…" />
-      </div>
-    );
-  if (actions && offersMove(actions))
-    return (
-      <div className="space-y-8 px-3 py-6">
-        <MoveActions repo={repo} state={actions} onChange={setActions} />
-        <More label="Or let roll run only the tests a change could have broken">
-          <OwnChecks repo={repo} hasChecks={false} />
-        </More>
-      </div>
-    );
   return (
     <div className="px-3 py-6">
       <h2 className="text-[15px] font-medium">{hasChecks ? "No runs yet" : "No checks yet"}</h2>
-      {actions?.needs === "organisation" && actions.moves.length > 0 && <p className="mt-2 max-w-2xl text-[13px] text-muted">Your GitHub Actions stay at GitHub: {actions.needs_because}. Checks in roll work for any account.</p>}
       <OwnChecks repo={repo} hasChecks={hasChecks} />
     </div>
   );

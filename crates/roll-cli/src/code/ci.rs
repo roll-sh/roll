@@ -110,7 +110,7 @@ pub enum CiCmd {
     /// `--open` the pull request that moves them. For an owner: whether its GitHub organisations use
     /// them, what runs now, and what a size costs.
     Actions {
-        /// owner/repo, or the owner whose GitHub organisation it is.
+        /// The owner on roll, or owner/repo for one repository of its GitHub organisation.
         of: String,
         /// Open the pull request on GitHub that changes the jobs' `runs-on` lines, and turn it on for
         /// the organisation.
@@ -556,8 +556,20 @@ pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Re
             if state.is_some() {
                 bail!("on and off are an owner's: roll ci actions {} on", of.split('/').next().unwrap_or(&of));
             }
-            let path = format!("{}/ci/actions", Spec::parse(&of)?.path());
-            let v = if open { c.post(&path, json!({})).await? } else { c.get(&path).await? };
+            let (owner, repo) = of.split_once('/').unwrap_or((&of, ""));
+            let path = format!("/v1/code/owners/{}/ci/actions/repos", enc(owner));
+            let list = c.get(&format!("{path}?q={}", enc(&format!("/{repo}")))).await?;
+            let found = list["repos"].as_array().into_iter().flatten().find(|r| s(&r["repo"]).rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(repo)));
+            let Some(found) = found.cloned() else {
+                if let Some(why) = list["unavailable_because"].as_str() {
+                    bail!("not yet: {why}");
+                }
+                bail!("no repository {repo} with GitHub Actions in the GitHub organisations connected to {owner}");
+            };
+            let v = match s(&found["repo"]).split_once('/') {
+                Some((account, name)) if open => c.post(&format!("{path}/{}/{}", enc(account), enc(name)), json!({})).await?,
+                _ => found,
+            };
             if json_out {
                 return out(&v);
             }
@@ -704,7 +716,7 @@ fn moves_view(of: &str, v: &Value) {
     if let Some(here) = v["here"].as_u64().filter(|n| *n > 0) {
         println!("{here} of its jobs say roll already");
     }
-    if let Some(url) = v["change"]["github_url"].as_str() {
+    if let Some(url) = v["pull"]["url"].as_str() {
         println!("the pull request is open: {}", printable(url));
     } else if let Some(why) = v["needs_because"].as_str() {
         println!("not yet: {}", printable(why));

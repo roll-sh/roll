@@ -1174,25 +1174,29 @@ ActionsOnRoll = {available: bool, unavailable_because: string | null,
                  cache_bytes: number, cache_limit_bytes: number}
 ```
 
-One repository's jobs, moved by one call:
+Its repositories on GitHub, and one's jobs moved by one call. They're read and changed on GitHub: none has to be
+on roll.
 
 ```
-GET  /v1/code/repos/{owner}/{repo}/ci/actions → RepoActions   the repo's writers; nothing is changed
-POST /v1/code/repos/{owner}/{repo}/ci/actions → RepoActions   turns it on for the organisation if it wasn't (those who manage the
-                                   owner), and opens a pull request on GitHub that changes the jobs' `runs-on` lines and
-                                   nothing else. Asked again while it's open: the same one. 403 `manager`,
-                                   503 `machines` or GitHub not answering, 409 for every other `needs`, and with
-                                   nothing to move
+GET  /v1/code/owners/{owner}/ci/actions/repos?q= → {repos: RepoActions[], accounts: {installation_id, account, organisation: bool, on: bool}[],
+                                   without: number /* read, with no GitHub Actions */, more: number /* older ones not read: q finds them */,
+                                   unavailable_because: string | null}
+                                   those who may write in the owner (not agent tokens: 403; 404 to others). The 100
+                                   pushed to last whose name has `q`, of its GitHub organisations; nothing is changed
+POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo} → RepoActions   turns it on for the organisation if it wasn't (those who
+                                   manage the owner), and opens a pull request on GitHub that changes the jobs' `runs-on` lines
+                                   and nothing else. Asked again while it's open: the same one. 403 `manager`, 503 `machines` or
+                                   GitHub not answering, 409 for every other `needs`, with nothing to move, and when GitHub
+                                   refuses it. Audited `ci.actions_moved`
 
-RepoActions = {repo, base: string | null,
-               account: string | null /* its organisation on GitHub */, on: bool,
-               needs: null /* the call works */ | "machines" | "github" | "organisation" | "public" | "permission" | "manager" | "minutes",
+RepoActions = {repo /* on GitHub */, account: string, private: bool, on: bool,
+               needs: null /* the call works */ | "machines" | "organisation" | "public" | "permission" | "manager" | "minutes",
                needs_because: string | null, approve_url: string | null /* on GitHub, for "permission" */,
                moves: {workflow, job, line, from, to /* what runs-on says, and would */, vcpus, memory_gb,
                        nanos_per_minute, tried: bool /* it runs on that pull request */}[],
                stays: {workflow, job: string | null /* the whole file */, why}[],
                here: number /* jobs that say one of roll's sizes already */,
-               change: {number, github_url: string | null} | null /* while it's open */}
+               pull: {number, url} | null /* while it's open */}
 ```
 
 A job's machine calls these with its own token (rlca_…), and nobody else:
