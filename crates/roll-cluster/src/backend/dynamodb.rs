@@ -37,6 +37,9 @@
 //! - **Conflicts.** DynamoDB refuses a write whose item is part of a transaction at that moment, and a takeover is one on the
 //!   holder's node item. Nothing was written then, whatever the condition: such a write is made again a few times, after a
 //!   random pause ([`DynamoDb::patiently`]).
+//! - **Writes that are stored late.** A call that got no answer may have been stored, or may be yet, long after it was made
+//!   again. So whatever writes a lease names the `rvn` that this node last knew of it, and does nothing once another write
+//!   was first. After a refusal, or when the table names this node for a lease it doesn't know of, the lease is read.
 //! - **Acquisitions** ride on the node's last confirmed renewal (contenders watch the same
 //!   `hb`), and aren't tried once that's past its validity.
 //! - Conditional-check failures are outcomes (a race lost, a lease that moved), not errors. The
@@ -107,8 +110,11 @@ struct State {
     /// whether that is stored.
     alive_from: Option<Duration>,
     said_alive: bool,
-    /// Leases naming this incarnation, as far as we know, with their epochs.
-    mine: HashMap<String, i64>,
+    /// The incarnation this node tries to register again as, until it knows that it is.
+    again: Option<String>,
+    /// Leases naming this incarnation, as far as we know, with their epochs, and the `rvn` each had when this node last
+    /// wrote or read it: what is released or deleted is that one.
+    mine: HashMap<String, (i64, String)>,
     /// Keys whose last write of ours has an unknown outcome: read again at the next renewal.
     doubt: HashSet<String>,
     seen: HashMap<String, Seen>,
@@ -297,6 +303,7 @@ impl DynamoDb {
                 confirmed: None,
                 alive_from: None,
                 said_alive: false,
+                again: None,
                 mine: HashMap::new(),
                 doubt: HashSet::new(),
                 seen: HashMap::new(),
@@ -487,9 +494,9 @@ impl DynamoDb {
     }
 
     /// Taking a lease: holder, incarnation and epoch, on the `rvn` that was read (or on there
-    /// being no item).
-    fn take(&self, rvn: Option<&str>, inc: &str, epoch: i64) -> (String, String, Item) {
-        let mut vals = values(vec![(":h", s(self.id())), (":i", s(inc)), (":e", n(epoch)), (":f", AttributeValue::Bool(false)), (":r", s(token()))]);
+    /// being no item), which becomes `new`.
+    fn take(&self, rvn: Option<&str>, inc: &str, epoch: i64, new: &str) -> (String, String, Item) {
+        let mut vals = values(vec![(":h", s(self.id())), (":i", s(inc)), (":e", n(epoch)), (":f", AttributeValue::Bool(false)), (":r", s(new))]);
         let cond = match rvn {
             Some(r) => {
                 vals.insert(":old".into(), s(r));
@@ -519,7 +526,7 @@ impl DynamoDb {
         let now = self.get("lease", k).inspect_err(|_| _ = self.state.lock().doubt.insert(k.to_string()))?;
         if let Some(l) = now.as_ref().filter(|l| self.is_mine(l, &self.inc())) {
             let epoch = get_n(l, "epoch");
-            self.state.lock().mine.insert(k.to_string(), epoch);
+            self.state.lock().mine.insert(k.to_string(), (epoch, get_s(l, "rvn")));
             return Ok(Some((epoch, took.is_some_and(|t| t.1), cur.is_none())));
         }
         // What the sweep read had changed since: once more, as it is now.
@@ -546,6 +553,7 @@ impl DynamoDb {
                 let (holder, linc, epoch, free) = (get_s(l, "holder"), get_s(l, "inc"), get_n(l, "epoch"), get_b(l, "free"));
                 let ours = holder == self.id() && linc == inc;
                 if ours && !free {
+                    self.state.lock().mine.insert(k.to_string(), (epoch, get_s(l, "rvn")));
                     return Ok((Outcome::Done, Some((epoch, false, false))));
                 }
                 let next = if ours { epoch } else { epoch + 1 };
@@ -582,7 +590,8 @@ impl DynamoDb {
                 }
             }
         };
-        let (set, cond, vals) = self.take(rvn.as_deref(), &inc, epoch);
+        let new = token();
+        let (set, cond, vals) = self.take(rvn.as_deref(), &inc, epoch, &new);
         let r = match silent {
             None => self.update("lease", k, &set, &cond, vals, &[("#f", "free")]),
             Some((holder, hinc, hb)) => {
@@ -614,7 +623,7 @@ impl DynamoDb {
         let mut st = self.state.lock();
         match r {
             Ok(Outcome::Done) => {
-                st.mine.insert(k.to_string(), epoch);
+                st.mine.insert(k.to_string(), (epoch, new));
                 st.doubt.remove(k);
                 Ok((Outcome::Done, Some((epoch, took, cur.is_none()))))
             }
@@ -651,8 +660,30 @@ impl DynamoDb {
         Ok(())
     }
 
+    /// The `rvn` of a lease of this node's, for a write that ends it. (Read if it isn't known; `None`: it isn't its own.)
+    fn last_rvn(&self, k: &str, epoch: i64) -> Result<Option<String>> {
+        if let Some((e, rvn)) = self.state.lock().mine.get(k) {
+            return Ok((*e == epoch).then(|| rvn.clone()));
+        }
+        let l = self.get("lease", k)?;
+        Ok(l.filter(|l| self.is_mine(l, &self.inc()) && get_n(l, "epoch") == epoch).map(|l| get_s(&l, "rvn")))
+    }
+
+    /// What came of a write that ended lease `k`: it isn't this node's any more, or that is read at the next renewal.
+    fn ended(&self, k: &str, r: Result<Outcome>) -> Result<()> {
+        let mut st = self.state.lock();
+        let r = r.and_then(|o| if o == Outcome::Busy { Err(busy()) } else { Ok(o) });
+        if matches!(r, Ok(Outcome::Done)) {
+            st.mine.remove(k);
+        } else {
+            // (Refused: it was ended before, by this write or somebody else.)
+            st.doubt.insert(k.to_string());
+        }
+        r.map(drop)
+    }
+
     /// Tell the other nodes to look for free leases, if there are some they weren't told of. (Else they look every
-    /// `3 × lease_ttl`.) If it doesn't work now, the next renewal does it.
+    /// `3 × lease_ttl`.) If it doesn't work now, the next heartbeat does it.
     fn tell_released(&self) {
         if !self.state.lock().rel_due {
             return;
@@ -660,7 +691,7 @@ impl DynamoDb {
         match self.update("node", self.id(), "SET rel = rel + :one", "inc = :inc", values(vec![(":one", n(1)), (":inc", s(self.inc()))]), &[]) {
             Ok(Outcome::Busy) => {}
             Ok(_) => self.state.lock().rel_due = false,
-            Err(e) => tracing::debug!(node = %self.id(), error = %e, "telling the other nodes of released leases failed; the next renewal does"),
+            Err(e) => tracing::debug!(node = %self.id(), error = %e, "telling the other nodes of released leases failed; the next heartbeat does"),
         }
     }
 
@@ -676,7 +707,7 @@ impl DynamoDb {
         for k in &doubt {
             st.doubt.remove(k);
             match items.get(k).filter(|l| self.is_mine(l, &inc)) {
-                Some(l) => st.mine.insert(k.clone(), get_n(l, "epoch")),
+                Some(l) => st.mine.insert(k.clone(), (get_n(l, "epoch"), get_s(l, "rvn"))),
                 None => st.mine.remove(k),
             };
         }
@@ -735,6 +766,7 @@ impl Backend for DynamoDb {
 
     /// Renewals are the heartbeat on DynamoDB.
     fn heartbeat(&self, _draining: bool) -> Result<()> {
+        self.tell_released();
         Ok(())
     }
 
@@ -795,8 +827,6 @@ impl Backend for DynamoDb {
 
     fn renew(&self) -> Result<Confirmed> {
         self.settle_doubts()?;
-        self.tell_released();
-        let mut again: Option<String> = None;
         for _ in 0..4 {
             let (inc, generation) = {
                 let st = self.state.lock();
@@ -809,7 +839,7 @@ impl Backend for DynamoDb {
                 let mut st = self.state.lock();
                 st.confirmed = Some(basis);
                 (st.alive_from, st.said_alive) = (None, false);
-                let leases = st.mine.iter().map(|(k, e)| (k.clone(), *e)).collect();
+                let leases = st.mine.iter().map(|(k, l)| (k.clone(), l.0)).collect();
                 return Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new(), asked: 0 });
             }
             // Our node item changed under us: cleaned up, taken by another process, or another
@@ -819,27 +849,27 @@ impl Backend for DynamoDb {
                 None => {
                     // Cleaned up while this node was silent for a long time: come back as a new
                     // incarnation. Leases of the old one are anyone's (this node's too).
-                    let new = again.get_or_insert_with(token).clone();
+                    let new = self.state.lock().again.get_or_insert_with(token).clone();
                     let mut reg = self.me().reg.clone();
                     reg.draining = self.draining.load(std::sync::atomic::Ordering::SeqCst);
                     if self.put_node(&reg, &new, "attribute_not_exists(pk)", Item::new())? == Outcome::Done {
                         let mut st = self.state.lock();
-                        (st.inc, st.generation, st.confirmed) = (new, 0, Some(basis));
+                        (st.inc, st.generation, st.confirmed, st.again) = (new, 0, Some(basis), None);
                         st.mine.clear();
                         (st.alive_from, st.said_alive) = (None, false);
                         tracing::warn!(node = %self.id(), "this node's record was cleaned up while it was silent; registered again");
                         return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new(), asked: 0 });
                     }
                 }
-                // (Registered again just now, and the answer was lost.)
-                Some(item) if again.as_ref() == Some(&get_s(&item, "inc")) => {
+                // (Registered again, and the answer was lost.)
+                Some(item) if self.state.lock().again.as_ref() == Some(&get_s(&item, "inc")) => {
                     let mut st = self.state.lock();
-                    (st.inc, st.generation) = (get_s(&item, "inc"), get_n(&item, "gen"));
+                    (st.inc, st.generation, st.again) = (get_s(&item, "inc"), get_n(&item, "gen"), None);
                     st.mine.clear();
                 }
                 Some(item) if get_s(&item, "inc") != inc => return Err(Error::Superseded),
                 Some(item) => {
-                    let keys: Vec<(String, i64)> = self.state.lock().mine.iter().map(|(k, e)| (k.clone(), *e)).collect();
+                    let keys: Vec<(String, i64)> = self.state.lock().mine.iter().map(|(k, l)| (k.clone(), l.0)).collect();
                     let names: Vec<String> = keys.iter().map(|(k, _)| k.clone()).collect();
                     let items = self.get_leases(&names)?;
                     let mut st = self.state.lock();
@@ -890,18 +920,12 @@ impl Backend for DynamoDb {
         let inc = self.inc();
         let mut err = None;
         for (k, e) in leases {
-            let vals = values(vec![(":t", yes()), (":r", s(token())), (":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e))]);
-            let r = self.update("lease", k, "SET #f = :t, rvn = :r", "holder = :h AND inc = :inc AND epoch = :e", vals, &[("#f", "free")]);
-            let mut st = self.state.lock();
-            match r.and_then(|o| if o == Outcome::Busy { Err(busy()) } else { Ok(()) }) {
-                Ok(()) => {
-                    st.mine.remove(k);
-                }
-                Err(e) => {
-                    st.doubt.insert(k.clone());
-                    err = Some(e);
-                }
-            }
+            let r = self.last_rvn(k, *e).and_then(|rvn| {
+                let Some(rvn) = rvn else { return Ok(Outcome::Refused) };
+                let vals = values(vec![(":t", yes()), (":r", s(token())), (":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e)), (":old", s(rvn))]);
+                self.update("lease", k, "SET #f = :t, rvn = :r", "holder = :h AND inc = :inc AND epoch = :e AND rvn = :old", vals, &[("#f", "free")])
+            });
+            err = self.ended(k, r).err().or(err);
         }
         self.state.lock().rel_due = true;
         self.tell_released();
@@ -912,17 +936,12 @@ impl Backend for DynamoDb {
         let inc = self.inc();
         let mut err = None;
         for (k, e) in leases {
-            let r = self.delete_item("lease", k, "holder = :h AND inc = :inc AND epoch = :e", values(vec![(":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e))]));
-            let mut st = self.state.lock();
-            match r.and_then(|o| if o == Outcome::Busy { Err(busy()) } else { Ok(()) }) {
-                Ok(()) => {
-                    st.mine.remove(k);
-                }
-                Err(e) => {
-                    st.doubt.insert(k.clone());
-                    err = Some(e);
-                }
-            }
+            let r = self.last_rvn(k, *e).and_then(|rvn| {
+                let Some(rvn) = rvn else { return Ok(Outcome::Refused) };
+                let vals = values(vec![(":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e)), (":old", s(rvn))]);
+                self.delete_item("lease", k, "holder = :h AND inc = :inc AND epoch = :e AND rvn = :old", vals)
+            });
+            err = self.ended(k, r).err().or(err);
         }
         err.map_or(Ok(()), Err)
     }
@@ -995,9 +1014,13 @@ impl Backend for DynamoDb {
         }
         let (holder, inc) = (get_s(&l, "holder"), get_s(&l, "inc"));
         if holder == self.id() {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
             if inc != st.inc {
                 return Ok(Holder::Free);
+            }
+            // (A write may be stored long after this node gave up on it: the next renewal reads the lease, and has it.)
+            if !st.mine.contains_key(key) {
+                st.doubt.insert(key.to_string());
             }
             let left = st.confirmed.map_or(Duration::ZERO, |c| (c + t.lease_ttl).saturating_sub(clock::now()));
             return Ok(Holder::Me { left: left.max(Duration::from_millis(1)) });
