@@ -89,6 +89,17 @@ pub fn temporary_objects(cat: &Catalog, of: impl Fn(i32) -> bool) -> Vec<Addr> {
     out
 }
 
+/// Whether default privileges `d` were set for the temporary schema of a slot `of` picks (ALTER DEFAULT PRIVILEGES IN SCHEMA
+/// pg_temp_3): they go with what is in it.
+pub fn temporary_default(cat: &Catalog, d: &super::acl::DefaultAcl, of: impl Fn(i32) -> bool) -> bool {
+    d.schema != 0 && cat.schemas.get(&d.schema).and_then(|s| temporary_slot(&s.name)).is_some_and(of)
+}
+
+/// Whether the temporary schemas of the slots `of` picks have nothing in them, nor anything set for them.
+pub fn temporary_empty(cat: &Catalog, of: impl Fn(i32) -> bool + Copy) -> bool {
+    temporary_objects(cat, of).is_empty() && !cat.default_acls.iter().any(|d| temporary_default(cat, d, of))
+}
+
 /// The proc array slots that have a temporary schema.
 pub fn temporary_slots(cat: &Catalog) -> Vec<i32> {
     cat.schemas.values().filter_map(|s| temporary_slot(&s.name)).collect()
