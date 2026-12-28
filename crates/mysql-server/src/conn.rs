@@ -708,6 +708,7 @@ impl<E: Engine> Conn<E> {
         let listener = Notify::new();
         let max = self.settings.max_allowed_packet;
         let Wire { input, output } = &mut self.wire;
+        let link = output.link.clone();
         let mut results = Results::new(output, input, &listener, self.capabilities, max);
         let mut executed = None;
         if let Work::Execute { statement, cursor, .. } = &work {
@@ -726,7 +727,7 @@ impl<E: Engine> Conn<E> {
         let r = tokio::select! {
             biased;
             r = run => r,
-            never = listen(input, &listener, &interrupt) => match never {},
+            never = listen(input, &listener, &interrupt, &link) => match never {},
             // The session ends its statement itself; here a client that takes no rows is let go of.
             // It hears nothing more, as from MySQL.
             never = async {
@@ -925,26 +926,41 @@ fn shutdown() -> SqlError {
     SqlError::new(1053, "08S01", "Server shutdown in progress")
 }
 
-/// Interrupt the statement when its client leaves. What the client sends early waits in `input`.
-async fn listen(input: &Mutex<Input>, stop: &Notify, interrupt: &Interrupt) -> Infallible {
+/// Interrupt the statement when its client leaves. What the client sends early waits in `input`, or in its socket if it
+/// is much.
+async fn listen(input: &Mutex<Input>, stop: &Notify, interrupt: &Interrupt, link: &Link) -> Infallible {
     let mut input = input.lock().await;
-    while input.plain.len() + input.raw.len() < 64 << 10 {
+    let more_waits = loop {
+        if input.plain.len() + input.raw.len() >= 64 << 10 {
+            break true;
+        }
         let r = tokio::select! {
             biased;
-            _ = stop.notified() => break,
+            _ = stop.notified() => break false,
             r = input.more(true) => r,
         };
         match r {
             Ok(true) => {}
             Ok(false) | Err(Broken::Gone) => {
                 interrupt();
-                break;
+                break false;
             }
             // What is wrong is said when its turn comes.
-            Err(_) => break,
+            Err(_) => break false,
+        }
+    };
+    drop(input);
+    while more_waits {
+        tokio::select! {
+            biased;
+            _ = stop.notified() => break,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        if link.has_closed() {
+            interrupt();
+            break;
         }
     }
-    drop(input);
     std::future::pending().await
 }
 
