@@ -820,7 +820,19 @@ impl Binder<'_, '_> {
         let l = &self.levels[lvl];
         match e {
             Expr::Outer(1, i, _) if l.inline_args && l.fn_args.is_some() => {
-                l.params.get(*i).filter(|p| level_free(p)).cloned()
+                let (mut p, ty) = (l.params.get(*i).filter(|p| level_free(p))?, e.ty());
+                // (A PL/pgSQL variable's value carries the variable's collation.)
+                if l.input_coll.is_none() {
+                    return Some(p.clone());
+                }
+                // (A SQL function's argument: its value, under the collation parameters have here, not its own.)
+                while let Expr::Collate(x, ..) = p {
+                    p = x;
+                }
+                Some(match l.input_coll.as_ref().filter(|c| *c != "default" && ty.collatable()) {
+                    Some(c) => Expr::Collate(Box::new(p.clone()), c.clone(), super::IMPLICIT_COLLATE),
+                    None => p.clone(),
+                })
             }
             // (A record variable's field over its constant value: that field, as
             // eval_const_expressions folds a FieldSelect of a constant.)
@@ -8340,6 +8352,8 @@ impl Binder<'_, '_> {
         lvl.fn_name = fdef.name.clone();
         lvl.params = args.to_vec();
         lvl.inline_args = std::mem::take(&mut self.fold_args);
+        let coll = if fdef.sql_body.is_some() { None } else { self.call_collation(args).unwrap_or(None) };
+        lvl.input_coll = Some(coll.unwrap_or_else(|| "default".into()));
         lvl.fn_args = Some(
             fdef.args
                 .iter()
@@ -8505,9 +8519,8 @@ impl Binder<'_, '_> {
         loc: i32,
     ) -> Result<Expr> {
         self.check_srf_placement(loc)?;
-        if fdef.language == "plpgsql" {
-            self.call_collation(&args)?;
-        }
+        // (Explicit collations that disagree: assign_collations, whatever the function does with them.)
+        self.call_collation(&args)?;
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
         let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
@@ -8845,9 +8858,8 @@ impl Binder<'_, '_> {
         }
         let ret = fdef.ret.clone();
         let id = self.fresh_id();
-        if fdef.language == "plpgsql" {
-            self.call_collation(&coerced)?;
-        }
+        // (Explicit collations that disagree: assign_collations, whatever the function does with them.)
+        self.call_collation(&coerced)?;
         // evaluate_function: a strict call with a NULL constant argument is NULL, whatever
         // its volatility or other arguments (it would never be called), before any inlining.
         // (Not of a domain, whose constant would lose it.)
@@ -9509,20 +9521,7 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
-        let consts: Vec<Expr> = args
-            .iter()
-            .zip(&c.arg_types)
-            .map(|(v, t)| {
-                let k = Expr::Const(v.clone(), t.clone());
-                // (Its parameter's collation: the call's input collation.)
-                match &c.coll {
-                    Some(coll) if t.collatable() => {
-                        Expr::Collate(Box::new(k), coll.clone(), super::IMPLICIT_COLLATE)
-                    }
-                    _ => k,
-                }
-            })
-            .collect();
+        let consts = argument_values(args, &c.arg_types, c.coll.as_deref());
         let mut b = Binder::new(ctx, Vec::new());
         b.sql_fn_statement = true;
         let prev = b.fold_err.replace(Vec::new());
@@ -9545,6 +9544,18 @@ impl Binder<'_, '_> {
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((plan, b.hidden_rtes, b.perms))
     }
+}
+
+/// A call's arguments as their values, under its input collation `coll`, which its parameters have.
+pub(crate) fn argument_values<'t>(args: &[Value], types: impl IntoIterator<Item = &'t DataType>, coll: Option<&str>) -> Vec<Expr> {
+    let one = |(v, t): (&Value, &DataType)| {
+        let k = Expr::Const(v.clone(), t.clone());
+        match coll {
+            Some(c) if t.collatable() => Expr::Collate(Box::new(k), c.to_string(), super::IMPLICIT_COLLATE),
+            _ => k,
+        }
+    };
+    args.iter().zip(types).map(one).collect()
 }
 
 impl SqlFnCall {
