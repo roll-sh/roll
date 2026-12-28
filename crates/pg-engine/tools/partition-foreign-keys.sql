@@ -8,6 +8,9 @@
 --   2. Run the statement in the last column. It drops the key and adds it again, to the partitions too, in one step: if there are
 --      such rows left it fails, names one, and changes nothing. It locks the table and reads all its rows.
 --   3. Run this again: no rows.
+-- The statement makes the key anew: a COMMENT on it is lost, and one that a partition was given by hand meanwhile becomes the table's.
+-- A partition detached since isn't listed, for nothing in the catalogs tells: it is a table without the key, where PostgreSQL's keeps one. Who
+-- has detached partitions of such a table should look at those too.
 --
 -- One line for each key and partition. A foreign table among the partitions can't have a foreign key: a line that says so stays until the
 -- partition is detached or the key dropped.
