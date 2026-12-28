@@ -20,6 +20,7 @@
 //! - functions, types and reg* literals naming the object are replaced.
 
 use super::Ddl;
+use crate::catalog::tsearch::TsKind;
 use crate::catalog::{Catalog, ConstraintKind, IndexKey, quote_ident};
 use crate::error::{Error, Result};
 use crate::sql::binder::ast;
@@ -41,6 +42,10 @@ pub(super) enum Change {
     Func(u32),
     Type(u32),
     Schema(u32),
+    Operator(u32),
+    Collation(u32),
+    /// A text search configuration or dictionary, which only a reg* literal names.
+    TextSearch(TsKind, u32),
     /// A column added to a relation (its name): the column aliases the engine keeps for the
     /// relation take it, under a name of its own (`c_1` when they hold `c` already).
     AddColumn(u32, String),
@@ -180,6 +185,12 @@ fn chain_at(text: &str, i: usize) -> (Vec<Ident>, usize) {
         at = k;
     }
     (out, end)
+}
+
+/// What follows `word`, a keyword at `i`.
+fn keyword_at(text: &str, i: usize, word: &str) -> Option<usize> {
+    let end = i + word.len();
+    text.get(i..end)?.eq_ignore_ascii_case(word).then(|| skip_ws(text.as_bytes(), end))
 }
 
 /// A string literal at `i` (`'…'`, `E'…'`): its span and value.
@@ -367,6 +378,9 @@ fn words(before: &Catalog, c: &Change) -> Vec<String> {
         Change::Func(oid) => func_names(before, *oid).map(|n| n.1),
         Change::Type(oid) => type_names(before, *oid).map(|n| n.1),
         Change::Schema(oid) => before.schemas.get(oid).map(|s| s.name.clone()),
+        Change::Operator(oid) => before.operators.get(oid).map(|o| o.name.clone()),
+        Change::Collation(oid) => before.collations.get(oid).map(|c| c.name.clone()),
+        Change::TextSearch(kind, oid) => before.ts_ident(*kind, *oid).map(|n| n.1),
         Change::AddColumn(rel, _) | Change::DropColumn(rel, _) => {
             rel_names(before, *rel).map(|n| n.1)
         }
@@ -441,6 +455,15 @@ impl Text<'_> {
                 Change::Func(oid) => self.func(*oid, &mut out),
                 Change::Type(oid) => self.ty(*oid, &mut out),
                 Change::Schema(oid) => self.schema(*oid, &mut out),
+                Change::Operator(oid) => {
+                    self.operators(*oid, &mut out);
+                    self.typed_literals(&mut out);
+                }
+                Change::Collation(oid) => {
+                    self.collations(*oid, &mut out);
+                    self.typed_literals(&mut out);
+                }
+                Change::TextSearch(..) => self.typed_literals(&mut out),
                 Change::AddColumn(rel, name) => self.engine_colnames(*rel, &mut out, |cols, live| {
                     if cols.len() == live.len() {
                         let mut n = name.clone();
@@ -612,17 +635,41 @@ impl Text<'_> {
         }
     }
 
-    /// The regtype literals and the regprocedures with their arguments, as they print after the change: a type in them
-    /// was renamed or moved.
+    /// The operators named `oid`, `OPERATOR(schema.op)`: in the schema it is in now.
+    fn operators(&self, oid: u32, out: &mut Vec<Edit>) {
+        let Some(new) = self.after.operators.get(&oid).map(|o| self.after.schema_name(o.schema)) else { return };
+        for &(loc, _) in self.log.opers.iter().filter(|o| o.1 == oid) {
+            if let Some(at) = self.pos(loc).and_then(|p| keyword_at(self.text, p, "operator"))
+                && self.text.as_bytes().get(at) == Some(&b'(')
+                && let Some(schema) = ident_at(self.text, skip_ws(self.text.as_bytes(), at + 1))
+            {
+                out.push(Edit { start: schema.start, end: schema.end, text: quote_ident(new) });
+            }
+        }
+    }
+
+    /// The `COLLATE` clauses that name collation `oid`, by its name now.
+    fn collations(&self, oid: u32, out: &mut Vec<Edit>) {
+        let Some(new) = self.after.collations.get(&oid) else { return };
+        for &(loc, _) in self.log.colls.iter().filter(|c| c.1 == oid) {
+            if let Some(at) = self.pos(loc).and_then(|p| keyword_at(self.text, p, "collate"))
+                && let (ch, _) = chain_at(self.text, at)
+                && let (Some(first), Some(last)) = (ch.first(), ch.last())
+            {
+                out.push(Edit { start: first.start, end: last.end, text: qualified(self.after.schema_name(new.namespace), &new.name) });
+            }
+        }
+    }
+
+    /// The reg* literals that name an object by what it is called and where it is, or by its arguments (the relations
+    /// and the functions by their names alone aren't): as they print after the change.
     fn typed_literals(&self, out: &mut Vec<Edit>) {
-        use crate::catalog::depend;
         for &(loc, class, oid) in &self.log.literals {
-            let show: fn(&dyn NameResolver, u32) -> Option<String> = match class {
-                depend::TYPE => |n, o| n.type_name(o),
-                depend::PROC if self.pos(loc).and_then(|p| literal_at(self.text, p)).is_some_and(|l| l.2.contains('(')) => |n, o| n.proc_signature(o),
-                _ => continue,
-            };
-            let (old, new) = (with_schemas(self.before, oid, show), with_schemas(self.after, oid, show));
+            let Some((_, _, value)) = self.pos(loc).and_then(|p| literal_at(self.text, p)) else { continue };
+            if class == crate::catalog::depend::PROC && !value.contains('(') {
+                continue;
+            }
+            let (old, new) = (literal_name(self.before, class, oid, &value), literal_name(self.after, class, oid, &value));
             if old != new
                 && let Some(new) = new
             {
@@ -869,6 +916,16 @@ impl Text<'_> {
         for &(loc, _) in self.log.funcs.iter().chain(&self.log.types) {
             requalify(loc, out);
         }
+        for o in &self.log.opers {
+            if self.before.operators.get(&o.1).is_some_and(|x| x.schema == oid) {
+                self.operators(o.1, out);
+            }
+        }
+        for c in &self.log.colls {
+            if self.before.collations.get(&c.1).is_some_and(|x| x.namespace == oid) {
+                self.collations(c.1, out);
+            }
+        }
         // `schema.table.column`: through a FROM item, an alias keeps the old schema; else the
         // schema is renamed.
         let mut keep: HashSet<i32> = HashSet::new();
@@ -1058,6 +1115,24 @@ fn with_schemas(cat: &Catalog, oid: u32, show: fn(&dyn NameResolver, u32) -> Opt
     show(&crate::catalog::names::CatalogNames::new(Arc::new(cat.clone()), crate::catalog::names::SearchPath::engine(["pg_catalog".to_string()])), oid)
 }
 
+/// What a reg* literal that is `value` calls object `oid` of `class` in `cat`, with its schema. (None: a relation, whose
+/// literals `Text::rel` writes.)
+fn literal_name(cat: &Catalog, class: u32, oid: u32, value: &str) -> Option<String> {
+    use crate::catalog::depend;
+    match class {
+        depend::TYPE => with_schemas(cat, oid, |n, o| n.type_name(o)),
+        depend::PROC if value.contains('(') => with_schemas(cat, oid, |n, o| n.proc_signature(o)),
+        depend::PROC => func_names(cat, oid).map(|(schema, name)| qualified(&schema, &name)),
+        depend::OPERATOR if value.contains('(') => with_schemas(cat, oid, |n, o| n.oper_display(o, true)),
+        depend::OPERATOR => with_schemas(cat, oid, |n, o| n.oper_display(o, false)),
+        depend::COLLATION => cat.collations.get(&oid).map(|c| qualified(cat.schema_name(c.namespace), &c.name)),
+        depend::TSCONFIG => cat.ts_ident(TsKind::Config, oid).map(|(ns, name)| qualified(cat.schema_name(ns), &name)),
+        depend::TSDICT => cat.ts_ident(TsKind::Dict, oid).map(|(ns, name)| qualified(cat.schema_name(ns), &name)),
+        depend::NAMESPACE => cat.schemas.get(&oid).map(|s| quote_ident(&s.name)),
+        _ => None,
+    }
+}
+
 /// `text` with the names `log` recorded that have no schema qualified (relations,
 /// functions, types, reg* literals). None: nothing to qualify.
 fn qualify_text(text: &str, log: &RefLog, cat: &Arc<Catalog>, search_path: &crate::catalog::names::SearchPath) -> Option<String> {
@@ -1127,36 +1202,20 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Arc<Catalog>, search_path: &crat
         }
     }
     for &(loc, class, oid) in &log.literals {
-        use crate::catalog::{depend, tsearch::TsKind};
-        let ts = |kind| cat.ts_ident(kind, oid).map(|(ns, name)| (cat.schema_name(ns).to_string(), name));
-        let shown = |f: fn(&dyn NameResolver, u32) -> Option<String>| with_schemas(cat, oid, f);
-        let named = match class {
-            depend::REL => rel_names(cat, oid).map(|(schema, name, _)| (schema, name)),
-            depend::PROC => func_names(cat, oid),
-            depend::TSCONFIG if oid >= crate::catalog::FIRST_USER_OID => ts(TsKind::Config),
-            depend::TSDICT if oid >= crate::catalog::FIRST_USER_OID => ts(TsKind::Dict),
+        use crate::catalog::depend;
+        let Some((start, end, value)) = t.pos(loc).and_then(|p| literal_at(text, p)) else { continue };
+        let user = oid >= crate::catalog::FIRST_USER_OID;
+        let name = match class {
+            depend::REL => rel_names(cat, oid).map(|(schema, name, _)| qualified(&schema, &name)).filter(|_| !value.contains('.')),
+            depend::TYPE => literal_name(cat, class, oid, &value).filter(|s| s.contains('.')),
+            // (A signature: its argument types too.)
+            depend::PROC => literal_name(cat, class, oid, &value).filter(|_| value.contains('(') || !value.contains('.')),
+            depend::OPERATOR => literal_name(cat, class, oid, &value).filter(|_| user && (value.contains('(') || !value.contains('.'))),
+            depend::COLLATION | depend::TSCONFIG | depend::TSDICT => literal_name(cat, class, oid, &value).filter(|_| user && !value.contains('.')),
             _ => None,
         };
-        if let Some((schema, name)) = named
-            && let Some(p) = t.pos(loc)
-            && let Some((start, end, value)) = literal_at(text, p)
-        {
-            // (A regprocedure: its argument types too.)
-            let signature = value.contains('(').then(|| shown(|n, o| n.proc_signature(o))).flatten();
-            if let Some(s) = signature {
-                if s != value {
-                    edits.push(Edit { start, end, text: quote_literal(&s) });
-                }
-            } else if !value.contains('.') {
-                edits.push(Edit { start, end, text: quote_literal(&qualified(&schema, &name)) });
-            }
-        }
-        if class == depend::TYPE
-            && let Some(p) = t.pos(loc)
-            && let Some((start, end, value)) = literal_at(text, p)
-            && let Some(s) = shown(|n, o| n.type_name(o)).filter(|s| s.contains('.') && *s != value)
-        {
-            edits.push(Edit { start, end, text: quote_literal(&s) });
+        if let Some(name) = name.filter(|n| *n != value) {
+            edits.push(Edit { start, end, text: quote_literal(&name) });
         }
     }
     if edits.is_empty() {
@@ -1435,7 +1494,10 @@ impl Ddl<'_, '_> {
         if words.is_empty() {
             return Ok(());
         }
-        let hit = |s: &str| mentions(s, &words);
+        // (An operator is stored as `OPERATOR(schema.op)`, or in a regoper literal: nearly every text has an `=`.)
+        let named = |s: &str| s.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"oper"));
+        let only_operators = changes.iter().all(|c| matches!(c, Change::Operator(_)));
+        let hit = |s: &str| (!only_operators || named(s)) && mentions(s, &words);
         // Views and materialized views. (Those whose query may name a word: the views map's
         // word index, when it can look all of them up.)
         let mut named_views = std::collections::BTreeSet::new();

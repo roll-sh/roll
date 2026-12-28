@@ -792,6 +792,7 @@ impl Ddl<'_, '_> {
                 format!("operator {sig} already exists in schema \"{schema}\""),
             ));
         }
+        let before = Arc::new(self.cat.clone());
         self.cat.operators.insert(
             o.oid,
             Arc::new(Operator {
@@ -799,6 +800,7 @@ impl Ddl<'_, '_> {
                 ..(*o).clone()
             }),
         );
+        self.follow_renames(&before, &[super::stored::Change::Operator(o.oid)])?;
         Ok(may.done(TAG))
     }
 }

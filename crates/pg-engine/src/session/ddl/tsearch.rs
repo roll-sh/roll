@@ -13,6 +13,7 @@ use crate::types::tsearch::config::{
 use crate::types::tsearch::parser;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
+use std::sync::Arc;
 
 /// The kind of text search object a statement's object type names.
 pub(super) fn ts_kind(t: pb::ObjectType) -> Option<TsKind> {
@@ -724,6 +725,13 @@ impl Ddl<'_, '_> {
         Ok("ALTER TEXT SEARCH CONFIGURATION".into())
     }
 
+    /// A text search object by another name or in another schema, and what names it.
+    fn ts_called(&mut self, kind: TsKind, oid: u32, schema: u32, name: String) -> Result<()> {
+        let before = Arc::new(self.cat.clone());
+        self.cat.ts_set_name(kind, oid, schema, name);
+        self.follow_renames(&before, &[super::stored::Change::TextSearch(kind, oid)])
+    }
+
     /// ALTER TEXT SEARCH ... RENAME TO (`AlterObjectRename_internal`).
     pub(super) fn rename_ts(&mut self, kind: TsKind, s: &pb::RenameStmt) -> Result<Done> {
         let tag = format!("ALTER {}", kind.noun().to_uppercase());
@@ -750,7 +758,7 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
-        self.cat.ts_set_name(kind, oid, namespace, newname);
+        self.ts_called(kind, oid, namespace, newname)?;
         self.save()?;
         Ok(may.done(tag))
     }
@@ -788,7 +796,7 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
-        self.cat.ts_set_name(kind, oid, new_schema, name);
+        self.ts_called(kind, oid, new_schema, name)?;
         self.save()?;
         Ok(may.done(tag))
     }
