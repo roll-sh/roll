@@ -50528,3 +50528,8 @@ remove was the next one's: `SELECT * FROM secret` read the rows of an ended sess
 Tests: tests/temp_objects.rs (a374's five and two more), `session::temp::tests`, `a_sessions_end_is_not_stopped_while_it_waits` and `commit_and_prepare_beside_temporary_tables` (tests/ddl_merge.rs).
 Open, older: DROP EXTENSION .. CASCADE (any DROP that reaches it) beside the removal of a function or a type that is its member is 40001 "concurrent schema change", 18.6 waits for the object's lock (AcquireDeletionLock of each object found; ours locks relations only).
 Nothing is lost, and the removal at a session's end tries again. DISCARD in a function is 0A000.
+
+## A partitioned table in EXISTS, joined to another item first (agent 365, cand/a365-85, 2026-12-28)
+
+`pw_rel_path` joins a relation's items as inner joins, partition by partition. It left out relations with items of both sides of a semi join, not those that join its right side to an item that isn't on its left one, which are only legal with that side made unique (`create_unique_path`): with `enable_partitionwise_join` on, an outer row came once for each match. Such a relation has no partitionwise path now; 18.6 has one, with each partition made unique, so its plan differs there and the rows don't.
+Golden a365_partitionwise_semi.
