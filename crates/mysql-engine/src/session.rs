@@ -320,8 +320,20 @@ impl Session {
             exec::turns::hand_on();
         }
         for tries in 1.. {
+            let began = Instant::now();
             let out = parse(&mode, tree);
-            if tries > 3 || !matches!(&out, Err(e) if e.code == 1041) || !self.waits_for_room(tree, tries).await? {
+            let short = matches!(&out, Err(e) if e.code == 1041);
+            // Each time it may turn out to need more, and somebody else have taken that meanwhile: its time counts, and not how
+            // often. What it does once more is a part of that, or one that never waits for long would never end.
+            if tries > 1 {
+                self.killer.place().has_waited(began.elapsed());
+                if short && self.killer.place().patience_left().is_zero() {
+                    tree.give_up();
+                    self.has_room_enough();
+                    return Err(Error::new(1041, "Out of memory: others have too much of it for this statement now: try again in a moment"));
+                }
+            }
+            if !short || !self.waits_for_room(tree, tries).await? {
                 // (What is left of a place that was kept for it is for the statement itself.)
                 if out.is_err() {
                     self.has_room_enough();
@@ -366,7 +378,7 @@ impl Session {
         place.keeps_no_more();
         waits.was_refused(room.fits(lacks));
         loop {
-            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, room.left(), &self.engine.held) {
+            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, &room, &self.engine.held) {
                 return Err(e);
             }
             // (First: whoever was refused with room there would try without a pause.)
@@ -381,7 +393,7 @@ impl Session {
     async fn goes_back(&mut self, tree: &mut Kept) -> Result<bool> {
         let Some(wanted) = self.anew.wanted.take() else {
             self.anew = Anew::default();
-            self.has_room_enough();
+            self.leaves_place();
             return Ok(false);
         };
         tree.is(0);

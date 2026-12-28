@@ -19,14 +19,15 @@ static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Count
 /// What a database may have on a node of 8 GB.
 const SHARE: usize = 96 << 20;
 
-struct Of(Arc<Budget>);
+/// A database's part of a node: the owner is of the same name.
+struct Of(Arc<Budget>, &'static str);
 
 impl Room for Of {
     fn hold(&self) -> Hold {
         self.0.nothing(&self.who())
     }
     fn who(&self) -> Who {
-        Who::new("a", "a")
+        Who::new(self.1, self.1)
     }
 }
 
@@ -68,6 +69,12 @@ impl Node {
     }
 
     async fn with(share: usize) -> Node {
+        Node::on(&Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: share }), "a").await
+    }
+
+    /// Database `name` on a node whose memory it has with others.
+    async fn on(all: &Arc<Budget>, name: &'static str) -> Node {
+        let share = all.share().database;
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
@@ -76,7 +83,7 @@ impl Node {
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
         let store = Store::new(log, StoreOptions { spill_dir: Some(spill), ..StoreOptions::default() }).unwrap();
         store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
-        let room = Arc::new(Of(Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: share })));
+        let room = Arc::new(Of(all.clone(), name));
         let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
         let n = Node { engine, room, _dir: dir };
         let made = "CREATE DATABASE test; CREATE TABLE test.t (id INT PRIMARY KEY, n INT); INSERT INTO test.t VALUES (1, 1), (2, 2); CREATE TABLE test.u (id INT PRIMARY KEY, n INT)";
@@ -268,7 +275,7 @@ async fn one_that_never_fits_is_refused_at_once() {
     let sql = format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(400_000));
     let began = Instant::now();
     let said = run(&mut s, &sql).await;
-    assert!(said.starts_with("1041") && began.elapsed() < Duration::from_secs(5), "{said} after {:?}", began.elapsed());
+    assert!(said.starts_with("1041") && said.contains("too large") && began.elapsed() < Duration::from_secs(5), "{said} after {:?}", began.elapsed());
     // Beside others that fit: they aren't kept waiting for it, nor it for long.
     let small = list(40_000);
     let (said, took) = n.at_once(9, |i| if i == 4 { sql.clone() } else { format!("SELECT COUNT(*) FROM t WHERE n IN ({small})") }).await;
@@ -311,4 +318,103 @@ async fn twenty_that_fire_a_large_trigger_are_all_answered() {
     let (said, took) = n.at_once(20, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND id = 1", i * 10)).await;
     println!("{} of 20 that fire a large trigger, after {took:.1?}", said.iter().filter(|s| s.is_empty()).count());
     assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
+}
+
+/// Others have so much of the node that a trigger doesn't fit, whose own database has next to nothing: it waits for them as
+/// for its own database's statements, and hears that the node is busy only when its time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_trigger_does_waits_for_room_on_a_full_node_too() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, &format!("CREATE TABLE fires (id INT PRIMARY KEY, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.id IN ({})", list(30_000))).await, "");
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    others.must_grow(505 << 20);
+    let began = Instant::now();
+    // (Its transaction has locks: its time is short.)
+    let said = run(&mut s, "BEGIN; UPDATE t SET n = 1 WHERE id = 1; INSERT INTO fires VALUES (1, 0)").await;
+    println!("on a full node: {said} after {:.1?}", began.elapsed());
+    assert!(said.contains("1041 ") && said.contains("this node is busy") && began.elapsed() > Duration::from_millis(500), "{said} after {:?}", began.elapsed());
+    assert_eq!(run(&mut s, "ROLLBACK").await, "");
+    let gone = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(others);
+    });
+    let (said, took) = n.at_once(4, |i| format!("INSERT INTO fires VALUES ({i}, 0)")).await;
+    println!("four, until others are gone: {took:.1?}");
+    assert_eq!(said, [""; 4], "after {took:?}");
+    assert!(took > Duration::from_millis(900), "there was room at once: {took:?}");
+    gone.await.unwrap();
+}
+
+/// Two databases of two owners, each with room enough by itself, and the node is what is full: they don't wait for each other
+/// until their time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_databases_never_wait_for_each_other() {
+    let all = Budget::new(Share { node: 128 << 20, owner: 128 << 20, database: SHARE });
+    let (a, b) = (Node::on(&all, "a").await, Node::on(&all, "b").await);
+    for n in [&a, &b] {
+        let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(110_000));
+        assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
+    }
+    let sql = format!("INSERT INTO fires SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.3) = 0", list(100_000));
+    for _ in 0..3 {
+        let began = Instant::now();
+        let ((x, _), (y, _)) = tokio::join!(a.at_once(1, |_| sql.clone()), b.at_once(1, |_| sql.clone()));
+        let (said, took) = ([&x[0], &y[0]], began.elapsed());
+        println!("two databases: {:?} after {took:.1?}", said.map(|s| s.chars().take(60).collect::<String>()));
+        assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")) && said.iter().filter(|s| s.is_empty()).count() == 1, "{said:?} after {took:?}");
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        for n in [&a, &b] {
+            run(&mut n.session(Some("test")).await, "DELETE FROM fires").await;
+        }
+    }
+}
+
+/// A statement that waits to be parsed, and once more to run, has one time for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_waits_twice_waits_no_longer() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let others = Who::new("others", "others");
+    // More than there may be beside them of a large one, and then room for its tree, but not for all of it.
+    let (mut much, mut rest) = (n.room.0.nothing(&others), n.room.0.nothing(&others));
+    rest.must_grow(200 << 20);
+    much.must_grow(56 << 20);
+    let gone = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        much.shrink_to(26 << 20);
+        much
+    });
+    // (With locks it has two seconds.)
+    assert_eq!(run(&mut s, "BEGIN; UPDATE t SET n = 1 WHERE id = 1").await, "");
+    let began = Instant::now();
+    let said = run(&mut s, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(150_000))).await;
+    println!("one that waits twice: {said} after {:.1?}", began.elapsed());
+    assert!(said.starts_with("1041 ") && said.contains("this node is busy"), "{said}");
+    assert!((1900..3200).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
+    drop((gone.await.unwrap(), rest));
+    assert_eq!(run(&mut s, "ROLLBACK").await, "");
+}
+
+/// Others give the node's memory back bit by bit: each time there is room for the place that a large statement waits for, and it
+/// turns out to need more than there is then. It isn't refused before its time is over, however often that happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_finds_too_little_again_and_again_is_answered_all_the_same() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    // Half of the node is open to who holds as much as this one: 256 MB.
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    others.must_grow((256 - 10) << 20);
+    let gives = tokio::spawn(async move {
+        for free in [21, 74, 77, 80, 83, 256] {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            others.shrink_to((256 - free) << 20);
+        }
+    });
+    let began = Instant::now();
+    let said = run(&mut s, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(185_000))).await;
+    println!("one that finds too little six times: {said} after {:.1?}", began.elapsed());
+    assert_eq!(said, "2\n", "after {:?}", began.elapsed());
+    assert!(began.elapsed() > Duration::from_secs(3), "it had room before: {:?}", began.elapsed());
+    gives.await.unwrap();
 }
