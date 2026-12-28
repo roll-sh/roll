@@ -1046,6 +1046,12 @@ impl Session {
         r
     }
 
+    /// Whether the client of this thread's connection was sent all there was for it, asked before its transaction commits or is
+    /// prepared: if not, it can't know what became of that, and the session is over.
+    fn all_was_sent() -> Result<()> {
+        crate::exec::client_end().filter(|e| e.unsent).map_or(Ok(()), |e| Err(e.error))
+    }
+
     /// End the current transaction.
     fn finish_txn(&mut self, commit: bool) -> Result<()> {
         // (The rows a CLUSTER held for the commit, `Txn::RewriteView`.)
@@ -1107,10 +1113,10 @@ impl Session {
         // (What it raised couldn't be sent, and nothing looked since: the interrupt PostgreSQL takes at the send.)
         if commit
             && self.txn.is_some()
-            && let Some(end) = crate::exec::client_end().filter(|e| e.unsent)
+            && let Err(e) = Self::all_was_sent()
         {
             let _ = self.finish_txn(false);
-            return Err(end.error);
+            return Err(e);
         }
         // XACT_EVENT_PRE_COMMIT: postgres_fdw's remote transactions commit first (a failure
         // aborts the local one).

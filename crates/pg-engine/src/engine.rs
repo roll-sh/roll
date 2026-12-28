@@ -1463,7 +1463,7 @@ impl Engine {
         hold_at(|| "reopen prepared".into());
         let mut pause = Duration::from_millis(5);
         while let Some(engine) = weak.upgrade() {
-            if engine.is_stopping() || engine.twophase.in_database(oid) == 0 || engine.twophase.why_shut(oid).is_some() {
+            if engine.is_stopping() || !engine.twophase.waits_for(oid) || engine.twophase.why_shut(oid).is_some() {
                 return;
             }
             match engine.entry_of(oid).and_then(|entry| engine.open_db(&entry)) {
