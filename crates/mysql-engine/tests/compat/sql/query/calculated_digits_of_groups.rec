@@ -4947,3 +4947,1269 @@
   ok 0
 >>> 60705ded s1 DROP TABLE q, q2
   ok 0
+>>> 5fbe9e27 s1 CREATE TABLE q (id INT AUTO_INCREMENT PRIMARY KEY, n DECIMAL(10,2), k VARCHAR(20), u INT, v VARCHAR(
+  ok 0
+>>> e0ddb58d s1 CREATE TABLE o (id INT PRIMARY KEY, m INT)
+  ok 0
+>>> 8590fd6c s1 INSERT INTO o VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 89ab47a6 s1 CREATE TABLE q2 LIKE q
+  ok 0
+>>> 52594afe s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 23897156 s1 INSERT INTO q (v) SELECT n / 3 FROM q
+  ok 2 id 4 Records: 2  Duplicates: 0  Warnings: 0
+>>> 52e78260 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  0.666667
+  rows 2
+>>> 9a0fa7c2 s1 DELETE FROM q
+  ok 4
+>>> fd5aa8b2 s1 DELETE FROM q2
+  ok 0
+>>> 53594c91 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> e90cbc3f s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q
+  ok 2 id 7 Records: 2  Duplicates: 0  Warnings: 0
+>>> 53e783f3 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  2
+  rows 2
+>>> 990fa62f s1 DELETE FROM q
+  ok 4
+>>> fe5aaa45 s1 DELETE FROM q2
+  ok 0
+>>> 505947d8 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 425ea262 s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = 1
+  ok 1 id 10 Records: 1  Duplicates: 0  Warnings: 0
+>>> 58e78bd2 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> 980fa49c s1 DELETE FROM q
+  ok 3
+>>> ff5aabd8 s1 DELETE FROM q2
+  ok 0
+>>> 5159496b s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> e6aa1e2d s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = 1
+  ok 1 id 11 Records: 1  Duplicates: 0  Warnings: 0
+>>> 59e78d65 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 970fa309 s1 DELETE FROM q
+  ok 3
+>>> 005aad6b s1 DELETE FROM q2
+  ok 0
+>>> 5659514a s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> af622f1c s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = '1'
+  ok 1 id 12 Records: 1  Duplicates: 0  Warnings: 0
+>>> 56e788ac s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> 960fa176 s1 DELETE FROM q
+  ok 3
+>>> 016bf81f s1 DELETE FROM q2
+  ok 0
+>>> 575952dd s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2d6429db s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = '1'
+  ok 1 id 13 Records: 1  Duplicates: 0  Warnings: 0
+>>> 57e78a3f s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 950f9fe3 s1 DELETE FROM q
+  ok 3
+>>> 006bf68c s1 DELETE FROM q2
+  ok 0
+>>> 54594e24 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 44d22fbf s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = 1 AND n > 0
+  ok 1 id 14 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5ce7921e s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> 940f9e50 s1 DELETE FROM q
+  ok 3
+>>> 036bfb45 s1 DELETE FROM q2
+  ok 0
+>>> 55594fb7 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> acca49b0 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = 1 AND n > 0
+  ok 1 id 15 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5de793b1 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a30fb5ed s1 DELETE FROM q
+  ok 3
+>>> 026bf9b2 s1 DELETE FROM q2
+  ok 0
+>>> 4a593e66 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7e332e9a s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id <= 1
+  ok 1 id 16 Records: 1  Duplicates: 0  Warnings: 0
+>>> eee4a65d s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> a20fb45a s1 DELETE FROM q
+  ok 3
+>>> fd6bf1d3 s1 DELETE FROM q2
+  ok 0
+>>> 4b593ff9 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> d2008e57 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id <= 1
+  ok 1 id 17 Records: 1  Duplicates: 0  Warnings: 0
+>>> ede4a4ca s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a111f15e s1 DELETE FROM q
+  ok 3
+>>> fc6bf040 s1 DELETE FROM q2
+  ok 0
+>>> d693a173 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> daceb89f s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id IN (1)
+  ok 1 id 18 Records: 1  Duplicates: 0  Warnings: 0
+>>> ece4a337 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a211f2f1 s1 DELETE FROM q
+  ok 3
+>>> ff6bf4f9 s1 DELETE FROM q2
+  ok 0
+>>> d5939fe0 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5c5ad85a s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id IN (1)
+  ok 1 id 19 Records: 1  Duplicates: 0  Warnings: 0
+>>> ebe4a1a4 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9f11ee38 s1 DELETE FROM q
+  ok 3
+>>> fe6bf366 s1 DELETE FROM q2
+  ok 0
+>>> d893a499 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> bd884aa8 s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id IN (1, 3)
+  ok 2 id 20 Records: 2  Duplicates: 0  Warnings: 0
+>>> eae4a011 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  0.666667
+  rows 2
+>>> a011efcb s1 DELETE FROM q
+  ok 4
+>>> 096c04b7 s1 DELETE FROM q2
+  ok 0
+>>> d793a306 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 840b3557 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id IN (1, 3)
+  ok 2 id 23 Records: 2  Duplicates: 0  Warnings: 0
+>>> e9e49e7e s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  2
+  rows 2
+>>> a511f7aa s1 DELETE FROM q
+  ok 4
+>>> 086c0324 s1 DELETE FROM q2
+  ok 0
+>>> da93a7bf s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 68d9ce7b s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id BETWEEN 1 AND 1
+  ok 1 id 26 Records: 1  Duplicates: 0  Warnings: 0
+>>> e8e49ceb s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a611f93d s1 DELETE FROM q
+  ok 3
+>>> fb69b016 s1 DELETE FROM q2
+  ok 0
+>>> d993a62c s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 23aadaf0 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id BETWEEN 1 AND 1
+  ok 1 id 27 Records: 1  Duplicates: 0  Warnings: 0
+>>> e7e49b58 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a311f484 s1 DELETE FROM q
+  ok 3
+>>> fc69b1a9 s1 DELETE FROM q2
+  ok 0
+>>> dc93aae5 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4409ba86 s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE k = 'a'
+  ok 1 id 28 Records: 1  Duplicates: 0  Warnings: 0
+>>> e6e499c5 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a411f617 s1 DELETE FROM q
+  ok 3
+>>> f969acf0 s1 DELETE FROM q2
+  ok 0
+>>> db93a952 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> df7f917f s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE k = 'a'
+  ok 1 id 29 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5e49832 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9911e4c6 s1 DELETE FROM q
+  ok 3
+>>> fa69ae83 s1 DELETE FROM q2
+  ok 0
+>>> de93ae0b s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 36ca65ee s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE u = 1
+  ok 1 id 30 Records: 1  Duplicates: 0  Warnings: 0
+>>> e8e25e54 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> 9a11e659 s1 DELETE FROM q
+  ok 3
+>>> ff69b662 s1 DELETE FROM q2
+  ok 0
+>>> dd93ac78 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> a13d04bb s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE u = 1
+  ok 1 id 31 Records: 1  Duplicates: 0  Warnings: 0
+>>> e9e25fe7 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a7143967 s1 DELETE FROM q
+  ok 3
+>>> 0069b7f5 s1 DELETE FROM q2
+  ok 0
+>>> 648c3238 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 91344276 s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE n = 1.5
+  ok 1 id 32 Records: 1  Duplicates: 0  Warnings: 0
+>>> eae2617a s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> a61437d4 s1 DELETE FROM q
+  ok 3
+>>> fd69b33c s1 DELETE FROM q2
+  ok 0
+>>> 658c33cb s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 029c9fa7 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE n = 1.5
+  ok 1 id 33 Records: 1  Duplicates: 0  Warnings: 0
+>>> ebe2630d s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a9143c8d s1 DELETE FROM q
+  ok 3
+>>> fe69b4cf s1 DELETE FROM q2
+  ok 0
+>>> 668c355e s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> aa38fa0a s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = 1 LIMIT 1
+  ok 1 id 34 Records: 1  Duplicates: 0  Warnings: 0
+>>> e4e25808 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a8143afa s1 DELETE FROM q
+  ok 3
+>>> 0369bcae s1 DELETE FROM q2
+  ok 0
+>>> 678c36f1 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 176e10fd s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = 1 LIMIT 1
+  ok 1 id 35 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5e2599b s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a314331b s1 DELETE FROM q
+  ok 3
+>>> 0469be41 s1 DELETE FROM q2
+  ok 0
+>>> 688c3884 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8fa7a806 s1 INSERT INTO q (v) SELECT n / 3 FROM q LIMIT 1
+  ok 1 id 36 Records: 1  Duplicates: 0  Warnings: 0
+>>> e6e25b2e s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> a2143188 s1 DELETE FROM q
+  ok 3
+>>> 15679a6d s1 DELETE FROM q2
+  ok 0
+>>> 698c3a17 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9d52171f s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q LIMIT 1
+  ok 1 id 37 Records: 1  Duplicates: 0  Warnings: 0
+>>> e7e25cc1 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a5143641 s1 DELETE FROM q
+  ok 3
+>>> 146798da s1 DELETE FROM q2
+  ok 0
+>>> 6a8c3baa s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd0eb008 s1 INSERT INTO q (v) SELECT n / 3 FROM q ORDER BY id LIMIT 1
+  ok 1 id 38 Records: 1  Duplicates: 0  Warnings: 0
+>>> e0e251bc s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> a41434ae s1 DELETE FROM q
+  ok 3
+>>> 13679747 s1 DELETE FROM q2
+  ok 0
+>>> 6b8c3d3d s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd122209 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q ORDER BY id LIMIT 1
+  ok 1 id 39 Records: 1  Duplicates: 0  Warnings: 0
+>>> e1e2534f s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9f142ccf s1 DELETE FROM q
+  ok 3
+>>> 126795b4 s1 DELETE FROM q2
+  ok 0
+>>> 5c8c25a0 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> dcea3eec s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = 1 ORDER BY id
+  ok 1 id 40 Records: 1  Duplicates: 0  Warnings: 0
+>>> d2f384d3 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> 9e142b3c s1 DELETE FROM q
+  ok 3
+>>> 11679421 s1 DELETE FROM q2
+  ok 0
+>>> 5d8c2733 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7b9c52f7 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = 1 ORDER BY id
+  ok 1 id 41 Records: 1  Duplicates: 0  Warnings: 0
+>>> d1f38340 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9d02e088 s1 DELETE FROM q
+  ok 3
+>>> 1067928e s1 DELETE FROM q2
+  ok 0
+>>> 6a8e7a41 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> b0f6a2f8 s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = 1 OR id = 1
+  ok 1 id 42 Records: 1  Duplicates: 0  Warnings: 0
+>>> d4f387f9 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> 9e02e21b s1 DELETE FROM q
+  ok 3
+>>> 0f6790fb s1 DELETE FROM q2
+  ok 0
+>>> 698e78ae s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 03d0d1d3 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = 1 OR id = 1
+  ok 1 id 43 Records: 1  Duplicates: 0  Warnings: 0
+>>> d3f38666 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9f02e3ae s1 DELETE FROM q
+  ok 3
+>>> 0e678f68 s1 DELETE FROM q2
+  ok 0
+>>> 688e771b s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 47df4f16 s1 INSERT INTO q (v) SELECT n / 3 FROM q WHERE id = 1 FOR UPDATE
+  ok 1 id 44 Records: 1  Duplicates: 0  Warnings: 0
+>>> d6f38b1f s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a002e541 s1 DELETE FROM q
+  ok 3
+>>> 0d678dd5 s1 DELETE FROM q2
+  ok 0
+>>> 678e7588 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 96b22c37 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q WHERE id = 1 FOR UPDATE
+  ok 1 id 45 Records: 1  Duplicates: 0  Warnings: 0
+>>> d5f3898c s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a102e6d4 s1 DELETE FROM q
+  ok 3
+>>> 0c678c42 s1 DELETE FROM q2
+  ok 0
+>>> 6e8e808d s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> a093f7fe s1 INSERT INTO q (v) SELECT n / 3 FROM q JOIN o ON o.id = q.id WHERE q.id = 1
+  ok 1 id 46 Records: 1  Duplicates: 0  Warnings: 0
+>>> d8f38e45 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a202e867 s1 DELETE FROM q
+  ok 3
+>>> 8f6488e4 s1 DELETE FROM q2
+  ok 0
+>>> 6d8e7efa s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 47ba95b9 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q JOIN o ON o.id = q.id WHERE q.id = 1
+  ok 1 id 47 Records: 1  Duplicates: 0  Warnings: 0
+>>> d7f38cb2 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a302e9fa s1 DELETE FROM q
+  ok 3
+>>> 90648a77 s1 DELETE FROM q2
+  ok 0
+>>> 6c8e7d67 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9c00c5f2 s1 INSERT INTO q (v) SELECT n / 3 FROM q JOIN o ON o.id = q.id WHERE q.u = 1
+  ok 1 id 48 Records: 1  Duplicates: 0  Warnings: 0
+>>> daf3916b s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> a402eb8d s1 DELETE FROM q
+  ok 3
+>>> 91648c0a s1 DELETE FROM q2
+  ok 0
+>>> 6b8e7bd4 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> af91053f s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q JOIN o ON o.id = q.id WHERE q.u = 1
+  ok 1 id 49 Records: 1  Duplicates: 0  Warnings: 0
+>>> d9f38fd8 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9502d3f0 s1 DELETE FROM q
+  ok 3
+>>> 92648d9d s1 DELETE FROM q2
+  ok 0
+>>> 628e6da9 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> c145c265 s1 INSERT INTO q (v) SELECT n / 3 FROM q, o WHERE q.id = 1 AND o.id = 1
+  ok 1 id 50 Records: 1  Duplicates: 0  Warnings: 0
+>>> ecf16f2a s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> 9602d583 s1 DELETE FROM q
+  ok 3
+>>> 8b648298 s1 DELETE FROM q2
+  ok 0
+>>> 618e6c16 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 69cebb8e s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q, o WHERE q.id = 1 AND o.id = 1
+  ok 1 id 51 Records: 1  Duplicates: 0  Warnings: 0
+>>> edf170bd s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a3052891 s1 DELETE FROM q
+  ok 3
+>>> 8c64842b s1 DELETE FROM q2
+  ok 0
+>>> 689b430e s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> d280b607 s1 INSERT INTO q (v) SELECT n / 3 FROM q, o WHERE q.id = 1 AND o.id < 2
+  ok 1 id 52 Records: 1  Duplicates: 0  Warnings: 0
+>>> eaf16c04 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> a20526fe s1 DELETE FROM q
+  ok 3
+>>> 8d6485be s1 DELETE FROM q2
+  ok 0
+>>> 699b44a1 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8f03bcb4 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM q, o WHERE q.id = 1 AND o.id < 2
+  ok 1 id 53 Records: 1  Duplicates: 0  Warnings: 0
+>>> ebf16d97 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a105256b s1 DELETE FROM q
+  ok 3
+>>> 8e648751 s1 DELETE FROM q2
+  ok 0
+>>> 669b3fe8 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0675d292 s1 INSERT INTO q (v) SELECT n / 3 FROM o LEFT JOIN q ON q.id = 1 WHERE o.id = 1
+  ok 1 id 54 Records: 1  Duplicates: 0  Warnings: 0
+>>> e8f168de s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a00523d8 s1 DELETE FROM q
+  ok 3
+>>> 87647c4c s1 DELETE FROM q2
+  ok 0
+>>> 679b417b s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> f38dccd9 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM o LEFT JOIN q ON q.id = 1 WHERE o.id = 1
+  ok 1 id 55 Records: 1  Duplicates: 0  Warnings: 0
+>>> e9f16a71 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a7052edd s1 DELETE FROM q
+  ok 3
+>>> 88647ddf s1 DELETE FROM q2
+  ok 0
+>>> 6c9b495a s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> ca940bf7 s1 INSERT INTO q (v) SELECT n / 3 FROM (SELECT n FROM q WHERE id = 1) z
+  ok 1 id 56 Records: 1  Duplicates: 0  Warnings: 0
+>>> e6f165b8 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a6052d4a s1 DELETE FROM q
+  ok 3
+>>> f97678e3 s1 DELETE FROM q2
+  ok 0
+>>> 6d9b4aed s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5658aa88 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM (SELECT n FROM q WHERE id = 1) z
+  ok 1 id 57 Records: 1  Duplicates: 0  Warnings: 0
+>>> e7f1674b s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> a5052bb7 s1 DELETE FROM q
+  ok 3
+>>> f8767750 s1 DELETE FROM q2
+  ok 0
+>>> 6a9b4634 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> d0e40967 s1 INSERT INTO q (v) SELECT n / 3 FROM (SELECT n FROM q WHERE id = 1 LIMIT 1) z
+  ok 1 id 58 Records: 1  Duplicates: 0  Warnings: 0
+>>> e4f16292 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000000
+  rows 1
+>>> a4052a24 s1 DELETE FROM q
+  ok 3
+>>> fb767c09 s1 DELETE FROM q2
+  ok 0
+>>> 6b9b47c7 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8ab6ece8 s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM (SELECT n FROM q WHERE id = 1 LIMIT 1) z
+  ok 1 id 59 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5f16425 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 9b051bf9 s1 DELETE FROM q
+  ok 3
+>>> fa767a76 s1 DELETE FROM q2
+  ok 0
+>>> 609b3676 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9e72f66b s1 INSERT INTO q (v) SELECT n / 3 FROM (SELECT n FROM q) z LIMIT 1
+  ok 1 id 60 Records: 1  Duplicates: 0  Warnings: 0
+>>> 232bfd76 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  0.500000
+  rows 1
+>>> 9a051a66 s1 DELETE FROM q
+  ok 3
+>>> fd767f2f s1 DELETE FROM q2
+  ok 0
+>>> 619b3809 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3763c5ee s1 INSERT INTO q (v) SELECT COALESCE(n, ?) FROM (SELECT n FROM q) z LIMIT 1
+  ok 1 id 61 Records: 1  Duplicates: 0  Warnings: 0
+>>> 242bff09 s1 SELECT v FROM q WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q
+  = v
+  1.5
+  rows 1
+>>> 29083a1a s1 DELETE FROM q
+  ok 3
+>>> fc767d9c s1 DELETE FROM q2
+  ok 0
+>>> 6e9d8b17 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> ba410b72 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1881fea2 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  0.666667
+  rows 2
+>>> 2a083bad s1 DELETE FROM q
+  ok 2
+>>> ff768255 s1 DELETE FROM q2
+  ok 2
+>>> 6d9d8984 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0c2e253b s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q
+  ok 2 id 4 Records: 2  Duplicates: 0  Warnings: 0
+>>> 19820035 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  2
+  rows 2
+>>> 270836f4 s1 DELETE FROM q
+  ok 2
+>>> fe7680c2 s1 DELETE FROM q2
+  ok 2
+>>> 709d8e3d s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7238efae s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id = 1
+  ok 1 id 7 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1281f530 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 28083887 s1 DELETE FROM q
+  ok 2
+>>> 0176857b s1 DELETE FROM q2
+  ok 1
+>>> 6f9d8caa s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> ce53bde9 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id = 1
+  ok 1 id 8 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1381f6c3 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 250833ce s1 DELETE FROM q
+  ok 2
+>>> 007683e8 s1 DELETE FROM q2
+  ok 1
+>>> 6a9d84cb s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2e4e9608 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id = '1'
+  ok 1 id 9 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1481f856 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 26083561 s1 DELETE FROM q
+  ok 2
+>>> 937399ba s1 DELETE FROM q2
+  ok 1
+>>> 699d8338 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> fda1bdf7 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id = '1'
+  ok 1 id 10 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1581f9e9 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 230830a8 s1 DELETE FROM q
+  ok 2
+>>> 94739b4d s1 DELETE FROM q2
+  ok 1
+>>> 6c9d87f1 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1f4457bb s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id = 1 AND n > 0
+  ok 1 id 11 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1e820814 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 2408323b s1 DELETE FROM q
+  ok 2
+>>> 91739694 s1 DELETE FROM q2
+  ok 1
+>>> 6b9d865e s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 21e587bc s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id = 1 AND n > 0
+  ok 1 id 12 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1f8209a7 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 21082d82 s1 DELETE FROM q
+  ok 2
+>>> 92739827 s1 DELETE FROM q2
+  ok 1
+>>> 669d7e7f s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 62008cb6 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id <= 1
+  ok 1 id 13 Records: 1  Duplicates: 0  Warnings: 0
+>>> a06b7b6b s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  rows 1
+>>> 22082f15 s1 DELETE FROM q
+  ok 2
+>>> 8f73936e s1 DELETE FROM q2
+  ok 1
+>>> 659d7cec s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4d1dbb73 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id <= 1
+  ok 1 id 14 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9f6b79d8 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 0f0a4fc3 s1 DELETE FROM q
+  ok 2
+>>> 90739501 s1 DELETE FROM q2
+  ok 1
+>>> dc95e97c s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> c6e2b973 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id IN (1)
+  ok 1 id 15 Records: 1  Duplicates: 0  Warnings: 0
+>>> a26b7e91 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 0e0a4e30 s1 DELETE FROM q
+  ok 2
+>>> 8d739048 s1 DELETE FROM q2
+  ok 1
+>>> dd95eb0f s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 33dd62be s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id IN (1)
+  ok 1 id 16 Records: 1  Duplicates: 0  Warnings: 0
+>>> a16b7cfe s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 110a52e9 s1 DELETE FROM q
+  ok 2
+>>> 8e7391db s1 DELETE FROM q2
+  ok 1
+>>> de95eca2 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0bd5269c s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id IN (1, 3)
+  ok 2 id 17 Records: 2  Duplicates: 0  Warnings: 0
+>>> a46b81b7 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  0.666667
+  rows 2
+>>> 100a5156 s1 DELETE FROM q
+  ok 2
+>>> 8b738d22 s1 DELETE FROM q2
+  ok 2
+>>> df95ee35 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 944be8db s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id IN (1, 3)
+  ok 2 id 20 Records: 2  Duplicates: 0  Warnings: 0
+>>> a36b8024 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  2
+  rows 2
+>>> 130a560f s1 DELETE FROM q
+  ok 2
+>>> 8c738eb5 s1 DELETE FROM q2
+  ok 2
+>>> d895e330 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 50b2165f s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id BETWEEN 1 AND 1
+  ok 1 id 23 Records: 1  Duplicates: 0  Warnings: 0
+>>> a66b84dd s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 120a547c s1 DELETE FROM q
+  ok 2
+>>> e7f974a6 s1 DELETE FROM q2
+  ok 1
+>>> d995e4c3 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> e5b513e4 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id BETWEEN 1 AND 1
+  ok 1 id 24 Records: 1  Duplicates: 0  Warnings: 0
+>>> a56b834a s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 150a5935 s1 DELETE FROM q
+  ok 2
+>>> e8f97639 s1 DELETE FROM q2
+  ok 1
+>>> da95e656 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 16a68e82 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE k = 'a'
+  ok 1 id 25 Records: 1  Duplicates: 0  Warnings: 0
+>>> 986b6ed3 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 140a57a2 s1 DELETE FROM q
+  ok 2
+>>> e5f97180 s1 DELETE FROM q2
+  ok 1
+>>> db95e7e9 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 39fbb56b s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE k = 'a'
+  ok 1 id 26 Records: 1  Duplicates: 0  Warnings: 0
+>>> 976b6d40 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 170a5c5b s1 DELETE FROM q
+  ok 2
+>>> e6f97313 s1 DELETE FROM q2
+  ok 1
+>>> e495f614 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 373012a2 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE u = 1
+  ok 1 id 27 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9a693362 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  rows 1
+>>> 160a5ac8 s1 DELETE FROM q
+  ok 2
+>>> ebf97af2 s1 DELETE FROM q2
+  ok 1
+>>> e595f7a7 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> e416306f s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE u = 1
+  ok 1 id 28 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9b6934f5 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 24f92944 s1 DELETE FROM q
+  ok 2
+>>> ecf97c85 s1 DELETE FROM q2
+  ok 1
+>>> e2983185 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 86084b4a s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE n = 1.5
+  ok 1 id 29 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9869303c s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  rows 1
+>>> 25f92ad7 s1 DELETE FROM q
+  ok 2
+>>> e9f977cc s1 DELETE FROM q2
+  ok 1
+>>> e1982ff2 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 474ffbbb s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE n = 1.5
+  ok 1 id 30 Records: 1  Duplicates: 0  Warnings: 0
+>>> 996931cf s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 26f92c6a s1 DELETE FROM q
+  ok 2
+>>> eaf9795f s1 DELETE FROM q2
+  ok 1
+>>> e0982e5f s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> f716249e s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id = 1 LIMIT 1
+  ok 1 id 31 Records: 1  Duplicates: 0  Warnings: 0
+>>> 96692d16 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 27f92dfd s1 DELETE FROM q
+  ok 2
+>>> eff9813e s1 DELETE FROM q2
+  ok 1
+>>> df982ccc s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 421c8821 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id = 1 LIMIT 1
+  ok 1 id 32 Records: 1  Duplicates: 0  Warnings: 0
+>>> 97692ea9 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 20f922f8 s1 DELETE FROM q
+  ok 2
+>>> f0f982d1 s1 DELETE FROM q2
+  ok 1
+>>> de982b39 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 224ca01a s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q LIMIT 1
+  ok 1 id 33 Records: 1  Duplicates: 0  Warnings: 0
+>>> 946929f0 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  rows 1
+>>> 21f9248b s1 DELETE FROM q
+  ok 2
+>>> 6dfc862f s1 DELETE FROM q2
+  ok 1
+>>> dd9829a6 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> d569c9c3 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q LIMIT 1
+  ok 1 id 34 Records: 1  Duplicates: 0  Warnings: 0
+>>> 95692b83 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 22f9261e s1 DELETE FROM q
+  ok 2
+>>> 6cfc849c s1 DELETE FROM q2
+  ok 1
+>>> dc982813 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> de7cc2dc s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id = 1 OR id = 1
+  ok 1 id 35 Records: 1  Duplicates: 0  Warnings: 0
+>>> a2693ffa s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 23f927b1 s1 DELETE FROM q
+  ok 2
+>>> 6ffc8955 s1 DELETE FROM q2
+  ok 1
+>>> db982680 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3324b3f7 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id = 1 OR id = 1
+  ok 1 id 36 Records: 1  Duplicates: 0  Warnings: 0
+>>> a369418d s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 1cf91cac s1 DELETE FROM q
+  ok 2
+>>> 6efc87c2 s1 DELETE FROM q2
+  ok 1
+>>> ea983e1d s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6d4ebb7a s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q WHERE id = 1 FOR UPDATE
+  ok 1 id 37 Records: 1  Duplicates: 0  Warnings: 0
+>>> dc827c0e s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 1df91e3f s1 DELETE FROM q
+  ok 2
+>>> 69fc7fe3 s1 DELETE FROM q2
+  ok 1
+>>> e9983c8a s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> bd64cdbb s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q WHERE id = 1 FOR UPDATE
+  ok 1 id 38 Records: 1  Duplicates: 0  Warnings: 0
+>>> dd827da1 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 2afb714d s1 DELETE FROM q
+  ok 2
+>>> 68fc7e50 s1 DELETE FROM q2
+  ok 1
+>>> 607d2162 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6dccbfea s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q JOIN o ON o.id = q.id WHERE q.id = 1
+  ok 1 id 39 Records: 1  Duplicates: 0  Warnings: 0
+>>> da8278e8 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 29fb6fba s1 DELETE FROM q
+  ok 2
+>>> 6bfc8309 s1 DELETE FROM q2
+  ok 1
+>>> 617d22f5 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> b8f1c735 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q JOIN o ON o.id = q.id WHERE q.id = 1
+  ok 1 id 40 Records: 1  Duplicates: 0  Warnings: 0
+>>> db827a7b s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 28fb6e27 s1 DELETE FROM q
+  ok 2
+>>> 6afc8176 s1 DELETE FROM q2
+  ok 1
+>>> 5e7d1e3c s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> cc4dd596 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q JOIN o ON o.id = q.id WHERE q.u = 1
+  ok 1 id 41 Records: 1  Duplicates: 0  Warnings: 0
+>>> e082825a s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  rows 1
+>>> 27fb6c94 s1 DELETE FROM q
+  ok 2
+>>> 75fc92c7 s1 DELETE FROM q2
+  ok 1
+>>> 5f7d1fcf s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> b464b863 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q JOIN o ON o.id = q.id WHERE q.u = 1
+  ok 1 id 42 Records: 1  Duplicates: 0  Warnings: 0
+>>> e18283ed s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 26fb6b01 s1 DELETE FROM q
+  ok 2
+>>> 74fc9134 s1 DELETE FROM q2
+  ok 1
+>>> 5c7d1b16 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> e8380fa9 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q, o WHERE q.id = 1 AND o.id = 1
+  ok 1 id 43 Records: 1  Duplicates: 0  Warnings: 0
+>>> de827f34 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 25fb696e s1 DELETE FROM q
+  ok 2
+>>> fbf516f4 s1 DELETE FROM q2
+  ok 1
+>>> 5d7d1ca9 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2aceaea2 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q, o WHERE q.id = 1 AND o.id = 1
+  ok 1 id 44 Records: 1  Duplicates: 0  Warnings: 0
+>>> df8280c7 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 24fb67db s1 DELETE FROM q
+  ok 2
+>>> fcf51887 s1 DELETE FROM q2
+  ok 1
+>>> 5a7d17f0 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7a119d8b s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM q, o WHERE q.id = 1 AND o.id < 2
+  ok 1 id 45 Records: 1  Duplicates: 0  Warnings: 0
+>>> d4826f76 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 23fb6648 s1 DELETE FROM q
+  ok 2
+>>> fdf51a1a s1 DELETE FROM q2
+  ok 1
+>>> 5b7d1983 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> d87ae638 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM q, o WHERE q.id = 1 AND o.id < 2
+  ok 1 id 46 Records: 1  Duplicates: 0  Warnings: 0
+>>> d5827109 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 22fb64b5 s1 DELETE FROM q
+  ok 2
+>>> fef51bad s1 DELETE FROM q2
+  ok 1
+>>> 687d2dfa s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8d83df1e s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM o LEFT JOIN q ON q.id = 1 WHERE o.id = 1
+  ok 1 id 47 Records: 1  Duplicates: 0  Warnings: 0
+>>> e284c417 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 21fb6322 s1 DELETE FROM q
+  ok 2
+>>> f7f510a8 s1 DELETE FROM q2
+  ok 1
+>>> 697d2f8d s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> a4efd025 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM o LEFT JOIN q ON q.id = 1 WHERE o.id = 1
+  ok 1 id 48 Records: 1  Duplicates: 0  Warnings: 0
+>>> e184c284 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 93a3fdf7 s1 DELETE FROM q
+  ok 2
+>>> f8f5123b s1 DELETE FROM q2
+  ok 1
+>>> 667f696b s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> e9cd6da3 s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM (SELECT n FROM q WHERE id = 1) z
+  ok 1 id 49 Records: 1  Duplicates: 0  Warnings: 0
+>>> e484c73d s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 92a3fc64 s1 DELETE FROM q
+  ok 2
+>>> f9f513ce s1 DELETE FROM q2
+  ok 1
+>>> 657f67d8 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 949bc524 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM (SELECT n FROM q WHERE id = 1) z
+  ok 1 id 50 Records: 1  Duplicates: 0  Warnings: 0
+>>> e384c5aa s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 95a4011d s1 DELETE FROM q
+  ok 2
+>>> faf51561 s1 DELETE FROM q2
+  ok 1
+>>> 687f6c91 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1ed8693b s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM (SELECT n FROM q WHERE id = 1 LIMIT 1) z
+  ok 1 id 51 Records: 1  Duplicates: 0  Warnings: 0
+>>> de84bdcb s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000000
+  rows 1
+>>> 94a3ff8a s1 DELETE FROM q
+  ok 2
+>>> f3f50a5c s1 DELETE FROM q2
+  ok 1
+>>> 677f6afe s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5d7e229c s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM (SELECT n FROM q WHERE id = 1 LIMIT 1) z
+  ok 1 id 52 Records: 1  Duplicates: 0  Warnings: 0
+>>> dd84bc38 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 8fa3f7ab s1 DELETE FROM q
+  ok 2
+>>> f4f50bef s1 DELETE FROM q2
+  ok 1
+>>> 6a7f6fb7 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6137ad2f s1 INSERT INTO q2 (v) SELECT DISTINCT n / 3 FROM (SELECT n FROM q) z LIMIT 1
+  ok 1 id 53 Records: 1  Duplicates: 0  Warnings: 0
+>>> e084c0f1 s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  0.500000
+  rows 1
+>>> 8ea3f618 s1 DELETE FROM q
+  ok 2
+>>> 01f75efd s1 DELETE FROM q2
+  ok 1
+>>> 697f6e24 s1 INSERT INTO q (id, n, k, u) VALUES (1, 1.5, 'a', 1), (3, 2, 'c', 3)
+  ok 2 id 3 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0baf1f12 s1 INSERT INTO q2 (v) SELECT DISTINCT COALESCE(n, ?) FROM (SELECT n FROM q) z LIMIT 1
+  ok 1 id 54 Records: 1  Duplicates: 0  Warnings: 0
+>>> df84bf5e s1 SELECT v FROM q2 WHERE v IS NOT NULL ORDER BY v
+# v var_string(320) charset 255 from test.q2
+  = v
+  1.5
+  rows 1
+>>> 91a3fad1 s1 DELETE FROM q
+  ok 2
+>>> 00f75d6a s1 DELETE FROM q2
+  ok 1
+>>> 1ee2ae6a s1 DROP TABLE q, q2, o
+  ok 0

@@ -138,7 +138,7 @@ impl Binder<'_> {
                     return Err(wrong_count(1).into());
                 }
                 let kept = matches!(&i.source, ast::InsertSource::Query(q) if matches!(&q.body, ast::QueryBody::Select(s) if s.options.buffer_result));
-                q.goes_into_columns(columns.len(), kept || q.root.reads(table.id));
+                q.goes_into_columns(columns.len(), kept || q.root.reads(table.id) && !q.root.is_one_row());
                 Some(q)
             }
             ast::InsertSource::Values(_) | ast::InsertSource::Listed { .. } => None,
