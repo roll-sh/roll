@@ -263,24 +263,39 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then by
   database, it gives one back. With fewer places than statements, or beside others of whom that is true, it's bound to as many cores; with none it stands still
   (`SIGSTOP`) until its next turn. Nothing of this asks the worker anything, so it holds for one that a tenant's code is in
-  too. Shorter statements need no place, and an owner who is alone has all cores.
+  too. Shorter statements need no place. An owner who has been the only one for ten seconds takes no turns: the kernel shares
+  among their databases.
+- **Within a database**, long statements take turns as well, so that a short one doesn't wait behind them
+  (`sqlite-worker/src/worker/turns.rs`). After its first 5 ms a statement goes on only as one of as many as the database has
+  cores, for 5 ms at a time, and it has no turn while it waits for pages, for the write lock or for its client. That is the worker's own
+  doing. If it doesn't keep to it, that costs nobody but its own database.
 
-  Measured on Linux 7.0 (GitHub's machines, 2026-12-28, `sqlite-worker/tests/turns.rs`, two runs each): B's query of one
-  statement, which alone takes 24 to 32 ms, beside 32 of A that count all the time, in one database or in eight. p50, and
-  the highest p99 of the runs:
+  Measured on Linux 7.0 (GitHub's machines, 2026-12-28, `sqlite-worker/tests/turns.rs`, one to four runs each). A query of B's that
+  works for some tens of milliseconds, beside eight databases of A with four long statements each. In multiples of the time it takes alone
+  on the same machine, p50:
 
-  | B's query | alone | without turns | with turns |
-  | --- | ---: | ---: | ---: |
-  | arm64, two cores | 32 ms | 354 to 517, p99 585 ms | 32, p99 32 ms |
-  | arm64, four cores | 31 ms | 240 to 325, p99 348 ms | 32 to 33, p99 50 ms |
-  | x86-64, two threads of one core | 24 ms | 690 to 720, p99 755 ms | 47 to 54, p99 62 ms |
-  | x86-64, four threads of two cores | 30 ms | 425 to 491, p99 514 ms | 54 to 55, p99 78 ms |
+  | | without turns among databases | with them |
+  | --- | ---: | ---: |
+  | arm64, two cores | 7 to 9 | 1.0 |
+  | arm64, four cores | 4 to 8 | 1.0 |
+  | x86-64, two threads of one core | 15 to 19 | 1.9 to 2.0 |
+  | x86-64, four threads of two cores | 6 to 13 | 1.6 to 1.7 |
 
-  (Two threads of one core each run at about half its speed when both are busy: B can't have more there.) A query that reads one row had
-  a p99 of up to 12 ms with turns and without. What the turns cost: 0.3 µs for a statement of 34 µs on x86-64, nothing that
-  could be measured on arm64; and an owner whose eight databases take turns among themselves gets 1.9 of 2 cores, and 3.4
-  (x86-64) or 3.5 to 3.8 (arm64) of 4. The fleet's own machines weren't measured. What it doesn't do: statements of one
-  database share what that has as the kernel sees fit, so a long one can slow a small one of the same database.
+  (Two threads of one core are each slower when both are busy: it can't be much better there.) A small query of B's has a p99 of 2 to 7 ms
+  with turns and without, longest 11 and 24 ms.
+
+  `SELECT 1` of A's, beside 28 long statements in its own database, on two cores, p99: 2 to 4 ms if nobody else is there, 11 to 20 ms
+  beside another owner with as many, and 24 to 32 ms beside three. That is the price of turns, for it stands still with its
+  database: without them it's 3 to 7 and 4 to 11 ms.
+
+  What else it costs: nothing while an owner is alone (1.99 of 2 cores, 3.98 of 4). While others are there A has 1.7 to 1.9 of 2 cores,
+  or 3.3 to 3.6 of 4, beside somebody who asks for little. A small statement takes 0.5 µs of 43 longer on x86-64; on arm64
+  the runs differ by more than that. The fleet's own machines weren't measured ([sqlite-on.md](sqlite-on.md), step 4).
+- **What waits for its turn keeps what it has.** 28 statements that sort a million rows each held 36 to 177 MB in their worker, all
+  together, and 28 that count held 5 MB. It's never more than the worker's `Limits` (168 MB, and some for its threads), the same as while they work.
+  A reader keeps its version of the database meanwhile, which costs memory and holds nobody up: the writer goes on, and what is replaced
+  in storage is deleted a day later. A statement can keep it for 60 s instead of 30. A transaction that only reads could always
+  keep it for as long as its client went on asking.
   - **Standing still is no work and takes nothing off a statement's time**, which ends later by that, but never later than
     after its time twice. The same goes for the 120 s of a request. It does count for the write lock's 30 s and for the 5 s
     that a write waits for it: others wait for those.

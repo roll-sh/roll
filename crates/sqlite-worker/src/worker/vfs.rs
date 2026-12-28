@@ -9,6 +9,7 @@
 //! Only this process commits to the database while it lives, so the worker knows the newest version and which pages changed
 //! since an older one without asking.
 
+use super::turns::{Turn, Turns};
 use super::{Running, sys};
 use crate::Limits;
 use crate::wire::{self, FromWorker, MAX_READ, PAGE, ToWorker, Version};
@@ -30,6 +31,8 @@ pub struct Shared {
     state: Mutex<Database>,
     /// The write lock was given back, or somebody who waits for it was interrupted.
     freed: Condvar,
+    /// Whose turn it is to compute, of the long statements.
+    turns: Arc<Turns>,
 }
 
 struct Database {
@@ -107,13 +110,15 @@ impl Shared {
     pub fn new(limits: Limits, latest: Version, pages: u32) -> Arc<Self> {
         let cache = Cache { pages: HashMap::new(), order: VecDeque::new(), capacity: (limits.cache_bytes as usize / PAGE).max(MAX_READ) };
         let state = Database { latest, pages, readers: BTreeMap::new(), changed: HashMap::new(), cache, writer: None, waiting: VecDeque::new() };
-        Arc::new(Shared { limits, state: Mutex::new(state), freed: Condvar::new() })
+        Arc::new(Shared { limits, state: Mutex::new(state), freed: Condvar::new(), turns: Arc::default() })
     }
 
     /// Somebody was interrupted: they stop waiting for the write lock.
     pub fn wake(&self) {
-        let _state = self.state.lock();
+        let state = self.state.lock();
         self.freed.notify_all();
+        drop(state);
+        self.turns.wake();
     }
 }
 
@@ -124,6 +129,7 @@ pub struct Connection {
     pub shared: Arc<Shared>,
     pub running: Arc<Running>,
     pub deadline: Instant,
+    pub turn: Turn,
     /// The request may not write.
     pub read_only: bool,
     /// The most pages that the database may have now.
@@ -165,7 +171,7 @@ impl Connection {
     pub fn new(id: u64, socket: Arc<UnixStream>, shared: Arc<Shared>, running: Arc<Running>) -> Self {
         let (lock_wait, most) = (Duration::from_millis(shared.limits.lock_wait_ms), shared.limits.max_pages);
         Connection {
-            id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, most, write: true, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
+            turn: Turn::new(shared.turns.clone()), id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, most, write: true, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
             lock: ffi::SQLITE_LOCK_NONE, snapshot: None, pages: 0, dirty: HashMap::new(), staged: HashSet::new(), writer: false, again: false, expected: 0, window: 1,
         }
     }
@@ -309,6 +315,7 @@ impl Connection {
         }
         to.flush()?;
         drop(to);
+        self.turn.leave();
         wire::receive(&mut &*self.socket)
     }
 
@@ -441,6 +448,7 @@ impl Connection {
 
     /// Wait for the write lock, in turn.
     fn wait_to_write(&mut self) -> bool {
+        self.turn.leave();
         let until = self.deadline.min(Instant::now() + self.lock_wait);
         let mut s = self.shared.state.lock();
         s.waiting.push_back(self.id);

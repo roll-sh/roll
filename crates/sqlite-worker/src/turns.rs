@@ -6,7 +6,8 @@
 //! who had less waits, it gives one back. With fewer places than statements it runs on as many cores, and with none it stands
 //! still (SIGSTOP) until its next turn. Nothing of this needs the worker's help, or asks it anything.
 //!
-//! Its own statements share what it has as the kernel sees fit. Nothing runs for a worker that has nothing to do.
+//! An owner who has been the only one for a while takes no turns: the kernel shares among their databases. The statements of one
+//! database always share what it has that way. Nothing runs for a worker that has nothing to do.
 
 use crate::process::Worker;
 use budget::Who;
@@ -211,7 +212,8 @@ async fn turns(worker: Weak<Worker>, seats: Arc<Seats>, who: Who, tell: Tell) {
         };
         p.runs.had(worked);
         // One that waits for its storage or for its client needs none, nor does small work of an owner who hadn't much lately.
-        let works = worked * 4 >= passed || (p.runs.is_heavy() && worked * 10 >= passed);
+        // While its owner is the only one, the kernel shares: turns would cost some of the cores, and gain nobody anything.
+        let works = !p.runs.is_alone() && (worked * 4 >= passed || (p.runs.is_heavy() && worked * 10 >= passed));
         let wants = if works { p.useful(worked.as_secs_f32() / passed.as_secs_f32(), statements) } else { 0 };
         let mut still = None;
         if !p.has.is_empty() && p.runs.yields(SLICE) {

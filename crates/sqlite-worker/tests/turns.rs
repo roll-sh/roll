@@ -78,6 +78,35 @@ async fn owners_have_the_same_and_so_have_the_databases_of_one() {
     assert!((0.25..0.75).contains(&(had[1] / a)), "{had:?}");
 }
 
+/// A database's short statements don't wait for its long ones to end, also while it takes turns with others: for a turn at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_statement_waits_for_a_turn_and_not_for_the_long_ones() {
+    let _turn = TURN.lock().await;
+    let pool = pool(1);
+    let (mut dbs, mut long) = (vec![], vec![]);
+    for owner in ["a", "b", "c"] {
+        let (db, _) = open(&pool, owner, owner).await;
+        run(&db, "SELECT 1", 30_000).await.unwrap();
+        long.extend((0..6).map(|_| {
+            let db = db.clone();
+            tokio::spawn(async move { run(&db, ENDLESS, 20_000).await.is_ok() })
+        }));
+        dbs.push(db);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut took = vec![];
+    for _ in 0..100 {
+        let began = Instant::now();
+        run(&dbs[0], "SELECT 1", 30_000).await.unwrap();
+        took.push(began.elapsed());
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    long.iter().for_each(|l| l.abort());
+    println!("a short one beside six long ones of its own database, and two others: {}", spread(took.clone()));
+    took.sort();
+    assert!(took[50] < Duration::from_millis(100) && took[99] < Duration::from_secs(1));
+}
+
 /// What a statement waits for its turn is no work, and isn't taken off its time either. It ends when that is over all the same, and
 /// so does one whose client or whose database is gone while it stands still.
 #[tokio::test(flavor = "multi_thread")]
@@ -169,5 +198,62 @@ async fn what_an_owner_has_beside_another() {
         }
         go.store(false, Relaxed);
         futures::future::join_all(long).await;
+    }
+}
+
+/// The memory of its own that this test's largest worker has, in MB.
+fn held() -> u64 {
+    let status = |pid: &str, what: &str| std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find_map(|l| l.strip_prefix(what)?.split_whitespace().next()?.parse::<u64>().ok());
+    let me = u64::from(std::process::id());
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.parse::<u32>().is_ok());
+    all.filter(|pid| status(pid, "PPid:").and_then(|p| status(&p.to_string(), "PPid:")) == Some(me)).filter_map(|pid| status(&pid, "RssAnon:")).max().unwrap_or(0) >> 10
+}
+
+/// Measures, on two cores: what an owner who is alone loses by turns, what its short statements wait beside long ones of the same
+/// database, and what those hold.
+#[ignore = "measures"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_owner_has_alone() {
+    let places = std::env::var("FAIR_PLACES").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let pool = pool(places);
+    let go = Arc::new(AtomicBool::new(true));
+    let (mut long, mut worked) = (vec![], vec![]);
+    for n in 0..8 {
+        let (a, w) = open(&pool, "a", &format!("a{n}")).await;
+        long.extend(busy(&a, SOME, 4, &go));
+        worked.push(w);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sum = || worked.iter().map(|w| w.load(Relaxed)).sum::<u64>() as f64;
+    let (before, began) = (sum(), Instant::now());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    println!("OWN {places} places, 8 databases of A with 4 each, alone: {:.3} cores", (sum() - before) / began.elapsed().as_micros() as f64);
+    go.store(false, Relaxed);
+    futures::future::join_all(long).await;
+
+    let sorts = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000000) SELECT i FROM s ORDER BY random() LIMIT 1 OFFSET 999999";
+    for (kind, sql) in [("count", SOME), ("sort", sorts)] {
+        for others in [0, 1, 3] {
+            let (go, mut long) = (Arc::new(AtomicBool::new(true)), vec![]);
+            let (a, _) = open(&pool, "own", "own").await;
+            run(&a, "SELECT 1", 30_000).await.unwrap();
+            let empty = held();
+            long.extend(busy(&a, sql, 28, &go));
+            for n in 0..others {
+                long.extend(busy(&open(&pool, &format!("o{n}"), "o").await.0, SOME, 28, &go));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (began, mut took, mut most) = (Instant::now(), vec![], 0);
+            while began.elapsed() < Duration::from_secs(4) {
+                let one = Instant::now();
+                run(&a, "SELECT 1", 30_000).await.unwrap();
+                took.push(one.elapsed());
+                most = most.max(held());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            println!("OWN {places} places, A small beside its own 28 ({kind}), and {others} others with 28: {}; {most} MB held, {empty} without them", spread(took));
+            go.store(false, Relaxed);
+            futures::future::join_all(long).await;
+        }
     }
 }
