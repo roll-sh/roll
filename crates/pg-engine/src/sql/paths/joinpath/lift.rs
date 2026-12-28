@@ -1501,74 +1501,18 @@ fn lift(
         // pull_up_subqueries goes on into both its sides; its row is its left side's, its
         // right side's columns read by its clauses only (no outer join above nulls those).
         Plan::Join {
-            kind: kind @ (JoinKind::Semi | JoinKind::Anti),
+            kind: JoinKind::Semi | JoinKind::Anti,
             left,
             right,
-            cond,
-            hash,
             params,
-            nleft: _,
-            nright: _,
             meta,
+            ..
         } if cx.semi && params.is_empty() && meta.method.is_none() && meta.from_call.is_none() => {
             let (l2, ml, nl) = lift(left, nulled, anulled, None, cx);
             cx.merged = false;
-            let nleft2 = crate::sql::binder::plan_width(&l2);
             let (r2, mr, _) = lift(right, 0, 0, None, cx);
             cx.merged = false;
-            let nright2 = crate::sql::binder::plan_width(&r2);
-            let mut map = ml.clone();
-            map.extend(mr.iter().map(|e| e.clone().shift_cols(nleft2 as isize)));
-            let cond2 = cond.as_ref().map(|c| subst(c, &map));
-            let hash2 = hash.as_ref().map(|(lk, rk)| {
-                let lk: Vec<Expr> = lk.iter().map(|e| subst(e, &ml)).collect();
-                let rk: Vec<Expr> = rk.iter().map(|e| subst(e, &mr)).collect();
-                (lk, rk)
-            });
-            // (A key that became a value of no column: not lifted.)
-            if hash2
-                .as_ref()
-                .is_some_and(|(lk, rk)| lk.iter().chain(rk).any(|e| e.columns().is_empty()))
-            {
-                cx.bad = true;
-            }
-            let remap_cols = |cols: &[usize]| {
-                let mut out = Vec::new();
-                for &c in cols {
-                    match map.get(c) {
-                        Some(e) => {
-                            for k in e.columns() {
-                                if !out.contains(&k) {
-                                    out.push(k);
-                                }
-                            }
-                        }
-                        None => out.push(c),
-                    }
-                }
-                out
-            };
-            let mut meta2 = (**meta).clone();
-            meta2.kept = remap_cols(&meta.kept);
-            meta2.pushed = remap_cols(&meta.pushed);
-            meta2.ec_written = meta.ec_written.iter().map(|e| subst(e, &map)).collect();
-            meta2.on_written = meta.on_written.iter().map(|e| subst(e, &map)).collect();
-            meta2.lateral_quals = meta.lateral_quals.iter().map(|e| subst(e, &map)).collect();
-            (
-                Plan::Join {
-                    kind: *kind,
-                    left: Arc::new(l2),
-                    right: Arc::new(r2),
-                    cond: cond2,
-                    hash: hash2,
-                    params: Vec::new(),
-                    nleft: nleft2,
-                    nright: nright2,
-                    meta: Box::new(meta2),
-                },
-                ml,
-                nl,
-            )
+            (semi_over(p, l2, &ml, r2, &mr, cx), ml, nl)
         }
         // (Under an outer join that nulls it: an empty relation computing its values as
         // PlaceHolderVars, as a FROM-less select is.)
@@ -2628,6 +2572,80 @@ fn copy_moved_subselects(plan: &mut Plan, map: &mut [Expr], moved: &[usize]) {
     go(plan, &mut fix);
 }
 
+/// The semi or anti join `p` over the sides `l2` and `r2`, what its own sides became: `ml` and `mr`, per column of each, are the
+/// expressions over the new side it is.
+fn semi_over(p: &Plan, l2: Plan, ml: &[Expr], r2: Plan, mr: &[Expr], cx: &mut Cx) -> Plan {
+    let Plan::Join { kind, cond, hash, params, meta, .. } = p else { unreachable!("a semi join") };
+    let nleft2 = crate::sql::binder::plan_width(&l2);
+    let nright2 = crate::sql::binder::plan_width(&r2);
+    let mut map = ml.to_vec();
+    map.extend(mr.iter().map(|e| e.clone().shift_cols(nleft2 as isize)));
+    let cond = cond.as_ref().map(|c| subst(c, &map));
+    let hash = hash.as_ref().map(|(lk, rk)| {
+        let lk: Vec<Expr> = lk.iter().map(|e| subst(e, ml)).collect();
+        let rk: Vec<Expr> = rk.iter().map(|e| subst(e, mr)).collect();
+        (lk, rk)
+    });
+    // (A key that became a value of no column: not lifted.)
+    if hash.as_ref().is_some_and(|(lk, rk)| lk.iter().chain(rk).any(|e| e.columns().is_empty())) {
+        cx.bad = true;
+    }
+    let remap_cols = |cols: &[usize]| {
+        let mut out = Vec::new();
+        for &c in cols {
+            match map.get(c) {
+                Some(e) => {
+                    for k in e.columns() {
+                        if !out.contains(&k) {
+                            out.push(k);
+                        }
+                    }
+                }
+                None => out.push(c),
+            }
+        }
+        out
+    };
+    let mut meta2 = (**meta).clone();
+    meta2.kept = remap_cols(&meta.kept);
+    meta2.pushed = remap_cols(&meta.pushed);
+    meta2.ec_written = meta.ec_written.iter().map(|e| subst(e, &map)).collect();
+    meta2.on_written = meta.on_written.iter().map(|e| subst(e, &map)).collect();
+    meta2.lateral_quals = meta.lateral_quals.iter().map(|e| subst(e, &map)).collect();
+    Plan::Join {
+        kind: *kind,
+        left: Arc::new(l2),
+        right: Arc::new(r2),
+        cond,
+        hash,
+        params: params.iter().map(|e| subst(e, ml)).collect(),
+        nleft: nleft2,
+        nright: nright2,
+        meta: Box::new(meta2),
+    }
+}
+
+/// `lift` of a join group whose topmost joins are semi or anti joins of the level's own: what is below them is pulled up as it
+/// would be without them (a LATERAL subquery's conditions become join clauses). Their right sides are items as they are.
+fn lift_below_semis(p: &Plan, cx: &mut Cx) -> (Plan, Vec<Expr>) {
+    let Plan::Join { kind: JoinKind::Semi | JoinKind::Anti, left, right, meta, .. } = p else {
+        let (plan, map, _) = lift(p, 0, 0, None, cx);
+        return (plan, map);
+    };
+    let types = |p: &Plan| super::super::analyzejoins::col_types(p).into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect::<Vec<_>>();
+    if meta.method.is_some() || meta.from_call.is_some() || !matches!(**left, Plan::Join { .. }) {
+        return (p.clone(), types(p));
+    }
+    let (l2, ml) = lift_below_semis(left, cx);
+    cx.merged = false;
+    cx.nrel += 1;
+    if !cx.lifted || cx.bad {
+        return (p.clone(), types(p));
+    }
+    let plan = semi_over(p, l2, &ml, (**right).clone(), &types(right), cx);
+    (plan, ml)
+}
+
 /// The join tree at `p` with its subqueries' liftable outputs taken out of their scans;
 /// None when nothing moves.
 pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree], as_written: bool) -> Option<Lifted> {
@@ -2647,7 +2665,7 @@ pub(super) fn lift_group(p: &Plan, bound: &[crate::sql::paths::BoundTree], as_wr
         unbind: as_written,
         frame: None,
     };
-    let (mut plan, map, _) = lift(p, 0, 0, None, &mut cx);
+    let (mut plan, map) = lift_below_semis(p, &mut cx);
     if !cx.lifted || cx.bad {
         return None;
     }

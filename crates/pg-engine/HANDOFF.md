@@ -50657,3 +50657,10 @@ For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domai
 `WHERE v = 1 AND v = 1 AND nextval('s') > 6` (or `v = k AND k = 1 AND ..`) asked nextval of every row, `v = 1` after it, and gave other rows than 18.6: the class's clauses (`ec_scan_constants`) are put behind the others, and the
 conditions had been sorted before. They are sorted again when a class made some (`order_restrictions`, order_qual_clauses). Older, on tables with and without a policy. Found by agent 373. Golden `a368_class_clause_order`.
 **Open**, older: `EXISTS (.. WHERE .. AND nextval('s') > 6)` is a hash semi join here; 18.6 keeps it a SubPlan (convert_EXISTS_sublink_to_join refuses a volatile WHERE).
+
+## A LATERAL below a semi or anti join is lifted too (agent 368, cand/a368-56, 2026-12-28)
+
+`r JOIN LATERAL (SELECT u.id FROM u WHERE u.id = r.id) l ON true WHERE r.x IN (SELECT z.y FROM c z WHERE z.x = l.id)`: `u.id = r.id` stayed a filter inside a nested loop, so no hash or merge join was offered: 77,766 for 18.6's 448, over 50 s for 20 ms on 20,000 rows. `lift` makes such a condition a join clause, but at the top of a join group it stopped at
+a semi or anti join. `lift_below_semis` hands it on to the left side of the group's topmost ones and puts the columns as they become into their conditions, keys and parameters (`semi_over`); their right sides are items as they are. Without anything to lift below, nothing changes. An outer join's condition stays its own.
+Golden `a368_lateral_below_semi`: the NULL rows, sub-selects that are queries of their own, a policy and a security barrier view.
+**Open**: a condition above a LEFT JOIN LATERAL on an output computed over both sides (`u.y + r.x`), with an EXISTS that reads the sub-select's row, is still a nested loop (a368-57); a LATERAL with a join in it and one over a security barrier view are as before.
