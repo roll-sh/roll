@@ -4085,6 +4085,14 @@ impl Catalog {
             .map(|d| (d, true))
     }
 
+    /// The collation, by name, domain `oid` gives its values (information_schema's text domains "C": `system::domain_collation`).
+    /// None: not a domain, or the values keep what they derive.
+    pub fn domain_collation(&self, oid: u32) -> Option<String> {
+        let d = self.domains.get(&oid)?;
+        let own = || (d.schema == INFORMATION_SCHEMA_OID && system::type_collation(&d.base) != 0).then(|| "C".to_string());
+        d.collation.clone().or_else(own).filter(|c| c != "default")
+    }
+
     /// The array-of-domain type a domain is declared over (through domains over domains).
     pub fn domain_array_base(&self, d: &Domain) -> Option<u32> {
         let mut cur = d;
