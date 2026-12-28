@@ -407,9 +407,14 @@ impl Runs {
         }
     }
 
-    /// The same for so little that nobody has to take turns for it: it counts, but its owner doesn't count as being there.
+    /// The same for so little that nobody has to take turns for it: it counts, but its owner doesn't count as being there, unless they did
+    /// much of it.
     pub fn did(&self, worked: Duration) {
-        self.add(worked, Instant::now());
+        let now = Instant::now();
+        self.add(worked, now);
+        if self.lately[0].get(now) >= HEAVY {
+            self.asks();
+        }
     }
 
     /// Whether its owner takes more than what is taken for granted while others are there.
@@ -788,6 +793,20 @@ mod tests {
         let cores = Cores::new(1);
         cores.changed.store(Lately::ms(now + Duration::from_millis(3)), Relaxed);
         assert!(!cores.alone(now) && cores.alone(now + Duration::from_secs(20)) && cores.alone(now + Duration::from_secs(40 * 86_400)));
+    }
+
+    /// Little work doesn't make others take turns, but much of it does, in however many databases.
+    #[tokio::test]
+    async fn who_does_much_in_small_pieces_is_there() {
+        let cores = Cores::new(2);
+        let (few, many) = (cores.runs(&who("a", "a")), (0..31).map(|n| cores.runs(&who("b", &format!("b{n}")))).collect::<Vec<_>>());
+        few.had(Duration::from_millis(3));
+        many[0].did(Duration::from_micros(400));
+        assert!(few.is_alone());
+        for _ in 0..10 {
+            many.iter().for_each(|r| r.did(Duration::from_micros(400)));
+        }
+        assert!(!few.is_alone() && many[0].is_heavy());
     }
 
     /// First by owner, then by database, however many statements either has, and however short they are.
