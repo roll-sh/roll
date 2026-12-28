@@ -196,6 +196,10 @@ fn changed_relations(a: &Catalog, b: &Catalog) -> Option<BTreeSet<u32>> {
 /// (None: generate whole; empty: the rows are `a`'s).
 pub fn changed_rels(table: SysTable, a: &Catalog, b: &Catalog) -> Option<BTreeSet<u32>> {
     let rels = changed_relations(a, b)?;
+    // (A default names them as they are called now, whatever its own text says.)
+    if table == SysTable::PgAttrdef && !(same_arcs(&a.ts_configs, &b.ts_configs) && same_arcs(&a.ts_dicts, &b.ts_dicts)) {
+        return None;
+    }
     if rels.is_empty() || matches!(table, SysTable::PgClass | SysTable::PgAttribute | SysTable::PgAttrdef) {
         return Some(rels);
     }

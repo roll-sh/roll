@@ -1,0 +1,449 @@
+> set client_min_messages = notice
+-- SET
+
+> create role a367_mo
+-- CREATE ROLE
+
+> create role a367_mm
+-- CREATE ROLE
+
+> create schema a367h
+-- CREATE SCHEMA
+
+> grant all on schema a367h to a367_mo, a367_mm
+-- GRANT
+
+> set search_path = a367h
+-- SET
+
+> set role a367_mo
+-- SET
+
+> create table t(tag varchar(9), body text)
+-- CREATE TABLE
+
+> insert into t values ('KEEP', 'final')
+-- INSERT 0 1
+
+> create rule k as on update to t where lower(old.tag) = 'keep' do instead nothing
+-- CREATE RULE
+
+> set role a367_mm
+-- SET
+
+> create function lower(varchar) returns text language plpgsql as 'begin raise notice $$mm runs as %$$, current_user; return 1; end'
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> update t set body = 'overwritten'
+-- UPDATE 0
+
+> table t
+tag:varchar | body:text
+KEEP | final
+-- SELECT 1
+
+> drop table t
+-- DROP TABLE
+
+> drop function lower(varchar)
+-- DROP FUNCTION
+
+> set role a367_mm
+-- SET
+
+> create table tags(tag text, note name)
+-- CREATE TABLE
+
+> insert into tags values ('x', 'a367_mm')
+-- INSERT 0 1
+
+> grant select on tags to a367_mo
+-- GRANT
+
+> set role a367_mo
+-- SET
+
+> create table docs(tag text, owner name, body text)
+-- CREATE TABLE
+
+> insert into docs values ('x', 'a367_mo', 'secret')
+-- INSERT 0 1
+
+> alter table docs enable row level security
+-- ALTER TABLE
+
+> grant select on docs to a367_mm
+-- GRANT
+
+> create policy p on docs using (exists (select from tags t where t.tag = docs.tag and owner = current_user))
+-- CREATE POLICY
+
+> create view w as select owner as who, (select note from tags where tags.tag = docs.tag order by owner limit 1) n from docs order by body
+-- CREATE VIEW
+
+> create function bo(body text) returns bigint language sql begin atomic select count(*) from tags where tag = body; end
+-- CREATE FUNCTION
+
+> set role a367_mm
+-- SET
+
+> select body from docs
+body:text
+-- SELECT 0
+
+> alter table tags rename note to owner
+-- ALTER TABLE
+
+> select body from docs
+body:text
+-- SELECT 0
+
+> reset role
+-- RESET
+
+> select pg_get_expr(polqual, polrelid) from pg_policy where polrelid = 'docs'::regclass
+pg_get_expr:text
+(EXISTS ( SELECT
+   FROM tags t
+  WHERE ((t.tag = docs.tag) AND (docs.owner = CURRENT_USER))))
+-- SELECT 1
+
+> select * from w
+who:name | n:name
+a367_mo | a367_mm
+-- SELECT 1
+
+> select pg_get_viewdef('w'::regclass, true)
+pg_get_viewdef:text
+ SELECT owner AS who,
+    ( SELECT tags.owner AS note
+           FROM tags
+          WHERE tags.tag = docs.tag
+          ORDER BY docs.owner
+         LIMIT 1) AS n
+   FROM docs
+  ORDER BY body;
+-- SELECT 1
+
+> alter table tags rename owner to body
+-- ALTER TABLE
+
+> select * from w
+who:name | n:name
+a367_mo | a367_mm
+-- SELECT 1
+
+> select bo('x')
+bo:int8
+1
+-- SELECT 1
+
+> select pg_get_functiondef('bo'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a367h.bo(body text)
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT count(*) AS count
+    FROM tags
+   WHERE (tags.tag = bo.body);
+END
+
+-- SELECT 1
+
+> alter table docs rename body to who
+-- ALTER TABLE
+
+> select * from w
+who:name | n:name
+a367_mo | a367_mm
+-- SELECT 1
+
+> select pg_get_viewdef('w'::regclass, true)
+pg_get_viewdef:text
+ SELECT owner AS who,
+    ( SELECT tags.body AS note
+           FROM tags
+          WHERE tags.tag = docs.tag
+          ORDER BY docs.owner
+         LIMIT 1) AS n
+   FROM docs
+  ORDER BY docs.who;
+-- SELECT 1
+
+> drop view w
+-- DROP VIEW
+
+> drop table docs, tags cascade
+NOTICE 00000: drop cascades to function bo(text)
+-- DROP TABLE
+
+> set role a367_mo
+-- SET
+
+> create table t(v varchar(9), i int check ((v, i) < ('z', 1)))
+-- CREATE TABLE
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass
+pg_get_constraintdef:text
+CHECK ((ROW((v)::text, i) < ROW('z'::text, 1)))
+-- SELECT 1
+
+> set role a367_mm
+-- SET
+
+> create function lt(varchar, varchar) returns bool language plpgsql immutable as 'begin raise notice $$mm runs as %$$, current_user; return true; end'
+-- CREATE FUNCTION
+
+> create operator < (leftarg = varchar, rightarg = varchar, function = lt)
+-- CREATE OPERATOR
+
+> create operator = (leftarg = varchar, rightarg = varchar, function = lt)
+-- CREATE OPERATOR
+
+> set role a367_mo
+-- SET
+
+> alter table t alter i type bigint
+-- ALTER TABLE
+
+> reset role
+-- RESET
+
+> insert into t values ('zz', 5)
+ERROR 23514: new row for relation "t" violates check constraint "t_check"
+DETAIL: Failing row contains (zz, 5).
+OBJECTS: schema=a367h table=t constraint=t_check
+
+> drop table t
+-- DROP TABLE
+
+> drop function lt cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to operator <(character varying,character varying)
+DETAIL: drop cascades to operator =(character varying,character varying)
+-- DROP FUNCTION
+
+> create schema a367app authorization a367_mo
+-- CREATE SCHEMA
+
+> set role a367_mo
+-- SET
+
+> create function a367app.ok(anyelement, a int default 1, b int default 2) returns bool language sql immutable as 'select $1::text <> $$bad$$'
+-- CREATE FUNCTION
+
+> create table t(v varchar(9) check (a367app.ok(v)) check (a367app.ok(v, b => 3)))
+-- CREATE TABLE
+
+> set role a367_mm
+-- SET
+
+> create function a367h.ok(varchar, a int default 1, b int default 2) returns bool language plpgsql immutable as 'begin raise notice $$mm runs as %$$, current_user; return true; end'
+-- CREATE FUNCTION
+
+> set role a367_mo
+-- SET
+
+> set search_path = a367h, a367app
+-- SET
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 't'::regclass order by 1
+pg_get_constraintdef:text
+CHECK (a367app.ok(v))
+CHECK (a367app.ok(v, b => 3))
+-- SELECT 2
+
+> alter table t alter v type varchar(20)
+-- ALTER TABLE
+
+> reset role
+-- RESET
+
+> insert into t values ('bad')
+ERROR 23514: new row for relation "t" violates check constraint "t_v_check"
+DETAIL: Failing row contains (bad).
+OBJECTS: schema=a367h table=t constraint=t_v_check
+
+> drop table t
+-- DROP TABLE
+
+> set search_path = a367h
+-- SET
+
+> set role a367_mo
+-- SET
+
+> create function a367app.f(text) returns text language plpgsql immutable as 'begin return pg_catalog.lower($1); end'
+-- CREATE FUNCTION
+
+> create table p(v varchar(20)) partition by list (a367app.f(v))
+-- CREATE TABLE
+
+> create table pa partition of p for values in ('a')
+-- CREATE TABLE
+
+> grant create, usage on schema a367app to a367_mm
+-- GRANT
+
+> set role a367_mm
+-- SET
+
+> create function a367app.f(varchar) returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> set role a367_mo
+-- SET
+
+> select pg_get_partition_constraintdef('pa'::regclass)
+pg_get_partition_constraintdef:text
+((a367app.f((v)::text) IS NOT NULL) AND (a367app.f((v)::text) = 'a'::text))
+-- SELECT 1
+
+> alter table p detach partition pa concurrently
+-- ALTER TABLE
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'pa'::regclass
+pg_get_constraintdef:text
+CHECK (((a367app.f((v)::text) IS NOT NULL) AND (a367app.f((v)::text) = 'a'::text)))
+-- SELECT 1
+
+> insert into pa values ('zz')
+ERROR 23514: new row for relation "pa" violates check constraint "pa_v_check"
+DETAIL: Failing row contains (zz).
+OBJECTS: schema=a367h table=pa constraint=pa_v_check
+
+> reset role
+-- RESET
+
+> create sequence sq
+-- CREATE SEQUENCE
+
+> create table n(i int, n bigint default nextval('sq'::text), c regclass default 'n'::text::regclass)
+-- CREATE TABLE
+
+> insert into n(i) values (1) returning *
+i:int4 | n:int8 | c:regclass
+1 | 1 | n
+-- INSERT 0 1
+
+> create view v as select 'pg_class'::text::regclass
+-- CREATE VIEW
+
+> table v
+regclass:regclass
+pg_class
+-- SELECT 1
+
+> create view v2 as select x::regclass from (values ('n'), ('sq')) t(x)
+-- CREATE VIEW
+
+> table v2
+x:regclass
+n
+sq
+-- SELECT 2
+
+> create table a(U&"\0001" int, x text)
+-- CREATE TABLE
+
+> create table b(U&"\0001" int, y text)
+-- CREATE TABLE
+
+> insert into a values (1, 'a1'), (2, 'a2')
+-- INSERT 0 2
+
+> insert into b values (1, 'b1'), (3, 'b3')
+-- INSERT 0 2
+
+> select x, y from a join b using (U&"\0001") order by 1, 2
+x:text | y:text
+a1 | b1
+-- SELECT 1
+
+> create view u as select x, y from a join b using (U&"\0001")
+-- CREATE VIEW
+
+> select * from u
+x:text | y:text
+a1 | b1
+-- SELECT 1
+
+> create view un as select x, y from a natural join b
+-- CREATE VIEW
+
+> select * from un
+x:text | y:text
+a1 | b1
+-- SELECT 1
+
+> select a.x from a join b using (U&"\0001", U&"\0001")
+ERROR 42701: column name "" appears more than once in USING clause
+
+> create schema a367s1
+-- CREATE SCHEMA
+
+> create function a367s1.f(text, text) returns text language sql immutable as 'select $1 || $2'
+-- CREATE FUNCTION
+
+> create aggregate a367s1.ag(text) (sfunc = a367s1.f, stype = text, initcond = '')
+-- CREATE AGGREGATE
+
+> create table a367s1.t(id int, k text)
+-- CREATE TABLE
+
+> insert into a367s1.t values (1, 'a'), (2, 'b')
+-- INSERT 0 2
+
+> create view v1 as select a367s1.ag(k order by id) from a367s1.t
+-- CREATE VIEW
+
+> alter schema a367s1 rename to a367s2
+-- ALTER SCHEMA
+
+> select * from v1
+ag:text
+ab
+-- SELECT 1
+
+> alter schema a367s2 rename to a367s1
+-- ALTER SCHEMA
+
+> create view vh as select id from a367s1.t group by id having a367s1.ag(k) > '' order by 1
+-- CREATE VIEW
+
+> create view vs as select (select a367s1.ag(k order by id) from a367s1.t x where x.id = p.i) from n p
+-- CREATE VIEW
+
+> alter schema a367s1 rename to a367s2
+-- ALTER SCHEMA
+
+> alter aggregate a367s2.ag(text) rename to ag2
+-- ALTER AGGREGATE
+
+> alter table a367s2.t rename to tt
+-- ALTER TABLE
+
+> select * from vs
+ag:text
+a
+-- SELECT 1
+
+> select * from vh
+id:int4
+1
+2
+-- SELECT 2
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367h, a367app, a367s2 cascade
+-- DROP SCHEMA
+
+> drop role a367_mo, a367_mm
+-- DROP ROLE
+

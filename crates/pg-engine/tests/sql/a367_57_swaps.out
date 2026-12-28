@@ -1,0 +1,195 @@
+> create table a (id int, y text)
+-- CREATE TABLE
+
+> create table b (id int, w text)
+-- CREATE TABLE
+
+> insert into a values (1, 'a1'), (2, 'a2')
+-- INSERT 0 2
+
+> insert into b values (1, 'b1'), (2, 'b2'), (3, 'b3')
+-- INSERT 0 3
+
+> create function upd() returns void begin atomic update b set w = b.w || a.y from a where a.id = b.id; end
+-- CREATE FUNCTION
+
+> create function del() returns void begin atomic delete from b using a where a.id = b.id and a.id = 1; end
+-- CREATE FUNCTION
+
+> create function mrg() returns void begin atomic merge into b using a on a.id = b.id when matched and a.id = 2 then update set w = a.y when not matched then insert values (a.id, a.y); end
+-- CREATE FUNCTION
+
+> create function ins() returns void begin atomic insert into b select a.id + 10, a.y from a join b using (id); end
+-- CREATE FUNCTION
+
+> create view v as select a.y, b.w from a join b using (id)
+-- CREATE VIEW
+
+> create materialized view m as select b.id, (select max(a.y) from a where a.id = b.id) as y from b
+-- SELECT 3
+
+> create table log (t text)
+-- CREATE TABLE
+
+> create rule r as on insert to a do also update b set w = new.y from a x where x.id = b.id and b.id = new.id
+-- CREATE RULE
+
+> alter table a rename to tmp
+-- ALTER TABLE
+
+> alter table b rename to a
+-- ALTER TABLE
+
+> alter table tmp rename to b
+-- ALTER TABLE
+
+> select pg_get_functiondef(oid) from pg_proc where proname in ('upd', 'del', 'mrg', 'ins') order by proname
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.del()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ DELETE FROM a
+    USING b
+   WHERE ((b.id = a.id) AND (b.id = 1));
+END
+
+CREATE OR REPLACE FUNCTION public.ins()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO a (id, w)  SELECT (b.id + 10),
+             b.y
+            FROM (b
+              JOIN a a_1 USING (id));
+END
+
+CREATE OR REPLACE FUNCTION public.mrg()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO a
+    USING b
+    ON (b.id = a.id)
+    WHEN MATCHED
+     AND (b.id = 2)
+     THEN UPDATE SET w = b.y
+    WHEN NOT MATCHED
+     THEN INSERT (id, w)
+      VALUES (b.id, b.y);
+END
+
+CREATE OR REPLACE FUNCTION public.upd()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ UPDATE a SET w = (a.w || b.y)
+    FROM b
+   WHERE (b.id = a.id);
+END
+
+-- SELECT 4
+
+> select pg_get_viewdef('v'::regclass), pg_get_viewdef('m'::regclass)
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT b.y,
+    a.w
+   FROM (b
+     JOIN a USING (id)); |  SELECT id,
+    ( SELECT max(b.y) AS max
+           FROM b
+          WHERE (b.id = a.id)) AS y
+   FROM a;
+-- SELECT 1
+
+> select definition from pg_rules where rulename = 'r'
+definition:text
+CREATE RULE r AS
+    ON INSERT TO public.b DO  UPDATE a SET w = new.y
+   FROM b x
+  WHERE ((x.id = a.id) AND (a.id = new.id));
+-- SELECT 1
+
+> select upd()
+upd:void
+NULL
+-- SELECT 1
+
+> select * from a order by id
+id:int4 | w:text
+1 | b1a1
+2 | b2a2
+3 | b3
+-- SELECT 3
+
+> select mrg()
+mrg:void
+NULL
+-- SELECT 1
+
+> select ins()
+ins:void
+NULL
+-- SELECT 1
+
+> select * from a order by id, w
+id:int4 | w:text
+1 | b1a1
+2 | a2
+3 | b3
+11 | a1
+12 | a2
+-- SELECT 5
+
+> select del()
+del:void
+NULL
+-- SELECT 1
+
+> select * from a order by id, w
+id:int4 | w:text
+2 | a2
+3 | b3
+11 | a1
+12 | a2
+-- SELECT 4
+
+> select * from v order by y
+y:text | w:text
+a2 | a2
+-- SELECT 1
+
+> refresh materialized view m
+-- REFRESH MATERIALIZED VIEW
+
+> select * from m order by id
+id:int4 | y:text
+2 | a2
+3 | NULL
+11 | NULL
+12 | NULL
+-- SELECT 4
+
+> insert into b values (3, 'new')
+-- INSERT 0 1
+
+> select * from a order by id, w
+id:int4 | w:text
+2 | a2
+3 | new
+11 | a1
+12 | a2
+-- SELECT 4
+
+> drop view v
+-- DROP VIEW
+
+> drop materialized view m
+-- DROP MATERIALIZED VIEW
+
+> drop function upd, del, mrg, ins
+-- DROP FUNCTION
+
+> drop table a, b, log
+-- DROP TABLE
+

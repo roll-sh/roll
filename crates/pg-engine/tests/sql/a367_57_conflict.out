@@ -1,0 +1,348 @@
+> create table s(id int, o varchar(9), n int, constraint sk unique (id), constraint sx exclude using btree (n with =))
+-- CREATE TABLE
+
+> create unique index su on s (lower(o)) where lower(o) <> 'w'
+-- CREATE INDEX
+
+> create unique index so on s (o collate "C" text_pattern_ops, n)
+-- CREATE INDEX
+
+> create unique index se on s ((n + 1), lower(o))
+-- CREATE INDEX
+
+> create unique index sp on s (id, n) where n > 0
+-- CREATE INDEX
+
+> create function c1(x varchar) returns text language sql begin atomic insert into s(id, o) values (1, x) on conflict (lower(o)) where lower(o) <> 'w' do update set id = s.id + 1 returning lower(o); end
+-- CREATE FUNCTION
+
+> create function c2(int) returns int language sql begin atomic insert into s(id) values ($1) on conflict (id) do update set n = excluded.id + s.id where s.id > 0 returning n; end
+-- CREATE FUNCTION
+
+> create function c3(int) returns int language sql begin atomic insert into s as k(id) values ($1) on conflict on constraint sk do update set (n, o) = (k.id, 'c3') returning n; end
+-- CREATE FUNCTION
+
+> create function c4(int) returns int language sql begin atomic insert into s(id, n) values ($1, $1) on conflict on constraint sx do nothing returning id; end
+-- CREATE FUNCTION
+
+> create function c5(int) returns int language sql begin atomic insert into s(n) values ($1) on conflict ((n + 1), lower(o)) do nothing returning n; end
+-- CREATE FUNCTION
+
+> create function c6(varchar) returns varchar language sql begin atomic insert into s(o) values ($1) on conflict (o collate "C" text_pattern_ops, n) do nothing returning o; end
+-- CREATE FUNCTION
+
+> create function c7(int) returns int language sql begin atomic insert into s(id, n) values ($1, 1) on conflict (id, n) where n > 0 do nothing returning id; end
+-- CREATE FUNCTION
+
+> create function c8(int) returns int language sql begin atomic insert into s(id) values ($1) on conflict do nothing returning id; end
+-- CREATE FUNCTION
+
+> create table src(i int, v varchar(9))
+-- CREATE TABLE
+
+> create rule sr as on insert to src do also insert into s(id, o) values (new.i, new.v) on conflict (id) do update set o = excluded.o || s.o
+-- CREATE RULE
+
+> create rule sr2 as on delete to src do also insert into s(id) values (old.i) on conflict on constraint sk do nothing
+-- CREATE RULE
+
+> select c1('A'), c1('a'), c2(1), c2(5), c3(5), c4(7), c4(7), c5(8), c6('Q'), c7(9), c8(9)
+c1:text | c1:text | c2:int4 | c2:int4 | c3:int4 | c4:int4 | c4:int4 | c5:int4 | c6:varchar | c7:int4 | c8:int4
+a | a | NULL | NULL | 5 | 7 | NULL | 8 | Q | 9 | NULL
+-- SELECT 1
+
+> insert into src values (5, 'zz'), (6, 'yy')
+-- INSERT 0 2
+
+> delete from src where i = 6
+-- DELETE 1
+
+> select * from s order by id, n
+id:int4 | o:varchar | n:int4
+1 | NULL | NULL
+2 | A | NULL
+5 | zzc3 | 5
+6 | yy | NULL
+7 | NULL | 7
+9 | NULL | 1
+NULL | NULL | 8
+NULL | Q | NULL
+-- SELECT 8
+
+> select proname, pg_get_functiondef(oid) from pg_proc where proname ~ '^c[0-9]$' order by 1
+proname:name | pg_get_functiondef:text
+c1 | CREATE OR REPLACE FUNCTION public.c1(x character varying)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (id, o)
+   VALUES (1, c1.x) ON CONFLICT(lower((o)::text))
+   WHERE (lower((o)::text) <> 'w'::text) DO UPDATE SET id = (s.id + 1)
+   RETURNING lower((s.o)::text) AS lower;
+END
+
+c2 | CREATE OR REPLACE FUNCTION public.c2(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (id)
+   VALUES ($1) ON CONFLICT(id) DO UPDATE SET n = (excluded.id + s.id)
+   WHERE (s.id > 0)
+   RETURNING s.n;
+END
+
+c3 | CREATE OR REPLACE FUNCTION public.c3(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s AS k (id)
+   VALUES ($1) ON CONFLICT ON CONSTRAINT sk DO UPDATE SET n = k.id, o = 'c3'::character varying
+   RETURNING k.n;
+END
+
+c4 | CREATE OR REPLACE FUNCTION public.c4(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (id, n)
+   VALUES ($1, $1) ON CONFLICT ON CONSTRAINT sx DO NOTHING
+   RETURNING s.id;
+END
+
+c5 | CREATE OR REPLACE FUNCTION public.c5(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (n)
+   VALUES ($1) ON CONFLICT(((n + 1)), lower((o)::text)) DO NOTHING
+   RETURNING s.n;
+END
+
+c6 | CREATE OR REPLACE FUNCTION public.c6(character varying)
+ RETURNS character varying
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (o)
+   VALUES ($1) ON CONFLICT(o COLLATE "C" text_pattern_ops, n) DO NOTHING
+   RETURNING s.o;
+END
+
+c7 | CREATE OR REPLACE FUNCTION public.c7(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (id, n)
+   VALUES ($1, 1) ON CONFLICT(id, n)
+   WHERE (n > 0) DO NOTHING
+   RETURNING s.id;
+END
+
+c8 | CREATE OR REPLACE FUNCTION public.c8(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (id)
+   VALUES ($1) ON CONFLICT DO NOTHING
+   RETURNING s.id;
+END
+
+-- SELECT 8
+
+> select rulename, pg_get_ruledef(oid) from pg_rewrite where rulename ~ '^sr' order by 1
+rulename:name | pg_get_ruledef:text
+sr | CREATE RULE sr AS
+    ON INSERT TO public.src DO  INSERT INTO s (id, o)
+  VALUES (new.i, new.v) ON CONFLICT(id) DO UPDATE SET o = ((excluded.o)::text || (s.o)::text);
+sr2 | CREATE RULE sr2 AS
+    ON DELETE TO public.src DO  INSERT INTO s (id)
+  VALUES (old.i) ON CONFLICT ON CONSTRAINT sk DO NOTHING;
+-- SELECT 2
+
+> alter table s rename id to idd
+-- ALTER TABLE
+
+> alter table s rename o to oo
+-- ALTER TABLE
+
+> alter table s rename n to "N n"
+-- ALTER TABLE
+
+> alter table s rename constraint sk to sk2
+-- ALTER TABLE
+
+> alter table s add constraint sk unique ("N n")
+-- ALTER TABLE
+
+> alter table s rename to s2
+-- ALTER TABLE
+
+> create table s(id int)
+-- CREATE TABLE
+
+> select proname, pg_get_functiondef(oid) from pg_proc where proname ~ '^c[0-9]$' order by 1
+proname:name | pg_get_functiondef:text
+c1 | CREATE OR REPLACE FUNCTION public.c1(x character varying)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 (idd, oo)
+   VALUES (1, c1.x) ON CONFLICT(lower((oo)::text))
+   WHERE (lower((oo)::text) <> 'w'::text) DO UPDATE SET idd = (s2.idd + 1)
+   RETURNING lower((s2.oo)::text) AS lower;
+END
+
+c2 | CREATE OR REPLACE FUNCTION public.c2(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 (idd)
+   VALUES ($1) ON CONFLICT(idd) DO UPDATE SET "N n" = (excluded.idd + s2.idd)
+   WHERE (s2.idd > 0)
+   RETURNING s2."N n" AS n;
+END
+
+c3 | CREATE OR REPLACE FUNCTION public.c3(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 AS k (idd)
+   VALUES ($1) ON CONFLICT ON CONSTRAINT sk2 DO UPDATE SET "N n" = k.idd, oo = 'c3'::character varying
+   RETURNING k."N n" AS n;
+END
+
+c4 | CREATE OR REPLACE FUNCTION public.c4(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 (idd, "N n")
+   VALUES ($1, $1) ON CONFLICT ON CONSTRAINT sx DO NOTHING
+   RETURNING s2.idd AS id;
+END
+
+c5 | CREATE OR REPLACE FUNCTION public.c5(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 ("N n")
+   VALUES ($1) ON CONFLICT((("N n" + 1)), lower((oo)::text)) DO NOTHING
+   RETURNING s2."N n" AS n;
+END
+
+c6 | CREATE OR REPLACE FUNCTION public.c6(character varying)
+ RETURNS character varying
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 (oo)
+   VALUES ($1) ON CONFLICT(oo COLLATE "C" text_pattern_ops, "N n") DO NOTHING
+   RETURNING s2.oo AS o;
+END
+
+c7 | CREATE OR REPLACE FUNCTION public.c7(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 (idd, "N n")
+   VALUES ($1, 1) ON CONFLICT(idd, "N n")
+   WHERE ("N n" > 0) DO NOTHING
+   RETURNING s2.idd AS id;
+END
+
+c8 | CREATE OR REPLACE FUNCTION public.c8(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s2 (idd)
+   VALUES ($1) ON CONFLICT DO NOTHING
+   RETURNING s2.idd AS id;
+END
+
+-- SELECT 8
+
+> select rulename, pg_get_ruledef(oid) from pg_rewrite where rulename ~ '^sr' order by 1
+rulename:name | pg_get_ruledef:text
+sr | CREATE RULE sr AS
+    ON INSERT TO public.src DO  INSERT INTO s2 (idd, oo)
+  VALUES (new.i, new.v) ON CONFLICT(idd) DO UPDATE SET oo = ((excluded.oo)::text || (s2.oo)::text);
+sr2 | CREATE RULE sr2 AS
+    ON DELETE TO public.src DO  INSERT INTO s2 (idd)
+  VALUES (old.i) ON CONFLICT ON CONSTRAINT sk2 DO NOTHING;
+-- SELECT 2
+
+> select c1('A'), c2(1), c3(5), c4(7), c5(8), c6('Q'), c7(9), c8(9), c8(10)
+ERROR 23P01: conflicting key value violates exclusion constraint "sx"
+DETAIL: Key ("N n")=(8) conflicts with existing key ("N n")=(8).
+CONTEXT: SQL function "c5" statement 1
+OBJECTS: schema=public table=s2 constraint=sx
+
+> insert into src values (5, 'zz')
+-- INSERT 0 1
+
+> delete from src
+-- DELETE 2
+
+> select * from s2 order by 1, 3
+idd:int4 | oo:varchar | N n:int4
+1 | NULL | NULL
+2 | A | NULL
+5 | zzzzc3 | 5
+6 | yy | NULL
+7 | NULL | 7
+9 | NULL | 1
+NULL | NULL | 8
+NULL | Q | NULL
+-- SELECT 8
+
+> alter table s2 drop constraint sk2
+ERROR 2BP01: cannot drop constraint sk2 on table s2 because other objects depend on it
+DETAIL: function c3(integer) depends on constraint sk2 on table s2
+DETAIL: rule sr2 on table src depends on constraint sk2 on table s2
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table s2 drop constraint sx
+ERROR 2BP01: cannot drop constraint sx on table s2 because other objects depend on it
+DETAIL: function c4(integer) depends on constraint sx on table s2
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table s2 drop constraint sk
+-- ALTER TABLE
+
+> drop index su
+-- DROP INDEX
+
+> drop index sp
+-- DROP INDEX
+
+> do 'begin perform c1(''b''); exception when others then raise notice ''% %'', sqlstate, sqlerrm; end'
+NOTICE 00000: 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> alter table s2 drop column "N n"
+ERROR 2BP01: cannot drop column N n of table s2 because other objects depend on it
+DETAIL: function c1(character varying) depends on column N n of table s2
+DETAIL: function c2(integer) depends on column N n of table s2
+DETAIL: function c3(integer) depends on column N n of table s2
+DETAIL: function c4(integer) depends on column N n of table s2
+DETAIL: function c5(integer) depends on column N n of table s2
+DETAIL: function c6(character varying) depends on column N n of table s2
+DETAIL: function c7(integer) depends on column N n of table s2
+DETAIL: rule sr on table src depends on column N n of table s2
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table s2 drop constraint sk2 cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function c3(integer)
+DETAIL: drop cascades to rule sr2 on table src
+-- ALTER TABLE
+
+> select proname from pg_proc where proname ~ '^c[0-9]$' order by 1
+proname:name
+c1
+c2
+c4
+c5
+c6
+c7
+c8
+-- SELECT 7
+

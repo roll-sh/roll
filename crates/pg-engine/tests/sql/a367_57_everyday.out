@@ -1,0 +1,865 @@
+> set client_min_messages = warning
+-- SET
+
+> create schema a367e
+-- CREATE SCHEMA
+
+> set search_path = a367e
+-- SET
+
+> create table a(id int primary key, parent int, t text)
+-- CREATE TABLE
+
+> create index on a(parent)
+-- CREATE INDEX
+
+> insert into a values (1, null, 'x'), (2, 1, null), (3, 2, 'z')
+-- INSERT 0 3
+
+> create view k2 as with recursive r as (select id from a where parent is null union all select a.id from r join a on a.parent = r.id) select * from r
+-- CREATE VIEW
+
+> select * from k2 order by 1
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> select id from k2
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> create function tf(int) returns setof int begin atomic with recursive r as (select id from a where id = $1 union all select a.id from r join a on a.parent = r.id) select * from r; end
+-- CREATE FUNCTION
+
+> select tf(1)
+tf:int4
+1
+2
+3
+-- SELECT 3
+
+> create policy p on a using (id in (with recursive r as (select id from a where parent is null union all select a.id from r join a on a.parent = r.id) select id from r))
+-- CREATE POLICY
+
+> create table z(id int)
+-- CREATE TABLE
+
+> alter table z enable row level security
+-- ALTER TABLE
+
+> insert into z values (1), (7)
+-- INSERT 0 2
+
+> create policy p on z using (id in (with recursive r as (select id from a where parent is null union all select a.id from r join a on a.parent = r.id) select id from r))
+-- CREATE POLICY
+
+> select * from z
+id:int4
+1
+7
+-- SELECT 2
+
+> alter table a rename column t to tt
+-- ALTER TABLE
+
+> drop table a, z cascade
+-- DROP TABLE
+
+> create table a(id int primary key, b_id int, n int)
+-- CREATE TABLE
+
+> create table b(id int primary key, x int)
+-- CREATE TABLE
+
+> insert into a select i, i, i from generate_series(1, 4) i
+-- INSERT 0 4
+
+> insert into b select i, i from generate_series(1, 4) i
+-- INSERT 0 4
+
+> create view j1 as with w as (select a.id, b.x from a join b on b.id = a.b_id) select w1.id from w w1 join w w2 on w1.id = w2.x
+-- CREATE VIEW
+
+> select * from j1 order by 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> create view j2 as with w as (select a.id, b.x from a join b on b.id = a.b_id) select w.id from w where x > (select avg(x) from w)
+-- CREATE VIEW
+
+> select * from j2 order by 1
+id:int4
+3
+4
+-- SELECT 2
+
+> create view j3 as with w as materialized (select a.id, b.x from a join b on b.id = a.b_id) select id from w
+-- CREATE VIEW
+
+> select * from j3 order by 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> create view j4 as select id from a where n > (select avg(x) from a join b on a.b_id = b.id)
+-- CREATE VIEW
+
+> select * from j4 order by 1
+id:int4
+3
+4
+-- SELECT 2
+
+> create materialized view j5 as with w as materialized (select a.id, b.x from a join b on b.id = a.b_id) select id from w
+-- SELECT 4
+
+> refresh materialized view j5
+-- REFRESH MATERIALIZED VIEW
+
+> create function jf() returns bigint begin atomic with w as materialized (select a.id, b.x from a join b on b.id = a.b_id) select count(*) from w; end
+-- CREATE FUNCTION
+
+> select jf()
+jf:int8
+4
+-- SELECT 1
+
+> create rule jr as on insert to b where new.id > 100 do also update a set n = 0 where id in (with w as materialized (select a.id from a join b on b.id = a.b_id) select id from w)
+-- CREATE RULE
+
+> insert into b values (101, 1)
+-- INSERT 0 1
+
+> insert into b values (5, 1)
+-- INSERT 0 1
+
+> create view j6 as with w as materialized (select a.id from a left join b on b.id = a.b_id where b.id is null) select id from w
+-- CREATE VIEW
+
+> select * from j6
+id:int4
+-- SELECT 0
+
+> create view j7 as with w as materialized (select id from a where b_id in (select id from b)) select id from w
+-- CREATE VIEW
+
+> select * from j7 order by 1
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> alter table a rename column n to nn
+-- ALTER TABLE
+
+> alter table b rename to bb
+-- ALTER TABLE
+
+> drop table a, bb cascade
+-- DROP TABLE
+
+> create table foo(f1 serial, f2 text, f3 int)
+-- CREATE TABLE
+
+> insert into foo(f2) values ('a')
+-- INSERT 0 1
+
+> create rule r as on delete to foo do instead update foo set f2 = f2||' (deleted)', f3 = -1 where f1 = old.f1 returning *
+-- CREATE RULE
+
+> select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'
+pg_get_ruledef:text
+CREATE RULE r AS
+    ON DELETE TO a367e.foo DO INSTEAD  UPDATE foo SET f2 = (foo.f2 || ' (deleted)'::text), f3 = '-1'::integer
+  WHERE (foo.f1 = old.f1)
+  RETURNING foo.f1,
+    foo.f2,
+    foo.f3;
+-- SELECT 1
+
+> delete from foo where f1 = 1 returning *
+f1:int4 | f2:text | f3:int4
+1 | a (deleted) | -1
+-- DELETE 0
+
+> select * from foo
+f1:int4 | f2:text | f3:int4
+1 | a (deleted) | -1
+-- SELECT 1
+
+> create table s(id serial, t text)
+-- CREATE TABLE
+
+> create view sv as select 'hello world' as x, id from s where t <> 'zz'
+-- CREATE VIEW
+
+> select pg_get_viewdef('sv'::regclass)
+pg_get_viewdef:text
+ SELECT 'hello world'::text AS x,
+    id
+   FROM s
+  WHERE (t <> 'zz'::text);
+-- SELECT 1
+
+> create function sf() returns void begin atomic insert into s(t) values ('some (text) here'), ('b'); update s set t = 'other (text) here'; insert into s(t) select 'xxxx' where 'yyyyyyyy' <> 'zzzzzzzzzzzz' ; end
+-- CREATE FUNCTION
+
+> select pg_get_functiondef('sf'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a367e.sf()
+ RETURNS void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO s (t) VALUES ('some (text) here'::text), ('b'::text);
+ UPDATE s SET t = 'other (text) here'::text;
+ INSERT INTO s (t)  SELECT 'xxxx'
+           WHERE ('yyyyyyyy'::text <> 'zzzzzzzzzzzz'::text);
+END
+
+-- SELECT 1
+
+> select sf()
+sf:void
+NULL
+-- SELECT 1
+
+> select * from s order by 1
+id:int4 | t:text
+1 | other (text) here
+2 | other (text) here
+3 | xxxx
+-- SELECT 3
+
+> create rule r2 as on insert to foo do also insert into s(t) values ('from (foo) x ' || new.f2)
+-- CREATE RULE
+
+> insert into foo(f2) values ('new')
+-- INSERT 0 1
+
+> select t from s order by id desc limit 1
+t:text
+from (foo) x new
+-- SELECT 1
+
+> create rule r3 as on update to s where new.t = 'go' do also insert into foo(f2, f3) values ('upd', 1)
+-- CREATE RULE
+
+> update s set t = 'go' where id = 1
+-- UPDATE 1
+
+> select f2 from foo order by 1
+f2:text
+a (deleted)
+new
+upd
+-- SELECT 3
+
+> drop table foo, s cascade
+-- DROP TABLE
+
+> create table pp(f1 int)
+-- CREATE TABLE
+
+> create table c1(f2 int) inherits (pp)
+-- CREATE TABLE
+
+> alter table pp add column a2 int check (a2 > 0)
+-- ALTER TABLE
+
+> alter table pp add column a3 int constraint nam check (a3 > 0)
+-- ALTER TABLE
+
+> alter table pp add check (f1 > 0)
+-- ALTER TABLE
+
+> alter table pp add column a4 int not null default 1
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, coninhcount, conislocal from pg_constraint where conrelid::regclass::text in ('pp', 'c1') order by 1, 2
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+pp | nam | 0 | t
+pp | pp_a2_check | 0 | t
+pp | pp_a4_not_null | 0 | t
+pp | pp_f1_check | 0 | t
+c1 | nam | 1 | f
+c1 | pp_a2_check | 1 | f
+c1 | pp_a4_not_null | 1 | f
+c1 | pp_f1_check | 1 | f
+-- SELECT 8
+
+> alter table pp drop constraint pp_a2_check
+-- ALTER TABLE
+
+> insert into c1(a2) values (-1)
+-- INSERT 0 1
+
+> create table qq(f1 int)
+-- CREATE TABLE
+
+> create table q1(f2 int, f1 int)
+-- CREATE TABLE
+
+> alter table q1 inherit qq
+-- ALTER TABLE
+
+> alter table qq add column a2 int check (a2 > 0)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, coninhcount, conislocal from pg_constraint where conrelid::regclass::text in ('qq', 'q1') order by 1, 2
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+qq | qq_a2_check | 0 | t
+q1 | qq_a2_check | 1 | f
+-- SELECT 2
+
+> create table zz(f1 int)
+-- CREATE TABLE
+
+> create table z1(f1 int) inherits (zz)
+-- CREATE TABLE
+
+> alter table zz add column a2 int check (a2 > 0)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, coninhcount, conislocal from pg_constraint where conrelid::regclass::text in ('zz', 'z1') order by 1, 2
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool
+zz | zz_a2_check | 0 | t
+z1 | zz_a2_check | 1 | f
+-- SELECT 2
+
+> drop table pp, qq, zz cascade
+-- DROP TABLE
+
+> create table ip(col1 int, a int, b int) partition by range (a)
+-- CREATE TABLE
+
+> create table ip1(b int, col1 int, a int)
+-- CREATE TABLE
+
+> alter table ip drop column col1
+-- ALTER TABLE
+
+> alter table ip1 drop column col1
+-- ALTER TABLE
+
+> alter table ip attach partition ip1 for values from (0) to (1000)
+-- ALTER TABLE
+
+> create index i2 on only ip ((b + a)) where a > 1
+-- CREATE INDEX
+
+> create index i21 on ip1 ((b + a)) where a > 1
+-- CREATE INDEX
+
+> alter index i2 attach partition i21
+-- ALTER INDEX
+
+> create index on ip ((a * b)) where b > 0
+-- CREATE INDEX
+
+> select indexrelid::regclass, inhparent::regclass from pg_index left join pg_inherits on inhrelid = indexrelid where indrelid::regclass::text ~ '^ip' order by 1
+indexrelid:regclass | inhparent:regclass
+i2 | NULL
+i21 | i2
+ip_expr_idx | NULL
+ip1_expr_idx | ip_expr_idx
+-- SELECT 4
+
+> create table pp(f1 int)
+-- CREATE TABLE
+
+> create table c1(f2 int) inherits (pp)
+-- CREATE TABLE
+
+> create table c2(f4 int) inherits (pp, c1)
+-- CREATE TABLE
+
+> alter table pp add column a2 int check (a2 > 0)
+-- ALTER TABLE
+
+> select conrelid::regclass, conname, coninhcount, conislocal, pg_get_constraintdef(oid) from pg_constraint where contype = 'c' and conrelid::regclass::text in ('pp', 'c1', 'c2') order by 1, 2
+conrelid:regclass | conname:name | coninhcount:int2 | conislocal:bool | pg_get_constraintdef:text
+pp | pp_a2_check | 0 | t | CHECK ((a2 > 0))
+c1 | pp_a2_check | 1 | f | CHECK ((a2 > 0))
+c2 | pp_a2_check | 2 | f | CHECK ((a2 > 0))
+-- SELECT 3
+
+> insert into c1(a2) values (-1)
+ERROR 23514: new row for relation "c1" violates check constraint "pp_a2_check"
+DETAIL: Failing row contains (null, null, -1).
+OBJECTS: schema=a367e table=c1 constraint=pp_a2_check
+
+> alter table pp drop constraint pp_a2_check
+-- ALTER TABLE
+
+> insert into c1(a2) values (-1)
+-- INSERT 0 1
+
+> create schema a367e1
+-- CREATE SCHEMA
+
+> set search_path = a367e1
+-- SET
+
+> create table d(id int, t text)
+-- CREATE TABLE
+
+> create view v as with w as (select id, t from d), z as (select * from w) select z.id, w.t from w natural join z
+-- CREATE VIEW
+
+> alter table d add column n int
+-- ALTER TABLE
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ WITH w AS (
+         SELECT d.id,
+            d.t
+           FROM d
+        ), z AS (
+         SELECT w_1.id,
+            w_1.t
+           FROM w w_1
+        )
+ SELECT z.id,
+    w.t
+   FROM (w
+     JOIN z USING (id, t));
+-- SELECT 1
+
+> select * from v
+id:int4 | t:text
+-- SELECT 0
+
+> alter table d rename column t to tt
+-- ALTER TABLE
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ WITH w AS (
+         SELECT d.id,
+            d.tt AS t
+           FROM d
+        ), z AS (
+         SELECT w_1.id,
+            w_1.t
+           FROM w w_1
+        )
+ SELECT z.id,
+    w.t
+   FROM (w
+     JOIN z USING (id, t));
+-- SELECT 1
+
+> create schema a367e2
+-- CREATE SCHEMA
+
+> set search_path = a367e2
+-- SET
+
+> create table d(id int, t text)
+-- CREATE TABLE
+
+> create view v as with w as (select t from d) select x.t from w x join w y using (t)
+-- CREATE VIEW
+
+> alter table d add column n int
+-- ALTER TABLE
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ WITH w AS (
+         SELECT d.t
+           FROM d
+        )
+ SELECT x.t
+   FROM (w x
+     JOIN w y USING (t));
+-- SELECT 1
+
+> create schema a367e3
+-- CREATE SCHEMA
+
+> set search_path = a367e3
+-- SET
+
+> create table d(id int, t text)
+-- CREATE TABLE
+
+> create view v as select x.t from (select t from d) x join (select t from d) y using (t)
+-- CREATE VIEW
+
+> alter table d add column n int
+-- ALTER TABLE
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ SELECT x.t
+   FROM (( SELECT d.t
+           FROM d) x
+     JOIN ( SELECT d.t
+           FROM d) y USING (t));
+-- SELECT 1
+
+> create schema a367e4
+-- CREATE SCHEMA
+
+> set search_path = a367e4
+-- SET
+
+> create table d(id int, t text)
+-- CREATE TABLE
+
+> create view v as select t from d where t > 'a'
+-- CREATE VIEW
+
+> alter table d add column n int
+-- ALTER TABLE
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ SELECT t
+   FROM d
+  WHERE (t > 'a'::text);
+-- SELECT 1
+
+> drop schema a367e, a367e1, a367e2, a367e3, a367e4 cascade
+-- DROP SCHEMA
+
+> create schema a367s
+-- CREATE SCHEMA
+
+> set search_path = a367s
+-- SET
+
+> create table t(id int, k text)
+-- CREATE TABLE
+
+> insert into t values (1, 'b'), (2, 'a')
+-- INSERT 0 2
+
+> create type mood as enum ('low', 'high')
+-- CREATE TYPE
+
+> create domain dom as int check (value > 0)
+-- CREATE DOMAIN
+
+> create collation co (locale = 'C')
+-- CREATE COLLATION
+
+> create sequence sq
+-- CREATE SEQUENCE
+
+> create function plus(int, int) returns int language sql immutable as 'select $1 + $2 + 100'
+-- CREATE FUNCTION
+
+> create operator <+> (leftarg = int, rightarg = int, function = plus)
+-- CREATE OPERATOR
+
+> create aggregate ag(int) (sfunc = int4pl, stype = int, initcond = 0)
+-- CREATE AGGREGATE
+
+> create text search configuration cfg (copy = simple)
+-- CREATE TEXT SEARCH CONFIGURATION
+
+> create function va(variadic int[]) returns int language sql immutable as 'select $1[1]'
+-- CREATE FUNCTION
+
+> create view v as select ag(id) a, ag(id) filter (where id > 1) f, max(k collate co) m, min('low'::mood) e, sum(id <+> 1) s, min(5::dom) d, min(va(id, 2)) va, min('t'::regclass::text) r, bool_and(to_tsvector('cfg', k) is not null) ts from t
+-- CREATE VIEW
+
+> create view w as select ag(id) over (order by k collate co) x, plus(id, 1) from t
+-- CREATE VIEW
+
+> create table u(i int default nextval('sq'), c int check (c <+> 1 > 0), m mood default 'low')
+-- CREATE TABLE
+
+> create index on u ((c <+> 2)) where va(c) > 0
+-- CREATE INDEX
+
+> create function f() returns int language sql begin atomic select ag(id) from t; end
+-- CREATE FUNCTION
+
+> create policy p on t using (id in (select ag(id) from t x))
+-- CREATE POLICY
+
+> create rule r as on insert to u do also insert into t values (new.c <+> 1, 'rule')
+-- CREATE RULE
+
+> alter schema a367s rename to a367n
+-- ALTER SCHEMA
+
+> set search_path = pg_catalog
+-- SET
+
+> select * from a367n.v
+a:int4 | f:int4 | m:text | e:user | s:int8 | d:int4 | va:int4 | r:text | ts:bool
+3 | 2 | b | low | 205 | 5 | 1 | a367n.t | t
+-- SELECT 1
+
+> select * from a367n.w
+x:int4 | plus:int4
+2 | 103
+3 | 102
+-- SELECT 2
+
+> insert into a367n.u(c) values (1) returning i, c, m
+i:int4 | c:int4 | m:user
+1 | 1 | low
+-- INSERT 0 1
+
+> select * from a367n.t order by 1
+id:int4 | k:text
+1 | b
+2 | a
+102 | rule
+-- SELECT 3
+
+> select a367n.f()
+f:int4
+105
+-- SELECT 1
+
+> select pg_get_viewdef('a367n.v'::regclass, true)
+pg_get_viewdef:text
+ SELECT a367n.ag(id) AS a,
+    a367n.ag(id) FILTER (WHERE id > 1) AS f,
+    max(k COLLATE a367n.co) AS m,
+    min('low'::a367n.mood) AS e,
+    sum(id OPERATOR(a367n.<+>) 1) AS s,
+    min(5::a367n.dom::integer) AS d,
+    min(a367n.va(VARIADIC ARRAY[id, 2])) AS va,
+    min('a367n.t'::regclass::text) AS r,
+    bool_and(to_tsvector('a367n.cfg'::regconfig, k) IS NOT NULL) AS ts
+   FROM a367n.t;
+-- SELECT 1
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a367n.u'::regclass
+pg_get_constraintdef:text
+CHECK (((c OPERATOR(a367n.<+>) 1) > 0))
+-- SELECT 1
+
+> select definition from pg_rules where schemaname = 'a367n'
+definition:text
+CREATE RULE r AS
+    ON INSERT TO a367n.u DO  INSERT INTO a367n.t (id, k)
+  VALUES ((new.c OPERATOR(a367n.<+>) 1), 'rule'::text);
+-- SELECT 1
+
+> select indexdef from pg_indexes where schemaname = 'a367n'
+indexdef:text
+CREATE INDEX u_expr_idx ON a367n.u USING btree (((c OPERATOR(a367n.<+>) 2))) WHERE (a367n.va(VARIADIC ARRAY[c]) > 0)
+-- SELECT 1
+
+> select polname, pg_get_expr(polqual, polrelid) from pg_policy where polrelid = 'a367n.t'::regclass
+polname:name | pg_get_expr:text
+p | (id IN ( SELECT a367n.ag(x.id) AS ag
+   FROM a367n.t x))
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367n cascade
+-- DROP SCHEMA
+
+> create schema a367t
+-- CREATE SCHEMA
+
+> set search_path = a367t
+-- SET
+
+> set client_min_messages = notice
+-- SET
+
+> create type ct as (r float8, i int)
+-- CREATE TYPE
+
+> create domain d as ct check ((value).r > 0)
+-- CREATE DOMAIN
+
+> create table t(id int, check (((id, 3)::ct).i = 3))
+-- CREATE TABLE
+
+> alter type ct alter attribute r type bigint, alter attribute i type bigint
+-- ALTER TYPE
+
+> select row(1, 2)::d
+row:user
+(1,2)
+-- SELECT 1
+
+> select row(-1, 2)::d
+ERROR 23514: value for domain d violates check constraint "d_check"
+OBJECTS: schema=a367t datatype=d constraint=d_check
+
+> insert into t values (1)
+-- INSERT 0 1
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where connamespace = 'a367t'::regnamespace order by 1
+conname:name | pg_get_constraintdef:text
+d_check | CHECK ((((VALUE).r)::double precision > (0)::double precision))
+t_id_check | CHECK (((ROW(((id)::double precision)::bigint, (3)::bigint)::ct).i = 3))
+-- SELECT 2
+
+> alter type ct drop attribute r
+ERROR 2BP01: cannot drop column r of composite type ct because other objects depend on it
+DETAIL: constraint d_check depends on column r of composite type ct
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter type ct drop attribute r cascade
+NOTICE 00000: drop cascades to constraint d_check
+-- ALTER TYPE
+
+> select row(-1)::d
+row:user
+(-1)
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367t cascade
+-- DROP SCHEMA
+
+> create schema a367q
+-- CREATE SCHEMA
+
+> set search_path = a367q
+-- SET
+
+> create sequence uv
+-- CREATE SEQUENCE
+
+> create view a as select * from uv
+-- CREATE VIEW
+
+> create view b as select u.c, x.i from uv u(c), lateral (select u.is_called i) x
+-- CREATE VIEW
+
+> create view c as select last_value from uv
+-- CREATE VIEW
+
+> select pg_get_viewdef('a'), pg_get_viewdef('b'), pg_get_viewdef('c')
+pg_get_viewdef:text | pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT last_value,
+    log_cnt,
+    is_called
+   FROM uv; |  SELECT u.c,
+    x.i
+   FROM uv u(c, log_cnt, is_called),
+    LATERAL ( SELECT u.is_called AS i) x; |  SELECT last_value
+   FROM uv;
+-- SELECT 1
+
+> select * from b
+c:int8 | i:bool
+1 | f
+-- SELECT 1
+
+> alter sequence uv rename to uw
+-- ALTER SEQUENCE
+
+> select pg_get_viewdef('a'), pg_get_viewdef('b'), pg_get_viewdef('c')
+pg_get_viewdef:text | pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT last_value,
+    log_cnt,
+    is_called
+   FROM uw; |  SELECT u.c,
+    x.i
+   FROM uw u(c, log_cnt, is_called),
+    LATERAL ( SELECT u.is_called AS i) x; |  SELECT last_value
+   FROM uw;
+-- SELECT 1
+
+> select last_value from a
+last_value:int8
+1
+-- SELECT 1
+
+> select * from b
+c:int8 | i:bool
+1 | f
+-- SELECT 1
+
+> select * from c
+last_value:int8
+1
+-- SELECT 1
+
+> drop schema a367q cascade
+-- DROP SCHEMA
+
+> create schema a367k
+-- CREATE SCHEMA
+
+> set search_path = a367k
+-- SET
+
+> create table a (id int primary key, y int, x text, w text)
+-- CREATE TABLE
+
+> create table c (id int, x text)
+-- CREATE TABLE
+
+> insert into a values (1, 2, 'x', 'w')
+-- INSERT 0 1
+
+> insert into c values (1, 'x')
+-- INSERT 0 1
+
+> create procedure p1() begin atomic insert into a (id, x) values (1, 1) on conflict (id) do update set x = excluded.x; end
+-- CREATE PROCEDURE
+
+> create view v as select t.id as i, u.w from c t natural join a u
+-- CREATE VIEW
+
+> alter table a add k text
+-- ALTER TABLE
+
+> alter table a drop k
+-- ALTER TABLE
+
+> alter table a rename x to k
+-- ALTER TABLE
+
+> alter table a rename w to x
+-- ALTER TABLE
+
+> select * from v
+i:int4 | w:text
+1 | w
+-- SELECT 1
+
+> select pg_get_viewdef('v')
+pg_get_viewdef:text
+ SELECT t.id AS i,
+    u.x_1 AS w
+   FROM (c t
+     JOIN a u(id, y, x, x_1) USING (id, x));
+-- SELECT 1
+
+> call p1()
+-- CALL
+
+> select * from a
+id:int4 | y:int4 | k:text | x:text
+1 | 2 | 1 | w
+-- SELECT 1
+
+> drop schema a367k cascade
+-- DROP SCHEMA
+
