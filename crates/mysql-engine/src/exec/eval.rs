@@ -283,6 +283,7 @@ impl Scope<'_> {
                 let v = self.eval(doc, row)?;
                 of.of(&v, self.env)?
             }
+            ExprKind::Refused(message) => return Err(Error::new(1292, message.to_string()).into()),
             ExprKind::JsonValue(doc, pick) => {
                 let v = self.eval(doc, row)?;
                 pick.of_value(&v, &doc.ty, self.env)?

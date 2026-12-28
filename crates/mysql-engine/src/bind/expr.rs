@@ -166,6 +166,7 @@ impl Binder<'_> {
                 let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, By::First)?) else { unreachable!("three") };
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
+                self.numbers_fit((expr, &a), &[(low, &l), (high, &h)])?;
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
@@ -183,6 +184,10 @@ impl Binder<'_> {
                     let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
                     for (e, written) in bound.iter_mut().zip(list) {
                         self.literals((expr, &mut a), (written, e), at)?;
+                    }
+                    // (With a text among them they are numbers.)
+                    if bound.iter().all(|e| e.ty.is_numeric()) {
+                        self.numbers_fit((expr, &a), &list.iter().zip(&bound).collect::<Vec<_>>())?;
                     }
                     self.types.in_list(a, bound)?
                 };
@@ -574,6 +579,8 @@ impl Binder<'_> {
                 self.sits = Sits::One;
                 let (mut x, mut y) = self.pair(a, b)?;
                 self.literals((a, &mut x), (b, &mut y), Beside::One)?;
+                self.numbers_fit((a, &x), &[(b, &y)])?;
+                self.numbers_fit((b, &y), &[(a, &x)])?;
                 // A parameter that is no date or no time is NULL to all but this: it isn't the same as one either.
                 let none = |e: &ast::Expr, x: &Expr| matches!((&e.kind, &x.kind), (A::Param(n), ExprKind::Const(Value::Null)) if self.params.get(*n as usize).is_some_and(|(v, _)| !v.is_null()));
                 let never = op == Compare::NullSafeEq && (none(a, &x) || none(b, &y));
@@ -592,18 +599,26 @@ impl Binder<'_> {
             ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
             _ => None,
         };
-        let varies = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::UserVar(_)) || local(e);
         if said(a.0) {
             self.types.literal(a.1, b.1, column(b.0).as_deref(), at)?;
         }
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
         }
-        if !varies(a.0) {
-            self.types.as_counted(a.1, b.1);
-        }
-        if !varies(b.0) {
-            self.types.as_counted(b.1, a.1);
+        let sent = |e: &ast::Expr| at == Beside::One && matches!(e.kind, ast::ExprKind::Param(_));
+        self.types.as_counted(a.1, b.1, sent(a.0));
+        self.types.as_counted(b.1, a.1, sent(b.0));
+        Ok(())
+    }
+
+    /// [`Typing::number_fits`], of what is written beside a column: a variable's number is nobody's mistake, and one that is
+    /// sent was looked at.
+    fn numbers_fit(&self, column: (&ast::Expr, &Expr), others: &[(&ast::Expr, &Expr)]) -> Bound<()> {
+        let ast::ExprKind::Column(c) = &column.0.kind else { return Ok(()) };
+        for (written, e) in others {
+            if !matches!(written.kind, ast::ExprKind::UserVar(_) | ast::ExprKind::Param(_) | ast::ExprKind::Column(_)) {
+                self.types.number_fits(e, column.1, Some(&c.name.name))?;
+            }
         }
         Ok(())
     }

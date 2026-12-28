@@ -156,6 +156,8 @@ pub enum ExprKind {
     JsonValue(Box<Expr>, Arc<crate::json::Pick>),
     /// `CAST(… AS type ARRAY)`, only as a part of an index.
     Elements(Box<Expr>, Arc<crate::array::Elements>),
+    /// A value that doesn't fit: the error of the row that asks for it.
+    Refused(Arc<str>),
     /// `MATCH … AGAINST …`: the rank of the row whose clustered key the expression is.
     Match(Box<Expr>, Arc<Search>),
     /// GET_LOCK and its like: the executor waits, not the evaluation.
@@ -683,7 +685,7 @@ impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         use ExprKind::*;
         match &self.kind {
-            Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
+            Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) | Refused(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Elements(e, _) | Match(e, _) => vec![e],
             And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
@@ -707,7 +709,7 @@ impl Expr {
         use ExprKind::*;
         f(self);
         match &mut self.kind {
-            Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
+            Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) | Refused(_) => {}
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) | JsonValue(e, _) | Elements(e, _) | Match(e, _) => e.change(f),
             And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) | Partition(_, l) => l.iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),

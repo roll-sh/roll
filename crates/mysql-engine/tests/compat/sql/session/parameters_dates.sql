@@ -24,6 +24,16 @@ SELECT id FROM k WHERE d <=> ? ORDER BY id;
 SELECT id FROM k WHERE d NOT IN (?, ?) ORDER BY id;
 -- with: '2024-01-01', '2024-02-29 23:59:59'
 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id;
+-- with: 0, '2024-01-15'
+SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id;
+-- with: 0e0, '2024-01-15'
+SELECT id FROM k WHERE d >= ? AND d <= ? ORDER BY id;
+-- with: 0
+SELECT id FROM k WHERE d > ? ORDER BY id;
+-- with: 0
+SELECT id FROM k WHERE t > ? ORDER BY id;
+-- with: 20240101
+SELECT id FROM k WHERE d >= ? ORDER BY id;
 -- with: ''
 UPDATE k SET id = id + 10 WHERE d <=> ?;
 SELECT id FROM k ORDER BY id;

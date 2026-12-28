@@ -112,6 +112,12 @@ fn number(v: &Value, ty: &Type, want: &Type, env: &mut Env) -> Result<(Value, Ty
     })
 }
 
+/// A date, a time or bits that were sent and are none, in a strict change: whichever row gets to it ends that. (What is no
+/// number, or no year, ends it at once, on an empty table too.)
+fn refused(message: String, ty: Type) -> Expr {
+    typing::of(ExprKind::Refused(message.into()), ty, false)
+}
+
 impl Binder<'_> {
     fn text_type(&self) -> Type {
         Type::varchar(if self.settings.executes == PREPARE { 0 } else { 16_383 }, self.types.env.collation)
@@ -136,11 +142,14 @@ impl Binder<'_> {
         if v.is_null() && want.is_string() {
             return Ok(typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)));
         }
-        if want.has_date() && sits != Sits::Free && !self.skipped {
+        if want.has_date() && sits != Sits::Free {
             return self.day(at, sent(), want, sits);
         }
-        if want.kind == Kind::Time && sits != Sits::Free && !self.skipped {
+        if want.kind == Kind::Time && sits != Sits::Free {
             return self.time(at, sent());
+        }
+        if matches!(want.kind, Kind::Year | Kind::Bit) && sits != Sits::Free {
+            return self.counted(at, sent(), want, sits);
         }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
             return Ok(sent());
@@ -151,10 +160,11 @@ impl Binder<'_> {
         if let Some(what) = wrong {
             let message = format!("Truncated incorrect {what} value: '{}'", String::from_utf8_lossy(&cast::to_text(v, ty, &env)));
             if self.types.env.writing && self.types.env.mode.strict {
-                // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value.
-                return if self.skipped { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
+                // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value. (One that is compared in
+                // there ends the change at once.)
+                return if self.skipped && sits == Sits::Free { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
-            self.note(at, 1292, message);
+            self.note_sent(at, 1292, message);
         }
         if self.stored && let Value::Decimal(d) = &made {
             let digits = match v {
@@ -165,11 +175,42 @@ impl Binder<'_> {
             let d = d.round(digits).unwrap_or(*d);
             return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
         }
-        // Compared, a double and a date are the number they are. (Node sends each number as a double.)
-        if sits != Sits::Free && want.kind != Kind::Double && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want) {
+        // Compared, a date is the number it is. (A double beside a column too: `literals` sees to that.)
+        if sits != Sits::Free && want.kind != Kind::Double && !matches!(made, Value::Real(_)) && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, false) {
             return Ok(typing::constant(made, ty));
         }
         Ok(typing::constant(made, made_ty))
+    }
+
+    /// A parameter that is compared with a year or bits: a whole number, and beside a year itself in a change, 1 and not
+    /// 2001. (A query of 8.4.13 finds 2001 for it by an index, and nothing without one. Here it finds that.)
+    fn counted(&mut self, at: ast::Span, sent: Expr, want: &Type, sits: Sits) -> Bound<Expr> {
+        let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
+        if v.is_null() || sent.ty.is_temporal() || sent.ty.literal_bits || sent.ty.is_string() && sent.ty.is_binary() {
+            return Ok(sent);
+        }
+        let mut env = self.types.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let text = cast::to_text(v, &sent.ty, &env);
+        let digits = text.trim_ascii();
+        let digits = digits.strip_prefix(b"-").or(digits.strip_prefix(b"+")).unwrap_or(digits);
+        if sent.ty.is_string() && (digits.is_empty() || !digits.iter().all(u8::is_ascii_digit)) {
+            let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(&text));
+            if self.types.env.writing && self.types.env.mode.strict {
+                if want.kind == Kind::Bit && sits == Sits::One {
+                    return Ok(refused(message, whole(true)));
+                }
+                return Err(Error::new(1292, message).into());
+            }
+            self.note_sent(at, 1292, message);
+        }
+        if want.kind == Kind::Bit || !self.types.env.writing {
+            return Ok(sent);
+        }
+        let n = cast::to_f64(v, &sent.ty, &mut env)?;
+        // (One below 0 is no year whatever is made of it.)
+        Ok(if n < 0.0 { sent } else { typing::constant(Value::UInt(n.min(65_535.0) as u64), Type::new(Kind::Year)) })
     }
 
     /// A parameter that is compared with a date.
@@ -182,8 +223,11 @@ impl Binder<'_> {
         let mut env = self.types.env.clone();
         env.writing = false;
         env.warnings.clear();
+        // (The zero date is one, and as a number it's before all days.)
+        if number && cast::to_f64(v, &sent.ty, &mut env)? == 0.0 {
+            return Ok(sent);
+        }
         let text = cast::to_text(v, &sent.ty, &env);
-        // (The zero date is one.)
         let zero = text.trim_ascii().starts_with(b"0000");
         if let Ok(d) = cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env) {
             // A number that says one is one, also in a list with others.
@@ -217,13 +261,14 @@ impl Binder<'_> {
         }
         let message = format!("Incorrect datetime value: '{}'", String::from_utf8_lossy(&text));
         if self.types.env.writing && self.types.env.mode.strict {
-            return Err(Error::new(1292, message).into());
+            return Ok(refused(message, Type::temporal(Kind::DateTime, 0)));
         }
-        self.note(at, 1292, message);
+        self.note_sent(at, 1292, message);
         Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
     }
 
-    /// A parameter that is compared with a time: of a date its own.
+    /// A parameter that is compared with a time: of a date its own. What is none is NULL, of a text that begins with one
+    /// a query takes that, and a change takes neither. (8.4.13 finds nothing for `=` with such a number, in a change too.)
     fn time(&mut self, at: ast::Span, sent: Expr) -> Bound<Expr> {
         let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
         let mut env = self.types.env.clone();
@@ -233,22 +278,22 @@ impl Binder<'_> {
         if matches!(v, Value::DateTime(_) | Value::Timestamp(_)) {
             return Ok(typing::constant(cast::cast(v, &sent.ty, &ty, &mut env)?, ty));
         }
-        let Value::Bytes(b) = v else { return Ok(sent) };
-        if !sent.ty.is_string() || sent.ty.literal_bits {
+        let text = match v {
+            Value::Bytes(b) if sent.ty.is_string() && !sent.ty.literal_bits => Some(b),
+            Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_) => None,
+            _ => return Ok(sent),
+        };
+        let made = cast::to_time(v, &sent.ty, &mut env)?.filter(|_| text.is_none_or(|b| !b.is_empty()));
+        if made.is_some() && env.warnings.count == 0 {
             return Ok(sent);
         }
-        let made = cast::to_time(v, &sent.ty, &mut env)?.filter(|_| !b.is_empty());
+        let made = made.filter(|_| text.is_some());
         let changes = self.types.env.writing && self.types.env.mode.strict;
-        // (Of a date's text it reads the beginning, and a change takes that.)
-        let day = || cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut self.types.env.clone()).is_ok();
-        if made.is_some() && (env.warnings.count == 0 || changes && day()) {
-            return Ok(sent);
-        }
         let message = format!("Truncated incorrect time value: '{}'", String::from_utf8_lossy(&cast::to_text(v, &sent.ty, &env)));
         if changes {
-            return Err(Error::new(1292, message).into());
+            return Ok(refused(message, ty));
         }
-        self.note(at, 1292, message);
+        self.note_sent(at, 1292, message);
         Ok(typing::constant(made.map_or(Value::Null, Value::Time), ty))
     }
 

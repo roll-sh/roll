@@ -339,6 +339,11 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// Of a value that was sent: said each time it is, whatever was said of the text when it was prepared.
+    fn note_sent(&mut self, at: ast::Span, code: u16, message: String) {
+        self.notes.insert(at.start, (code, message.into()));
+    }
+
     fn old_name(&mut self, at: ast::Span, charset: &str) {
         if let Some((code, message)) = crate::typing::old_charset(charset) {
             self.note(at, code, message);
