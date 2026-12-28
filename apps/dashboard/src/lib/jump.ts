@@ -120,7 +120,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
-  { label: "CI", href: "/dashboard/ci", kind: "repo", also: "github actions runners runs-on workflows builds tests pipelines blacksmith" },
+  { label: "Set up CI", href: "/dashboard?ci", kind: "repo", also: "github actions runners runs-on workflows builds tests pipelines blacksmith" },
   { label: "Explore", href: "/dashboard/explore", kind: "repo", also: "feed trending discover follow people stars popular repositories" },
   { label: "Your previews", href: "/dashboard/previews", kind: "repo", also: "deployments my changes pull requests" },
   { label: "Connections", href: "/dashboard/access", also: "mcp access tokens keys oauth" },
@@ -142,9 +142,6 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Chat identities", href: "/dashboard/chat-link", agents: true, also: "slack discord chat" },
   { label: "Connect a machine", href: "/dashboard/agents/connect", agents: true, also: "computer agent up" },
   { label: "Shared threads", href: "/dashboard/agents/shares", agents: true, also: "agents shares" },
-  { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
-  { label: "SQLite databases", href: "/dashboard/sqlite", kind: "sqlite", also: "every all list deleted bring back" },
-  { label: "MySQL databases", href: "/dashboard/mysql", kind: "mysql", also: "every all list deleted bring back" },
   { label: "All of storage", href: "/dashboard/storage/-/all", kind: "bucket", runs: true, also: "buckets size cost growth public keys" },
   { label: "Storage IAM", href: "/dashboard/storage/-/iam", kind: "bucket", also: "users policies" },
   { label: "Storage roles", href: "/dashboard/storage/-/roles", kind: "bucket", also: "iam sts trust" },
@@ -153,7 +150,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
 ];
 
 /** What people call a kind besides its name. */
-const KIND_WORDS: Partial<Record<ResourceKind, string>> = { postgres: "databases sql", redis: "caches valkey databases", sqlite: "databases sql libsql", mysql: "databases sql", nosql: "databases cassandra scylla", search: "elasticsearch opensearch", stream: "streams kafka topics", bucket: "buckets storage s3 files", queue: "rabbitmq", tasks: "crons jobs", repo: "repositories code git", service: "services apps" };
+const KIND_WORDS: Partial<Record<ResourceKind, string>> = { postgres: "databases sql", redis: "caches valkey databases", sqlite: "databases sql libsql", mysql: "databases sql", nosql: "databases cassandra scylla", search: "elasticsearch opensearch", stream: "streams kafka topics", bucket: "buckets storage s3 files", queue: "rabbitmq", tasks: "crons jobs", repo: "repositories code git", service: "services apps", ci: "github actions tests builds" };
 
 const holding = (projects: readonly WorkspaceProject[]) => new Map(projects.flatMap((p) => p.resources.map((r) => [resourceKey(r), p] as const)));
 /** Every one of a kind, by name, what's down before the rest: ⌘K when that kind is chosen. */
@@ -210,7 +207,8 @@ export function jumpTargets(
     const hint = project ? `${KIND_LABEL[v.kind]} · ${project.name}` : KIND_LABEL[v.kind];
     const page = (asked?: Asked) => cardHref(project?.id ?? "", key, asked);
     const href = opensPage(v.kind) ? page() : v.href;
-    if (href) out.push({ id: `resource:${key}`, label: v.name, hint, href });
+    // The only one of its kind answers to the kind's words: several have a row that lists them.
+    if (href) out.push({ id: `resource:${key}`, label: v.name, hint, href, also: many.get(v.kind) === 1 ? KIND_WORDS[v.kind] : undefined });
     if (project && opensPage(v.kind)) for (const p of placesOf(v.kind, canOf(v.kind, project.role)).slice(1)) views.push({ id: `resource:${key}:${p.id}`, label: `${v.name} ${p.name}`, hint, href: p.href?.(v.ref) ?? page({ place: p.id }), also: p.also, of: `${v.name} ${hint}` });
   }
   out.push(...views);

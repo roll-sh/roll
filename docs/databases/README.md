@@ -354,7 +354,9 @@ and no such limit by address, for any product's HTTP.
 
 A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
 the answer may take, that commits for a read-only request, or that doesn't stop. What it says a request cost is
-billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. It can make no thread,
+billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. Its working time it isn't asked: rolld has it
+from the kernel, by the clock of the worker's process, whose number the nursery says (that one never runs a tenant's SQL). Where a system
+doesn't have that clock, the time that statements took counts instead, and the log says so once. It can make no thread,
 process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
 An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
 256 MiB, its schema beyond).
@@ -668,7 +670,7 @@ The record is `usage_days` in each product's catalog: a database has a row for a
 which what it stores or who pays for it changed. A row holds until the next one, so a database that sleeps has none, and
 costs nothing for it.
 
-- **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
+- **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, and its next close says the number.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
@@ -721,8 +723,16 @@ two products only once there are prices.
 - **Waking** a database with one write is 3 PUTs today, $15 per million (`tenant-log` is to bring that
   to 1, and a wake that only reads to none). It isn't charged. One woken every minute of a month
   costs $0.66, which is why a free database needs a limit on wakes before it's offered.
-- **What decides it.** Usage counts `commits` and `wakes` beside rows, by database and day, so that the
+- **What decides it.** Usage counts `commits`, `wakes` and working time (`work_ms`) beside rows, by database and day, so that the
   prices can be set on real numbers: a price for each commit or wake, or rows only.
+- **Working time is counted and has no price**, as nothing has one yet. It is the processor time that a database's statements had on
+  roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
+  client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
+  merges, uploads. Both products mean the same by it, but roll mysql doesn't count it yet and says 0. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
+  aren't in it.
+- **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
+  minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is
+  all there is.
 - **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
   million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
   block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in

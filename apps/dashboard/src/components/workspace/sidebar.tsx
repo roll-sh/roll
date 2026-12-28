@@ -1,4 +1,4 @@
-import { CirclePlay, Container, House, Inbox, Plus, Search } from "lucide-react";
+import { Container, House, Inbox, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
@@ -29,7 +29,7 @@ import { Grip, SectionHead, useFolded } from "./side-section";
 const SECTIONS = ["bots", "projects"] as const;
 
 /**
- * The dashboard's sidebar, as little as it can be: four places to go, the bots by name, the
+ * The dashboard's sidebar, as little as it can be: three places to go, the bots by name, the
  * projects, and who's signed in. Once something is opened its middle slides over to that thing's own
  * places, with the way back over them. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
@@ -78,9 +78,6 @@ export function Sidebar({ inside = null, slim = false }: { /** What's opened, wh
             )}
             <InboxLink active={pathname === "/dashboard/inbox"} />
             <AgentsLink open={viewFromPath(pathname) !== null} />
-            <SideLink href="/dashboard/ci" icon={<CirclePlay className="size-4" />} active={pathname === "/dashboard/ci"}>
-              CI
-            </SideLink>
           </nav>
           {/* Its two sections, in the order the viewer drags them into. */}
           <div {...reorder.list} data-sections className="mt-6 flex flex-col gap-5">
