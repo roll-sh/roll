@@ -256,3 +256,48 @@ async fn users_made_in_sql_are_the_same_records() {
     // The name is free there.
     n.ok("POST", &format!("/v1/mysql/databases/{}/users", branch.db), json!({ "name": "report" })).await;
 }
+
+/// A mail service that takes a mail and never answers holds up neither the other accounts nor what else is to be done in that hour.
+/// Whose mail wasn't confirmed is told an hour later. (Both products', from what they share.)
+#[tokio::test]
+async fn a_mail_service_that_never_answers_stops_nothing_else() {
+    let n = Node::start(shared(), vec![]).await;
+    let c = &n.mysql.control;
+    // (Each is past a bound of nothing.)
+    c.allowances(Box::new(|of| {
+        let tenant_control::For::Account(a) = of else { return Ok(None) };
+        Ok(Some(tenant_control::Allowance { account: a.into(), plan: "free".into(), limits: Some(tenant_control::Limits::new(10, 0, 2)), capped: false }))
+    }));
+    let accounts: Vec<String> = (10..30).map(|i| format!("usr_{i}")).collect();
+    for a in &accounts {
+        c.catalog.sql().execute("INSERT INTO crowded (account, since_ms) VALUES (?1, 1)", [a.as_str()]).unwrap();
+    }
+    // Whose names begin so has no answer.
+    let (silent, sent) = (Arc::new(Mutex::new("usr_")), Arc::new(Mutex::new(Vec::new())));
+    let (si, se) = (silent.clone(), sent.clone());
+    c.notifies("https://roll.example/dashboard/mysql".into(), Box::new(move |account, _| {
+        let (never, sent) = (account.starts_with(*si.lock().unwrap()), se.clone());
+        Box::pin(async move {
+            if never {
+                std::future::pending::<()>().await;
+            }
+            sent.lock().unwrap().push(account.to_string());
+            Ok(())
+        })
+    }));
+    tokio::time::pause();
+    // An hour later: how long housekeeping takes, and who has a mail then.
+    let hour = async |never: &'static str| {
+        *silent.lock().unwrap() = never;
+        c.catalog.sql().execute("UPDATE notices SET sent_ms = sent_ms - 3600000", ()).unwrap();
+        let began = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(3600), c.housekeeping()).await.expect("housekeeping waits for a mail").unwrap();
+        (began.elapsed(), sent.lock().unwrap().clone())
+    };
+    let (took, who) = hour("usr_").await;
+    assert!(took >= Duration::from_secs(30) && took < Duration::from_secs(600) && who.is_empty(), "{took:?} {who:?}");
+    let (took, who) = hour("usr_10").await;
+    assert!(took < Duration::from_secs(60) && who[..] == accounts[1..], "{took:?} {who:?}");
+    let (_, who) = hour("nobody").await;
+    assert_eq!(who[19..], accounts[..1], "once each");
+}
