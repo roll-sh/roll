@@ -4892,6 +4892,8 @@ impl Catalog {
             .unwrap_or(PUBLIC_OID)
     }
 
+    /// The user type `name` is (not an array or row type): in `schema`, or the one the search path finds. None too if it
+    /// finds a type of another kind first: one further on isn't meant.
     pub fn type_by_name(
         &self,
         schema: Option<u32>,
@@ -4941,8 +4943,32 @@ impl Catalog {
             {
                 return Some(b.oid());
             }
+            if schema.is_none() && self.names_other_type(s, name) {
+                return None;
+            }
         }
         None
+    }
+
+    /// Whether `name` is a type in `schema` that `type_by_name` doesn't know: a table's or view's row type, a built-in one,
+    /// an array type.
+    fn names_other_type(&self, schema: u32, name: &str) -> bool {
+        static BUILTIN: std::sync::OnceLock<std::collections::HashSet<(u32, String)>> = std::sync::OnceLock::new();
+        let builtin = || {
+            BUILTIN.get_or_init(|| {
+                use static_rows::{oid_at, rows, text_at};
+                rows(system::SysTable::PgType).iter().map(|r| (oid_at(r, 2), text_at(r, 1).to_string())).collect()
+            })
+        };
+        let row_type = |name: &str| matches!(self.relation_in(schema, name), Some(Relation::Table(_) | Relation::View(_)));
+        row_type(name)
+            || schema < FIRST_USER_OID && (builtin().contains(&(schema, name.to_string())) || Self::system_relation_in(schema, name))
+            || match name.strip_prefix('_') {
+                // (An array type that dodged another's name, or one cut short: found among all the types.)
+                _ if !self.array_names.is_empty() || name.len() >= 63 => self.type_by_typname(schema, name).is_some(),
+                Some(elem) => row_type(elem) || self.type_by_name(Some(schema), elem, &[]).is_some(),
+                None => false,
+            }
     }
 
     pub fn role_by_name(&self, name: &str) -> Option<&Role> {

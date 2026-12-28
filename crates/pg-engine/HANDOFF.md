@@ -50455,7 +50455,14 @@ Open, older: `UPDATE pg_settings SET setting = ..` is 42501; 18.6's rule makes i
 that used it, without CASCADE a type nothing used. Now they take the type that is named (`type_named`: any there is, a built-in, an array, multirange or row type too) and `drop_objects` refuses what goes only with another object, whose dependencies had these types all along.
 So DROP TYPE of a table's row type is 2BP01 (it was 42704, and nothing at all with IF EXISTS), and a built-in type's too. A command on types uses `type_named`; `type_oid` is for names that can't be an array. An array type's owner is its element's (`type_owner`): CREATE and DROP CAST on
 en[] by the owner of en were 42501. Golden a375_type_names.
-Open, older: `_t`, the array type of table t by its name, isn't found (42704), here or in a query. COMMENT ON TYPE t[] comments t (next).
+Open, older: COMMENT ON TYPE t[] comments t (next).
+
+**A type's name means the first in the search path** (agent 375, cand/a375-17, 2026-12-28; DATA LOSS, found by rv-a375-15b). `Catalog::type_by_name` walked the path and knew only user types, so it passed over a schema where the name is a table's or view's row type, an array type or, in pg_catalog,
+a built-in type, and gave a type of that name further on. With a table app.status before an enum public.status, DROP TYPE status CASCADE dropped the enum and the columns that used it; every other command on types took it too (ALTER, COMMENT, GRANT), and so did a column's, an argument's or a cast's type. Now the
+walk ends there (`names_other_type`) with None, and the caller, which knew row and built-in types all along (`resolve_inner`, `type_named`), finds that one. `_t`, the array type of table t by its name, is found too. A type an earlier build gave to a column or function stays the one it is. Golden a375_shadowed_types; ~/.cache/a375/shadow.py asks
+an engine 1,456 such questions beside 18.6.
+ALTER TYPE .. ATTRIBUTE finds its type by the relation, with a walk of its own (`Ddl::composite`): any relation of the name ends that one, a sequence or an index too; DROP ATTRIBUTE dropped the other type's data.
+Open: ALTER TYPE and ALTER DOMAIN of such a name say "does not exist" (42704), 18.6 what it is (42809).
 
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without

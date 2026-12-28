@@ -1,0 +1,264 @@
+> create schema a375sh_app
+-- CREATE SCHEMA
+
+> create schema a375sh
+-- CREATE SCHEMA
+
+> create type a375sh.status as enum ('open', 'done')
+-- CREATE TYPE
+
+> create domain a375sh.amount as int check (value > 0)
+-- CREATE DOMAIN
+
+> create type a375sh.int4 as enum ('mine')
+-- CREATE TYPE
+
+> create type a375sh.pg_class as enum ('mine')
+-- CREATE TYPE
+
+> create table a375sh.orders (id int, st a375sh.status, am a375sh.amount, i a375sh.int4, c a375sh.pg_class)
+-- CREATE TABLE
+
+> insert into a375sh.orders values (1, 'open', 5, 'mine', 'mine')
+-- INSERT 0 1
+
+> create table a375sh_app.status (z int)
+-- CREATE TABLE
+
+> create view a375sh_app.amount as select 1 as z
+-- CREATE VIEW
+
+> set search_path = a375sh_app, a375sh
+-- SET
+
+> drop type status cascade
+ERROR 2BP01: cannot drop type status because table status requires it
+HINT: You can drop table status instead.
+
+> drop type if exists status cascade
+ERROR 2BP01: cannot drop type status because table status requires it
+HINT: You can drop table status instead.
+
+> drop type status[] cascade
+ERROR 2BP01: cannot drop type status[] because type status requires it
+HINT: You can drop type status instead.
+
+> drop type _status cascade
+ERROR 2BP01: cannot drop type status[] because type status requires it
+HINT: You can drop type status instead.
+
+> drop domain amount cascade
+ERROR 42809: "amount" is not a domain
+
+> drop domain if exists amount cascade
+ERROR 42809: "amount" is not a domain
+
+> drop type amount cascade
+ERROR 2BP01: cannot drop type amount because view amount requires it
+HINT: You can drop view amount instead.
+
+> drop type "int4" cascade
+ERROR 2BP01: cannot drop type integer because it is required by the database system
+
+> drop type if exists pg_class cascade
+ERROR 2BP01: cannot drop type pg_class because it is required by the database system
+
+> create table made (c status, a _status, v amount, i "int4", d a375sh.status)
+-- CREATE TABLE
+
+> create function takes(status) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> select attname, atttypid::regtype from pg_attribute where attrelid = 'made'::regclass and attnum > 0 order by attnum
+attname:name | atttypid:regtype
+c | status
+a | status[]
+v | amount
+i | integer
+d | a375sh.status
+-- SELECT 5
+
+> select proargtypes[0]::regtype from pg_proc where proname = 'takes'
+proargtypes:regtype
+status
+-- SELECT 1
+
+> select 'status'::regtype, '_status'::regtype, 'amount'::regtype, to_regtype('int4')
+regtype:regtype | regtype:regtype | regtype:regtype | to_regtype:regtype
+status | status[] | amount | integer
+-- SELECT 1
+
+> select row(3)::status, array[row(4)]::_status
+row:user | array:user
+(3) | {(4)}
+-- SELECT 1
+
+> select * from a375sh.orders
+id:int4 | st:user | am:int4 | i:user | c:user
+1 | open | 5 | mine | mine
+-- SELECT 1
+
+> create type a375sh.pair as (a int, b text)
+-- CREATE TYPE
+
+> create table a375sh.pairs (p a375sh.pair)
+-- CREATE TABLE
+
+> insert into a375sh.pairs values (row(1, 'kept'))
+-- INSERT 0 1
+
+> create sequence a375sh_app.pair
+-- CREATE SEQUENCE
+
+> alter type pair drop attribute b
+ERROR 42809: "pair" is not a composite type
+
+> alter type pair add attribute c int
+ERROR 42809: "pair" is not a composite type
+
+> alter type pair alter attribute a type text
+ERROR 42809: "pair" is not a composite type
+
+> drop sequence a375sh_app.pair
+-- DROP SEQUENCE
+
+> create table a375sh_app.pair (b int)
+-- CREATE TABLE
+
+> alter type pair drop attribute b cascade
+ERROR 42809: "pair" is not a composite type
+
+> drop type pair cascade
+ERROR 2BP01: cannot drop type pair because table pair requires it
+HINT: You can drop table pair instead.
+
+> select * from a375sh.pairs
+p:user
+(1,kept)
+-- SELECT 1
+
+> create type a375sh_app.tag as enum ('t')
+-- CREATE TYPE
+
+> create type a375sh._tag as enum ('u')
+-- CREATE TYPE
+
+> create table a375sh.tags (t a375sh._tag)
+-- CREATE TABLE
+
+> drop type _tag cascade
+ERROR 2BP01: cannot drop type tag[] because type tag requires it
+HINT: You can drop type tag instead.
+
+> create table tagged (t _tag)
+-- CREATE TABLE
+
+> select atttypid::regtype from pg_attribute where attrelid = 'tagged'::regclass and attname = 't'
+atttypid:regtype
+tag[]
+-- SELECT 1
+
+> create table a375sh_app.box2 (z int)
+-- CREATE TABLE
+
+> create type a375sh._box2 as enum ('v')
+-- CREATE TYPE
+
+> create table a375sh.boxes (b a375sh._box2)
+-- CREATE TABLE
+
+> drop type _box2 cascade
+ERROR 2BP01: cannot drop type box2[] because type box2 requires it
+HINT: You can drop type box2 instead.
+
+> create type a375sh_app._lamp as enum ('w')
+-- CREATE TYPE
+
+> create type a375sh_app.lamp as enum ('x')
+-- CREATE TYPE
+
+> drop type a375sh_app._lamp
+-- DROP TYPE
+
+> create type a375sh._lamp as enum ('y')
+-- CREATE TYPE
+
+> create table lit (l _lamp)
+-- CREATE TABLE
+
+> select atttypid::regtype from pg_attribute where attrelid = 'lit'::regclass and attname = 'l'
+atttypid:regtype
+_lamp
+-- SELECT 1
+
+> drop type _lamp cascade
+NOTICE 00000: drop cascades to column l of table lit
+-- DROP TYPE
+
+> create temp table level (q text)
+-- CREATE TABLE
+
+> create type a375sh.level as enum ('low')
+-- CREATE TYPE
+
+> create table a375sh.logs (l a375sh.level)
+-- CREATE TABLE
+
+> drop type level cascade
+ERROR 2BP01: cannot drop type level because table level requires it
+HINT: You can drop table level instead.
+
+> create temp table uses (l level)
+-- CREATE TABLE
+
+> select attrelid::regclass, atttypid::regtype = 'a375sh.level'::regtype as theirs from pg_attribute where attname = 'l' and attrelid in ('uses'::regclass, 'a375sh.logs'::regclass) order by 2
+attrelid:regclass | theirs:bool
+uses | f
+logs | t
+-- SELECT 2
+
+> create sequence a375sh_app.colour
+-- CREATE SEQUENCE
+
+> create type a375sh.colour as enum ('red')
+-- CREATE TYPE
+
+> create table paint (c colour)
+-- CREATE TABLE
+
+> drop type colour cascade
+NOTICE 00000: drop cascades to column c of table paint
+-- DROP TYPE
+
+> set search_path = a375sh, a375sh_app
+-- SET
+
+> select 'open'::status
+status:user
+open
+-- SELECT 1
+
+> drop table a375sh_app.paint, made
+-- DROP TABLE
+
+> drop function takes
+-- DROP FUNCTION
+
+> drop type status cascade
+NOTICE 00000: drop cascades to column st of table orders
+-- DROP TYPE
+
+> select * from a375sh.orders
+id:int4 | am:int4 | i:user | c:user
+1 | 5 | mine | mine
+-- SELECT 1
+
+> drop table uses, level
+-- DROP TABLE
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a375sh_app, a375sh cascade
+-- DROP SCHEMA
+
