@@ -454,7 +454,7 @@ impl Runs {
         self.asks();
         let mut now = self.now.lock();
         (now.used, now.ends, now.rested) = (Duration::ZERO, false, waited);
-        now.since = Some(Instant::now());
+        Self::start(&mut now);
     }
 
     /// Of a command that has several, the next one isn't to end because the one before was.
@@ -1011,6 +1011,28 @@ mod tests {
         let told = told.load(Relaxed);
         // (Of what passes while others have the core, the processor's clock counts nothing.)
         assert!((20_000..=75_000).contains(&told), "{told} µs of about 60,000");
+    }
+
+    /// What its thread did between two commands is neither's.
+    #[tokio::test]
+    async fn a_command_begins_with_a_clock_of_its_own() {
+        let cores = Cores::new(1);
+        let runs = cores.runs(&who("a", "a1"));
+        let told = Arc::new(AtomicUsize::new(0));
+        let mine = told.clone();
+        runs.tell(&(Arc::new(move |t: Duration| _ = mine.fetch_add(t.as_micros() as usize, Relaxed)) as Tells));
+        let long = std::pin::pin!(async {
+            for _ in 0..3 {
+                compute(5);
+                tokio::task::yield_now().await;
+            }
+        });
+        Timed::new(&runs, None, long).await;
+        let before = told.load(Relaxed);
+        compute(200);
+        Timed::new(&runs, None, std::pin::pin!(async { compute(2) })).await;
+        let more = told.load(Relaxed) - before;
+        assert!(more < 100_000, "{more} µs for a command of 2,000");
     }
 
     /// Nothing is kept for who isn't there, after what they had is forgotten.
