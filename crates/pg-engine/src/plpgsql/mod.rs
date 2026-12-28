@@ -2257,7 +2257,9 @@ impl<'c, 'a> Interp<'c, 'a> {
     // ── binding ──
 
     /// The variables as the binder sees them: one argument per slot, named if visible, with
-    /// their other visible names (`ALIAS FOR`).
+    /// their other visible names (`ALIAS FOR`), and what two names are (plpgsql_ns_lookup, as
+    /// `resolve`): innermost block first, there a composite variable of the first name before the
+    /// block's label.
     fn signature(&self) -> Signature {
         let mut sig: Vec<(Option<String>, DataType)> =
             self.vars.iter().map(|v| (None, v.ty.clone())).collect();
@@ -2272,8 +2274,21 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
             }
         }
+        let composite = |s: usize| matches!(self.vars[s].ty, DataType::Row(_) | DataType::Record);
+        let mut records: Vec<(String, usize)> = Vec::new();
+        let (mut hidden, mut first) = (HashSet::new(), HashSet::new());
+        for (name, slot) in self.scope.iter().rev() {
+            if !composite(*slot) {
+                hidden.insert(name.as_str());
+            } else if first.insert(name.as_str()) && hidden.contains(name.as_str()) {
+                records.push((name.clone(), *slot));
+            }
+        }
         let mut quals = Vec::new();
         for (label, start, inner) in self.labels.iter().rev() {
+            if self.scope[*start..].iter().any(|(n, s)| n == label && composite(*s)) {
+                continue;
+            }
             for (name, slot) in self.labeled(*start, *inner) {
                 if !quals
                     .iter()
@@ -2283,11 +2298,11 @@ impl<'c, 'a> Interp<'c, 'a> {
                 }
             }
         }
-        (sig, quals, aliases)
+        (sig, quals, aliases, records)
     }
 
     fn binder<'x>(&self, cx: &'x ExecCtx<'c>) -> Binder<'x, 'c> {
-        let (sig, quals, aliases) = self.signature();
+        let (sig, quals, aliases, records) = self.signature();
         let mut b = Binder::new(cx, Vec::new()).of_trigger();
         let lvl = &mut b.levels[0];
         lvl.fn_args = Some(sig);
@@ -2295,6 +2310,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         lvl.fn_name = self.fn_name.clone();
         lvl.fn_quals = quals;
         lvl.fn_aliases = aliases;
+        lvl.fn_records = records;
         lvl.barrier = true;
         lvl.var_conflict = Some(self.func.conflict);
         b.fn_levels.push(0);
@@ -2413,7 +2429,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let cat = self.cx().catalog();
         let table = crate::session::litplan::plain_table(&cat, rel.oid, self.cx().sess)?;
         let mut stmt = *crate::sql::parse::parse(text).ok()?.into_iter().next()?.stmt?;
-        let (sig, _, aliases) = self.signature();
+        let (sig, _, aliases, _) = self.signature();
         let slot = |name: &str| {
             sig.iter().position(|(n, _)| n.as_deref() == Some(name)).or_else(|| aliases.iter().find(|(n, _)| n == name).map(|(_, i)| *i))
         };
@@ -2582,7 +2598,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         to: To,
         keep: bool,
     ) -> Result<Rc<Compiled>> {
-        let (sig, quals, aliases) = self.signature();
+        let (sig, quals, aliases, records) = self.signature();
         let cat = self.cx().catalog();
         // Row-level security binds policies for the current role into plans.
         let row_security = self.cx().sess.settings.borrow().get_raw("row_security");
@@ -2608,7 +2624,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             cat.version,
             self.cx().search_path,
             sig,
-            (quals, aliases),
+            (quals, aliases, records),
             to,
             self.cx().current_user(),
             row_security,
@@ -3046,6 +3062,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                     None => None,
                 };
+                // (A `record` with a value takes that value's shape, as when it is assigned.)
+                let mut shape = None;
                 let value = match default {
                     // (exec_assign_value: a record takes only a composite value.)
                     Some(e) if matches!(ty, DataType::Row(_) | DataType::Record) => {
@@ -3053,7 +3071,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                         if !v.is_null() && !matches!(from, DataType::Row(_) | DataType::Record) {
                             return Err(Error::new(code::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
                         }
-                        self.cast(v, &from, &ty)?
+                        let v = self.cast(v, &from, &ty)?;
+                        shape = Some(from).filter(|_| ty == DataType::Record && !v.is_null());
+                        v
                     }
                     Some(e) => self.eval(e, Some(&ty))?.0,
                     None => Value::Null,
@@ -3075,6 +3095,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                     ));
                 }
                 let slot = self.push_var(&d.name, ty, value);
+                if let Some(shape) = shape {
+                    self.vars[slot].ty = shape;
+                }
                 if !collate.is_empty()
                     && let Some(c) = crate::types::collation::resolve(
                         &self.cx().catalog(),
@@ -5552,10 +5575,11 @@ pub fn parse_spi(ctx: &ExecCtx, sql: &str) -> Result<Vec<pg_query::protobuf::Raw
 }
 
 /// What the binder sees of PL/pgSQL variables: (one argument per slot, `label.name`
-/// names, `ALIAS FOR` names).
+/// names, `ALIAS FOR` names, composite variables an inner one hides).
 type Signature = (
     Vec<(Option<String>, DataType)>,
     Vec<(String, String, usize)>,
+    Vec<(String, usize)>,
     Vec<(String, usize)>,
 );
 
