@@ -729,6 +729,7 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             volatile,
             scan,
             definer,
+            folds,
             ..
         } => {
             let (i, map, keys) = key(input, adds)?;
@@ -742,6 +743,7 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
                     scan: *scan,
                     custom: None,
                     definer: *definer,
+                    folds: folds.clone(),
                 },
                 map,
                 keys,

@@ -1041,6 +1041,7 @@ pub(crate) fn sql_fn_context_plan(
     ctx: &ExecCtx,
     c: &crate::sql::plan::SqlFnCustom,
     generic: &Arc<Plan>,
+    folds: &Option<Arc<Vec<(Expr, Error)>>>,
 ) -> Result<Option<(Arc<Plan>, crate::sql::binder::perms::Perms)>> {
     // (No ParamListInfo without arguments: always the generic one.)
     if c.arg_types.is_empty() {
@@ -1053,7 +1054,7 @@ pub(crate) fn sql_fn_context_plan(
     if !sql_fn_custom(ctx, f, 0, &args, generic_cost)? {
         return Ok(None);
     }
-    let (plan, rtes, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &args)?;
+    let (plan, rtes, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &args, folds.clone())?;
     let plan = Arc::new(plan);
     let cost = sql_fn_cost(ctx, &args, statement_plan(&plan, scalar), rtes, true)?;
     sql_fn_custom_built(ctx, f, 0, cost);
@@ -1068,7 +1069,7 @@ pub(crate) fn sql_fn_args(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> R
 /// Statement `c` of a call bound again: its relations changed since the calling statement was. (In
 /// `ctx`; the arguments are the call's, whose row is `call`'s.)
 pub(crate) fn sql_fn_again(ctx: &ExecCtx, call: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<(Arc<Plan>, crate::sql::binder::perms::Perms)> {
-    let (plan, _, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &sql_fn_args(call, c)?)?;
+    let (plan, _, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &sql_fn_args(call, c)?, None)?;
     Ok((Arc::new(plan), perms))
 }
 

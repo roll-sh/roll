@@ -9688,12 +9688,17 @@ impl Binder<'_, '_> {
                     self.note_proc_call(oid, args().collect(), v.clone());
                     return Ok(Expr::Const(v, ret));
                 }
-                match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
-                    Ok(v) => {
-                        self.note_proc_call(oid, args().collect(), v.clone());
-                        return Ok(Expr::Const(v, ret));
-                    }
-                    Err(err) => self.fold_failed(&sub, err)?,
+                let failed = self.known_folds.as_ref().and_then(|l| l.iter().find(|(x, _)| x.same_as(&sub))).cloned();
+                match (failed, &mut self.fold_err) {
+                    // (It ran, and failed, as the body was bound before.)
+                    (Some(failed), Some(list)) => list.push(failed),
+                    _ => match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
+                        Ok(v) => {
+                            self.note_proc_call(oid, args().collect(), v.clone());
+                            return Ok(Expr::Const(v, ret));
+                        }
+                        Err(err) => self.fold_failed(&sub, err)?,
+                    },
                 }
             }
         }
@@ -10102,8 +10107,13 @@ impl Binder<'_, '_> {
             ) => {
                 let own = super::perms::Perms::new(self.cat.version);
                 let outer = std::mem::replace(&mut self.perms, own);
+                // (What fails to fold in it is the call's to raise, not this statement's.)
+                let folds = self.fold_err.as_mut().map(std::mem::take);
                 let r = self.ctx.sess.framed(sql_fn_frame(f, c.analyze), |_| run(self));
                 self.fn_perms = Some(std::mem::replace(&mut self.perms, outer));
+                if let Some(folds) = folds {
+                    self.fn_folds = self.fold_err.replace(folds);
+                }
                 r
             }
             Some(c) => self.ctx.sess.framed(sql_fn_frame(f, c.at), |_| run(self)),
@@ -10126,6 +10136,7 @@ impl Binder<'_, '_> {
         place: Option<(crate::sql::plan::SqlFnPlace, &[Expr])>,
     ) -> Plan {
         let mut perms = self.fn_perms.take();
+        let folds = self.fn_folds.take().filter(|l| !l.is_empty()).map(Arc::new);
         if let Some(p) = &mut perms {
             p.add_plan_locks(&plan, &self.cat, self.expanded);
         }
@@ -10161,6 +10172,7 @@ impl Binder<'_, '_> {
                     scan: false,
                     custom,
                     definer: f.security_definer.then_some(f.owner),
+                    folds,
                 }
             }
             _ => plan,
@@ -10175,6 +10187,7 @@ impl Binder<'_, '_> {
         ctx: &crate::exec::ExecCtx,
         c: &crate::sql::plan::SqlFnCustom,
         args: &[Value],
+        known: Option<Arc<Vec<(Expr, crate::error::Error)>>>,
     ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
@@ -10194,6 +10207,7 @@ impl Binder<'_, '_> {
             .collect();
         let mut b = Binder::new(ctx, Vec::new());
         b.sql_fn_statement = true;
+        b.known_folds = known;
         let prev = b.fold_err.replace(Vec::new());
         b.fold_args = true;
         let r = match &c.place {
