@@ -261,7 +261,7 @@ impl Catalog {
         &self,
         kind: TsKind,
         parts: &[String],
-        search_path: &[String],
+        search_path: &super::names::SearchPath,
         missing_ok: bool,
     ) -> Result<Option<u32>> {
         let (schema, name) = match parts {
@@ -276,13 +276,13 @@ impl Catalog {
         };
         let found = match schema {
             Some(s) => {
-                let Some(sc) = self.schema_by_name(s) else {
+                let Some(ns) = search_path.namespace(self, s)? else {
                     if missing_ok {
                         return Ok(None);
                     }
                     bail!(UNDEFINED_SCHEMA, "schema \"{s}\" does not exist");
                 };
-                self.ts_oid_in(kind, sc.oid, name)
+                self.ts_oid_in(kind, ns, name)
             }
             None => self
                 .ts_path(search_path)
@@ -311,7 +311,7 @@ impl Catalog {
 
     /// The oid of a name as text (`'english'::regconfig`): a missing schema is a missing
     /// object.
-    pub fn ts_lookup_text(&self, kind: TsKind, name: &str, search_path: &[String]) -> Result<u32> {
+    pub fn ts_lookup_text(&self, kind: TsKind, name: &str, search_path: &super::names::SearchPath) -> Result<u32> {
         let parts = parse_qualified(name)?;
         self.ts_lookup(kind, &parts, search_path, true)?
             .ok_or_else(|| {
@@ -334,21 +334,23 @@ impl Catalog {
 impl Catalog {
     /// `check_default_text_search_config`: the configuration's qualified name, or None when
     /// there is no such configuration.
-    pub fn ts_config_setting(&self, value: &str, search_path: &[String]) -> Option<String> {
-        let parts = parse_qualified(value).ok()?;
-        let oid = self
-            .ts_lookup(TsKind::Config, &parts, search_path, true)
-            .ok()??;
-        let (ns, name) = self.ts_ident(TsKind::Config, oid)?;
-        Some(format!(
+    pub fn ts_config_setting(&self, value: &str, search_path: &super::names::SearchPath) -> Result<Option<String>> {
+        let Ok(parts) = parse_qualified(value) else { return Ok(None) };
+        let found = match self.ts_lookup(TsKind::Config, &parts, search_path, true) {
+            // (get_ts_config_oid lets its caller off a missing name, not a missing right.)
+            Err(e) if e.code != crate::error::code::INSUFFICIENT_PRIVILEGE => None,
+            r => r?,
+        };
+        let Some((ns, name)) = found.and_then(|oid| self.ts_ident(TsKind::Config, oid)) else { return Ok(None) };
+        Ok(Some(format!(
             "{}.{}",
             quote_ident(self.schema_name(ns)),
             quote_ident(&name)
-        ))
+        )))
     }
 
     /// `getTSCurrentConfig`: default_text_search_config's configuration.
-    pub fn ts_current_config(&self, setting: &str, search_path: &[String]) -> Result<u32> {
+    pub fn ts_current_config(&self, setting: &str, search_path: &super::names::SearchPath) -> Result<u32> {
         if setting.is_empty() {
             return Err(crate::error::internal(
                 "text search configuration isn't set",
@@ -366,9 +368,9 @@ impl Catalog {
 pub fn check_ts_config_setting(
     cat: &Catalog,
     value: &str,
-    search_path: &[String],
+    search_path: &super::names::SearchPath,
 ) -> Result<String> {
-    cat.ts_config_setting(value, search_path).ok_or_else(|| {
+    cat.ts_config_setting(value, search_path)?.ok_or_else(|| {
         err!(
             INVALID_PARAMETER_VALUE,
             "invalid value for parameter \"default_text_search_config\": \"{value}\""
@@ -379,7 +381,7 @@ pub fn check_ts_config_setting(
 /// The catalog as the text search code sees it.
 pub struct TsCatalog<'a> {
     pub catalog: &'a Catalog,
-    pub search_path: &'a [String],
+    pub search_path: &'a super::names::SearchPath,
 }
 
 impl TsLookup for TsCatalog<'_> {

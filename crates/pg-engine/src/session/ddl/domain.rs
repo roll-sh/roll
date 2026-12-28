@@ -161,7 +161,7 @@ impl Ddl<'_, '_> {
     /// Every stored value of the domain passes CHECK `sql`.
     fn domain_check_values(&self, d: &Domain, sql: &str) -> Result<()> {
         let node = ast::parse_expr(sql)?;
-        let e = self.binder().bind_domain_check(&node, &d.base)?;
+        let e = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base))?;
         for (t, i) in self.domain_columns(d)? {
             for (_, r) in self.table_rows_at(&t, true)? {
                 if crate::sql::expr::eval(&e, std::slice::from_ref(&r[i]), self.ctx)?
@@ -198,8 +198,9 @@ impl Ddl<'_, '_> {
             "T" => match s.def.as_deref() {
                 Some(e) => {
                     let mut b = self.binder();
-                    let x = b.bind_scalar(e, Clause::Default)?;
-                    b.coerce_default(x, &d.base, d.parent.or(d.base_domain), &d.name)?;
+                    // (Cooked without the statement's text: errors carry no position.)
+                    let x = b.bind_scalar(e, Clause::Default).map_err(|e| super::table::default_error(e).without_position())?;
+                    b.coerce_default(x, &d.base, d.parent.or(d.base_domain), &d.name).map_err(Error::without_position)?;
                     nd.default = Some(ast::deparse_expr(e)?);
                 }
                 None => nd.default = None,

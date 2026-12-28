@@ -1,0 +1,86 @@
+>>> ab2106f3 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(9), x DOUBLE, m DECIMAL(6,2))
+  ok 0
+>>> 65860863 s1 INSERT INTO t VALUES (1, 10, 'abc', 1.5, 2.5), (2, 20, 'ABD', 2.5, 3.5), (3, 30, 'é', NULL, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6421afa2 s1 SELECT id FROM t ORDER BY id LIMIT ?
+  error 1210 HY000 Incorrect arguments to mysqld_stmt_execute
+>>> d9714110 s1 SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> 4a5f588f s1 SELECT id FROM t ORDER BY id LIMIT ?
+  error 1210 HY000 Incorrect arguments to mysqld_stmt_execute
+>>> ad4d156f s1 SELECT id FROM t ORDER BY id LIMIT ?
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  rows 3
+>>> c072caed s1 SELECT id FROM t ORDER BY id LIMIT ?
+  error 1690 22003 signed integer value is out of range in 'mysqld_stmt_execute'
+>>> 23d1c6a8 s1 SELECT NTILE(?) OVER (ORDER BY id) FROM t
+  error 1210 HY000 Incorrect arguments to mysqld_stmt_execute
+>>> 844779d0 s1 SELECT id, SUM(n) OVER (ORDER BY id ROWS ? PRECEDING) s FROM t ORDER BY id
+  error 1210 HY000 Incorrect arguments to mysqld_stmt_execute
+>>> 05d25e46 s1 SELECT id FROM t WHERE s LIKE CONCAT('%', ?, '%') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 73f3d0dd s1 UPDATE t SET n = n + 1 WHERE id = ?
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 329e5e99 s1 SELECT '2024-01-31' + INTERVAL ? DAY a, LEFT('abcdef', ?) b, ROUND(1234.5678, ?) c
+# a string(116,31) charset 255
+# b var_string(24,31) charset 255
+# c newdecimal(10,4) charset 63 binary
+  = a | b | c
+  2024-02-03 | abc | 1234.5680
+  rows 1
+>>> 53b2437d s1 SELECT n / ? a, n + ? b, GREATEST(id, ?) c FROM t WHERE id = 1
+# a double(23,31) charset 63 binary
+# b double(23,31) charset 63 binary
+# c double(23,31) charset 63 binary
+  = a | b | c
+  2.5 | 11 | 1
+  rows 1
+>>> da4de23e s1 SELECT COLLATION(?) a, COLLATION(CONCAT(?, 'x')) b
+# a var_string(256,31) charset 255
+# b var_string(256,31) charset 255
+  = a | b
+  utf8mb4_0900_ai_ci | utf8mb4_0900_ai_ci
+  rows 1
+>>> 3fb2f9e7 s1 SELECT id FROM t WHERE n = ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fefd9afa s1 UPDATE t SET x = ? WHERE id = 1
+  error 1264 22003 Out of range value for column 'x' at row 1
+>>> 0ebedf91 s1 UPDATE t SET x = ? WHERE id = 1
+  error 1264 22003 Out of range value for column 'x' at row 1
+>>> c1756e32 s1 UPDATE t SET n = ? WHERE id = 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 from test.t
+# s var_string(36) charset 255 from test.t
+# x double(22,31) charset 63 from test.t
+# m newdecimal(8,2) charset 63 from test.t
+  = id | n | s | x | m
+  1 | 10 | abc | 1.5 | 2.50
+  2 | 21 | ABD | 2.5 | 3.50
+  3 | 30 | é | \N | \N
+  rows 3
+>>> 621c74da s1 CREATE TABLE made SELECT ? w, id FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d5193c18 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `w` text,\n  `id` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c3861e48 s1 DROP TABLE t, made
+  ok 0

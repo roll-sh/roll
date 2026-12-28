@@ -18,6 +18,7 @@ import { TopRow, useCopied, useWhere, type Says } from "./top-row";
 type Props = Says & {
   /**
    * What each of its places shows, by its id in `<kind>/places.ts`; one that isn't here isn't offered.
+   * A page of its own that only some have (`some`) is named here too, with `null`.
    * A place that was opened stays as it was left, with what was typed in it, until the project is left.
    * Left out while the page itself is still coming: all of them stand there, each with the shape of what comes.
    */
@@ -43,7 +44,7 @@ export function ResourcePage({ places: shows, actions = [], main, mainNeeds, env
   const { asked, go, link } = usePageAddress();
   // One that isn't there has none, those with a page of their own neither.
   const bare = shows && !Object.keys(shows).length;
-  const places = placesOf(card.kind, can).filter((p) => (p.href ? !bare : shows ? shows[p.id] !== undefined : !p.some || p.id === asked.place));
+  const places = placesOf(card.kind, can).filter((p) => (p.href && !p.some ? !bare : shows ? shows[p.id] !== undefined : !p.some || p.id === asked.place));
   const { place, visit } = useWhere(places);
   // Asked for by its address, and this person may not.
   const kept = placesOf(card.kind).find((p) => p.id === asked.place && p.needs && !can[p.needs]);
@@ -58,6 +59,7 @@ export function ResourcePage({ places: shows, actions = [], main, mainNeeds, env
   };
   const all = [...actions, shared, ...always].filter((a) => !a.needs || can[a.needs]);
   useOffers(
+    card.key,
     says.name || card.name,
     [...places.map((p, i) => ({ id: "place:" + p.id, name: p.name, also: p.also, letter: i < 9 ? String(i + 1) : undefined, here: p === place, run: () => visit(p) })), ...all],
   );
@@ -77,9 +79,9 @@ export function ResourcePage({ places: shows, actions = [], main, mainNeeds, env
           </MenuTrigger>
           <MenuPopup align="end">
             {tucked.map((p) => (
-              <Item key={p.id} name={p.name} icon={p.icon} here={p === place} run={() => visit(p)} />
+              <Item key={p.id} name={p.name} icon={p.icon} here={p === place} run={() => visit(p)} className="rp-tucked" />
             ))}
-            {tucked.length > 0 && <MenuSeparator />}
+            {tucked.length > 0 && <MenuSeparator className="rp-tucked" />}
             {all.filter((a) => a.shown !== false).map((a) => (
               <Item key={a.id} {...a} stay={a === shared} />
             ))}
@@ -147,9 +149,9 @@ function useKeyboard(room: RefObject<HTMLDivElement | null>, now: Place | undefi
   return { last, told };
 }
 
-function Item({ name, icon: Icon, run, danger, here, stay }: Partial<Action> & { name: string; run: () => void; here?: boolean; /** The menu says it's done. */ stay?: boolean }) {
+function Item({ name, icon: Icon, run, danger, here, stay, className }: Partial<Action> & { name: string; run: () => void; className?: string; here?: boolean; /** The menu says it's done. */ stay?: boolean }) {
   return (
-    <MenuItem onClick={run} closeOnClick={!stay} variant={danger ? "destructive" : "default"}>
+    <MenuItem className={className} onClick={run} closeOnClick={!stay} variant={danger ? "destructive" : "default"}>
       {Icon && <Icon />}
       {name}
       {here && <Check className="ml-auto" />}
@@ -159,15 +161,15 @@ function Item({ name, icon: Icon, run, danger, here, stay }: Partial<Action> & {
 
 type Offers = Parameters<typeof offer>[1]["offers"];
 /** Says what the page offers while it's the one open. What each does is always the latest. */
-function useOffers(name: string, offers: Offers) {
+function useOffers(card: string, name: string, offers: Offers) {
   const look = useContext(Looking);
   const latest = useRef(offers);
   latest.current = offers;
   const listed = JSON.stringify(offers.map(({ id, name, also, letter, here }) => ({ id, name, also, letter, here })));
   const page = useMemo(() => {
     const all = JSON.parse(listed) as Omit<Offers[number], "run">[];
-    return { name, offers: all.map((o) => ({ ...o, run: () => latest.current.find((l) => l.id === o.id)?.run() })) };
-  }, [name, listed]);
+    return { card, name, offers: all.map((o) => ({ ...o, run: () => latest.current.find((l) => l.id === o.id)?.run() })) };
+  }, [card, name, listed]);
   useEffect(() => {
     let off = () => {};
     const say = () => {

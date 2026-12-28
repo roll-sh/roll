@@ -357,10 +357,16 @@ impl Db {
         Ok(Counter { db: self.0.clone(), c })
     }
 
-    /// How much `range` holds, by the indexes, without reading it: for the planner.
+    /// How much `range` holds, by the indexes, without reading it: for the planner. What isn't written out yet is counted,
+    /// up to an amount that takes some milliseconds and makes a good guess of the rest.
     pub async fn estimate(&self, range: &KeyRange) -> Result<Estimate> {
+        self.estimate_within(range, 100_000).await
+    }
+
+    /// The same for one who asks with each statement: of what isn't written out at most `most` entries are looked at.
+    pub async fn estimate_within(&self, range: &KeyRange, most: usize) -> Result<Estimate> {
         self.0.check()?;
-        let (rows, bytes) = self.0.tree().estimate(&range.from, &range.to).await?;
+        let (rows, bytes) = self.0.tree().estimate(&range.from, &range.to, most).await?;
         Ok(Estimate { rows, bytes })
     }
 
@@ -463,9 +469,17 @@ impl Db {
                 db.sweep();
             }
             // The manifest is written once, with the state and without the log.
+            // (As in `publish`: first the turn, and then what there is. A flush may be storing a newer one, and what that
+            // let go of may be deleted by now. Without the tenant nobody stores one after this.)
+            let published = db.published.lock().await;
             let levels = db.tree().levels.clone();
-            let state = if levels.change > *db.published.lock().await { Some(levels.state()?) } else { None };
+            // A commit after these may be one that names tables written ahead of it, when there was no memory to write the
+            // rest out. The stored state refers to those and is kept in the history ([`DbInner::commit_tables`]); this one
+            // wouldn't be, so it isn't stored. The log has everything since.
+            let named_ahead = db.ahead.lock().iter().any(|a| a.0 > levels.covered);
+            let state = if levels.change > *published && !named_ahead { Some(levels.state()?) } else { None };
             let mut tenant = db.tenant.lock().take().ok_or_else(|| db.gone_error())?;
+            drop(published);
             // Somebody may still be hearing about the last commit.
             let tenant = loop {
                 match Arc::try_unwrap(tenant) {
@@ -882,6 +896,10 @@ impl DbInner {
     }
 
     /// Store the manifest, unless it has everything already (`again`: also then).
+    ///
+    /// Whoever changes the tables does so in the tree before this, and never takes it back; and what is stored is what
+    /// the tree has once it's this one's turn. So a state that waited behind one whose answer was lost doesn't name what
+    /// that one let go of.
     async fn publish(&self, again: bool) -> Result<()> {
         let mut done = self.published.lock().await;
         let levels = self.tree().levels.clone();
@@ -897,6 +915,8 @@ impl DbInner {
             state.refs.extend(ahead);
             tenant.advance_kept(state).await
         };
+        // The database ends here, and has to, though tests/lost.rs passes without: if the state was NOT stored, it would
+        // go on with new tables that no stored manifest names, and those may be collected after a day.
         stored.map_err(|e| self.fail(&e.to_string()))?;
         self.ahead.lock().retain(|a| a.0 > levels.covered);
         *done = levels.change;

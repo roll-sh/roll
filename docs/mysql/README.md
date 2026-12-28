@@ -45,6 +45,10 @@ What `mysql-control` decides:
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
+- **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
+  parent was deleted more than a day ago: what the branch no longer needs of its parent is deleted at once, and a query
+  that ran at that moment was still reading it. Ask again. Nothing that is stored is touched. (roll's own log says
+  "the object … is gone".)
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
@@ -71,6 +75,14 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
+- **A client that closes its connection** while its statement runs ends that, as KILL would: it is rolled back, and what was
+  committed before stays. MySQL goes on computing for it, with its locks, until somebody uses KILL. Here the statement's own
+  task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
+  other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
+  next piece of work, within half a second. A client that is silent or slow, or has sent its next commands already, isn't
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer.
+  (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
+  as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
   let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
   its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
@@ -110,6 +122,9 @@ What differs from MySQL:
 
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
+
+What is old in a program's body (`FOUND_ROWS()`, `@x := 1`, `BINARY x`, `utf8`) is warned of when it is made, not when it
+runs. MySQL's also warns at a connection's first `CALL` when a character set is old, because it reads the text again.
 
 ## Moving a database in and out
 
@@ -239,6 +254,14 @@ Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
+## SQL_CALC_FOUND_ROWS
+
+`FOUND_ROWS()` after it is the number of rows without the LIMIT, prepared and in stored programs too. It's an option of a
+statement's first SELECT; error 1234 anywhere else, as in MySQL. Refused with 1235, where MySQL takes it: in
+`INSERT ... SELECT` and `CREATE TABLE ... SELECT`, and in parentheses that have clauses of their own
+(`(SELECT SQL_CALC_FOUND_ROWS ... LIMIT 4) LIMIT 1`). All rows are made, as there: a second query with `COUNT(*)` is
+often cheaper.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -269,9 +292,15 @@ in `tests/compat/pending.txt`.
 - Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
   snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
   snapshot's row stays.
-- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written. A user variable in the
-  select list that a trigger of the table changes is therefore the same in every row; in MySQL it is what the trigger
-  made of it. With `VALUES`, and in an `UPDATE`, it is that here too.
+- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written, but evaluate what a trigger
+  or a function can change in the select list for each row just before that is written, as MySQL does. **Not the same**: a
+  user variable in the select list of a derived table or a common table expression, which MySQL takes into the query
+  around it, is evaluated while the rows are read here.
+- At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
+  those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
+  or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
+  with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
+  that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -402,8 +431,16 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
 - Anything else nests 256 levels, in a view, a program or a table's definition too: error 1436 beyond. Conditions with
   `AND` and `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
 - A view's columns take the place of their names in what reads it, so that conditions on them find an index. Where views
-  build on each other that can double with each. One whose columns would be over 128 levels high, or of over 4,000 parts
-  that other views brought, is read as a table of its own instead. Every copy is counted first: error 1041 without room.
+  build on each other that can double with each. One whose columns would be over 512 levels high, or of over 4,000 parts
+  that other views brought, is read as a table of its own instead, whole: a condition finds no index there, as MySQL's
+  would. Every copy is counted first: error 1041 without room.
+- No text makes work that doubles with each level by how it is bound, planned or run: what a statement names several times
+  or compares with several things is made once (`BETWEEN`, `(a, b) IN (…)`, an item of the select list in GROUP BY, HAVING
+  and ORDER BY, a common table). `crates/mysql-engine/tests/doubling.rs` goes through every way to nest and says which
+  grow; `nothing_doubles_with_each_level` holds some of them in the gate. What still grows is what the text asks for: every
+  row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
+- A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
@@ -484,6 +521,26 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
+
+### What a parameter is
+
+As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
+driver sends it as. PHP sends every number as a text, and Node large ones and decimals. (`bind/params.rs`; each rule was
+asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the same.)
+
+- Beside an integer a text of digits is an integer, and any other number a `DECIMAL(65,30)`; beside a `DECIMAL` every
+  number is one. So amounts and large ids are calculated with exactly. A double that was sent as one stays one.
+- What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
+  the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
+- `SET column = ?` stores what was sent, as a literal would be stored.
+- A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
+  `IF` and `CASE` only where a row gets to it.
+- `PREPARE` tells the client these types. mysql2 for Node sends whole numbers as integers where it is told of one.
+
+**Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
+integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
+in both. A change that compares a text column with a date (`DELETE … WHERE v = ?` with a date) goes through here; MySQL
+refuses it with 1292 when any row it reads has a text that is no date. The rows found are the same.
 
 ### What a function may take
 

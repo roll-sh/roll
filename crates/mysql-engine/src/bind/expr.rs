@@ -1,6 +1,7 @@
 //! Expressions.
 
 use super::*;
+use super::params::{By, Sits};
 use crate::catalog::{DefaultValue, ProgramKind};
 use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
@@ -31,8 +32,8 @@ impl Binder<'_> {
         list.iter().map(|e| self.expr(e)).collect()
     }
 
-    /// A value: one column. A row is only good for comparisons.
-    pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
+    /// An expression, or [`Fail::Open`] for one of parameters alone that nobody has settled (`params`).
+    pub(super) fn half(&mut self, e: &ast::Expr) -> Bound<Expr> {
         if let Some(d) = &self.definition {
             d.takes(e)?;
         }
@@ -42,25 +43,18 @@ impl Binder<'_> {
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
         use ast::ExprKind as A;
+        let (wanted, sits) = (self.wanted.take(), std::mem::take(&mut self.sits));
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
         }
+        if !self.settings.said && !self.settings.text.0.is_empty() && let Some((code, message)) = crate::old::in_expression(e, self.settings.text) {
+            self.note(e.span, code, message);
+        }
         Ok(match &e.kind {
-            A::Literal(l) => {
-                if let Literal::String { charset: Some(c), .. } = l && c.name == "utf8mb3" {
-                    // `N`, `_utf8` or its own name: that is where the parser has it from.
-                    let (code, message) = match c.span.end - c.span.start {
-                        1 => typing::NATIONAL,
-                        n => typing::old_charset(if n == 5 { "utf8" } else { "utf8mb3" }).expect("both are old"),
-                    };
-                    self.note(e.span, code, message);
-                }
-                self.literal(l)?
-            }
-            A::Param(n) => match self.params.get(*n as usize) {
-                Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
-                None if self.settings.executes == PREPARE => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
-                None => return Err(query::unbound(self.settings.executes).into()),
+            A::Literal(l) => self.literal(l)?,
+            A::Param(n) => match wanted {
+                Some(ty) => self.parameter(e.span, *n, &ty, sits)?,
+                None => return Err(Fail::Open(Box::new(Type::varchar(0, self.types.env.collation)))),
             },
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
@@ -84,17 +78,14 @@ impl Binder<'_> {
                 typing::of(kind, ty, true)
             }
             A::AssignUserVar { name, value } => {
-                self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
+                let v = self.types.text(v)?;
                 self.varying += 1;
                 self.assigns = true;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
-                if let Some(message) = crate::vars::deprecated(&full) {
-                    self.note(e.span, 1287, message);
-                }
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
                 let mut e = typing::constant(value, ty);
                 // How the server describes them: 21 digits, or one for ON and OFF.
@@ -108,16 +99,16 @@ impl Binder<'_> {
                 e
             }
 
-            A::And(list) => logic(ExprKind::And, self.exprs(list)?),
-            A::Or(list) => logic(ExprKind::Or, self.exprs(list)?),
+            A::And(list) => logic(ExprKind::And, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
+            A::Or(list) => logic(ExprKind::Or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
             A::Not(a) => self.not(a)?,
             A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
                 // The one integer whose positive half doesn't fit.
                 A::Literal(Literal::Int(n)) if *n == 1 << 63 => typing::constant(Value::Int(i64::MIN), typing::int_type(20)),
                 A::Literal(Literal::Int(n)) if *n < 1 << 63 => typing::constant(Value::Int(-(*n as i64)), typing::int_type(digits(*n) + 1)),
                 _ => {
-                    let a = self.expr(expr)?;
-                    self.types.call("neg", vec![a])?
+                    let a = self.open_operands(&[expr], wanted, params::double(), By::First)?;
+                    self.types.call("neg", a)?
                 }
             },
             A::Unary { op: UnaryOp::BitNot, expr } => {
@@ -127,8 +118,15 @@ impl Binder<'_> {
             A::Binary { op, left, right } => match comparison(*op) {
                 Some(op) => self.compare(op, left, right)?,
                 None => {
-                    let (a, b) = (self.expr(left)?, self.expr(right)?);
-                    self.types.call(operator(*op), vec![a, b])?
+                    let both = [&**left, &**right];
+                    let args = match op {
+                        BinaryOp::Xor => vec![self.truth(left)?, self.truth(right)?],
+                        BinaryOp::Shl | BinaryOp::Shr => vec![self.expr(left)?, self.expr_as(right, &params::whole(false))?],
+                        BinaryOp::BitOr | BinaryOp::BitAnd | BinaryOp::BitXor => { let (a, b) = self.pair(left, right)?; vec![a, b] }
+                        BinaryOp::IntDiv => self.open_operands(&both, wanted, params::whole(false), By::First)?,
+                        _ => self.open_operands(&both, wanted, params::double(), By::First)?,
+                    };
+                    self.types.call(operator(*op), args)?
                 }
             },
             A::Quantified { op, all, left, query } => {
@@ -144,7 +142,7 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
-                let a = Box::new(self.expr(expr)?);
+                let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
                     Some(false) => ExprKind::IsFalse(a),
@@ -152,17 +150,29 @@ impl Binder<'_> {
                 }), *not)
             }
             A::Between { expr, low, high, not } => {
-                let (mut a, mut l, mut h) = (self.expr(expr)?, self.expr(low)?, self.expr(high)?);
+                let text = Type::varchar(0, self.types.env.collation);
+                self.sits = Sits::Several;
+                let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, By::First)?) else { unreachable!("three") };
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
-                let found = if let A::Row(_) = expr.kind {
+                let once = match &expr.kind {
+                    A::Row(l) => self.rows_once(l, list)?,
+                    _ => None,
+                };
+                let found = if let Some(found) = once {
+                    found
+                } else if let A::Row(_) = expr.kind {
                     let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
-                    let (mut a, mut bound) = (self.expr(expr)?, self.exprs(list)?);
+                    let text = Type::varchar(0, self.types.env.collation);
+                    let all: Vec<&ast::Expr> = std::iter::once(&**expr).chain(list).collect();
+                    self.sits = if list.len() == 1 { Sits::One } else { Sits::Several };
+                    let mut bound = self.operands(&all, text, By::First)?;
+                    let mut a = bound.remove(0);
                     // Among numbers a text that is none is an error only when a row gets to it.
                     let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
                     let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
@@ -192,7 +202,7 @@ impl Binder<'_> {
                 if columns.len() != 1 {
                     return Err(one_column().into());
                 }
-                Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) }
+                self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
                 let (n, _) = self.subquery(q)?;
@@ -203,34 +213,25 @@ impl Binder<'_> {
                 sure(ExprKind::Exists(n))
             }
             A::Case { operand, whens, otherwise } => {
-                let mut of = operand.as_ref().map(|o| self.expr(o)).transpose()?;
-                let mut made = whens.iter().map(|(a, b)| Ok((self.expr(a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+                let around = std::mem::replace(&mut self.skipped, true);
+                let bound = self.cases(operand.as_deref(), whens, otherwise.as_deref(), wanted);
+                self.skipped = around;
+                let (mut of, mut made, last) = bound?;
                 if let (Some(written), Some(o)) = (operand, &mut of) {
                     for ((e, _), (when, _)) in made.iter_mut().zip(whens) {
                         self.literals((written, o), (when, e), Beside::Between)?;
                     }
                 }
-                let otherwise = otherwise.as_ref().map(|o| self.expr(o)).transpose()?;
-                self.types.case(of, made, otherwise)?
+                self.types.case(of, made, last)?
             }
 
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
-                let (text, from) = self.settings.text;
-                if text.get(e.span.start.saturating_sub(from) as usize..).is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case(b"binary")) {
-                    self.note(e.span, 1287, "'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead");
-                }
-                match ty {
-                    ast::CastType::Char { charset: Some(ast::Charset::Short("utf8mb3")), .. } => self.note(e.span, typing::NATIONAL.0, typing::NATIONAL.1),
-                    ast::CastType::Char { charset: Some(ast::Charset::Named(c)), .. } => self.old_name(e.span, &c.name),
-                    _ => {}
-                }
-                let a = self.expr(expr)?;
+                let a = self.cast_operand(expr, ty)?;
                 self.types.cast(a, self.types.cast_type(ty)?)?
             }
             A::ConvertUsing { expr, charset } => {
-                self.old_name(e.span, &charset.name);
                 let a = self.expr(expr)?;
                 let cs = typing::charset(&charset.name)?;
                 self.types.convert(a, Collation::default_of(cs))?
@@ -241,7 +242,7 @@ impl Binder<'_> {
             }
 
             A::DateAdd { date, amount, unit, subtract } => {
-                let (d, n) = (self.expr(date)?, self.expr(amount)?);
+                let (d, n) = (self.expr_as(date, &Type::new(Kind::Date))?, self.amount(amount, *unit)?);
                 self.types.with_unit(if *subtract { "date_sub" } else { "date_add" }, *unit, vec![d, n])?
             }
             A::TimestampDiff { unit, from, to } => {
@@ -272,9 +273,6 @@ impl Binder<'_> {
                 }, args)?
             }
             A::Char { args, charset } => {
-                if let Some(c) = charset {
-                    self.old_name(e.span, &c.name);
-                }
                 let args = self.exprs(args)?;
                 let made = self.types.call("char", args)?;
                 match charset {
@@ -290,22 +288,22 @@ impl Binder<'_> {
             A::Match { columns, against, mode } => self.matching(columns, against, *mode)?,
             A::JsonValue(j) => self.json_value(j)?,
             A::Values(name) => {
-                self.note(e.span, 1287, "'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead");
+                // (Said each time it runs.)
+                if !self.settings.text.0.is_empty() {
+                    self.notes.insert(e.span.start, (1287, crate::old::VALUES.into()));
+                }
                 self.new_row(name)?
             }
             A::Default(Some(name)) => self.default_of(name)?,
             A::Default(None) => return Err(Error::unsupported("DEFAULT here").into()),
 
             A::Func { name, args } => {
-                if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("found_rows") {
-                    self.note(e.span, 1287, "FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.");
-                }
                 if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("grouping") {
                     return self.grouping(args);
                 }
                 // `a || b` begins where `a` does. It can only be NULL when they can, which CONCAT() doesn't say.
                 let bars = name.name.name == "concat" && args.len() == 2 && e.span.end > 0 && args[0].span.start == e.span.start;
-                let mut e = self.function(name, args)?;
+                let mut e = self.function(name, args, wanted)?;
                 if bars {
                     match &e.kind {
                         ExprKind::Const(v) => e.nullable = v.is_null(),
@@ -409,15 +407,42 @@ impl Binder<'_> {
         Ok(typing::of(ExprKind::Const(value), ty, true))
     }
 
+    /// CASE's parts. What it answers is bound first where there are parameters: it may be open.
+    #[allow(clippy::type_complexity)]
+    fn cases(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], otherwise: Option<&ast::Expr>, wanted: Option<Type>) -> Bound<(Option<Expr>, Vec<(Expr, Expr)>, Option<Expr>)> {
+        if !self.has_params {
+            let of = operand.map(|o| self.expr(o)).transpose()?;
+            let asked = |s: &mut Self, a| if operand.is_some() { s.expr(a) } else { s.truth(a) };
+            let made = whens.iter().map(|(a, b)| Ok((asked(self, a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+            return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
+        }
+        let text = Type::varchar(0, self.types.env.collation);
+        let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
+        let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
+        let last = if otherwise.is_some() { answers.pop() } else { None };
+        let (of, asked) = match operand {
+            None => (None, whens.iter().map(|(a, _)| self.truth(a)).collect::<Bound<Vec<_>>>()?),
+            Some(o) => {
+                let mut all = self.operands(&std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect::<Vec<_>>(), text, By::First)?;
+                (Some(all.remove(0)), all)
+            }
+        };
+        Ok((of, asked.into_iter().zip(answers).collect(), last))
+    }
+
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
-        let a = self.expr(a)?;
+        let a = self.truth(a)?;
         Ok(negate(a, true))
     }
 
     /// In a block's groups: an expression that is a key as a whole. Columns find theirs by slot.
     fn group_key(&mut self, e: &ast::Expr) -> Bound<Option<Expr>> {
         let b = self.block();
+        if b.phase == Phase::Group && !b.collecting && let Some((_, n)) = b.item_keys.iter().find(|(at, _)| *at == (e.span.start, e.span.end)) {
+            let k = &b.keys[*n];
+            return Ok(Some(Expr { kind: ExprKind::Slot(*n), ty: k.ty.clone(), nullable: k.nullable || b.rollup, strength: k.strength }));
+        }
         if b.phase != Phase::Group || b.keys.iter().all(|k| matches!(k.kind, ExprKind::Slot(_))) {
             return Ok(None);
         }
@@ -425,6 +450,13 @@ impl Binder<'_> {
             return Ok(None);
         }
         let clause = b.clause;
+        // No key either, where it names an item that holds a query: that would be bound once more, and be another one.
+        if matches!(clause, "having clause" | "order clause") && !b.made.is_empty() {
+            let queried = |c: &ast::ColumnName| c.table.is_none() && b.made.iter().any(|(n, ..)| same_name(&b.aliases[*n].0, &c.name.name));
+            if walk::any(e, &mut |e| matches!(&e.kind, ast::ExprKind::Column(c) if queried(c))) {
+                return Ok(None);
+            }
+        }
         // A name of an enclosing block, or none: it isn't a key then, and is an error soon enough.
         let input = match self.during(clause, Phase::Input, |s| s.expr(e)) {
             Ok(input) => input,
@@ -501,6 +533,46 @@ impl Binder<'_> {
         self.compare_in(op, a, b, false)
     }
 
+    /// `(a, b) IN ((c, d), …)`, all of it bound once: on either side may stand another one, which would be bound twice for
+    /// each level otherwise. Where a or b isn't a small thing, or not the same each time, it is evaluated once for a row.
+    fn rows_once(&mut self, left: &[ast::Expr], list: &[ast::Expr]) -> Bound<Option<Expr>> {
+        let rows: Vec<&Vec<ast::Expr>> = list.iter().filter_map(|r| if let ast::ExprKind::Row(r) = &r.kind { Some(r) } else { None }).filter(|r| r.len() == left.len()).collect();
+        // (What isn't such a row is an error, which the usual way says.)
+        if list.len() < 2 || rows.len() < list.len() {
+            return Ok(None);
+        }
+        // By column: a parameter has the type of what stands beside it, in whichever row.
+        let mut bound = Vec::with_capacity(left.len());
+        let mut columns = Vec::with_capacity(left.len());
+        for (n, l) in left.iter().enumerate() {
+            let all: Vec<&ast::Expr> = std::iter::once(l).chain(rows.iter().map(|r| &r[n])).collect();
+            let text = Type::varchar(0, self.types.env.collation);
+            self.sits = Sits::Several;
+            let mut its = self.operands(&all, text, By::First)?.into_iter();
+            bound.push(its.next().expect("the left side"));
+            columns.push(its);
+        }
+        let light = left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light);
+        let mut made = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut its = Vec::with_capacity(r.len());
+            for (((a, x), b), column) in left.iter().zip(&bound).zip(r).zip(&mut columns) {
+                let mut y = column.next().expect("one for each row");
+                // Only a constant becomes another one by what it stands beside. For anything else its type is enough.
+                let own = light || matches!(x.kind, ExprKind::Const(_));
+                let mut beside = if own { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
+                self.literals((a, &mut beside), (b, &mut y), Beside::Several)?;
+                its.push((own.then_some(beside), y));
+            }
+            made.push(its);
+        }
+        if light {
+            let one = |r: Vec<(Option<Expr>, Expr)>| self.types.compare_rows(Compare::Eq, r.into_iter().map(|(x, y)| (x.expect("its own"), y)).collect(), true);
+            return Ok(Some(logic(ExprKind::Or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
+        }
+        Ok(Some(self.types.in_rows(bound, made)?))
+    }
+
     fn compare_in(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr, listed: bool) -> Bound<Expr> {
         use ast::ExprKind as A;
         match (&a.kind, &b.kind) {
@@ -508,7 +580,7 @@ impl Binder<'_> {
                 if l.len() != r.len() {
                     return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
                 }
-                let mut pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
+                let mut pairs = l.iter().zip(r).map(|(x, y)| { self.sits = if listed { Sits::Several } else { Sits::One }; self.pair(x, y) }).collect::<Bound<Vec<_>>>()?;
                 let at = if listed { Beside::Several } else { Beside::One };
                 for ((x, y), (a, b)) in pairs.iter_mut().zip(l.iter().zip(r)) {
                     self.literals((a, x), (b, y), at)?;
@@ -521,9 +593,14 @@ impl Binder<'_> {
             }
             (A::Row(_), _) | (_, A::Row(_)) => Err(Error::unsupported("a row compared with a subquery").into()),
             _ => {
-                let (mut x, mut y) = (self.expr(a)?, self.expr(b)?);
+                self.sits = Sits::One;
+                let (mut x, mut y) = self.pair(a, b)?;
                 self.literals((a, &mut x), (b, &mut y), Beside::One)?;
-                Ok(self.types.compare(op, x, y)?)
+                // A parameter that is no date or no time is NULL to all but this: it isn't the same as one either.
+                let none = |e: &ast::Expr, x: &Expr| matches!((&e.kind, &x.kind), (A::Param(n), ExprKind::Const(Value::Null)) if self.params.get(*n as usize).is_some_and(|(v, _)| !v.is_null()));
+                let never = op == Compare::NullSafeEq && (none(a, &x) || none(b, &y));
+                let e = self.types.compare(op, x, y)?;
+                Ok(if never { Expr { kind: ExprKind::Const(Value::Int(0)), ..e } } else { e })
             }
         }
     }
@@ -537,11 +614,18 @@ impl Binder<'_> {
             ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
             _ => None,
         };
+        let varies = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::UserVar(_)) || local(e);
         if said(a.0) {
             self.types.literal(a.1, b.1, column(b.0).as_deref(), at)?;
         }
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
+        }
+        if !varies(a.0) {
+            self.types.as_counted(a.1, b.1);
+        }
+        if !varies(b.0) {
+            self.types.as_counted(b.1, a.1);
         }
         Ok(())
     }
@@ -551,11 +635,25 @@ impl Binder<'_> {
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
         }
-        let left = match &left.kind {
-            ast::ExprKind::Row(l) => self.exprs(l)?,
-            _ => vec![self.expr(left)?],
+        let written = match &left.kind {
+            ast::ExprKind::Row(l) => l.iter().collect(),
+            _ => vec![left],
         };
+        let mut left = Vec::with_capacity(written.len());
+        for e in &written {
+            left.push(match self.half(e) {
+                Ok(e) => Some(e),
+                Err(Fail::Open(_)) => None,
+                Err(e) => return Err(e),
+            });
+        }
         let (query, columns) = self.subquery(query)?;
+        let mut types = columns.iter().map(|c| &c.ty);
+        let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
+            (Some(e), _) => Ok(e),
+            (None, Some(ty)) => self.expr_as(w, ty),
+            (None, None) => self.expr(w),
+        }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
@@ -571,20 +669,25 @@ impl Binder<'_> {
         let me = self.blocks.len() - 1;
         let once = !reads.contains(&me) && self.varying == before;
         let free = reads.is_empty();
+        let varying = self.varying != before;
         let b = self.block();
         b.reads.extend(reads.into_iter().filter(|r| *r < me));
-        b.subqueries.push(Subquery { query: Arc::new(query), once, free });
+        b.subqueries.push(Subquery { query: Arc::new(query), once, free, varying });
         Ok((b.subqueries.len() - 1, columns))
     }
 
-    fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
+    fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr], wanted: Option<Type>) -> Bound<Expr> {
         // Any row's of the group will do, whatever ONLY_FULL_GROUP_BY says of its columns.
         let any = name.schema.is_none() && name.name.name.eq_ignore_ascii_case("any_value");
         let strict = self.settings.only_full_group_by;
         self.settings.only_full_group_by = strict && !any;
-        let args = self.exprs(written);
+        let builtin = if name.schema.is_none() { name.name.name.to_ascii_lowercase() } else { String::new() };
+        let args = self.arguments(&builtin, written, wanted);
         self.settings.only_full_group_by = strict;
-        let args = args?;
+        let mut args = args?;
+        if any {
+            args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
+        }
         if let Some(d) = &self.definition {
             d.calls(name)?;
         }
@@ -687,10 +790,12 @@ impl Binder<'_> {
         }
         let clause = self.block().clause;
         self.block().collecting = true;
+        let mut own = None;
         let bound = self.during(clause, Phase::Input, |s| {
-            let mut args = s.exprs(&a.args)?;
-            // The least and the greatest ENUM or SET are those of their texts.
+            let mut args = s.aggregated(a.func, &a.args)?;
+            // The least and the greatest ENUM or SET are those of their texts; what they answer is one again, and sorts so.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
+                own = args.first().map(|e| e.ty.clone()).filter(|t| matches!(t.kind, Kind::Enum | Kind::Set));
                 args = args.into_iter().map(|e| s.types.text(e)).collect::<Result<_, _>>()?;
             }
             if matches!(a.func, AggregateFunc::Sum | AggregateFunc::Avg) {
@@ -709,7 +814,11 @@ impl Binder<'_> {
         let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), grouping: vec![], distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
-        Ok(typing::weighing(typing::column(n, ty, nullable), weight))
+        let found = typing::weighing(typing::column(n, ty, nullable), weight);
+        Ok(match own {
+            Some(ty) => typing::weighing(Expr { nullable, ..self.types.cast(found, ty)? }, weight),
+            None => found,
+        })
     }
 }
 
@@ -759,7 +868,20 @@ fn negate(e: Expr, not: bool) -> Expr {
         return e;
     }
     let nullable = e.nullable;
-    typing::truth(ExprKind::Not(Box::new(e)), nullable)
+    // `NOT a > b` is `a <= b`, which an index can be asked for: NULL where that is, and one of the two of any values.
+    let kind = match e.kind {
+        ExprKind::Compare(op, a, b, by) if op != Compare::NullSafeEq => ExprKind::Compare(match op {
+            Compare::Eq => Compare::Ne,
+            Compare::Ne => Compare::Eq,
+            Compare::Lt => Compare::Ge,
+            Compare::Ge => Compare::Lt,
+            Compare::Gt => Compare::Le,
+            Compare::Le => Compare::Gt,
+            Compare::NullSafeEq => unreachable!("not here"),
+        }, a, b, by),
+        kind => ExprKind::Not(Box::new(Expr { kind, ..e })),
+    };
+    typing::truth(kind, nullable)
 }
 
 fn digits(n: u64) -> u32 {

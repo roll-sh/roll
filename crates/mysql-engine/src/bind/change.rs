@@ -125,6 +125,9 @@ impl Binder<'_> {
                     }));
                 }
                 let q = self.query(&q)?;
+                if q.counts.is_some() {
+                    return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());
+                }
                 if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }
@@ -147,12 +150,14 @@ impl Binder<'_> {
                 ast::InsertSource::Query(_) => Source::Query(query.take().unwrap()),
                 ast::InsertSource::Values(rows) => {
                     let mut out = Vec::with_capacity(rows.len());
+                    // What a parameter is by its column; most statements have none.
+                    let types: Vec<Type> = if self.has_params { columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()? } else { vec![] };
                     for (n, row) in rows.iter().enumerate() {
                         // `VALUES ()` is a row of defaults.
                         if row.len() != columns.len() && !(row.is_empty() && i.columns.as_ref().is_none_or(Vec::is_empty)) {
                             return Err(wrong_count(self.rows_before + n + 1).into());
                         }
-                        out.push(row.iter().map(|e| self.given(e)).collect::<Bound<Vec<_>>>()?);
+                        out.push(row.iter().enumerate().map(|(n, e)| self.given(e, types.get(n))).collect::<Bound<Vec<_>>>()?);
                     }
                     Source::Values(out)
                 }
@@ -199,7 +204,8 @@ impl Binder<'_> {
                     if !view {
                         self.settings.reader.rights.column(&name, &table.columns[at].name, Privileges::UPDATE)?;
                     }
-                    on_duplicate.push((at, self.given(&a.value)?));
+                    let ty = table.columns[at].ty.to_type()?;
+                    on_duplicate.push((at, self.given(&a.value, Some(&ty))?));
                 }
             }
             Ok((source, on_duplicate))
@@ -230,7 +236,8 @@ impl Binder<'_> {
             for a in &u.set {
                 let Some((t, c)) = find(b.blocks.last().unwrap(), &a.column, "field list")? else { return Err(unknown_column(&a.column, "field list").into()) };
                 b.may_change(b.blocks.last().unwrap(), t, Some(c), Privileges::UPDATE, &b.settings.reader.rights)?;
-                let given = b.during("field list", Phase::Input, |b| b.given(&a.value))?;
+                let ty = b.blocks.last().unwrap().tables[t].columns[c].ty.clone();
+                let given = b.during("field list", Phase::Input, |b| b.given(&a.value, Some(&ty)))?;
                 let block = b.blocks.last().unwrap();
                 let view = block.tables[t].merged.as_ref().map(|_| t);
                 if let Some(m) = block.tables[t].merged.as_ref().filter(|m| !m.updatable) {
@@ -327,7 +334,7 @@ impl Binder<'_> {
                 return Err(Error::new(1221, format!("Incorrect usage of UPDATE and {what}")).into());
             }
             if let Some(e) = filter {
-                let e = self.expr(e)?;
+                let e = self.truth(e)?;
                 query::conjuncts(e, &mut f.filter);
             }
             let changed = which(self)?;
@@ -439,10 +446,13 @@ impl Binder<'_> {
         Ok(())
     }
 
-    fn given(&mut self, e: &ast::Expr) -> Bound<Given> {
+    fn given(&mut self, e: &ast::Expr, to: Option<&Type>) -> Bound<Given> {
         Ok(match &e.kind {
             ast::ExprKind::Default(None) => Given::Default,
-            _ => Given::Value(self.expr(e)?),
+            _ => Given::Value(match to {
+                Some(ty) => self.assigned(e, ty)?,
+                None => self.expr(e)?,
+            }),
         })
     }
 

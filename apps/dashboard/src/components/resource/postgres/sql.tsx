@@ -10,9 +10,10 @@ import { Say } from "../states";
 import { Asleep } from "./asleep";
 import { BranchMenu } from "./branch-menu";
 import { branchPath, isProtected, useDb } from "./data";
-import { postgres, shortType, tablesOf } from "./dialect";
+import { postgres } from "./dialect";
 import { useCompute, useReach } from "./read";
 import { counted, look, run, sleeping, stop } from "./run";
+import { shortType, tablesOf } from "./tables";
 import { span } from "./words";
 
 /** A branch's compute, for the console and the table browser. */

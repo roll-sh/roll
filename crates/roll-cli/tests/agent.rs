@@ -669,6 +669,82 @@ async fn machine_update_targets_one_sandbox() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("updating"));
 }
 
+/// `roll sandbox run`: this folder on a new sandbox (without its .env and what git ignores), one
+/// command, its output and exit code, what it made brought back, and the sandbox deleted, or kept
+/// asleep when the command failed. The relay's part is a stand-in; the sandbox's is the daemon's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_time_sandbox_runs_this_folder() {
+    use axum::body::Body;
+    use axum::extract::{Request, State};
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+    use std::sync::Mutex;
+    struct Relay {
+        /// What was asked of the sandbox itself, and with what.
+        asked: Mutex<Vec<(String, Value)>>,
+        port: u16,
+        /// Its home.
+        home: String,
+    }
+    async fn relay(State(r): State<Arc<Relay>>, req: Request) -> axum::response::Response {
+        let (method, path) = (req.method().clone(), req.uri().path().to_string());
+        let boxed = json!({ "id": "sbx_1", "name": "run-1", "status": "running", "machine": "mch_1" });
+        let Some(inner) = path.strip_prefix("/v1/code/agents/acme/sandboxes") else { return axum::Json(json!([{ "name": "acme" }])).into_response() };
+        if let Some(inner) = inner.strip_prefix("/sbx_1").filter(|i| i.starts_with("/runs") || i.starts_with("/files")) {
+            // The daemon's service, with the sandbox's home in this test's folder.
+            let query = req.uri().query().unwrap_or_default().replace("~", &r.home);
+            let body = axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap();
+            let body = if inner == "/runs" { String::from_utf8(body.to_vec()).unwrap().replace("~/", &format!("{}/", r.home)).into_bytes() } else { body.to_vec() };
+            let res = reqwest::Client::new()
+                .request(method, format!("http://127.0.0.1:{}{inner}?{query}", r.port))
+                .header("host", agent_proto::run_limits::HOST)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            return (res.status(), Body::from(res.bytes().await.unwrap())).into_response();
+        }
+        if method != Method::GET {
+            let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+            r.asked.lock().unwrap().push((format!("{method} {inner}"), serde_json::from_slice(&body).unwrap_or(Value::Null)));
+        }
+        axum::Json(json!({ "sandbox": boxed, "sandboxes": [boxed] })).into_response()
+    }
+    let mut e = env().await;
+    let home = e.dir.path().join("sandbox");
+    std::fs::create_dir(&home).unwrap();
+    let port = Arc::new(agent_host::runs::Runs::default()).port().await.unwrap();
+    let r = Arc::new(Relay { asked: Mutex::default(), port, home: home.to_string_lossy().into_owned() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.api = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(relay).with_state(r.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let app = e.dir.path().join("app");
+    std::fs::create_dir_all(app.join("skipped")).unwrap();
+    for (f, text) in [("in.txt", "hello"), (".env", "KEY=secret"), (".gitignore", "skipped/"), ("skipped/x", "x")] {
+        std::fs::write(app.join(f), text).unwrap();
+    }
+
+    let build = "ls -A; mkdir -p out && tr a-z A-Z < in.txt > out/up.txt; echo \"$KIND\" >&2; exit $CODE";
+    let args = |code: &'static str| ["sandbox", "run", "--dir", "app", "--get", "out", "--env", "KIND=release", "--env", code, "--", build];
+    let out = e.run(&args("CODE=0")).await;
+    let (said, err) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert_eq!((out.status.code(), said.as_str()), (Some(0), ".gitignore\nin.txt\n"), "{err}");
+    assert!(err.contains("release") && err.contains("not sent: .env"), "{err}");
+    assert_eq!(std::fs::read_to_string(app.join("out/up.txt")).unwrap(), "HELLO");
+    let asked = std::mem::take(&mut *r.asked.lock().unwrap());
+    assert_eq!(asked.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["POST ", "DELETE /sbx_1"]);
+    assert_eq!((&asked[0].1["temporary"], &asked[0].1["idle_minutes"]), (&json!({ "idle_hours": 1 }), &json!(5)));
+
+    // It failed: its exit code, and the sandbox left to look at.
+    let out = e.run(&args("CODE=7")).await;
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(err.contains("kept for an hour"), "{err}");
+    assert_eq!(r.asked.lock().unwrap().iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["POST ", "POST /sbx_1/stop"]);
+}
+
 /// `roll agent automation …` drives the automation routes: create from a file, list, get,
 /// disable and enable, run (waiting for the run, exit 1 unless it succeeded), runs, show,
 /// test, catalog, delete; an unknown automation name fails with exit 1.

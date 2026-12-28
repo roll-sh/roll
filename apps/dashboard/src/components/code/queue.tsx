@@ -1,15 +1,18 @@
-import { ArrowUpToLine, CircleX, GitMerge, Pause, Play, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowUpToLine, ChevronRight, CircleCheck, CircleX, Pause, Play, X } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
+import { Portrait } from "@/components/repo/avatar";
+import { listHead, listRow } from "@/components/repo/list-look";
+import { changesetHref } from "@/components/repo/paths";
 import { formatCount } from "@/lib/format-count";
 import { codeApi, type CodeInfo, type Queue, type QueueEntry, type Repo } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { batchSegments, canWrite, formatWait, queueBusy, queueHeadline, queueLanes, waitSeconds } from "@/lib/queue";
-import { ago, btn, Connecting, panel, Stats } from "../ui";
-import { CheckIcon, ChecksSummary, POLL_MS, Sheet, useNow, type Run } from "./shared";
+import { ago, btn, Connecting } from "../ui";
+import { CheckIcon, POLL_MS, useNow, type Run } from "./shared";
 
 /**
- * The merge queue: the batch being tested, the two waiting lanes and what left recently. Refetched
+ * The way onto the default branch: what waits, what's tested together now, and what left recently. Refetched
  * on every repo event (`tick`) and polled while the page is open.
  */
 export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: CodeInfo; tick: number; busy: string | null; run: Run }) {
@@ -77,21 +80,25 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
   const busyNow = queueBusy(q.state);
   const s = q.stats;
 
+  const waiting = lanes.urgent.length + lanes.normal.length;
+  const main = repo.default_branch;
+
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="flex items-center gap-2 text-[13px]">
-          <span
-            className={`inline-block size-1.5 rounded-full ${
-              busyNow ? "bg-accent" : q.paused ? "border border-line-2" : "bg-ok"
-            }`}
-          />
-          {busyNow ? <span className="shimmer">{queueHeadline(q)}</span> : <span className="text-muted">{queueHeadline(q)}</span>}
-        </p>
+    <div className="space-y-9">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 data-headline="" className="text-[15px] font-semibold tracking-[-0.02em]">{busyNow ? <span className="shimmer">{queueHeadline(q)}</span> : queueHeadline(q)}</h2>
+          <p className="mt-1 max-w-xl text-[13px] text-muted">
+            {q.policy === "queue"
+              ? `Pull requests that are ready are tested together here before they reach ${main}. If one breaks something, only that one is taken out.`
+              : `The queue is off: pull requests land as soon as they merge cleanly, and the checks run on ${main} afterwards. Turn it on in Settings to test them first.`}
+          </p>
+        </div>
         {writer && q.policy === "queue" && (
           <button
             onClick={() => act("queue-pause", () => (q.paused ? codeApi.resumeQueue(repo.full_name) : codeApi.pauseQueue(repo.full_name)))}
             disabled={busy !== null}
+            title={q.paused ? "Goes on landing" : `Nothing lands on ${main} until somebody resumes it`}
             className={btn}
           >
             {q.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
@@ -100,135 +107,153 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
         )}
       </div>
 
-      {q.policy !== "queue" && (
-        <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[13px] text-muted">
-          This repository lands post-merge: pull requests land when they merge cleanly and checks run on{" "}
-          <span className="font-mono">{repo.default_branch}</span> afterwards. Turn the merge queue on in Settings to test every
-          pull request before it lands.
-        </p>
-      )}
       {q.settings.error && (
-        <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
-          roll.toml on {repo.default_branch} couldn&apos;t be read, so the defaults apply: {q.settings.error}
+        <p className="rounded-lg bg-danger/10 px-3 py-2 text-[13px] text-danger">
+          roll.toml on {main} couldn&apos;t be read, so the defaults apply: {q.settings.error}
         </p>
       )}
       {error && <p className="text-[13px] text-danger">{error}</p>}
 
-      <Stats
-        items={[
-          { label: "In queue", value: formatCount(s.depth), hint: s.depth ? `${lanes.urgent.length} urgent` : "nothing waiting" },
-          { label: "Landed / hour", value: formatCount(s.landed_1h), hint: "through the queue" },
-          { label: "Average wait", value: s.landed_1h ? formatWait(s.avg_wait_s) : "—", hint: "enqueue → landed, last hour" },
-          {
-            label: "Batch size",
-            value: `${s.batch_size} / ${s.max_batch_size}`,
-            hint: s.batch_size < s.max_batch_size ? "smaller after a red batch" : "adapts to failures",
-          },
-        ]}
-      />
+      {q.policy === "queue" && <Way queue={q} waiting={[...lanes.urgent, ...lanes.normal]} batch={lanes.batch} main={main} />}
 
-      {q.batch && <BatchPanel queue={q} batch={lanes.batch} repo={repo} />}
+      {q.batch && <Testing queue={q} batch={lanes.batch} repo={repo} now={now} />}
 
-      <Sheet
-        title="Waiting"
-        aside={<span className="font-mono text-[11px] text-subtle">urgent first · then in order</span>}
-      >
-        {lanes.urgent.length + lanes.normal.length === 0 ? (
-          <p className="px-5 py-4 text-[12px] text-subtle">
-            {q.policy === "queue"
-              ? "Nothing waiting. Landing a pull request, or pushing to the default branch, adds it here."
-              : "The queue is off for this repository."}
-          </p>
-        ) : (
-          <div>
-            {lanes.urgent.length > 0 && (
-              <Lane label="Urgent" entries={lanes.urgent} repo={repo} now={now} writer={writer} busy={busy} act={act} />
-            )}
-            {lanes.normal.length > 0 && (
-              <Lane label="Normal" entries={lanes.normal} repo={repo} now={now} writer={writer} busy={busy} act={act} />
-            )}
-          </div>
-        )}
-      </Sheet>
+      {waiting > 0 && (
+        <Part title="Waiting">
+          {lanes.urgent.length > 0 && <Lane label="Urgent" entries={lanes.urgent} repo={repo} now={now} writer={writer} busy={busy} act={act} />}
+          {lanes.normal.length > 0 && <Lane label={lanes.urgent.length ? "Then" : undefined} entries={lanes.normal} repo={repo} now={now} writer={writer} busy={busy} act={act} />}
+        </Part>
+      )}
 
-      <Sheet
-        title="Recently"
-        aside={
-          q.last_green && (
-            <span className="font-mono text-[11px] text-subtle">
-              last green <span className="text-ok">{shortId(q.last_green)}</span>
-            </span>
-          )
-        }
-      >
-        {q.recent.length === 0 ? (
-          <p className="px-5 py-4 text-[12px] text-subtle">Pull requests appear here as they land or are ejected.</p>
-        ) : (
+      {q.recent.length > 0 && (
+        <Part
+          title="Recently"
+          aside={
+            q.last_green && (
+              <Link href={changesetHref(repo.full_name, q.last_green)} title={`The newest commit on ${main} that passed every check`} className="hover:text-fg">
+                last to pass everything: <span className="font-mono text-[12px]">{shortId(q.last_green)}</span>
+              </Link>
+            )
+          }
+        >
           <ul>
             {q.recent.map((e) => (
               <RecentRow key={e.id} entry={e} repo={repo} now={now} />
             ))}
           </ul>
-        )}
-      </Sheet>
+        </Part>
+      )}
+      {!q.batch && !waiting && !q.recent.length && q.policy === "queue" && <p className="text-[13px] text-muted">Press Land on a pull request and it goes through here.</p>}
     </div>
   );
 }
 
-/** The batch in flight: its changes as a row of segments (halved while bisecting) and its checks. */
-function BatchPanel({ queue, batch, repo }: { queue: Queue; batch: QueueEntry[]; repo: Repo }) {
+function Part({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) {
+  return (
+    <section>
+      <div className={listHead}>
+        <h2>{title}</h2>
+        {aside && <span className="font-normal text-subtle">{aside}</span>}
+      </div>
+      <div className="py-1">{children}</div>
+    </section>
+  );
+}
+
+/** Whose they are, the first few. */
+function Faces({ of, most = 5 }: { of: readonly Pick<QueueEntry, "id" | "author" | "title">[]; most?: number }) {
+  return (
+    <span className="flex items-center -space-x-1.5">
+      {of.slice(0, most).map((e) => (
+        <span key={e.id} title={e.title} className="rounded-full bg-canvas ring-2 ring-canvas">
+          <Portrait name={e.author} size={24} />
+        </span>
+      ))}
+      {of.length > most && <span className="pl-3 text-[12px] text-muted">+{of.length - most}</span>}
+    </span>
+  );
+}
+
+/** The way a pull request takes: it waits, is tested with others, and lands. */
+function Way({ queue: q, waiting, batch, main }: { queue: Queue; waiting: readonly QueueEntry[]; batch: readonly QueueEntry[]; main: string }) {
+  const s = q.stats;
+  const landed = q.recent.filter((e) => e.state === "landed");
+  const small = s.batch_size < s.max_batch_size;
+  const line = "h-px flex-1 bg-line-2";
+  const steps: { name: string; says: string; on?: boolean; of: readonly QueueEntry[] }[] = [
+    { name: "Waiting", says: waiting.length ? `${waiting.length} in line` : "Nobody in line", of: waiting },
+    {
+      name: "Tested together",
+      says: small ? `${s.batch_size} at a time for now, since one failed` : `Up to ${s.max_batch_size} at a time`,
+      on: !!q.batch,
+      of: batch,
+    },
+    { name: `On ${main}`, says: s.landed_1h ? `${formatCount(s.landed_1h)} in the last hour, ${formatWait(s.avg_wait_s)} each` : "None in the last hour", of: landed },
+  ];
+  return (
+    <ol className="grid grid-cols-3" aria-label="How a pull request lands">
+      {steps.map((step, i) => (
+        <li key={step.name} className="min-w-0 pr-3">
+          <span className="flex h-9 items-center gap-3">
+            {step.of.length ? (
+              <span className={`flex shrink-0 rounded-full p-1 ${step.on ? "ring-1 ring-accent" : ""}`}>
+                <Faces of={step.of} most={i === 1 ? 4 : 3} />
+              </span>
+            ) : (
+              <span aria-hidden className="size-6 shrink-0 rounded-full border border-dashed border-line-3" />
+            )}
+            {i < 2 && <span aria-hidden className={line} />}
+            {i < 2 && <ChevronRight aria-hidden className="-ml-4 size-4 shrink-0 text-subtle" strokeWidth={1.5} />}
+          </span>
+          <p className="mt-2 text-[13px] font-medium">{step.name}</p>
+          <p className="mt-0.5 text-[12.5px] text-muted">{step.says}</p>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** What's tested now, in the order it lands, and how its checks do. Those a search for the broken one leaves out for now are pale. */
+function Testing({ queue, batch, repo, now }: { queue: Queue; batch: QueueEntry[]; repo: Repo; now: number }) {
   const b = queue.batch!;
   const { segments, split } = batchSegments(b, batch);
   return (
-    <Sheet
-      title="In flight"
-      aside={
-        <span className="flex items-center gap-3 font-mono text-[11px] text-subtle">
-          <ChecksSummary checks={b.checks} />
-          <span>tip {shortId(b.tip)}</span>
-          <span>{ago(b.started_at)}</span>
-        </span>
-      }
-    >
-      <div className="space-y-4 px-5 py-4">
-        <p className="text-[12px] text-subtle">
-          {b.state === "testing" && "Testing the batch rebased on the default branch, once, at its tip."}
-          {b.state === "bisecting" &&
-            (split != null
-              ? `A check failed on the batch. Testing the first ${split} of ${b.changes.length} to find the pull request that broke it; the ones before it land, it's ejected, the rest keep their places.`
-              : "A check failed on the batch. Testing its prefixes to find the pull request that broke it; the ones before it land, it's ejected, the rest keep their places.")}
-          {b.state === "landing" && "Green. Landing the whole batch with one compare-and-swap."}
+    <Part title={b.state === "landing" ? "Landing now" : "Testing now"} aside={<span title={b.tip ? `As ${shortId(b.tip)}` : undefined}>for {formatWait(Math.max(0, now - b.started_at))}</span>}>
+      {b.state === "bisecting" && (
+        <p className="px-3 pt-2 pb-1 text-[13px] text-muted">
+          A check failed. roll tests {split != null ? `the first ${split} of ${b.changes.length}` : "fewer of them"} to find the one that broke it. That one is taken out, and the others go on.
         </p>
-        <ol className="flex flex-wrap items-stretch gap-1.5" aria-label="Pull requests in the batch, in landing order">
-          {segments.map((sg, i) => (
-            <li key={sg.change} className="flex items-stretch gap-1.5">
-              {split != null && i === split && <span aria-hidden className="w-px self-stretch bg-line-2" />}
-              <Link
-                href={`/${repo.full_name}/changes/${sg.number ?? sg.change}`}
-                title={sg.title}
-                className={`flex max-w-[14rem] min-w-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] transition duration-300 motion-reduce:transition-none ${
-                  b.state === "landing" ? "border-ok/50" : "border-accent/50"
-                } ${sg.tested ? "" : "opacity-50"} hover:border-line-2`}
-              >
-                <span className="font-mono text-[11px] text-subtle">#{sg.number ?? "?"}</span>
-                <span title={sg.title} className="truncate">{sg.title}</span>
-              </Link>
+      )}
+      {b.checks.length > 0 && (
+        <ul className="flex min-h-11 flex-wrap items-center gap-x-5 gap-y-1.5 px-3" aria-label="Checks">
+          {b.checks.map((ck) => (
+            <li key={ck.name} className="flex min-w-0 items-center gap-2 text-[13px]">
+              <CheckIcon status={ck.status} />
+              <span>{ck.name}</span>
+              {ck.summary && <span className="truncate text-[12.5px] text-muted">{ck.summary}</span>}
             </li>
           ))}
-        </ol>
-        {b.checks.length > 0 && (
-          <ul className={`${panel} bg-bg`}>
-            {b.checks.map((ck) => (
-              <li key={ck.name} className="flex items-center gap-2.5 border-b border-line px-4 py-2 last:border-0">
-                <CheckIcon status={ck.status} />
-                <span className="font-mono text-[12px]">{ck.name}</span>
-                {ck.summary && <span className="min-w-0 flex-1 truncate text-[11px] text-subtle">{ck.summary}</span>}
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </Sheet>
+        </ul>
+      )}
+      <ol aria-label="Pull requests tested together, in the order they land">
+        {segments.map((sg, i) => {
+          const e = batch.find((e) => e.change === sg.change);
+          return (
+            <li key={sg.change} className={`transition-opacity duration-300 motion-reduce:transition-none ${sg.tested ? "" : "opacity-50"}`}>
+              {split != null && i === split && <p className="px-3 pt-2 pb-1 text-[12px] text-muted">Tested after these</p>}
+              <Link href={`/${repo.full_name}/changes/${sg.number ?? sg.change}`} title={sg.title} className={listRow}>
+                {e && <Portrait name={e.author} size={20} />}
+                <span className="min-w-0 truncate text-[13.5px] font-medium">{sg.title}</span>
+                <span className="shrink-0 text-[12.5px] text-muted">
+                  #{sg.number ?? "?"}
+                  {e && ` ${e.author}`}
+                </span>
+              </Link>
+            </li>
+          );
+        })}
+      </ol>
+    </Part>
   );
 }
 
@@ -241,7 +266,7 @@ function Lane({
   busy,
   act,
 }: {
-  label: string;
+  label?: string;
   entries: QueueEntry[];
   repo: Repo;
   now: number;
@@ -250,22 +275,21 @@ function Lane({
   act: (key: string, fn: () => Promise<unknown>) => Promise<void>;
 }) {
   return (
-    <section className="border-b border-line last:border-0">
-      <h3 className="px-5 pt-3 pb-1 text-[11px] text-subtle">{label}</h3>
+    <section aria-label={label ?? "In line"}>
+      {label && <h3 className="px-3 pt-2 text-[12.5px] text-muted">{label}</h3>}
       <ul>
         {entries.map((e) => (
-          <li key={e.id} className="rise flex items-center gap-3 px-5 py-2.5">
-            <span className="w-8 shrink-0 text-right font-mono text-[12px] text-subtle tabular-nums">{e.position ?? "—"}</span>
-            <Link href={`/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
-              <p title={e.title} className="truncate text-[13px]">{e.title}</p>
-              <p className="truncate font-mono text-[11px] text-subtle">
-                #{e.number} · {e.author}
-                {e.enqueued_by && e.enqueued_by !== e.author && ` · queued by ${e.enqueued_by}`}
+          <li key={e.id} className={`rise ${listRow}`}>
+            <span className="w-4 shrink-0 text-[12.5px] text-muted tabular-nums">{e.position ?? ""}</span>
+            <Portrait name={e.author} size={20} />
+            <Link href={`/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 py-1.5">
+              <p title={e.title} className="truncate text-[13.5px] font-medium">{e.title}</p>
+              <p className="truncate text-[12px] text-muted">
+                #{e.number} {e.author}
+                {e.enqueued_by && e.enqueued_by !== e.author && `, sent by ${e.enqueued_by}`}
               </p>
             </Link>
-            <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums" title="waiting for">
-              {formatWait(waitSeconds(e, now))}
-            </span>
+            <span className="shrink-0 text-[12.5px] text-muted tabular-nums">waits {formatWait(waitSeconds(e, now))}</span>
             {writer && (
               <span className="flex shrink-0 items-center gap-1">
                 {e.lane !== "urgent" && (
@@ -274,7 +298,7 @@ function Lane({
                     onClick={() => act(`urgent-${e.change}`, () => codeApi.moveLane(e.change, "urgent"))}
                     disabled={busy !== null}
                     className="min-h-6 min-w-6 p-1 text-subtle transition hover:text-fg disabled:opacity-40"
-                    title="Move to the urgent lane"
+                    title="Move ahead of the others"
                     aria-label={`Move #${e.number} to the urgent lane`}
                   >
                     <ArrowUpToLine className="size-3.5" />
@@ -298,31 +322,32 @@ function Lane({
   );
 }
 
-/** A change that left: landed, or ejected with why (the first line, then the log tail on demand). */
+/** One that left: it landed, or was taken out and why (the first line, then the end of its output when asked). */
 function RecentRow({ entry: e, repo, now }: { entry: QueueEntry; repo: Repo; now: number }) {
-  const ejected = e.state === "ejected";
+  const out = e.state === "ejected";
   const first = e.error?.trim() ?? "";
   const tail = e.output?.trim() ?? "";
+  const took = formatWait(waitSeconds(e, now));
   return (
-    <li className="border-b border-line px-5 py-2.5 last:border-0">
+    <li className="rounded-lg px-3 py-2 transition-colors hover:bg-fg/[0.035]">
       <div className="flex items-center gap-3">
-        {ejected ? <CircleX className="size-3.5 shrink-0 text-danger" /> : <GitMerge className="size-3.5 shrink-0 text-ok" />}
-        <Link href={`/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
-          <p title={e.title} className="truncate text-[13px]">{e.title}</p>
-          <p className="truncate font-mono text-[11px] text-subtle">
-            #{e.number} · {e.author} · {ejected ? "ejected" : "landed"} after {formatWait(waitSeconds(e, now))}
+        {out ? <CircleX className="size-4 shrink-0 text-danger" strokeWidth={1.75} /> : <CircleCheck className="size-4 shrink-0 text-ok" strokeWidth={1.75} />}
+        <Link href={`/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1">
+          <p title={e.title} className="truncate text-[13.5px] font-medium">{e.title}</p>
+          <p className="truncate text-[12px] text-muted">
+            #{e.number} {e.author}, {out ? `taken out after ${took}` : `landed in ${took}`}
           </p>
         </Link>
-        {e.finished_at && <span className="shrink-0 text-[11px] text-subtle">{ago(e.finished_at)}</span>}
+        {e.finished_at && <span className="shrink-0 text-[12px] text-muted">{ago(e.finished_at)}</span>}
       </div>
-      {ejected && first && (
-        <details className="group mt-1.5 ml-6">
-          <summary className="cursor-pointer list-none text-[12px] text-danger marker:hidden">
+      {out && first && (
+        <details className="group mt-1.5 ml-7">
+          <summary className={`min-h-6 list-none text-[12.5px] text-danger marker:hidden ${tail ? "cursor-pointer" : ""}`}>
             {first}
-            {tail && <span className="ml-1.5 text-subtle group-open:hidden">· show output</span>}
+            {tail && <span className="ml-2 text-muted group-open:hidden">Show output</span>}
           </summary>
           {tail && (
-            <pre className="mt-2 max-h-64 overflow-auto rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[11px] leading-5 whitespace-pre-wrap text-muted">
+            <pre className="mt-2 max-h-64 overflow-auto rounded-lg bg-fg/[0.04] px-3 py-2 font-mono text-[11.5px] leading-5 whitespace-pre-wrap text-muted">
               {tail}
             </pre>
           )}

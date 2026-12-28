@@ -77,6 +77,7 @@ pub mod gateway;
 pub mod identity;
 pub mod pool;
 pub mod registry;
+pub mod runs;
 pub mod seal;
 pub mod tunnel;
 
@@ -95,6 +96,7 @@ pub use pool::{
     BotPool, PoolAccountInfo, PoolAccountSettings, PoolAccountState, PoolClientKey, PoolHealth, PoolSettings, PoolSigninStarted, PoolSigninState, PoolSigninStatus,
     PoolStatus, PoolStrategy, PoolWindow, pool_limits,
 };
+pub use runs::{RunAsk, RunOutput, RunRead, RunStream, SandboxRun, SandboxRunStatus, run_id, run_limits};
 pub use tunnel::{BadFrame, ForwardInfo, TunnelFrame, TunnelOpen, TunnelTarget, tunnel_limits};
 pub use registry::{RegistryAgent, RegistryInstalled, RegistryIntegrity, RegistryKind, RegistryList, is_registry_id};
 
@@ -3197,6 +3199,14 @@ pub struct MachineUsage {
     /// lowest port first, at most [`MAX_PORTS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<ListeningPort>,
+    /// Commands going on that were started from outside ([`RunAsk`]): while there's one, the
+    /// sandbox is in use.
+    #[serde(default, skip_serializing_if = "no_runs")]
+    pub runs: u32,
+}
+
+fn no_runs(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Ports one [`MachineUsage`] names at most.

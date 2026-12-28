@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, CircleAlert, GitMerge, Undo2 } from "lucide-react";
+import { ChevronRight, CircleAlert, Undo2 } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { codeApi, type Change, type Repo } from "@/lib/code-api";
@@ -10,10 +10,10 @@ import { ago } from "@/lib/time";
 import { usePageAddress } from "../address";
 import { useOpenCard } from "../open";
 import { Button } from "../states";
-import { Agents } from "./agents";
 import { addPull, changePull, type App, type Deploy, type Pull, type Repository } from "./data";
 import { laneOf, landingAt, landingsOf, redFrom, type Broken, type Landing } from "./landings";
 import { landingHref, Line, useNames, Who } from "./line";
+import { ActivityChart, Checks, WhoLanded } from "./activity-chart";
 import { Revert } from "./revert";
 import { lasting, listed, spans, standingOf, when, type Span } from "./words";
 
@@ -43,9 +43,9 @@ type Props = {
   /** May land and revert here. */
   writes: boolean;
 };
-export function Overview({ repo, all, apps, deploys, usual, is, writes }: Props) {
+/** What happened to it: how much landed, by whom and how fast, which of it each app runs, and how its checks do. */
+export function Landings({ repo, all, apps, deploys, usual, is, writes }: Props) {
   const { asked, go, link } = usePageAddress();
-  const { card } = useOpenCard();
   const now = useNow();
   const names = useNames();
   const ref = repo.full_name;
@@ -56,14 +56,15 @@ export function Overview({ repo, all, apps, deploys, usual, is, writes }: Props)
   const pulls = all.allLanded.value ?? all.landed.value!;
   const landings = useMemo(() => landingsOf(log, pulls), [log, pulls]);
   const lanes = useMemo(() => (apps ?? []).map((a) => laneOf(a, deploys.get(a.id), landings)), [apps, deploys, landings]);
-  const within = landings.filter((l) => l.at > end - spans[span] && l.at <= end).length;
+  const inside = useMemo(() => landings.filter((l) => l.at > end - spans[span] && l.at <= end), [landings, end, span]);
+  const within = inside.length;
   // What was read ends inside the window: there's more than what's counted.
   const cut = log.length >= 100 && (landings.at(-1)?.at ?? 0) > end - spans[span];
   const broken = all.broken.value?.[0];
-  const culprit = broken && landingAt(landings, broken.traced);
   const red = redFrom(all.broken.value ?? [], landings);
   const queue = repo.land_policy === "queue" ? (all.queue.value?.entries ?? []) : null;
   const last = landings[0];
+  const shown = inside.slice(0, 40);
   return (
     <div className="rr">
       <div className="rr-controls">
@@ -84,36 +85,30 @@ export function Overview({ repo, all, apps, deploys, usual, is, writes }: Props)
           ))}
         </div>
       </div>
-      {broken && <Red of={ref} main={repo.default_branch} head={repo.head!} broken={broken} more={all.broken.value!.length - 1} culprit={culprit} apps={lanes.filter((lane) => lane.runs.some((r) => r.straight && r.landing === culprit)).map((lane) => lane.app.name)} open={all.open.value} writes={writes} now={now} />}
-      <Mirror repo={repo} settle={() => go({ place: "settings" })} />
-      {all.queue.value?.paused && (
-        <Note>
-          <strong>The queue is paused</strong>
-          <span>Nothing lands until somebody resumes it.</span>
-          <Link className="rp-button" href={`/${ref}/queue`}>
-            Open the queue
-          </Link>
-        </Note>
+      <Trouble repo={repo} all={all} landings={landings} lanes={lanes} writes={writes} now={now} />
+      <ActivityChart landings={landings} pulls={pulls} lanes={lanes} span={span} end={end} live={!past} cut={cut} />
+      {(lanes.length > 0 || queue) && (
+        <section className="rr-under">
+          <div className="rr-title">
+            <h2>{lanes.length ? `From ${repo.default_branch} to your apps` : `On ${repo.default_branch}`}</h2>
+          </div>
+          <Line
+            of={ref}
+            main={repo.default_branch}
+            says={past ? "" : is === "red" ? <em>{fails(broken?.checks)}</em> : is === "green" ? "Checks pass" : last ? (last.exact ? `Last landing ${ago(last.at, now)}` : `${last.who} pushed last`) : ""}
+            landings={landings}
+            red={red && { ...red, checks: broken!.checks }}
+            lanes={lanes}
+            appHref={(id) => link({ card: "service:" + id, place: null, range: null, to: null })}
+            queue={queue}
+            span={span}
+            end={end}
+            live={!past}
+          />
+        </section>
       )}
-      <Line
-        of={ref}
-        main={repo.default_branch}
-        says={past ? "" : is === "red" ? <em>{fails(broken?.checks)}</em> : is === "green" ? "Checks pass" : last ? (last.exact ? `Last landing ${ago(last.at, now)}` : `${last.who} pushed last`) : ""}
-        landings={landings}
-        red={red && { ...red, checks: broken!.checks }}
-        lanes={lanes}
-        appHref={(id) => link({ card: "service:" + id, range: null, to: null })}
-        queue={queue}
-        span={span}
-        end={end}
-        live={!past}
-      />
       {apps?.length === 0 && <p className="rr-quiet rr-none">No app in this project is built from this repository. One that is shows here which landings it runs.</p>}
-      <div className="rr-both">
-        <div>
-          <Agents names={[ref, card.ref]} main={repo.default_branch} writes={writes} />
-          <Pulls repo={repo} all={all} writes={writes} now={now} />
-        </div>
+      <div className="rr-under rr-split">
         <section>
           <div className="rr-title">
             <h2>Landed</h2>
@@ -122,8 +117,9 @@ export function Overview({ repo, all, apps, deploys, usual, is, writes }: Props)
               <ChevronRight />
             </Link>
           </div>
+          {!shown.length && <p className="rr-quiet">Nothing landed in {lasting[span]}. Look further back for what did.</p>}
           <ul className="rr-list">
-            {landings.filter((l) => l.at <= end).slice(0, 6).map((l) => (
+            {shown.map((l) => (
               <li key={l.id}>
                 <Who name={l.who} bot={l.bot} />
                 <Link href={landingHref(ref, l)}>
@@ -138,8 +134,36 @@ export function Overview({ repo, all, apps, deploys, usual, is, writes }: Props)
             ))}
           </ul>
         </section>
+        <aside>
+          <WhoLanded landed={inside} />
+          <Checks of={ref} checks={all.ci.value?.checks} />
+        </aside>
       </div>
     </div>
+  );
+}
+
+type Lane = ReturnType<typeof laneOf>;
+/** What's wrong with it, over the code as over what landed: main is red, its other home fell behind, nothing lands. */
+export function Trouble({ repo, all, landings, lanes, writes, now }: { repo: Repo; all: Repository; landings: readonly Landing[]; lanes: readonly Lane[]; writes: boolean; now: number }) {
+  const { go } = usePageAddress();
+  const ref = repo.full_name;
+  const broken = all.broken.value?.[0];
+  const culprit = broken && landingAt(landings, broken.traced);
+  return (
+    <>
+      {broken && <Red of={ref} main={repo.default_branch} head={repo.head!} broken={broken} more={all.broken.value!.length - 1} culprit={culprit} apps={lanes.filter((lane) => lane.runs.some((r) => r.straight && r.landing === culprit)).map((lane) => lane.app.name)} open={all.open.value} writes={writes} now={now} />}
+      <Mirror repo={repo} settle={() => go({ place: "settings" })} />
+      {all.queue.value?.paused && (
+        <Note>
+          <strong>The queue is paused</strong>
+          <span>Nothing lands until somebody resumes it.</span>
+          <Link className="rp-button" href={`/${ref}/queue`}>
+            Open the queue
+          </Link>
+        </Note>
+      )}
+    </>
   );
 }
 
@@ -222,12 +246,12 @@ function Mirror({ repo, settle }: { repo: Repo; settle: () => void }) {
 }
 
 type Doing = { busy?: string; wrong?: string };
-function Pulls({ repo, all, writes, now }: { repo: Repo; all: Repository; writes: boolean; now: number }) {
+/** What's open and what somebody can do about it, first what waits for whoever looks. */
+export function Pulls({ repo, all, writes, now }: { repo: Repo; all: Repository; writes: boolean; now: number }) {
   const ref = repo.full_name;
   const { card } = useOpenCard();
   const [doing, set] = useState<Readonly<Record<string, Doing>>>({});
   const say = (id: string, d: Doing) => set((was) => ({ ...was, [id]: d }));
-  const names = useNames();
   const asked = new Set(all.mine.value);
   const open = all.open.value ?? [];
   const latest = useRef(all);
@@ -235,7 +259,7 @@ function Pulls({ repo, all, writes, now }: { repo: Repo; all: Repository; writes
   const hear = () => void Promise.all((["repo", "open", "landed", "log", "queue"] as const).map((w) => latest.current[w].again()));
   // What waits for whoever looks comes first; the rest as they moved last.
   const first = (c: Pull) => (asked.has(c.number) ? 0 : 1);
-  const rows = [...open].sort((a, b) => first(a) - first(b)).slice(0, 6);
+  const rows = [...open].sort((a, b) => first(a) - first(b)).slice(0, 5);
   const count = Math.max(repo.stats.open_changes, open.length);
 
   const run = async (c: Pull, busy: string, act: () => Promise<string | undefined>) => {
@@ -283,39 +307,36 @@ function Pulls({ repo, all, writes, now }: { repo: Repo; all: Repository; writes
       </div>
       {all.open.value && !open.length && <p className="rr-quiet">None are open.</p>}
       {!all.open.value && all.open.error && <p className="rr-quiet">Couldn't read them: {all.open.error.message}</p>}
-      <ul className="rr-list rr-pulls">
+      <ul className="rr-list">
         {rows.map((c) => {
           const is = standingOf(c, all.mine.value && asked.has(c.number), repo.default_branch);
           const { busy, wrong } = doing[c.id] ?? {};
           const href = `/${ref}/changes/${c.number}`;
           return (
-            <li key={c.id} title={wrong ?? (is.says.length > 36 ? is.says : undefined)}>
+            <li key={c.id} title={wrong ?? is.says}>
               <Who name={c.author} bot={c.bot} />
               <Link href={href}>
                 <strong>{c.title}</strong>
                 <span>
-                  #{c.number} {c.bot ? c.author : names.of(c.author)}, {ago(c.created_at, now)}
+                  #{c.number} ·{" "}
+                  <span className="rr-is" data-tone={wrong ? "bad" : busy ? "busy" : is.tone} role={wrong ? "alert" : undefined}>
+                    {wrong ?? busy ?? is.says}
+                  </span>
                 </span>
               </Link>
-              <span className="rr-is" data-tone={wrong ? "bad" : busy ? "busy" : is.tone} role={wrong ? "alert" : undefined}>
-                {wrong ?? busy ?? is.says}
-              </span>
               {is.can === "review" ? (
                 <Link className="rp-button" href={href}>
                   Review
                 </Link>
               ) : is.can === "land" && writes ? (
                 <Button disabled={!!busy} onClick={() => void land(c)}>
-                  <GitMerge />
                   Land
                 </Button>
               ) : is.can === "unqueue" && writes ? (
                 <Button disabled={!!busy} onClick={() => void unqueue(c)}>
                   Take out
                 </Button>
-              ) : (
-                <i />
-              )}
+              ) : null}
             </li>
           );
         })}

@@ -1,0 +1,25 @@
+-- An ENUM or SET in an expression is a text: sorted, compared and grouped as one.
+CREATE TABLE t (id INT PRIMARY KEY, e ENUM('open','new','Done','archived'), s SET('open','new','Done'));
+INSERT INTO t VALUES (1, 'new', 'new'), (2, 'open', 'open'), (3, 'Done', 'Done'), (4, 'archived', 'open,new'), (5, NULL, NULL), (6, 'new', ''), (7, 'open', 'new,Done');
+SELECT id, e FROM t ORDER BY e, id;
+SELECT id FROM t ORDER BY CASE WHEN id < 9 THEN e END, id;
+SELECT id FROM t ORDER BY CASE WHEN id < 9 THEN e END DESC, id LIMIT 3;
+SELECT id FROM t ORDER BY COALESCE(e, NULL), id;
+SELECT id FROM t ORDER BY COALESCE(e, 'none'), id;
+SELECT id FROM t ORDER BY IF(id < 9, e, NULL), id;
+SELECT id FROM t ORDER BY NULLIF(e, 'x'), id;
+SELECT id, LAG(e) OVER (ORDER BY id) r FROM t ORDER BY r, id;
+SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id;
+SELECT GROUP_CONCAT(id ORDER BY NULLIF(e, 'x'), id) FROM t;
+SELECT id FROM t ORDER BY NULLIF(s, 'x'), id;
+SELECT id FROM (SELECT id, NULLIF(e, 'x') r FROM t) d ORDER BY r, id;
+SELECT NULLIF(e, 'x') r, COUNT(*) FROM t GROUP BY r ORDER BY r;
+SELECT id % 3 g, MAX(e) x, MIN(e) y FROM t GROUP BY g ORDER BY g;
+SELECT id % 3 g, MAX(e) r FROM t GROUP BY g ORDER BY r, g;
+SELECT id FROM t WHERE COALESCE(e, UPPER(NULL)) = 'NEW' ORDER BY id;
+SELECT id FROM t WHERE COALESCE(e, CONCAT(NULL, 'x')) LIKE 'N%' ORDER BY id;
+SELECT id FROM t WHERE COALESCE(s, RPAD(NULL, 2, '*')) IN ('NEW', 'OPEN') ORDER BY id;
+SELECT COUNT(*) FROM (SELECT COALESCE(e, UPPER(NULL)) r FROM t UNION SELECT 'NEW') d;
+SELECT COALESCE(e, UPPER(NULL)) r, COLLATION(COALESCE(e, UPPER(NULL))) c FROM t WHERE id = 1;
+SELECT COLLATION(UPPER(NULL)), COLLATION(RPAD(NULL, 2, '*')), COLLATION(CONCAT(NULL)), COLLATION(NULL);
+DROP TABLE t;

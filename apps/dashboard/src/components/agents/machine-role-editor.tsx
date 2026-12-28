@@ -208,7 +208,7 @@ export function LifetimePicker({ value, onChange, sandbox }: { value: MachineLif
       )}
       {value && (
         <p className="max-w-[56ch] text-[12px] leading-snug text-subtle">
-          {sandbox ? "Then it's deleted, with anything not pushed on it" : "Then it's unlinked from roll; nothing on its disk is touched"}. You get a notice an hour before, and Keep takes the lifetime off. While it hosts the gateway or runs threads, it waits and asks.
+          {sandbox ? "Then it's deleted, unless it has work that isn't pushed" : "Then it's unlinked from roll; nothing on its disk is touched"}. You're told before, and Keep takes the lifetime off. While it hosts the gateway or runs threads, it waits and asks.
         </p>
       )}
     </div>

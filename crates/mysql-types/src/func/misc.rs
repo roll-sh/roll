@@ -29,8 +29,8 @@ pub(super) static DEFS: &[Def] = &[
     def("least", 2, usize::MAX, extreme_type, |c, a, e| extreme(c, a, e, Ordering::Less)),
     def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
-    def("any_value", 1, 1, |c, e| { unified(c, &[0], e)?; c.ty = c.ty.clone().counted(); Ok(()) }, |_, a, _| Ok(a[0].clone())).nulls(),
-    def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |_, a, _| Ok(a[1].clone())).nulls(),
+    def("any_value", 1, 1, |c, e| { unified(c, &[0], e)?; c.ty = c.ty.clone().counted(); Ok(()) }, |c, a, e| give(c, a, 0, e)).nulls(),
+    def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |c, a, e| give(c, a, 1, e)).nulls(),
     def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
     def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)?), false)))),
@@ -80,7 +80,8 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
     if which.iter().any(|&i| c.arg(i).is_string() || matches!(c.arg(i).kind, Kind::Enum | Kind::Set | Kind::Json)) {
         c.mix_args(which, env)?;
     }
-    c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null)).computed();
+    let types: Vec<Type> = which.iter().map(|&i| c.arg(i).as_text()).collect();
+    c.ty = unify(&types, c.collation).unwrap_or_else(|| Type::new(Kind::Null)).computed();
     if c.ty.is_real() && c.ty.scale == NOT_FIXED {
         c.ty.length = 23;
     }

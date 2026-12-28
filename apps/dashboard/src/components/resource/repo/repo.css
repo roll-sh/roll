@@ -101,6 +101,103 @@
   font-weight: 480;
 }
 
+/* How much happened: the page's chart, in bars. */
+.rr-chart {
+  flex: none;
+  height: clamp(282px, 40cqh, 380px);
+}
+.rr-chart .rc-tiles {
+  justify-content: flex-start;
+  gap: 4px;
+}
+.rr-chart .rc-tiles em {
+  font-style: normal;
+}
+.rr-plot {
+  position: relative;
+}
+.rr-plot > [role="group"] {
+  position: absolute;
+  inset: 0;
+}
+.rr-plot button {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  outline-offset: -1px;
+  border-radius: 4px;
+  cursor: default;
+}
+.rr-plot button:not([aria-disabled="true"]) {
+  cursor: pointer;
+}
+.rr-plot button[data-on] {
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.rr-plot button > i {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  width: min(calc(100% - 4px), 26px);
+  height: max(3px, var(--high));
+  border-radius: 4px 4px 0 0;
+  background: color-mix(in oklab, var(--kind) 78%, var(--canvas));
+  transform: translateX(-50%);
+  transition:
+    height 240ms var(--ease-out-soft),
+    background-color 120ms;
+}
+.rr-plot button[data-on] > i {
+  background: var(--kind);
+}
+/* What failed stands on top of what went well. */
+.rr-plot button > i[data-bad]::before {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--bad);
+  border-bottom: 2px solid var(--canvas);
+  border-radius: 4px 4px 0 0;
+  background: var(--danger);
+  content: "";
+}
+.rr-plot .rr-peek {
+  top: 8px;
+}
+
+/* A name, how much of it, and a bar under both. */
+.rr-bars {
+  display: grid;
+  gap: 14px;
+  margin-top: 8px;
+}
+.rr-bars li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 9px;
+}
+.rr-bars span:not(:first-child),
+.rr-bars [data-check] > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rr-bars small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rr-bars b {
+  margin-left: auto;
+  font-weight: 500;
+}
+.rr-bars i {
+  flex: 0 0 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, color-mix(in oklab, var(--kind) 78%, var(--canvas)) var(--much), color-mix(in oklab, var(--fg) 7%, transparent) var(--much));
+}
+
 /* The line */
 .rr-line {
   --main: 84px;
@@ -434,25 +531,28 @@
   gap: 8px;
 }
 
-/* What's open, and what landed */
-.rr-both {
+/* Its code, and beside it what whoever works on it does here */
+.rr.rr-home {
+  padding-top: 26px;
+}
+.rr-split {
   display: grid;
-  grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
-  gap: clamp(28px, 4.4cqw, 76px);
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 40px clamp(32px, 3.6cqw, 60px);
+  align-items: start;
+}
+.rr-split > aside {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 34px;
+}
+.rr-under {
   margin-top: 26px;
   padding-top: 24px;
   border-top: 1px solid var(--line-2);
 }
-.rr-agents {
-  margin-bottom: 24px;
-}
-.rr-agents .rr-quiet {
-  flex: 1;
-  margin-left: 12px;
-}
-.rr-agents > .rp-place {
-  margin-left: -9px;
-}
+
+/* What's open, and what landed */
 .rr-title {
   display: flex;
   align-items: center;
@@ -475,9 +575,6 @@
   padding: 0 10px;
   border-radius: 8px;
   transition: background-color 120ms;
-}
-.rr-list.rr-pulls > li {
-  grid-template-columns: 22px minmax(0, 1fr) minmax(0, auto) 88px;
 }
 .rr-list > li:hover {
   background: color-mix(in oklab, var(--fg) 4%, transparent);
@@ -503,7 +600,6 @@
 }
 .rr-list a > strong,
 .rr-list a > span,
-.rr-is,
 .rr-went {
   display: block;
   overflow: hidden;
@@ -515,7 +611,6 @@
   font-weight: 500;
 }
 .rr-list a > span,
-.rr-is,
 .rr-went {
   color: var(--muted);
   font-size: 12px;
@@ -523,10 +618,6 @@
 .rr-went {
   max-width: 180px;
   color: var(--soft);
-}
-.rr-is {
-  max-width: 260px;
-  font-size: 12.5px;
 }
 .rr-is[data-tone="bad"] {
   color: var(--danger);
@@ -625,9 +716,9 @@
   background: var(--accent);
 }
 
-/* Side by side they'd cut each other's titles. */
+/* Beside each other neither has the room to be read. */
 @container rp (width < 980px) {
-  .rr-both {
+  .rr-split {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -650,6 +741,16 @@
   }
   .rr-note > span {
     flex-basis: 100%;
+  }
+  .rr-chart {
+    height: auto;
+    grid-template-rows: auto auto;
+  }
+  .rr-chart .rc-readings {
+    grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  }
+  .rr-plot {
+    height: 200px;
   }
   /* The first time would touch the next one. */
   .rr-tick[data-at="start"] {
@@ -703,16 +804,6 @@
   }
   .rr-peek[data-flip] {
     translate: none;
-  }
-  .rr-list.rr-pulls > li {
-    grid-template-columns: 22px minmax(0, 1fr) auto;
-    padding-block: 8px;
-  }
-  .rr-pulls > li > .rr-is {
-    grid-area: 2 / 2;
-  }
-  .rr-pulls > li > :is(.rp-button, i) {
-    grid-area: 1 / 3 / 3;
   }
 }
 @media (pointer: coarse) {
@@ -834,6 +925,9 @@
   cursor: pointer;
 }
 @media (prefers-reduced-motion: reduce) {
+  .rr-plot button > i {
+    transition: none;
+  }
   .rr-sent svg {
     transition: none;
   }

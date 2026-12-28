@@ -1,0 +1,517 @@
+> create role a369b_u
+-- CREATE ROLE
+
+> create schema hid
+-- CREATE SCHEMA
+
+> create schema pub
+-- CREATE SCHEMA
+
+> grant usage on schema pub to a369b_u
+-- GRANT
+
+> create function hid.f(int) returns int language sql immutable as 'select $1 + 40'
+-- CREATE FUNCTION
+
+> create function hid.b(int) returns bool language sql immutable as 'select $1 > 0'
+-- CREATE FUNCTION
+
+> create sequence hid.sq
+-- CREATE SEQUENCE
+
+> grant usage on sequence hid.sq to a369b_u
+-- GRANT
+
+> create table pub.lg(id int, n int, w text)
+-- CREATE TABLE
+
+> create table hid.t(id int, n int default nextval('hid.sq'))
+-- CREATE TABLE
+
+> insert into hid.t values (1, 1), (2, 2), (3, 3)
+-- INSERT 0 3
+
+> create view hid.w as select * from hid.t
+-- CREATE VIEW
+
+> alter view hid.w alter n set default hid.f(1)
+-- ALTER VIEW
+
+> create rule wi as on insert to hid.w do instead insert into hid.t values (new.id, new.n)
+-- CREATE RULE
+
+> create rule wu as on update to hid.w do instead update hid.t set n = new.n where id = old.id
+-- CREATE RULE
+
+> create rule wd as on delete to hid.w do instead delete from hid.t where id = old.id
+-- CREATE RULE
+
+> create view pub.v as select id, n from hid.w
+-- CREATE VIEW
+
+> create view pub.vv as select * from pub.v
+-- CREATE VIEW
+
+> alter view pub.v alter n set default hid.f(2)
+-- ALTER VIEW
+
+> create view hid.w2 as select * from hid.t
+-- CREATE VIEW
+
+> create rule al as on update to hid.w2 do also insert into pub.lg values (old.id, new.n, 'also')
+-- CREATE RULE
+
+> create rule al2 as on insert to hid.w2 do also insert into pub.lg values (new.id, new.n, 'ins')
+-- CREATE RULE
+
+> create view pub.v2 as select id, n from hid.w2
+-- CREATE VIEW
+
+> alter view pub.v2 alter n set default hid.f(3)
+-- ALTER VIEW
+
+> create table hid.r(id int, n int default hid.f(4))
+-- CREATE TABLE
+
+> create rule rr as on update to hid.r where hid.b(new.id) do also insert into pub.lg values (new.id, new.n, 'r')
+-- CREATE RULE
+
+> insert into hid.r values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> create view pub.v3 as select id, n from hid.r
+-- CREATE VIEW
+
+> create view pub.v4 with (security_barrier) as select id, n from hid.r where hid.b(id)
+-- CREATE VIEW
+
+> create table pub.o(id int, m int default hid.f(5))
+-- CREATE TABLE
+
+> insert into pub.o values (1, 10), (2, 20)
+-- INSERT 0 2
+
+> create view hid.tr as select id, n from hid.t
+-- CREATE VIEW
+
+> create function pub.io() returns trigger language plpgsql as 'begin insert into pub.lg values (new.id, new.n, tg_op); return new; end'
+-- CREATE FUNCTION
+
+> create trigger io instead of insert or update on hid.tr for each row execute function pub.io()
+-- CREATE TRIGGER
+
+> create view pub.vtr as select id, n from hid.tr
+-- CREATE VIEW
+
+> create view pub.vj as select o.id, o.m, w.n from pub.o join hid.w on w.id = o.id
+-- CREATE VIEW
+
+> create rule vju as on update to pub.vj do instead update pub.o set m = new.m where id = old.id
+-- CREATE RULE
+
+> grant all on all tables in schema pub to a369b_u
+-- GRANT
+
+> alter table pub.o add s int default nextval('hid.sq')
+-- ALTER TABLE
+
+> set role a369b_u
+-- SET
+
+> update pub.v set n = 7 where id = 1
+-- UPDATE 1
+
+> update pub.v set n = default where id = 2
+-- UPDATE 1
+
+> update pub.vv set n = 8 where id = 3
+-- UPDATE 1
+
+> update pub.vv set n = default where id = 3
+-- UPDATE 1
+
+> update pub.v set n = o.m from pub.o o where o.id = v.id
+-- UPDATE 2
+
+> insert into pub.v values (4, 4)
+-- INSERT 0 1
+
+> insert into pub.v(id) values (5)
+-- INSERT 0 1
+
+> insert into pub.vv(id) values (6)
+-- INSERT 0 1
+
+> insert into pub.v values (7, default)
+-- INSERT 0 1
+
+> delete from pub.v where id = 4
+-- DELETE 1
+
+> delete from pub.vv using pub.o o where o.id = vv.id and o.id = 1
+-- DELETE 1
+
+> select * from pub.v order by id
+id:int4 | n:int4
+2 | 20
+3 | NULL
+5 | 42
+6 | 42
+7 | 42
+-- SELECT 5
+
+> update pub.v2 set n = 9 where id = 2
+-- UPDATE 1
+
+> update pub.v2 set n = default where id = 3
+-- UPDATE 1
+
+> update pub.v2 set n = default, id = 33 where id = 3
+-- UPDATE 1
+
+> insert into pub.v2(id) values (8)
+-- INSERT 0 1
+
+> insert into pub.v2 values (9, default), (10, 1)
+-- INSERT 0 2
+
+> update pub.v2 v set n = o.m from pub.o o where o.id = v.id
+-- UPDATE 1
+
+> delete from pub.v2 where id = 8
+-- DELETE 1
+
+> update pub.v3 set n = 5
+-- UPDATE 2
+
+> update pub.v3 set n = default where id = 1
+-- UPDATE 1
+
+> update pub.v3 set n = n + 1 returning id, n
+id:int4 | n:int4
+1 | NULL
+2 | 6
+-- UPDATE 2
+
+> update pub.v4 set n = 6 where n > 0
+-- UPDATE 1
+
+> update pub.v4 set n = default
+-- UPDATE 2
+
+> update pub.v4 v set n = o.m from pub.o o where o.id = v.id
+-- UPDATE 2
+
+> insert into pub.v3(id) values (3)
+-- INSERT 0 1
+
+> insert into pub.v4(id) values (4)
+-- INSERT 0 1
+
+> delete from pub.v4 where id = 4
+-- DELETE 1
+
+> update pub.vtr set n = 5 where id = 2
+-- UPDATE 1
+
+> update pub.vtr set n = default where id = 2
+-- UPDATE 1
+
+> insert into pub.vtr(id) values (11)
+-- INSERT 0 1
+
+> update pub.vj set m = 3 where id = 2
+-- UPDATE 1
+
+> update pub.vj set m = 4 where n > 0
+-- UPDATE 1
+
+> update pub.o set m = default, s = default where id = 1
+-- UPDATE 1
+
+> insert into pub.o(id) values (3)
+-- INSERT 0 1
+
+> with x as (update pub.v2 set n = 1 where id = 2 returning id) select * from x
+ERROR 0A000: DO ALSO rules are not supported for data-modifying statements in WITH
+
+> prepare q as update pub.v2 set n = default where id = 2
+-- PREPARE
+
+> execute q
+-- UPDATE 1
+
+> execute q
+-- UPDATE 1
+
+> select * from pub.lg order by 1, 2, 3
+id:int4 | n:int4 | w:text
+1 | 5 | r
+1 | 10 | r
+1 | NULL | r
+1 | NULL | r
+1 | NULL | r
+2 | 5 | UPDATE
+2 | 5 | r
+2 | 6 | r
+2 | 6 | r
+2 | 9 | also
+2 | 20 | also
+2 | 20 | r
+2 | 43 | also
+2 | 43 | also
+2 | NULL | UPDATE
+2 | NULL | r
+3 | 43 | also
+3 | 43 | also
+8 | 43 | ins
+9 | 43 | ins
+10 | 1 | ins
+11 | NULL | INSERT
+-- SELECT 22
+
+> select * from pub.v2 order by 1, 2
+id:int4 | n:int4
+2 | 43
+5 | 42
+6 | 42
+7 | 42
+9 | 43
+10 | 1
+33 | 43
+-- SELECT 7
+
+> select * from pub.v3 order by 1
+id:int4 | n:int4
+1 | 10
+2 | 20
+3 | 44
+-- SELECT 3
+
+> select id, m from pub.o order by 1
+id:int4 | m:int4
+1 | 45
+2 | 4
+3 | 45
+-- SELECT 3
+
+> reset role
+-- RESET
+
+> drop schema pub, hid cascade
+NOTICE 00000: drop cascades to 18 other objects
+DETAIL: drop cascades to function hid.f(integer)
+DETAIL: drop cascades to function hid.b(integer)
+DETAIL: drop cascades to sequence hid.sq
+DETAIL: drop cascades to table hid.t
+DETAIL: drop cascades to view hid.w
+DETAIL: drop cascades to view hid.w2
+DETAIL: drop cascades to table hid.r
+DETAIL: drop cascades to view hid.tr
+DETAIL: drop cascades to table pub.lg
+DETAIL: drop cascades to view pub.v
+DETAIL: drop cascades to view pub.vv
+DETAIL: drop cascades to view pub.v2
+DETAIL: drop cascades to view pub.v3
+DETAIL: drop cascades to view pub.v4
+DETAIL: drop cascades to table pub.o
+DETAIL: drop cascades to function pub.io()
+DETAIL: drop cascades to view pub.vtr
+DETAIL: drop cascades to view pub.vj
+-- DROP SCHEMA
+
+> create role a369b_v
+-- CREATE ROLE
+
+> create schema hid
+-- CREATE SCHEMA
+
+> create schema pub
+-- CREATE SCHEMA
+
+> grant usage, create on schema pub to a369b_v
+-- GRANT
+
+> create function hid.f(int) returns int language sql immutable as 'select $1 + 40'
+-- CREATE FUNCTION
+
+> create table hid.t(a int)
+-- CREATE TABLE
+
+> insert into hid.t values (1)
+-- INSERT 0 1
+
+> grant select on hid.t to a369b_v
+-- GRANT
+
+> create function pub.in1(int) returns int language sql begin atomic select hid.f($1); end
+-- CREATE FUNCTION
+
+> create function pub.in2() returns setof int language sql begin atomic select a from hid.t; end
+-- CREATE FUNCTION
+
+> create function pub.in3(int default hid.f(2)) returns int language sql return $1
+-- CREATE FUNCTION
+
+> create function pub.in4(int) returns int language sql as 'select hid.f($1)'
+-- CREATE FUNCTION
+
+> create domain pub.dd as int check (hid.f(value) > 0)
+-- CREATE DOMAIN
+
+> create view pub.vw as select hid.f(1) as a
+-- CREATE VIEW
+
+> create type pub.rt as (a int)
+-- CREATE TYPE
+
+> set role a369b_v
+-- SET
+
+> create function pub.o1() returns int language sql begin atomic select pub.in1(1); end
+-- CREATE FUNCTION
+
+> create function pub.o2() returns setof int language sql begin atomic select * from pub.in2(); end
+-- CREATE FUNCTION
+
+> create function pub.o3() returns int language sql return pub.in3()
+-- CREATE FUNCTION
+
+> create function pub.o4() returns int language sql begin atomic select pub.in4(1); end
+-- CREATE FUNCTION
+
+> create function pub.o5() returns int language sql return 5::pub.dd
+-- CREATE FUNCTION
+
+> create function pub.o6() returns int language sql begin atomic select a from pub.vw; end
+-- CREATE FUNCTION
+
+> create function pub.o7(int default pub.in1(3)) returns int language sql return $1
+-- CREATE FUNCTION
+
+> create view pub.w1 as select pub.in1(1) as a, * from pub.in2() x, pub.vw y(b)
+-- CREATE VIEW
+
+> create table pub.tt(a int default pub.in1(1), b int check (pub.in1(b) > 0), c pub.dd)
+-- CREATE TABLE
+
+> create index on pub.tt (pub.in1(a))
+-- CREATE INDEX
+
+> create policy pp on pub.tt using (pub.in1(a) > 0)
+-- CREATE POLICY
+
+> create rule rr as on insert to pub.tt where pub.in1(new.a) < 0 do also select * from pub.vw
+-- CREATE RULE
+
+> create materialized view pub.m1 as select pub.in1(1) as a, * from pub.vw y(b)
+ERROR 42501: permission denied for view vw
+
+> create function pub.o8() returns int language sql as 'select pub.in1(1)'
+-- CREATE FUNCTION
+
+> create procedure pub.o9() language sql begin atomic insert into pub.tt values (1, 1, 1); end
+-- CREATE PROCEDURE
+
+> create domain pub.d3 as int default pub.in1(1) check (pub.in1(value) > 0)
+-- CREATE DOMAIN
+
+> create statistics pub.s1 on (pub.in1(a)), b from pub.tt
+-- CREATE STATISTICS
+
+> create trigger t1 before insert on pub.tt for each row when (pub.in1(new.a) > 0) execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> select pub.o1()
+o1:int4
+41
+-- SELECT 1
+
+> select * from pub.o2()
+o2:int4
+1
+-- SELECT 1
+
+> select pub.o3()
+o3:int4
+42
+-- SELECT 1
+
+> select pub.o5()
+o5:int4
+5
+-- SELECT 1
+
+> select pub.o6()
+ERROR 42501: permission denied for view vw
+CONTEXT: SQL function "o6" statement 1
+
+> select pub.o7()
+o7:int4
+43
+-- SELECT 1
+
+> select * from pub.w1
+ERROR 42501: permission denied for view vw
+
+> select pub.o8()
+o8:int4
+41
+-- SELECT 1
+
+> select * from pub.tt
+a:int4 | b:int4 | c:int4
+-- SELECT 0
+
+> select * from pub.m1
+ERROR 42P01: relation "pub.m1" does not exist (at 15)
+
+> select 1::pub.d3
+d3:int4
+1
+-- SELECT 1
+
+> create or replace view pub.w1 as select pub.in1(1) as a, * from pub.in2() x, pub.vw y(b)
+-- CREATE VIEW
+
+> alter table pub.tt alter a type bigint
+ERROR 0A000: cannot alter type of a column used in a policy definition
+DETAIL: policy pp on table pub.tt depends on column "a"
+
+> analyze pub.tt
+-- ANALYZE
+
+> reset role
+-- RESET
+
+> drop schema pub, hid cascade
+NOTICE 00000: drop cascades to 21 other objects
+DETAIL: drop cascades to function hid.f(integer)
+DETAIL: drop cascades to table hid.t
+DETAIL: drop cascades to function pub.in1(integer)
+DETAIL: drop cascades to function pub.in2()
+DETAIL: drop cascades to function pub.in3(integer)
+DETAIL: drop cascades to function pub.in4(integer)
+DETAIL: drop cascades to type pub.dd
+DETAIL: drop cascades to view pub.vw
+DETAIL: drop cascades to type pub.rt
+DETAIL: drop cascades to function pub.o1()
+DETAIL: drop cascades to function pub.o2()
+DETAIL: drop cascades to function pub.o3()
+DETAIL: drop cascades to function pub.o4()
+DETAIL: drop cascades to function pub.o5()
+DETAIL: drop cascades to function pub.o6()
+DETAIL: drop cascades to function pub.o7(integer)
+DETAIL: drop cascades to view pub.w1
+DETAIL: drop cascades to table pub.tt
+DETAIL: drop cascades to function pub.o8()
+DETAIL: drop cascades to function pub.o9()
+DETAIL: drop cascades to type pub.d3
+-- DROP SCHEMA
+
+> drop role a369b_u
+-- DROP ROLE
+
+> drop role a369b_v
+-- DROP ROLE
+

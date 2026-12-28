@@ -1,0 +1,68 @@
+>>> 8e295dd2 s1 CREATE TABLE j (id INT PRIMARY KEY, state VARCHAR(10), prio INT, KEY (state, prio))
+  ok 0
+>>> 4dac5c0e s1 INSERT INTO j WITH RECURSIVE x AS (SELECT 1 n UNION ALL SELECT n + 1 FROM x WHERE n < 200) SELECT n,
+  ok 200 Records: 200  Duplicates: 0  Warnings: 0
+>>> a20e7e7c s1 INSERT INTO j VALUES (201, 'new', 1)
+  ok 1
+>>> 739c698a s1 ANALYZE TABLE j
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.j | analyze | status | OK
+  rows 1
+>>> d5f245af s2 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> a9c2e2c5 s1 SELECT id FROM j WHERE state = 'new' ORDER BY prio, id LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  201
+  rows 1
+>>> 0c469ae0 s2 SELECT id FROM j WHERE state = 'new' ORDER BY prio, id LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  rows 0
+>>> 58553782 s2 UPDATE j SET prio = 9 WHERE id = 5
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> d03bce6d s1 UPDATE j SET state = 'done' WHERE id = 201
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 0b09b87b s1 SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  rows 0
+>>> e9d01e8f s2 UPDATE j SET prio = 8 WHERE id = 5
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6a523435 s2 INSERT INTO j VALUES (300, 'done', 1)
+  ok 1
+>>> bdb25af7 s2 DELETE FROM j WHERE id = 6
+  ok 1
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> ea6e0404 s1 INSERT INTO j VALUES (202, 'new', 1), (203, 'new', 2), (204, 'new', 3), (205, 'new', 1)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 5479ad14 s1 SELECT id FROM j WHERE id = 202 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  202
+  rows 1
+>>> 6c982421 s2 SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+  = id
+  203
+  204
+  rows 2
+>>> 41deb712 s2 UPDATE j SET prio = 7 WHERE id = 205
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> 42438e97 s1 DROP TABLE j
+  ok 0

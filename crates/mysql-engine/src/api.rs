@@ -222,6 +222,9 @@ pub struct Param {
 #[derive(Clone, Default)]
 pub struct Killer(Arc<KillState>);
 
+/// How often a statement that has the thread for itself asks whether its client is there.
+const ASK: Duration = Duration::from_millis(20);
+
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 #[derive(Default)]
@@ -238,6 +241,10 @@ struct KillState {
     waits_for: std::sync::Mutex<Option<&'static str>>,
     /// Its place in its database's memory.
     place: crate::exec::place::Place,
+    /// Whether its client has closed the connection ([`Killer::ask`]), and when that was last asked, in microseconds
+    /// since [`EPOCH`].
+    closed: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    asked: AtomicU64,
 }
 
 impl Killer {
@@ -252,6 +259,27 @@ impl Killer {
     pub fn kill_connection(&self) {
         self.0.connection.store(1, Ordering::Release);
         self.kill_query();
+    }
+
+    /// `closed` says whether the client has closed the connection. Whoever serves it hears that, except while a statement
+    /// has the thread for itself: then that asks, [`ASK`] after another.
+    pub fn ask(&self, closed: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.0.closed.set(Box::new(closed));
+    }
+
+    /// [`Killer::check`] in the middle of work that nobody can listen beside.
+    pub(crate) fn listen(&self) -> Result<()> {
+        if let Some(closed) = self.0.closed.get() {
+            let now = EPOCH.elapsed().as_micros() as u64;
+            let before = self.0.asked.load(Ordering::Relaxed);
+            if now.saturating_sub(before) >= ASK.as_micros() as u64 {
+                self.0.asked.store(now, Ordering::Relaxed);
+                if closed() {
+                    self.kill_connection();
+                }
+            }
+        }
+        self.check()
     }
 
     pub fn connection_killed(&self) -> bool {

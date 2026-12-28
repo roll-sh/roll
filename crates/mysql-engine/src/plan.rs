@@ -146,6 +146,11 @@ pub enum ExprKind {
     CompareRows(Compare, Vec<(Expr, Expr, By)>),
     /// Many constants are looked up at once: [`Values`].
     In(Box<Expr>, Vec<(Expr, By)>, Option<Arc<Values>>),
+    /// All of them hold for the one value: BETWEEN, where that isn't a small thing ([`Expr::is_light`]).
+    Holds(Box<Expr>, Vec<(Compare, Expr, By)>),
+    /// `(a, b) IN ((c, d), …)`: a and b are evaluated once. But a constant is one of its own beside each row, by the type
+    /// of what it is compared with.
+    InRows(Vec<Expr>, Vec<Vec<RowPair>>),
     /// `CASE WHEN a THEN b`: the values have this node's type.
     Case { whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>> },
     /// `CASE operand WHEN a THEN b`: the operand is evaluated once.
@@ -167,6 +172,14 @@ pub enum ExprKind {
     Exists(usize),
     /// `(left…) op ANY` or `ALL (nth)`; IN is `= ANY`.
     Quantified { op: Compare, all: bool, left: Vec<(Expr, By)>, query: usize },
+}
+
+/// One column of a row in a list: the left side's own constant for it, if it is one, and what it's compared with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowPair {
+    pub left: Option<Expr>,
+    pub right: Expr,
+    pub by: By,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +255,11 @@ pub struct Query {
     pub subqueries: Arc<[Subquery]>,
     /// How many steps lie in one another in it, those of the queries inside it too.
     pub depth: usize,
+    /// SQL_CALC_FOUND_ROWS: it gives all rows, of which so many are passed over and so many are the answer.
+    pub counts: Option<(u64, u64)>,
+    /// A common table: it reads no row around it and is the same each time, so that a statement makes it once wherever it
+    /// is named. (One inside the next would be made twice for each level otherwise.)
+    pub free: bool,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -254,6 +272,8 @@ pub struct Subquery {
     pub once: bool,
     /// Nor of any row further out.
     pub free: bool,
+    /// It isn't the same each time, whatever the rows around it are: a user variable, a stored function.
+    pub varying: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -328,7 +348,105 @@ pub enum Op {
     Working { slots: Range<usize>, id: usize },
 }
 
+/// The columns of a query that a row gets when it is written, not when it is read.
+pub struct Late {
+    pub columns: Vec<(usize, Expr)>,
+    /// What they read of the block's row, which is so wide: these slots, in the answer from a place on.
+    width: usize,
+    slots: Vec<usize>,
+    from: usize,
+}
+
+impl Late {
+    /// The block's row as far as it was carried along; it is taken off the answer.
+    pub fn row_of(&self, answer: &mut mysql_types::Row) -> mysql_types::Row {
+        let mut row = vec![Value::Null; self.width];
+        self.slots.iter().zip(answer.split_off(self.from)).for_each(|(slot, v)| row[*slot] = v);
+        row
+    }
+}
+
+impl Query {
+    /// The query of an INSERT … SELECT. MySQL evaluates its select list for each row just before that one is written,
+    /// after ORDER BY, LIMIT, DISTINCT and the groups, also where the table is its own source: a user variable is what
+    /// a trigger made of it, and a function counts the rows written so far. Everything else (conditions, what
+    /// aggregates take, the arms of a UNION) is evaluated while the rows are read. So those columns are held back, and
+    /// what they need of the row goes along. `None`: there are none, or something above looks at one that may be
+    /// evaluated only once.
+    pub fn held_back(&self) -> Option<(Query, Late)> {
+        let (root, late) = self.root.held_back(self, &mut std::collections::BTreeSet::new())?;
+        // The rows it gives are as wide as what goes along with them. (What that is of isn't said.)
+        let nothing = crate::typing::constant(Value::Null, Type::new(mysql_types::Kind::Null));
+        let mut columns = self.columns.clone();
+        columns.resize_with(late.from + late.slots.len(), || Output::plain(String::new(), &nothing));
+        Some((Query { root, plain: None, columns, ..self.clone() }, late))
+    }
+
+    fn varies(&self, e: &Expr) -> bool {
+        e.any(&mut |e| match &e.kind {
+            ExprKind::UserVar(_) | ExprKind::AssignUserVar(..) | ExprKind::Stored(..) => true,
+            ExprKind::Scalar(n) | ExprKind::Exists(n) | ExprKind::Quantified { query: n, .. } => self.subqueries[*n].varying,
+            _ => false,
+        })
+    }
+}
+
 impl Node {
+    /// `looked`: the columns that the nodes above this one look at.
+    fn held_back(&self, q: &Query, looked: &mut std::collections::BTreeSet<usize>) -> Option<(Node, Late)> {
+        let (op, late) = match &self.op {
+            Op::Limit { input, limit } => {
+                let (input, late) = input.held_back(q, looked)?;
+                (Op::Limit { input: Arc::new(input), limit: limit.clone() }, late)
+            }
+            Op::Sort { input, by, top } => {
+                looked.extend(by.iter().flat_map(|o| o.expr.slots()));
+                let (input, late) = input.held_back(q, looked)?;
+                (Op::Sort { input: Arc::new(input), by: by.clone(), top: top.clone() }, late)
+            }
+            Op::Distinct { input, columns } => {
+                looked.extend(0..*columns);
+                let (input, late) = input.held_back(q, looked)?;
+                (Op::Distinct { input: Arc::new(input), columns: *columns }, late)
+            }
+            Op::Project { input, exprs } => {
+                let columns: Vec<(usize, Expr)> = exprs.iter().take(q.columns.len()).cloned().enumerate().filter(|(_, e)| q.varies(e)).collect();
+                // One that only reads a variable may be read twice.
+                let reads_only = |e: &Expr| !e.any(&mut |e| matches!(e.kind, ExprKind::AssignUserVar(..) | ExprKind::Stored(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
+                if columns.is_empty() || columns.iter().any(|(n, e)| looked.contains(n) && !reads_only(e)) {
+                    return None;
+                }
+                let width = input.width_in(q.width);
+                let asks = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
+                // What a subquery reads of the row around it isn't seen from here.
+                let slots: Vec<usize> = match columns.iter().any(|(_, e)| asks(e)) {
+                    true => (0..width).collect(),
+                    false => columns.iter().flat_map(|(_, e)| e.slots()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+                };
+                let null = Type::new(mysql_types::Kind::Null);
+                let mut now = exprs.clone();
+                for (n, _) in columns.iter().filter(|(n, _)| !looked.contains(n)) {
+                    now[*n] = crate::typing::constant(Value::Null, null.clone());
+                }
+                now.extend(slots.iter().map(|s| crate::typing::column(*s, null.clone(), true)));
+                (Op::Project { input: input.clone(), exprs: now }, Late { columns, width, slots, from: exprs.len() })
+            }
+            _ => return None,
+        };
+        Some((Node { op, rows: self.rows, cost: self.cost }, late))
+    }
+
+    /// How wide this node's rows are, in a block whose joined rows are `block` wide.
+    fn width_in(&self, block: usize) -> usize {
+        match &self.op {
+            Op::Aggregate { keys, aggregates, .. } => keys.len() + aggregates.len(),
+            Op::Window { input, windows } => input.width_in(block) + windows.iter().map(|w| w.functions.len()).sum::<usize>(),
+            Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => input.width_in(block),
+            Op::Project { exprs, .. } => exprs.len(),
+            _ => block,
+        }
+    }
+
     /// The same for EXISTS, which asks whether there is a row and nothing of what is in it: nobody evaluates the select
     /// list, and neither order nor DISTINCT matters. `None`: it stays as it is. (MySQL drops DISTINCT and GROUP BY where
     /// there is an OFFSET too, and then finds rows that aren't there.)
@@ -515,7 +633,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0 };
+        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0, counts: None, free: false };
         q.measure();
         q
     }
@@ -586,6 +704,8 @@ impl Expr {
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
             In(e, l, _) => std::iter::once(&**e).chain(l.iter().map(|(e, _)| e)).collect(),
+            Holds(e, l) => std::iter::once(&**e).chain(l.iter().map(|(_, e, _)| e)).collect(),
+            InRows(l, rows) => l.iter().chain(rows.iter().flatten().flat_map(|p| p.left.iter().chain([&p.right]))).collect(),
             Case { whens, otherwise } => whens.iter().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref()).collect(),
             Switch { operand, whens, otherwise } => std::iter::once(&**operand)
                 .chain(whens.iter().flat_map(|(a, _, b)| [a, b]))
@@ -610,6 +730,8 @@ impl Expr {
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),
             In(e, l, _) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
+            Holds(e, l) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(_, e, _)| e)).for_each(|e| e.change(f)),
+            InRows(l, rows) => l.iter_mut().chain(rows.iter_mut().flatten().flat_map(|p| p.left.iter_mut().chain([&mut p.right]))).for_each(|e| e.change(f)),
             Case { whens, otherwise } => whens.iter_mut().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref_mut()).for_each(|e| e.change(f)),
             Switch { operand, whens, otherwise } => std::iter::once(&mut **operand)
                 .chain(whens.iter_mut().flat_map(|(a, _, b)| [a, b]))
@@ -621,6 +743,20 @@ impl Expr {
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|c| deeper(|| c.any(f)))
+    }
+
+    /// It may stand in a plan twice: it is small, and gives one value however often it's asked. (What holds a copy of
+    /// itself in each level would double with each.)
+    pub fn is_light(&self) -> bool {
+        let mut left = 64usize;
+        !self.any(&mut |e| {
+            left = left.saturating_sub(1);
+            left == 0 || match &e.kind {
+                ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..) => true,
+                ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
+                _ => false,
+            }
+        })
     }
 
     /// How many expressions it is made of, itself too.

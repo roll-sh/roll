@@ -90,6 +90,8 @@ interface Common {
   /** One value only: short of room the trigger is just this picture, and says the name to a screen reader. The caller's
    *  classes say when: `only` leaves the picture alone, `hidden` hides it while the name shows. */
   face?: { picture: ReactNode; only: string; hidden: string };
+  /** Several values as one small button in a row of others instead of a field: what it shows and its look. */
+  pill?: { shows: ReactNode; className: string };
 }
 
 export type PickerProps = Common &
@@ -217,7 +219,7 @@ type Row =
   | { kind: "variable"; key: string; variable: PickerVariable };
 
 export function Picker(props: PickerProps) {
-  const { label, placeholder, searchPlaceholder, options, source, extras = [], extrasGroup, custom, onCreate, noun, variables, recents, disabled, error, className, mono, face } = props;
+  const { label, placeholder, searchPlaceholder, options, source, extras = [], extrasGroup, custom, onCreate, noun, variables, recents, disabled, error, className, mono, face, pill } = props;
   const values: readonly string[] = props.multiple ? props.value : props.value ? [props.value] : [];
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -375,7 +377,11 @@ export function Picker(props: PickerProps) {
       }}
     >
       <div className={cn("relative", className ?? "w-full")} data-picker>
-        {props.multiple ? (
+        {pill ? (
+          <PopoverPrimitive.Trigger disabled={disabled} aria-label={values.length ? `${label}: ${values.map((v) => optionFor(v)?.label ?? v).join(", ")}` : label} className={pill.className}>
+            {pill.shows}
+          </PopoverPrimitive.Trigger>
+        ) : props.multiple ? (
           <div className={cn(field, "flex min-h-8 flex-wrap items-center gap-1 py-1 ps-1", error && "border-danger/50", disabled && "opacity-60")}>
             {props.value.map((v, i) => (
               <ValueChip key={`${v}:${i}`} value={v} option={optionFor(v)} pending={resolved.pending(v)} mono={mono} onRemove={disabled ? undefined : () => props.onChange(props.value.filter((_, j) => j !== i))} />

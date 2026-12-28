@@ -1,0 +1,295 @@
+> SET client_min_messages = error
+-- SET
+
+> CREATE SCHEMA a365ks
+-- CREATE SCHEMA
+
+> SET search_path = a365ks
+-- SET
+
+> CREATE TABLE o (id int, g int)
+-- CREATE TABLE
+
+> INSERT INTO o SELECT i, i % 3 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE a (id int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT i, i % 7 FROM generate_series(1, 60) i
+-- INSERT 0 60
+
+> CREATE TABLE b (id int, v int, w text)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT i, i % 5, 'w' || i % 4 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> ANALYZE
+-- ANALYZE
+
+> SELECT id, (SELECT sum(a.v * b.v) FROM a JOIN b ON a.v = b.v WHERE a.id > o.id) FROM o ORDER BY id
+id:int4 | sum:int8
+1 | 2152
+2 | 2120
+3 | 2048
+4 | 1920
+5 | 1920
+6 | 1920
+7 | 1920
+8 | 1912
+9 | 1880
+10 | 1808
+11 | 1680
+12 | 1680
+-- SELECT 12
+
+> SELECT id, (SELECT count(*) FROM a LEFT JOIN b ON a.v = b.v AND b.id > o.g WHERE a.id % 12 = o.id - 1) FROM o ORDER BY id
+id:int4 | count:int8
+1 | 25
+2 | 31
+3 | 33
+4 | 32
+5 | 32
+6 | 26
+7 | 26
+8 | 25
+9 | 33
+10 | 32
+11 | 31
+12 | 33
+-- SELECT 12
+
+> SELECT id, (SELECT count(*) FROM a WHERE a.id > o.id AND NOT EXISTS (SELECT FROM b WHERE b.v = a.v)) FROM o ORDER BY id
+id:int4 | count:int8
+1 | 16
+2 | 16
+3 | 16
+4 | 16
+5 | 15
+6 | 14
+7 | 14
+8 | 14
+9 | 14
+10 | 14
+11 | 14
+12 | 13
+-- SELECT 12
+
+> SELECT o.id, q.n, q.s FROM o, LATERAL (SELECT count(*) n, min(b.w) s FROM a FULL JOIN b ON a.v = b.v AND a.id < 10 WHERE coalesce(a.id, b.id) >= o.id) q ORDER BY 1
+id:int4 | n:int8 | s:text
+1 | 109 | w0
+2 | 101 | w0
+3 | 93 | w0
+4 | 85 | w0
+5 | 77 | w0
+6 | 76 | w0
+7 | 75 | w0
+8 | 67 | w0
+9 | 59 | w0
+10 | 51 | NULL
+11 | 50 | NULL
+12 | 49 | NULL
+-- SELECT 12
+
+> SELECT id, ARRAY(SELECT b.id FROM a, b WHERE a.v < b.v AND a.id = o.id ORDER BY 1 LIMIT 3) FROM o ORDER BY id
+id:int4 | array:int4[]
+1 | {2,3,4}
+2 | {3,4,8}
+3 | {4,9,14}
+4 | {}
+5 | {}
+6 | {}
+7 | {1,2,3}
+8 | {2,3,4}
+9 | {3,4,8}
+10 | {4,9,14}
+11 | {}
+12 | {}
+-- SELECT 12
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SELECT id, (SELECT sum(a.v * b.v) FROM a JOIN b ON a.v = b.v WHERE a.id > o.id) FROM o ORDER BY id
+id:int4 | sum:int8
+1 | 2152
+2 | 2120
+3 | 2048
+4 | 1920
+5 | 1920
+6 | 1920
+7 | 1920
+8 | 1912
+9 | 1880
+10 | 1808
+11 | 1680
+12 | 1680
+-- SELECT 12
+
+> SELECT id, (SELECT count(*) FROM a, b WHERE a.v + b.v = o.g) FROM o ORDER BY id
+id:int4 | count:int8
+1 | 136
+2 | 208
+3 | 64
+4 | 136
+5 | 208
+6 | 64
+7 | 136
+8 | 208
+9 | 64
+10 | 136
+11 | 208
+12 | 64
+-- SELECT 12
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> SET work_mem = '64kB'
+-- SET
+
+> CREATE TABLE big AS SELECT i AS id, i % 50 AS v, repeat('x', 90) AS p FROM generate_series(1, 4000) i
+-- SELECT 4000
+
+> ANALYZE big
+-- ANALYZE
+
+> SELECT id, (SELECT count(*) FROM a JOIN big ON a.v = big.v WHERE a.id > o.id * 4) FROM o ORDER BY id
+id:int4 | count:int8
+1 | 4480
+2 | 4160
+3 | 3840
+4 | 3520
+5 | 3200
+6 | 2880
+7 | 2560
+8 | 2240
+9 | 1920
+10 | 1600
+11 | 1280
+12 | 960
+-- SELECT 12
+
+> SELECT id, (SELECT sum(length(big.p)) FROM a JOIN big ON a.id = big.v WHERE a.id > o.id * 4 AND big.id > o.g) FROM o ORDER BY id
+id:int4 | sum:int8
+1 | 324000
+2 | 295200
+3 | 266400
+4 | 237600
+5 | 208800
+6 | 180000
+7 | 151200
+8 | 122400
+9 | 93600
+10 | 64800
+11 | 36000
+12 | 7200
+-- SELECT 12
+
+> RESET work_mem
+-- RESET
+
+> WITH w AS MATERIALIZED (SELECT * FROM b WHERE id < 30) SELECT id, (SELECT sum(w.id) FROM a JOIN w ON a.v = w.v WHERE a.id > o.id) FROM o ORDER BY id
+id:int4 | sum:int8
+1 | 3759
+2 | 3672
+3 | 3579
+4 | 3480
+5 | 3480
+6 | 3480
+7 | 3405
+8 | 3324
+9 | 3237
+10 | 3144
+11 | 3045
+12 | 3045
+-- SELECT 12
+
+> WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r JOIN (a JOIN b ON a.v = b.v AND a.id = b.id) ON a.id = r.n WHERE n < 9) SELECT count(*), max(n) FROM r
+count:int8 | max:int4
+5 | 5
+-- SELECT 1
+
+> CREATE FUNCTION grow(n int) RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE c bigint; BEGIN SELECT count(*) INTO c FROM a JOIN b ON a.v = b.v WHERE a.id > n; INSERT INTO b VALUES (100 + n, n % 5, 'new'); RETURN c; END $$
+-- CREATE FUNCTION
+
+> SELECT id, grow(id) FROM o ORDER BY id
+id:int4 | grow:int8
+1 | 344
+2 | 344
+3 | 344
+4 | 344
+5 | 352
+6 | 360
+7 | 359
+8 | 357
+9 | 355
+10 | 353
+11 | 350
+12 | 357
+-- SELECT 12
+
+> SELECT count(*) FROM b
+count:int8
+52
+-- SELECT 1
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> SELECT id, ARRAY(SELECT q.x FROM (SELECT DISTINCT nextval('sq') x FROM b WHERE id < 3) q(x) WHERE o.id > 1 ORDER BY 1) FROM o WHERE id < 7 ORDER BY id
+id:int4 | array:int8[]
+1 | {}
+2 | {1,2}
+3 | {3,4}
+4 | {5,6}
+5 | {7,8}
+6 | {9,10}
+-- SELECT 6
+
+> SET enable_sort = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT id, ARRAY(SELECT q.x FROM (SELECT DISTINCT nextval('sq') x FROM b WHERE id < 3) q(x) WHERE o.id > 1 ORDER BY 1) FROM o WHERE id < 7
+id:int4 | array:int8[]
+1 | {}
+2 | {11,12}
+3 | {13,14}
+4 | {15,16}
+5 | {17,18}
+6 | {19,20}
+-- SELECT 6
+
+> RESET enable_sort
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> SELECT last_value FROM sq
+last_value:int8
+20
+-- SELECT 1
+
+> SELECT id < ANY (SELECT id FROM b), count(*) FROM o GROUP BY id > ANY (SELECT id FROM b)
+ERROR 42803: column "o.id" must appear in the GROUP BY clause or be used in an aggregate function (at 8)
+
+> SELECT DISTINCT ON (id > ANY (SELECT id FROM b)) id FROM o ORDER BY id < ANY (SELECT id FROM b), id
+ERROR 42P10: SELECT DISTINCT ON expressions must match initial ORDER BY expressions (at 21)
+
+> SELECT count(*) FROM o HAVING g IN (SELECT id FROM b)
+ERROR 42803: column "o.g" must appear in the GROUP BY clause or be used in an aggregate function (at 31)
+
+> DROP SCHEMA a365ks CASCADE
+-- DROP SCHEMA
+

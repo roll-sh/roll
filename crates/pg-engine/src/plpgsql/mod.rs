@@ -226,13 +226,14 @@ fn compile_for_call(ctx: &ExecCtx, f: &Function) -> Result<()> {
     }
     // A compile that succeeded without a warning over this catalog, search path and scanner
     // settings does so in every session (`COMPILED_CLEAN`): only its first is done. (A
-    // session's temporary schema that doesn't exist yet finds nothing: one entry for all.)
+    // session's temporary schema that doesn't exist yet finds nothing: one entry for all. Of one role: its
+    // declarations name types and tables, whose schemas another may not use.)
     let cat = ctx.catalog();
     let path: Vec<&str> = ctx
         .search_path
         .iter()
         .map(|s| {
-            if s.starts_with("pg_temp_") && cat.schema_by_name(s).is_none() {
+            if s.starts_with("pg_temp_") && cat.schema_unchecked(s).is_none() {
                 "pg_temp"
             } else {
                 s.as_str()
@@ -240,9 +241,10 @@ fn compile_for_call(ctx: &ExecCtx, f: &Function) -> Result<()> {
         })
         .collect();
     let clean = format!(
-        "{}#{}#{}#{:?}#{:?}#{}",
+        "{}#{}#{}#{}#{:?}#{:?}#{}",
         ctx.sess.db.instance,
         cat.version,
+        ctx.sess.current_role(&cat),
         f.oid,
         path,
         crate::sql::scs::opts(),
@@ -272,7 +274,7 @@ fn compile_spec(ctx: &ExecCtx, f: &Function, pseudo_array: bool) -> Result<()> {
     compile_spec_warned(ctx, f, pseudo_array).map(|_| ())
 }
 
-/// Functions (database, catalog version, oid, search path, scanner settings, body) whose
+/// Functions (database, catalog version, role, oid, search path, scanner settings, body) whose
 /// compile for a call succeeded without warnings, in any session: another session's first
 /// call of one would compile it alike, so it needn't (`compile_for_call`).
 static COMPILED_CLEAN: crate::lru::Shared<String, ()> =
@@ -443,7 +445,7 @@ impl compile::Env for CatalogEnv<'_> {
 
     fn collation(&mut self, names: &[String]) -> Result<()> {
         let cat = self.ctx.catalog();
-        crate::types::collation::resolve(&cat, &self.ctx.search_path, names)
+        crate::types::collation::resolve(&cat, &self.ctx.search_path, names)?
             .map(|_| ())
             .ok_or_else(|| crate::types::collation::no_such_collation(names))
     }
@@ -457,7 +459,7 @@ impl compile::Env for CatalogEnv<'_> {
 /// the domain (or array of one) it names.
 fn resolve_spec(
     cat: &crate::catalog::Catalog,
-    path: &[String],
+    path: &crate::catalog::names::SearchPath,
     t: &TypeSpec,
 ) -> Result<(DataType, Option<u32>)> {
     // A table's (or system catalog's) name and columns: (name, type, domain).
@@ -478,7 +480,7 @@ fn resolve_spec(
         } else {
             (None, parts[0].as_str())
         };
-        if let Some(Relation::Table(t)) = cat.find(schema, rel, path) {
+        if let Some(Relation::Table(t)) = cat.find(schema, rel, path)? {
             let cols = t
                 .columns
                 .iter()
@@ -3272,7 +3274,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         &self.cx().catalog(),
                         &self.cx().search_path,
                         collate,
-                    )
+                    )?
                 {
                     self.vars[slot].coll = Some(c.name);
                 }
@@ -5766,7 +5768,7 @@ pub fn system_query(ctx: &ExecCtx, sql: &str) -> Result<(Vec<Row>, Vec<OutCol>)>
     // (Its names resolved under pg_catalog alone; run under the session's path, as the
     // view runs in a query: pg_get_triggerdef and the other printers qualify by it.)
     let mut child = ctx.child(&[]);
-    child.search_path = ["pg_catalog".to_string()].into();
+    child.search_path = crate::catalog::names::SearchPath::engine(["pg_catalog".to_string()]);
     let run = ctx.child(&[]);
     let r = (|| {
         let mut b = Binder::new(&child, Vec::new());

@@ -64,6 +64,19 @@ export async function runsOn(ref: string, b: Branch, services: readonly string[]
   const apps = await Promise.all(services.map(app));
   return holdersOf(ref, b, [], apps.flat(), []).own.map(({ app, env }) => `${app}'s ${env}`);
 }
+/** The same for every branch at once: "web's preview", by the branch's id. */
+export function useRunsOn() {
+  const { card, project } = useOpenCard();
+  const services = servicesOf(project).sort();
+  return useKnown<Readonly<Record<string, readonly string[]>>>(services.length ? `what runs on ${card.ref} ${services.join()}` : null, {
+    read: async () => {
+      const found: Record<string, string[]> = {};
+      for (const { name, envs } of (await Promise.all(services.map(app))).flat())
+        for (const e of envs) for (const d of e.data?.branches ?? []) if (d.kind === "postgres" && d.ref === card.ref && d.branch) (found[d.branch] ??= []).push(`${name}'s ${e.name}`);
+      return found;
+    },
+  }).value;
+}
 /** Asked when Settings is open, of roll's own records: nothing is woken, and no value is read. */
 export function useHolders(branch: Branch) {
   const { card, project, usedBy } = useOpenCard();

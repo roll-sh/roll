@@ -47,9 +47,147 @@ fn procs_by_name() -> &'static HashMap<&'static str, Vec<(u32, &'static [u32])>>
     })
 }
 
-/// A search path as a statement holds it: shared, since every statement and context of a
-/// session copies it (`SessionState::shared_search_path`).
-pub type SearchPath = Arc<[String]>;
+/// The schemas `search_path` names, as the setting has them: shared, since every statement and context of
+/// a session copies it (`SessionState::shared_search_path`). Nobody looks a name up through it: that takes
+/// a `SearchPath`, which knows who asks.
+pub type RawPath = Arc<[String]>;
+
+/// Who looks names up.
+#[derive(Clone, Copy, Debug)]
+enum Asker {
+    /// The engine itself, or what was bound before (a view's query, a column's default): whoever wrote it
+    /// had the right then.
+    Engine,
+    /// The session's current role, live; and what it and the database's owner were when the path was made,
+    /// for a thread that runs no statement.
+    Role { role: u32, db_owner: u32 },
+}
+
+/// The schemas names are looked up in, and who asks: a name qualified with a schema is found only through
+/// `namespace`, which checks USAGE on it (LookupExplicitNamespace). Every lookup of an object by the name a
+/// statement gives takes one of these, and `Catalog` finds no schema by its name otherwise
+/// (`schema_unchecked` says that it doesn't).
+#[derive(Clone, Debug)]
+pub struct SearchPath {
+    schemas: RawPath,
+    asker: Asker,
+}
+
+impl std::ops::Deref for SearchPath {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.schemas
+    }
+}
+
+/// (The same schemas: a plan bound by one asker is another's too, as plancache's SearchPathMatcher has it.)
+impl PartialEq for SearchPath {
+    fn eq(&self, o: &SearchPath) -> bool {
+        self.schemas == o.schemas
+    }
+}
+
+impl SearchPath {
+    /// A path for names the engine wrote itself: nobody's rights are asked.
+    pub fn engine(schemas: impl Into<RawPath>) -> SearchPath {
+        SearchPath { schemas: schemas.into(), asker: Asker::Engine }
+    }
+
+    /// `raw` for `role`, less the schemas it may not use, which lookups skip (recomputeNamespacePath).
+    pub fn of_role(raw: &RawPath, cat: &Catalog, role: u32, db_owner: u32) -> SearchPath {
+        let usable = |s: &String| cat.schema_unchecked(s).is_none_or(|sc| may_use(cat, sc, role, || db_owner));
+        let schemas = if cat.is_superuser(role) || raw.iter().all(usable) {
+            raw.clone()
+        } else {
+            raw.iter().filter(|s| usable(s)).cloned().collect()
+        };
+        SearchPath { schemas, asker: Asker::Role { role, db_owner } }
+    }
+
+    /// This path without the temporary schema.
+    pub fn without_temp(&self) -> SearchPath {
+        SearchPath { schemas: self.schemas.iter().filter(|s| !s.starts_with("pg_temp")).cloned().collect(), asker: self.asker }
+    }
+
+    /// This path for what was bound before.
+    pub fn as_bound(&self) -> SearchPath {
+        SearchPath { schemas: self.schemas.clone(), asker: Asker::Engine }
+    }
+
+    /// LookupExplicitNamespace: the schema a qualified name names, if there is one; an error when the asker
+    /// has no USAGE on it.
+    pub fn namespace(&self, cat: &Catalog, schema: &str) -> Result<Option<u32>> {
+        let Some(sc) = cat.schema_unchecked(schema) else {
+            return Ok(None);
+        };
+        // (`pg_temp` is the session's own.)
+        if let Asker::Role { role, db_owner } = self.asker
+            && schema != "pg_temp"
+        {
+            let role = crate::session::current::with_current(|c| c.sess.current_role(cat)).unwrap_or(role);
+            let db_owner = || crate::session::current::with_current(|c| c.sess.db_owner(cat)).unwrap_or(db_owner);
+            if !may_use(cat, sc, role, db_owner) {
+                return Err(super::no_schema_right(schema));
+            }
+        }
+        Ok(Some(sc.oid))
+    }
+
+    /// `namespace` of a schema that has to be there.
+    pub fn namespace_oid(&self, cat: &Catalog, schema: &str) -> Result<u32> {
+        self.namespace(cat, schema)?.ok_or_else(|| super::no_such_schema(schema))
+    }
+
+    /// Whether the asker may look the name `parts` up, for a caller that then goes by its last part alone.
+    pub fn may_name(&self, cat: &Catalog, parts: &[String]) -> Result<()> {
+        match parts {
+            [.., s, _] => self.namespace(cat, s).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The schemas a name is looked up in: the one it is qualified with (none when there is no such schema),
+    /// or the path's.
+    pub fn schemas_for(&self, cat: &Catalog, schema: Option<&str>) -> Result<Vec<u32>> {
+        Ok(match schema {
+            Some(s) => self.namespace(cat, s)?.into_iter().collect(),
+            None => cat.effective_path(self),
+        })
+    }
+
+    /// `schemas_for` of a function or an operator, never looked for in the temporary schema unless it is named.
+    pub fn routine_schemas(&self, cat: &Catalog, schema: Option<&str>) -> Result<Vec<u32>> {
+        Ok(match schema {
+            Some(s) => self.namespace(cat, s)?.into_iter().collect(),
+            None => cat.routine_path(self),
+        })
+    }
+}
+
+/// USAGE on a schema (pg_namespace_aclmask_ext). In the session's own temporary schema everyone may look.
+fn may_use(cat: &Catalog, sc: &super::Schema, role: u32, db_owner: impl FnOnce() -> u32) -> bool {
+    use super::acl::{ObjKind, USAGE};
+    // (What the role or PUBLIC holds itself, before the roles it is a member of are gathered, and those once for a
+    // catalog: a call written with its schema asks several times.)
+    let held = match cat.acl(ObjKind::Schema, sc.oid, 0) {
+        Some(acl) => acl.iter().any(|i| (i.grantee == role || i.grantee == 0) && i.privs & USAGE != 0),
+        None => sc.oid == PG_CATALOG_OID || sc.owner == role,
+    };
+    if held || cat.is_superuser(role) || cat.lookups.usable.read().contains(&(role, sc.oid)) {
+        return true;
+    }
+    if super::is_session_temp_schema(&sc.name) {
+        return true;
+    }
+    // (Without what only the database's owner has: whoever that is isn't the catalog's to say.)
+    if cat.obj_mask(ObjKind::Schema, sc.oid, role, 0).0 & USAGE != 0 {
+        if cat.lookups.frozen {
+            cat.lookups.usable.write().insert((role, sc.oid));
+        }
+        return true;
+    }
+    cat.obj_mask(ObjKind::Schema, sc.oid, role, db_owner()).0 & USAGE != 0
+}
 
 /// The names of one catalog, seen through a search path.
 struct NamesAt {
@@ -68,9 +206,9 @@ pub struct CatalogNames {
 }
 
 impl CatalogNames {
-    pub fn new(catalog: Arc<Catalog>, search_path: impl Into<SearchPath>) -> Self {
+    pub fn new(catalog: Arc<Catalog>, search_path: SearchPath) -> Self {
         CatalogNames {
-            first: NamesAt { catalog, search_path: search_path.into() },
+            first: NamesAt { catalog, search_path },
             fixed: false,
             moved: AtomicBool::new(false),
             now: RwLock::new(None),
@@ -80,7 +218,7 @@ impl CatalogNames {
     /// The names of `catalog`, whatever others commit meanwhile: what a command has made and not stored yet
     /// is in no other. (They followed the transaction's catalog as that moved on: CREATE TABLE beside
     /// another session's commit didn't find the sequence of its own serial column.)
-    pub fn over(catalog: Arc<Catalog>, search_path: impl Into<SearchPath>) -> Self {
+    pub fn over(catalog: Arc<Catalog>, search_path: SearchPath) -> Self {
         CatalogNames { fixed: true, ..CatalogNames::new(catalog, search_path) }
     }
 
@@ -102,6 +240,10 @@ macro_rules! names_at {
                 }
                 *self.now.write() = Some(NamesAt { catalog: catalog.clone(), search_path: self.first.search_path.clone() });
                 self.moved.store(true, Ordering::Release);
+            }
+            fn as_bound(&self) -> Option<Arc<dyn NameResolver>> {
+                let names = self.at(|n| CatalogNames::new(n.catalog.clone(), n.search_path.as_bound()));
+                Some(Arc::new(CatalogNames { fixed: self.fixed, ..names }))
             }
             $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.at(|n| n.$name($($arg),*)) })*
         }
@@ -125,11 +267,11 @@ names_at! {
     fn enum_labels(oid: u32) -> Option<Vec<String>>;
     fn catalog_version() -> Option<u64>;
     fn oper_display(oid: u32, with_args: bool) -> Option<String>;
-    fn opers_named(name: &str) -> Vec<(u32, Option<u32>, u32)>;
+    fn opers_named(name: &str) -> Result<Vec<(u32, Option<u32>, u32)>>;
     fn proc_signature(oid: u32) -> Option<String>;
     fn ts_oid(kind: super::tsearch::TsKind, name: &str) -> Result<u32>;
     fn ts_name(kind: super::tsearch::TsKind, oid: u32) -> Option<String>;
-    fn collation_oid(parts: &[String]) -> Option<u32>;
+    fn collation_oid(parts: &[String]) -> Result<Option<u32>>;
     fn collation_name(oid: u32) -> Option<String>;
 }
 
@@ -161,18 +303,12 @@ impl NamesAt {
 
     /// Every function (oid, argument type oids) named by `parts`: in its schema if qualified,
     /// else in the search path's schemas, in path order.
-    fn visible_procs(&self, parts: &[String]) -> Vec<(u32, Vec<u32>)> {
+    fn visible_procs(&self, parts: &[String]) -> Result<Vec<(u32, Vec<u32>)>> {
         let cat = &self.catalog;
-        let Some(fname) = parts.last() else {
-            return Vec::new();
-        };
-        let schemas = match parts.len() {
-            1 => cat.effective_path(&self.search_path),
-            2 => cat
-                .schema_by_name(&parts[0])
-                .map(|s| vec![s.oid])
-                .unwrap_or_default(),
-            _ => Vec::new(),
+        let (schemas, fname) = match parts {
+            [n] => (self.search_path.schemas_for(cat, None)?, n),
+            [s, n] => (self.search_path.schemas_for(cat, Some(s))?, n),
+            _ => return Ok(Vec::new()),
         };
         let mut procs: Vec<(u32, u32, Vec<u32>)> = Vec::new();
         for f in cat.functions_named(fname) {
@@ -247,7 +383,7 @@ impl NamesAt {
                     .map(|p| (p.1, p.2.clone())),
             );
         }
-        out
+        Ok(out)
     }
 }
 
@@ -354,8 +490,8 @@ impl NameResolver for NamesAt {
     fn catalog_version(&self) -> Option<u64> {
         Some(self.catalog.version)
     }
-    fn collation_oid(&self, parts: &[String]) -> Option<u32> {
-        crate::types::collation::resolve(&self.catalog, &self.search_path, parts).map(|d| d.oid)
+    fn collation_oid(&self, parts: &[String]) -> Result<Option<u32>> {
+        Ok(crate::types::collation::resolve(&self.catalog, &self.search_path, parts)?.map(|d| d.oid))
     }
 
     fn collation_name(&self, oid: u32) -> Option<String> {
@@ -376,17 +512,12 @@ impl NameResolver for NamesAt {
         })
     }
 
-    fn opers_named(&self, name: &str) -> Vec<(u32, Option<u32>, u32)> {
-        let (schemas, name) = match name.rsplit_once('.') {
-            Some((sc, n)) => (
-                self.catalog
-                    .schema_by_name(sc.trim().trim_matches('"'))
-                    .map(|s| vec![s.oid])
-                    .unwrap_or_default(),
-                n.trim(),
-            ),
-            None => (self.catalog.effective_path(&self.search_path), name),
+    fn opers_named(&self, name: &str) -> Result<Vec<(u32, Option<u32>, u32)>> {
+        let (schema, name) = match name.rsplit_once('.') {
+            Some((sc, n)) => (Some(sc.trim().trim_matches('"')), n.trim()),
+            None => (None, name),
         };
+        let schemas = self.search_path.schemas_for(&self.catalog, schema)?;
         let mut out: Vec<(u32, Option<u32>, u32)> = Vec::new();
         for sc in schemas {
             for o in self
@@ -401,7 +532,7 @@ impl NameResolver for NamesAt {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn rel_name(&self, oid: u32) -> Option<String> {
@@ -447,8 +578,7 @@ impl NameResolver for NamesAt {
             );
             let path = c.effective_path(&self.search_path);
             let shadowed = path.iter().take_while(|s| **s != ns).any(|s| {
-                c.find(Some(c.schema_name(*s)), name, &self.search_path)
-                    .is_some()
+                c.relation_in(*s, name).is_some()
             });
             return Some(if path.contains(&ns) && !shadowed {
                 quote_ident(name)
@@ -479,14 +609,14 @@ impl NameResolver for NamesAt {
                 ));
             }
         };
-        if let Some(r) = self.catalog.find(schema, rel, &self.search_path) {
+        if let Some(r) = self.catalog.find(schema, rel, &self.search_path)? {
             return Ok(self.catalog.rel_oid_edits.shown(true, r.oid()));
         }
         if let Some(t) = SysTable::lookup(schema, rel, &self.search_path) {
             return Ok(t.oid());
         }
         let sch = match schema {
-            Some(s) => self.catalog.schema_by_name(s).map(|s| s.oid),
+            Some(s) => self.search_path.namespace(&self.catalog, s)?,
             None => None,
         };
         // System indexes and TOAST tables.
@@ -660,7 +790,7 @@ impl NameResolver for NamesAt {
         };
         let parts = parse_qualified(name).map_err(|_| none())?;
         let mut found: Vec<(u32, Vec<u32>)> = Vec::new();
-        for (oid, args) in self.visible_procs(&parts) {
+        for (oid, args) in self.visible_procs(&parts)? {
             // A function shadows another of the same signature later in the path.
             if !found.iter().any(|f| f.1 == args) {
                 found.push((oid, args));
@@ -690,7 +820,7 @@ impl NameResolver for NamesAt {
             )
         };
         let parts = parse_qualified(&fname).map_err(|_| none())?;
-        self.visible_procs(&parts)
+        self.visible_procs(&parts)?
             .into_iter()
             .find(|(_, a)| *a == want)
             .map(|(oid, _)| oid)
@@ -706,7 +836,8 @@ impl NameResolver for NamesAt {
         if parts.len() != 1 {
             return Err(Error::new(code::INVALID_NAME, "invalid name syntax"));
         }
-        self.catalog.schema_oid(&parts[0])
+        // (get_namespace_oid: a schema's name is no secret.)
+        self.catalog.schema_unchecked(&parts[0]).map(|s| s.oid).ok_or_else(|| super::no_such_schema(&parts[0]))
     }
 
     fn role_name(&self, oid: u32) -> Option<String> {
@@ -772,7 +903,7 @@ mod over_tests {
         let (mut edited, mut other) = (Catalog::default(), Catalog::default());
         (edited.version, other.version) = (1, 2);
         let (edited, other) = (Arc::new(edited), Arc::new(other));
-        let path: SearchPath = Arc::from(Vec::<String>::new());
+        let path = SearchPath::engine(Vec::<String>::new());
         let (of, over) = (CatalogNames::new(edited.clone(), path.clone()), CatalogNames::over(edited, path));
         of.follow(&other);
         over.follow(&other);

@@ -28,19 +28,19 @@ async function show(q: Queue | Error, opts: { writer?: boolean; policy?: "queue"
   else api.queue.mockResolvedValue(q);
   const who = opts.writer === false ? info({ required: true, caller: { kind: "anonymous", owner: null } }) : info();
   const view = render(<QueueTab repo={repo({ land_policy: opts.policy ?? "queue" })} info={who} tick={0} busy={null} run={run} />);
-  if (!(q instanceof Error)) await screen.findByText("Waiting");
+  if (!(q instanceof Error)) await screen.findByRole("list", { name: "How a pull request lands" });
   return view;
 }
 
 const panel = (title: string) => screen.getByRole("heading", { name: title }).closest("section")!;
-/** The status line at the top: a dot, then the queue in a few words. */
-const headline = () => document.querySelector<HTMLElement>("p:has(> span.rounded-full)")!;
+/** The queue in a few words, over everything. */
+const headline = () => document.querySelector<HTMLElement>("[data-headline]")!;
 
 describe("QueueTab", () => {
   it("paused: says so, and Resume asks the API then refetches", async () => {
     api.resumeQueue.mockResolvedValue(queue());
     await show(queue({ paused: true, state: "paused", entries: [entry({ number: 1 }), entry({ number: 2 })], stats: { ...queue().stats, depth: 2 } }));
-    expect(headline()).toHaveTextContent("Paused · 2 waiting");
+    expect(headline()).toHaveTextContent("Paused, 2 waiting");
     expect(headline().querySelector(".shimmer")).toBeNull();
     const calls = api.queue.mock.calls.length;
     await userEvent.click(screen.getByRole("button", { name: "Resume" }));
@@ -48,7 +48,7 @@ describe("QueueTab", () => {
     await waitFor(() => expect(api.queue.mock.calls.length).toBeGreaterThan(calls));
   });
 
-  it("urgent and normal lanes, in order, with lane and remove controls", async () => {
+  it("urgent ones first, then the others in order, each can be moved ahead or removed", async () => {
     api.moveLane.mockResolvedValue({} as never);
     api.dequeue.mockResolvedValue({} as never);
     await show(
@@ -61,12 +61,11 @@ describe("QueueTab", () => {
         stats: { ...queue().stats, depth: 3 },
       }),
     );
-    expect(screen.getByText("1 urgent")).toBeInTheDocument();
     const urgent = screen.getByRole("heading", { name: "Urgent" }).closest("section")!;
-    const normal = screen.getByRole("heading", { name: "Normal" }).closest("section")!;
+    const normal = screen.getByRole("heading", { name: "Then" }).closest("section")!;
     expect(within(urgent).getAllByRole("listitem").map((li) => li.querySelector("p")!.textContent)).toEqual(["Hotfix"]);
     expect(within(normal).getAllByRole("listitem").map((li) => li.querySelector("p")!.textContent)).toEqual(["Feature A", "Feature B"]);
-    expect(within(urgent).getByText(/#5 · ada · queued by bob/)).toBeInTheDocument();
+    expect(within(urgent).getByText(/#5 ada, sent by bob/)).toBeInTheDocument();
     expect(within(urgent).getByRole("link")).toHaveAttribute("href", "/acme/web/changes/5");
     // Urgent entries can't move up a lane; normal ones can.
     expect(within(urgent).queryByRole("button", { name: /urgent lane/ })).toBeNull();
@@ -86,27 +85,19 @@ describe("QueueTab", () => {
         stats: { ...queue().stats, depth: 3 },
       }),
     );
-    expect(headline()).toHaveTextContent("Testing a batch of 2 · 1 waiting");
+    expect(headline()).toHaveTextContent("Testing 2 together, 1 waiting");
     expect(headline().querySelector(".shimmer")).not.toBeNull();
-    const flight = panel("In flight");
-    expect(within(flight).getByText(/Testing the batch rebased on the default branch/)).toBeInTheDocument();
-    const order = within(flight).getByRole("list", { name: "Pull requests in the batch, in landing order" });
-    const segs = within(order).getAllByRole("link");
-    expect(segs.map((a) => a.getAttribute("title"))).toEqual(["Two", "One"]);
-    for (const s of segs) {
-      expect(s).toHaveClass("border-accent/50");
-      expect(s).not.toHaveClass("opacity-50");
-    }
+    const flight = panel("Testing now");
+    const order = within(flight).getByRole("list", { name: /in the order they land/ });
+    expect(within(order).getAllByRole("link").map((a) => a.getAttribute("title"))).toEqual(["Two", "One"]);
     expect(within(flight).getByText("412 passed")).toBeInTheDocument();
     expect(within(flight).getByText("lint")).toBeInTheDocument();
-    expect(within(flight).getByText("tip cs_tip0000000")).toBeInTheDocument();
     // Batch members aren't in the waiting lanes.
-    const normal = screen.getByRole("heading", { name: "Normal" }).closest("section")!;
-    expect(within(normal).getAllByRole("listitem")).toHaveLength(1);
-    expect(within(normal).getByText("Three")).toBeInTheDocument();
+    expect(within(panel("Waiting")).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(panel("Waiting")).getByText("Three")).toBeInTheDocument();
   });
 
-  it("bisecting: tests a prefix; the rest of the batch waits behind a divider", async () => {
+  it("looking for the one that broke it: some are tested, the rest wait for that", async () => {
     const entries = [1, 2, 3].map((n) => entry({ number: n, state: "bisecting" }));
     await show(
       queue({
@@ -116,16 +107,16 @@ describe("QueueTab", () => {
         stats: { ...queue().stats, depth: 3, batch_size: 2 },
       }),
     );
-    expect(headline()).toHaveTextContent("Bisecting a batch of 3");
-    const flight = panel("In flight");
-    expect(within(flight).getByText(/Testing the first 1 of 3 to find the pull request that broke it/)).toBeInTheDocument();
-    const segs = within(within(flight).getByRole("list", { name: /landing order/ })).getAllByRole("link");
-    expect(segs.map((s) => s.classList.contains("opacity-50"))).toEqual([false, true, true]);
-    expect(flight.querySelectorAll("[aria-hidden].w-px")).toHaveLength(1);
-    expect(screen.getByText("smaller after a red batch")).toBeInTheDocument();
+    expect(headline()).toHaveTextContent("Finding which of 3 broke it");
+    const flight = panel("Testing now");
+    expect(within(flight).getByText(/roll tests the first 1 of 3/)).toBeInTheDocument();
+    const rows = within(within(flight).getByRole("list", { name: /in the order they land/ })).getAllByRole("listitem");
+    expect(rows.map((r) => r.classList.contains("opacity-50"))).toEqual([false, true, true]);
+    expect(rows.map((r) => r.textContent!.includes("Tested after these"))).toEqual([false, true, false]);
+    expect(screen.getByText(/2 at a time for now/)).toBeInTheDocument();
   });
 
-  it("recently: landed and ejected changes, with the error and its output on demand", async () => {
+  it("recently: what landed and what was taken out, with the error and its output on demand", async () => {
     await show(
       queue({
         last_green: "cs_green00000",
@@ -137,24 +128,23 @@ describe("QueueTab", () => {
       }),
     );
     const recent = panel("Recently");
-    expect(within(recent).getByText("cs_green00000")).toHaveClass("text-ok");
+    expect(within(recent).getByText("cs_green00000")).toBeInTheDocument();
     const rows = within(recent).getAllByRole("listitem");
     expect(rows).toHaveLength(3);
-    expect(rows[0]).toHaveTextContent("#9 · ada · ejected after 2m");
-    expect(rows[2]).toHaveTextContent("#8 · ada · landed after 1h 2m");
+    expect(rows[0]).toHaveTextContent("#9 ada, taken out after 2m");
+    expect(rows[2]).toHaveTextContent("#8 ada, landed in 1h 2m");
     expect(rows[2].querySelector("details")).toBeNull();
 
     const failed = rows[0].querySelector("details")!;
     expect(failed).not.toHaveAttribute("open");
-    expect(within(failed).getByText(/test failed: 2 of 410/)).toHaveClass("text-danger");
-    expect(within(failed).getByText("· show output")).toBeInTheDocument();
+    expect(within(failed).getByText("Show output")).toBeInTheDocument();
     await userEvent.click(within(failed).getByText(/test failed: 2 of 410/));
     expect(failed).toHaveAttribute("open");
     expect(failed.querySelector("pre")).toHaveTextContent("FAIL parser.spec.ts expected 3, got 4");
 
     const conflict = rows[1].querySelector("details")!;
     expect(within(conflict).getByText("conflicts with main in src/app.ts")).toBeInTheDocument();
-    expect(within(conflict).queryByText("· show output")).toBeNull();
+    expect(within(conflict).queryByText("Show output")).toBeNull();
     expect(conflict.querySelector("pre")).toBeNull();
   });
 });

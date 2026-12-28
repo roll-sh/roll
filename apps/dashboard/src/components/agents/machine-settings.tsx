@@ -77,7 +77,7 @@ const S = {
     id: "machine.temporary",
     title: "Temporary",
     section: "Machine",
-    description: "Deleted (a sandbox) or unlinked (your own machine) after a while unused or on a date; you're told an hour before.",
+    description: "Deleted (a sandbox) or unlinked (your own machine) after a while unused or on a date; you're told before.",
     terms: ["temporary", "lifetime", "expire", "expires", "ttl", "delete", "keep"],
   },
   kind: { id: "machine.kind", title: "Kind", section: "Machine", description: "Its icon. Auto: a sandbox is cloud, a Mac a laptop, Windows a desktop, the rest servers.", terms: ["icon", "laptop", "desktop", "server", "cloud", "container", "identity"] },

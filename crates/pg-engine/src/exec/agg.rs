@@ -2424,6 +2424,13 @@ impl AggState {
     }
 }
 
+/// Whether the input can't be sorted for the DISTINCT / ORDER BY aggregate `a`: an argument
+/// or a key that is volatile would be computed for the sort and again for the aggregate, two
+/// values (make_pathkeys_for_groupagg leaves such an aggregate to sort its own values).
+fn volatile_keys(a: &AggCall) -> bool {
+    a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).any(crate::sql::expr::Expr::is_volatile)
+}
+
 /// Whether DISTINCT aggregate `a` can skip the sort Postgres does for it: its result is the
 /// same in any order (counts, exact sums and averages) and its argument's equality is the
 /// values' own (`Value`'s, which their hash agrees with: no collation that isn't
@@ -3898,6 +3905,7 @@ impl AggNode {
             let presortable = |a: &AggCall| {
                 (a.distinct || !a.order_by.is_empty())
                     && !(hash_distinct(a) && !shown)
+                    && !volatile_keys(a)
                     && (a.filter.is_none()
                         || a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).all(|e| {
                             let mut e = e;
@@ -3930,12 +3938,16 @@ impl AggNode {
                 .aggs
                 .iter()
                 .find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty()))
+                .or_else(|| self.sorted_for_groups())
                 .map(|a| {
                     let mut keys: Vec<SortKey> = self
                         .groups
                         .iter()
                         .map(|g| self.group_key(g, false, false, ctx))
                         .collect();
+                    if volatile_keys(a) {
+                        return keys;
+                    }
                     if a.distinct {
                         keys.extend(self.distinct_keys(&a.args, ctx));
                     } else {
@@ -4053,7 +4065,7 @@ impl AggNode {
                 // (Every row of the input is read before a group goes out: an index scan run
                 // again for each enclosing row reads its later runs as a lookup, `WholeScan`.)
                 if !self.whole_tried.replace(true) {
-                    input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
+                    input = super::nodes::whole_scan(self.narrow.as_deref().or(self.plan.as_deref()), input, ctx);
                 }
                 input.read_whole_for(Some(self), ctx);
                 // (And in the input's order: a sequential scan's from its chunks, its rows of
@@ -4829,7 +4841,7 @@ impl AggNode {
                 let Some(crate::sql::plan::Plan::Agg { input: plan_in, .. }) = self.plan.as_deref() else {
                     return self.sorted_stream(&colls, ctx);
                 };
-                let types = crate::sql::paths::analyzejoins::col_types(plan_in);
+                let types = self.input_types(plan_in);
                 // (EXPLAIN shows that sort with its input's key: its sorts' figures go there, the
                 // rows it returns to the key after it.)
                 let counted = ctx.instrumented().then(|| super::nodes::shown_key(plan_in));
@@ -5263,6 +5275,13 @@ impl AggNode {
         sizing.entry_size() * e.rows > super::workmem::work_mem(ctx) as f64
     }
 
+    /// The DISTINCT / ORDER BY aggregate over something volatile that has the input sorted by the
+    /// grouping keys, no more (a grouping with such an aggregate isn't hashed): what it reads is
+    /// computed over the rows in that order.
+    fn sorted_for_groups(&self) -> Option<&AggCall> {
+        self.aggs.iter().find(|a| !self.groups.is_empty() && (a.distinct || !a.order_by.is_empty()) && !a.def.kind.is_ordered() && volatile_keys(a))
+    }
+
     /// The input sort `run` puts below this grouping for its DISTINCT / ORDER BY aggregates
     /// and the aggregate it feeds presorted, as `run` finds them. (Not the Sort `run` also
     /// makes for keys that show alike or aggregates that see their rows' order: there `run`
@@ -5272,6 +5291,7 @@ impl AggNode {
         let presortable = |a: &AggCall| {
             (a.distinct || !a.order_by.is_empty())
                 && !hash_distinct(a)
+                && !volatile_keys(a)
                 && (a.filter.is_none()
                     || a.args.iter().chain(a.order_by.iter().map(|k| &k.expr)).all(|e| {
                         let mut e = e;
@@ -5287,9 +5307,12 @@ impl AggNode {
                 && (a.distinct != !a.order_by.is_empty())
                 && !(a.distinct && nondeterministic_keys(&a.args, ctx).iter().any(Option::is_some))
         });
-        let presort = self.aggs.iter().find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty())).map(|a| {
+        let presort = self.aggs.iter().find(|a| presortable(a) && (presorted_agg.is_some() || !self.groups.is_empty())).or_else(|| self.sorted_for_groups()).map(|a| {
             let mut keys: Vec<SortKey> =
                 self.groups.iter().map(|g| self.group_key(g, false, false, ctx)).collect();
+            if volatile_keys(a) {
+                return keys;
+            }
             if a.distinct {
                 keys.extend(self.distinct_keys(&a.args, ctx));
             } else {

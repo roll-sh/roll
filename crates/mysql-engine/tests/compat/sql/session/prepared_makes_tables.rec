@@ -1,0 +1,70 @@
+>>> 2b774530 s1 CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(9))
+  ok 0
+>>> a24c8ea1 s1 INSERT INTO t VALUES (1, 'x'), (2, 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 51843181 s1 SET @two = 2, @w = 'abc', @one = 1
+  ok 0
+>>> 34454b55 s1 PREPARE s FROM 'CREATE TABLE m1 SELECT id FROM t WHERE id = ?'
+  ok 0 Statement prepared
+>>> 44536064 s1 EXECUTE s USING @two
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8112eb18 s1 SELECT * FROM m1
+# id long(11) charset 63 not_null no_default_value from test.m1
+  = id
+  2
+  rows 1
+>>> b7ad5fca s1 PREPARE s FROM 'CREATE TABLE m2 SELECT ? w, id FROM t'
+  ok 0 Statement prepared
+>>> 61b6dbab s1 EXECUTE s USING @w
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2e96cfeb s1 SELECT * FROM m2 ORDER BY id
+# w blob(262140) charset 255 blob from test.m2
+# id long(11) charset 63 not_null no_default_value from test.m2
+  = w | id
+  abc | 1
+  abc | 2
+  rows 2
+>>> 664a6433 s1 PREPARE s FROM 'CREATE TABLE m3 (k INT) SELECT id k FROM t WHERE id >= ? ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+>>> 1166553e s1 EXECUTE s USING @one, @one
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> de424e8e s1 SELECT * FROM m3
+# k long(11) charset 63 from test.m3
+  = k
+  1
+  rows 1
+>>> beb8cf10 s1 PREPARE s FROM 'CREATE TEMPORARY TABLE m4 SELECT id + ? s FROM t'
+  ok 0 Statement prepared
+>>> 455361f7 s1 EXECUTE s USING @two
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5cb27185 s1 SELECT * FROM m4 ORDER BY s
+# s longlong(22) charset 63 from test.m4
+  = s
+  3
+  4
+  rows 2
+>>> 10501a5e s1 PREPARE s FROM 'CREATE TABLE m5 (UNIQUE KEY (a)) REPLACE SELECT IF(id = ?, ?, a) a, id FROM t'
+  ok 0 Statement prepared
+>>> 654988fb s1 EXECUTE s USING @one, @w
+  error 1170 42000 BLOB/TEXT column 'a' used in key specification without a key length
+>>> 013bd616 s1 SELECT * FROM m5 ORDER BY id
+  error 1146 42S02 Table 'test.m5' doesn't exist
+>>> edec6d80 s1 PREPARE s FROM 'INSERT INTO t SELECT id + 10, ? FROM t WHERE id < ?'
+  ok 0 Statement prepared
+>>> 37215501 s1 EXECUTE s USING @w, @two
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 124f443c s1 PREPARE s FROM 'REPLACE INTO t SELECT 30, ?'
+  ok 0 Statement prepared
+>>> 60b6da18 s1 EXECUTE s USING @w
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a var_string(36) charset 255 from test.t
+  = id | a
+  1 | x
+  2 | y
+  11 | abc
+  30 | abc
+  rows 4
+>>> 011560d0 s1 DROP TABLE m1, m2, m3, m5, t
+  error 1051 42S02 Unknown table 'test.m5'
