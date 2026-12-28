@@ -45,4 +45,13 @@ WITH q AS (SELECT DISTINCT 6 / (i - 3) x FROM five) SELECT count(*) FROM q a JOI
 WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) INSERT INTO t SELECT a.x FROM q a JOIN q b USING (x); SELECT count(*) FROM t; WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) SELECT * FROM q a LEFT JOIN q b USING (x); WITH q AS MATERIALIZED (SELECT three(i) x FROM five) SELECT (SELECT count(*) FROM q), (SELECT max(x) FROM q);
 WITH q AS MATERIALIZED (SELECT DISTINCT three(i) x FROM five) SELECT count(*) FROM (SELECT 1 x WHERE false) a JOIN q b USING (x); WITH q AS (INSERT INTO t SELECT three(i) FROM five RETURNING i) SELECT count(*) FROM q a JOIN q b USING (i); SELECT count(*) FROM t; WITH RECURSIVE q AS (SELECT 1 x UNION ALL SELECT three(x + 1) FROM q WHERE x < 5) SELECT count(*) FROM q a JOIN q b USING (x);
 SELECT count(*) FROM threes() a JOIN threes() b ON a = b; SELECT count(*) FROM five a JOIN threes() b ON a.i = b; SELECT count(*) FROM threes() a JOIN five b ON a = b.i;
+-- What the body of one that isn't inlined returns is computed, read or not: it can fail, and nothing is written then.
+CREATE TABLE four AS SELECT g i FROM generate_series(1,4) g; ANALYZE four; CREATE TABLE o62 (x int);
+CREATE FUNCTION sixth(b int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$; CREATE FUNCTION sixth_d(b int) RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$;
+CREATE FUNCTION sixth_s(b int) RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$; CREATE FUNCTION two(b int, OUT p int, OUT q int) RETURNS SETOF record LANGUAGE sql AS $$SELECT g, 6 / (g - b) FROM generate_series(1,4) g$$;
+INSERT INTO o62 SELECT i FROM four, LATERAL sixth(i) WHERE i < 3; CREATE TABLE n62 AS SELECT i FROM four, LATERAL sixth(i) WHERE i < 3; UPDATE four SET i = i FROM sixth(2); DELETE FROM four USING sixth_d(2);
+SELECT count(*) FROM sixth(2); SELECT count(*) FROM four, LATERAL sixth(i); SELECT i, (SELECT count(*) FROM sixth(i)) FROM four; SELECT i FROM four WHERE EXISTS (SELECT FROM sixth_d(i)); SELECT count(*) FROM sixth_d(2); SELECT p FROM two(2); SELECT count(*) FROM (SELECT p FROM two(9) LIMIT 1) x;
+SELECT count(*) FROM o62; SELECT count(*) FROM four; SELECT to_regclass('n62');
+-- An inlined one is part of the statement: a column nothing reads isn't computed.
+SELECT count(*) FROM sixth_s(2); INSERT INTO o62 SELECT i FROM four, LATERAL sixth_s(i) WHERE i < 3; SELECT count(*) FROM o62; SELECT i, (SELECT count(*) FROM sixth_s(i)) FROM four; SELECT * FROM sixth_s(2);
 SET client_min_messages = error; DROP SCHEMA a365_sf CASCADE;

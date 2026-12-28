@@ -1030,6 +1030,111 @@ ERROR P0001: three
 CONTEXT: PL/pgSQL function three(integer) line 1 at RAISE
 CONTEXT: SQL function "threes" statement 1
 
+> CREATE TABLE four AS SELECT g i FROM generate_series(1,4) g
+-- SELECT 4
+
+> ANALYZE four
+-- ANALYZE
+
+> CREATE TABLE o62 (x int)
+-- CREATE TABLE
+
+> CREATE FUNCTION sixth(b int) RETURNS SETOF int LANGUAGE sql VOLATILE AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sixth_d(b int) RETURNS SETOF int LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sixth_s(b int) RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(b int, OUT p int, OUT q int) RETURNS SETOF record LANGUAGE sql AS $$SELECT g, 6 / (g - b) FROM generate_series(1,4) g$$
+-- CREATE FUNCTION
+
+> INSERT INTO o62 SELECT i FROM four, LATERAL sixth(i) WHERE i < 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> CREATE TABLE n62 AS SELECT i FROM four, LATERAL sixth(i) WHERE i < 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> UPDATE four SET i = i FROM sixth(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> DELETE FROM four USING sixth_d(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth_d" statement 1
+
+> SELECT count(*) FROM sixth(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> SELECT count(*) FROM four, LATERAL sixth(i)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> SELECT i, (SELECT count(*) FROM sixth(i)) FROM four
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth" statement 1
+
+> SELECT i FROM four WHERE EXISTS (SELECT FROM sixth_d(i))
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth_d" statement 1
+
+> SELECT count(*) FROM sixth_d(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "sixth_d" statement 1
+
+> SELECT p FROM two(2)
+ERROR 22012: division by zero
+CONTEXT: SQL function "two" statement 1
+
+> SELECT count(*) FROM (SELECT p FROM two(9) LIMIT 1) x
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM o62
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM four
+count:int8
+4
+-- SELECT 1
+
+> SELECT to_regclass('n62')
+to_regclass:regclass
+NULL
+-- SELECT 1
+
+> SELECT count(*) FROM sixth_s(2)
+count:int8
+4
+-- SELECT 1
+
+> INSERT INTO o62 SELECT i FROM four, LATERAL sixth_s(i) WHERE i < 3
+-- INSERT 0 8
+
+> SELECT count(*) FROM o62
+count:int8
+8
+-- SELECT 1
+
+> SELECT i, (SELECT count(*) FROM sixth_s(i)) FROM four
+i:int4 | count:int8
+1 | 4
+2 | 4
+3 | 4
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM sixth_s(2)
+ERROR 22012: division by zero
+
 > SET client_min_messages = error
 -- SET
 
