@@ -50486,3 +50486,8 @@ Golden `plpgsql_values_that_do_not_fit`.
 
 `table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored the values after the lost column one place off. That was so before the conversion through text for some ways through a variable, and with it for more of them, which had raised 42846 or 42804.
 Rows stored that way stay as they are: for a release note. Golden `plpgsql_lost_column`.
+
+The row a trigger returns is compared with the table's types, column by column (`row_mismatch`, as for a function that returns a composite type). Only the number of columns was: `RETURN ROW('x'::text, 5)` put text into an integer column, and a value too long into a varchar(n), on any table.
+For a release note: such a trigger fails now with 42804, as in 18.6, also for a bigint in an integer column or a varchar without its length.
+Open, older: `r := NEW` where there is no NEW (a DELETE, a statement's trigger), then `r.a := 1`: 55000 in 18.6, nothing here. Golden `plpgsql_trigger_returns`.
+For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
