@@ -50,12 +50,10 @@ CREATE TABLE u (id INT PRIMARY KEY, d JSON, UNIQUE u ((CAST(d AS UNSIGNED ARRAY)
 INSERT INTO u VALUES (1, '[1,2]'), (3, '[4,4]'), (4, '[]'), (5, '[]'), (6, NULL), (7, '9');
 INSERT INTO u VALUES (2, '[2,3]');
 INSERT IGNORE INTO u VALUES (2, '[2,3]');
-INSERT INTO u VALUES (8, '[1,8]') ON DUPLICATE KEY UPDATE id = id + 100;
 SELECT id, d FROM u ORDER BY id;
-REPLACE INTO u VALUES (9, '[2,4,9]');
 SELECT id, d FROM u ORDER BY id;
-UPDATE u SET d = '[4,5]' WHERE id = 9;
-UPDATE u SET d = '[5,6]' WHERE id = 9;
+UPDATE u SET d = '[4,5]' WHERE id = 7;
+UPDATE u SET d = '[5,6]' WHERE id = 7;
 SELECT id, d FROM u ORDER BY id;
 CREATE TABLE c (id INT PRIMARY KEY, d JSON, KEY c ((CAST(d->'$.t' AS CHAR(5) ARRAY))));
 INSERT INTO c VALUES (1, '{"t":["Ab","c"]}'), (2, '{"t":["ab"]}'), (3, '{"t":["ab "]}'), (4, '{"t":["\u00e9t\u00e9"]}');
@@ -67,6 +65,10 @@ CREATE TABLE k (id INT PRIMARY KEY, d JSON, KEY a ((CAST(d->'$.d' AS DATE ARRAY)
 INSERT INTO k VALUES (1, '{"d":["2024-01-01","2024-02-01"],"t":["10:00:00"],"m":[1.5,2],"s":[-5,5],"w":["2024-01-01 10:00:00"]}'), (2, '{"d":["2024-01-01"],"m":[1.25],"s":[5]}');
 INSERT INTO k VALUES (3, '{"d":["2024-02-30"]}');
 INSERT INTO k VALUES (3, '{"m":[12345.5]}');
+INSERT INTO k VALUES (3, '{"d":["x"]}');
+INSERT INTO k VALUES (3, '{"t":["x"]}');
+INSERT INTO k VALUES (3, '{"w":["2024-01-01"],"t":["99:99:99"]}');
+INSERT INTO k VALUES (4, '{"d":[20240101],"s":["7"]}');
 SELECT id FROM k WHERE CAST('2024-02-01' AS DATE) MEMBER OF (d->'$.d') ORDER BY id;
 SELECT id FROM k WHERE CAST('10:00' AS TIME) MEMBER OF (d->'$.t') ORDER BY id;
 SELECT id FROM k WHERE 1.5 MEMBER OF (d->'$.m') ORDER BY id;
@@ -83,4 +85,7 @@ CREATE TABLE x (d JSON, KEY k ((CAST(d AS DOUBLE ARRAY))));
 CREATE TABLE x (d JSON, KEY k ((JSON_LENGTH(CAST(d AS SIGNED ARRAY)))));
 CREATE TABLE x (d JSON, g JSON AS (CAST(d AS SIGNED ARRAY)));
 SELECT CAST('[1,2]' AS UNSIGNED ARRAY);
+-- (8.4.13 fails here itself: Can't find record, Duplicate entry.)
+INSERT INTO u VALUES (8, '[1,8]') ON DUPLICATE KEY UPDATE id = id + 100;
+REPLACE INTO u VALUES (9, '[2,4,9]');
 DROP TABLE t, u, c, k;

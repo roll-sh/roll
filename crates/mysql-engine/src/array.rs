@@ -99,6 +99,7 @@ impl Elements {
         if made.is_null() || env.warnings.count > 0 {
             return Err(match env.warnings.kept.first().map(|w| w.code) {
                 Some(1264 | 1690) => outside(),
+                _ if self.ty.is_temporal() && matches!(j, Json::String(_)) => Error::new(3751, format!("Data truncated for functional index '{}' at row {}", self.index, env.row.max(1))),
                 _ if self.ty.is_string() && !made.is_null() => long(),
                 _ => invalid(),
             });

@@ -454,7 +454,11 @@ impl Printer<'_> {
                     self.string(zone);
                 }
                 self.put(" as ");
-                self.cast_type(ty, "charset");
+                match ty {
+                    // (With a space, and only there.)
+                    CastType::Decimal { precision, scale } if *array => self.put(&format!("decimal({}, {})", precision.unwrap_or(10), scale.unwrap_or(0))),
+                    _ => self.cast_type(ty, "charset"),
+                }
                 self.put(if *array { " array)" } else { ")" });
             }
             ExprKind::ConvertUsing { expr, charset } => {

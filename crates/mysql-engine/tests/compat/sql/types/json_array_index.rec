@@ -1,0 +1,336 @@
+>>> c7a2370d s1 CREATE TABLE t (id INT PRIMARY KEY, d JSON, n INT, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))
+  ok 0
+>>> 053e0a5b s1 INSERT INTO t VALUES (1, '{"z":[1,2,3]}', 1), (2, '{"z":[3,4,4]}', 1), (3, '{"z":[]}', 1), (5, '{"z"
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> 64d5be72 s1 INSERT INTO t VALUES (4, '{"z":null}', 1)
+  error 3903 22018 Invalid JSON value for CAST for functional index 'z'.
+>>> 704476ab s1 INSERT INTO t VALUES (4, '{"z":["x"]}', 1)
+  error 3903 22018 Invalid JSON value for CAST for functional index 'z'.
+>>> ef948eb1 s1 INSERT INTO t VALUES (4, '{"z":[-1]}', 1)
+  error 3752 22003 Value is out of range for functional index 'z' at row 1
+>>> 096511b3 s1 INSERT INTO t VALUES (4, '{"z":[18446744073709551616]}', 1)
+  error 3904 22003 Out of range JSON value for CAST for functional index 'z'.
+>>> ac24982c s1 INSERT INTO t VALUES (4, '{"z":[[1,2]]}', 1)
+  error 3908 HY000 Cannot store an array or an object in a scalar key part of the index 'z'.
+>>> 791fea10 s1 INSERT INTO t VALUES (4, '{"z":[1,{"a":1}]}', 1)
+  error 3908 HY000 Cannot store an array or an object in a scalar key part of the index 'z'.
+>>> 833571ab s1 INSERT INTO t VALUES (4, '{"z":{"a":1}}', 1)
+  error 1235 42000 This version of MySQL doesn't yet support 'CAST-ing JSON OBJECT type to array'
+>>> f9771d46 s1 UPDATE t SET d = '{"z":["x"]}' WHERE id = 1
+  error 3903 22018 Invalid JSON value for CAST for functional index 'z'.
+>>> c2f2da3b s1 SHOW CREATE TABLE t
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t | CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `d` json DEFAULT NULL,\n  `n` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `z` ((cast(json_extract(`d`,_utf8mb4'$.z') as unsigned array)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> f782cd9c s1 SELECT index_name, seq_in_index, column_name, expression, nullable FROM information_schema.statistic
+# INDEX_NAME var_string(256) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# EXPRESSION blob(4294967295) charset 255 blob binary
+# NULLABLE var_string(12) charset 255 not_null
+  = INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | EXPRESSION | NULLABLE
+  PRIMARY | 1 | id | \N | 
+  z | 1 | \N | cast(json_extract(`d`,_utf8mb4\\'$.z\\') as unsigned array) | YES
+  rows 2
+>>> bb91aecc s1 SELECT id FROM t WHERE 3 MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  9
+  rows 3
+>>> e91b058c s1 SELECT id FROM t WHERE 18446744073709551615 MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  16
+  rows 1
+>>> deab24c1 s1 SELECT id FROM t WHERE -1 MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 303f0b3a s1 SELECT id FROM t WHERE 7 MEMBER OF (d->'$.z') OR 4 MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  5
+  rows 2
+>>> 71fbb7cf s1 SELECT id FROM t WHERE 3 MEMBER OF (d->'$.z') AND n = 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> c9867073 s1 SELECT id FROM t WHERE JSON_CONTAINS(d->'$.z', '[3,4]') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 768f2ae2 s1 SELECT id FROM t WHERE JSON_CONTAINS(d->'$.z', CAST('[3,4,5]' AS JSON)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 870e770f s1 SELECT id FROM t WHERE JSON_CONTAINS(d->'$.z', '[7]') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> 7756a517 s1 SELECT id FROM t WHERE JSON_CONTAINS(d->'$.z', '7') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  rows 1
+>>> 642e5c30 s1 SELECT id FROM t WHERE JSON_CONTAINS(d, '3', '$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  9
+  rows 3
+>>> fa7f52fe s1 SELECT id FROM t WHERE JSON_OVERLAPS(d->'$.z', '[1,3,7]') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  5
+  9
+  rows 4
+>>> 1d7eb72a s1 SELECT id FROM t WHERE JSON_OVERLAPS('[4,3]', d->'$.z') ORDER BY id DESC LIMIT 2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  9
+  2
+  rows 2
+>>> 54e985b8 s1 SELECT COUNT(*), SUM(n) FROM t WHERE JSON_OVERLAPS(d->'$.z', '[1,2,3,4]')
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(n) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(n)
+  3 | 4
+  rows 1
+>>> 66f19b29 s1 SELECT a.id, b.id FROM t a JOIN t b ON 3 MEMBER OF (b.d->'$.z') WHERE 7 MEMBER OF (a.d->'$.z') ORDER
+# id long(11) charset 63 not_null no_default_value from test.a (t.id)
+# id long(11) charset 63 not_null no_default_value from test.b (t.id)
+  = id | id
+  5 | 1
+  5 | 2
+  5 | 9
+  rows 3
+>>> c7b7bc78 s1 SELECT id FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.id = x.id AND 3 MEMBER OF (y.d->'$.z')) O
+# id long(11) charset 63 not_null no_default_value from test.x (t.id)
+  = id
+  1
+  2
+  9
+  rows 3
+>>> be536281 s1 SELECT id FROM t WHERE ? MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  9
+  rows 3
+>>> d7fd8d2e s1 SELECT id FROM t WHERE JSON_OVERLAPS(d->'$.z', ?) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  5
+  rows 2
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> c05fd41b s1 UPDATE t SET d = JSON_SET(d, '$.z', CAST('[3,8,9]' AS JSON)) WHERE 1 MEMBER OF (d->'$.z')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 360820af s1 DELETE FROM t WHERE 4 MEMBER OF (d->'$.z')
+  ok 1
+>>> 49027bc5 s1 INSERT INTO t VALUES (20, '{"z":[3,8]}', 4)
+  ok 1
+>>> 38950db8 s1 SELECT id FROM t WHERE JSON_OVERLAPS(d->'$.z', '[1,3,4,8,9]') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  9
+  20
+  rows 3
+>>> 31a4aa4e s1 SELECT id FROM t WHERE 1 MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 39950f4b s1 SELECT id FROM t WHERE JSON_OVERLAPS(d->'$.z', '[1,3,4,8,9]') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  9
+  rows 3
+>>> e458066e s1 ALTER TABLE t ADD KEY nz (n, (CAST(d->'$.z' AS UNSIGNED ARRAY)), id)
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> cc8a7365 s1 SELECT id FROM t WHERE n = 1 AND 3 MEMBER OF (d->'$.z') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 9a986792 s1 SELECT id FROM t FORCE INDEX (nz) WHERE n = 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  14
+  15
+  16
+  rows 3
+>>> 312a8f2d s1 SELECT n, COUNT(*) FROM t FORCE INDEX (nz) GROUP BY n ORDER BY n
+# n long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = n | COUNT(*)
+  1 | 3
+  2 | 3
+  3 | 3
+  rows 3
+>>> 117a501e s1 ALTER TABLE t ADD KEY bad ((CAST(d->'$.z' AS CHAR(2) ARRAY)))
+  error 3907 22001 Data too long for functional index 'bad'.
+>>> 379fbb9d s1 ALTER TABLE t DROP COLUMN d
+  error 3837 HY000 Column 'd' has a functional index dependency and cannot be dropped or renamed.
+>>> c5c7418a s1 ALTER TABLE t DROP KEY z, DROP KEY nz
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c1f2d8a8 s1 SHOW CREATE TABLE t
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t | CREATE TABLE `t` (\n  `id` int NOT NULL,\n  `d` json DEFAULT NULL,\n  `n` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 76f3f699 s1 CREATE TABLE u (id INT PRIMARY KEY, d JSON, UNIQUE u ((CAST(d AS UNSIGNED ARRAY))))
+  ok 0
+>>> 05086659 s1 INSERT INTO u VALUES (1, '[1,2]'), (3, '[4,4]'), (4, '[]'), (5, '[]'), (6, NULL), (7, '9')
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 8176017e s1 INSERT INTO u VALUES (2, '[2,3]')
+  error 1062 23000 Duplicate entry '[2, 3]' for key 'u.u'
+>>> 7787bd46 s1 INSERT IGNORE INTO u VALUES (2, '[2,3]')
+  ok 0
+  warning 1062 Duplicate entry '[2, 3]' for key 'u.u'
+>>> 03133a61 s1 INSERT INTO u VALUES (8, '[1,8]') ON DUPLICATE KEY UPDATE id = id + 100
+  error 1032 HY000 Can't find record in 'u'
+>>> 264f8d44 s1 SELECT id, d FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d json(4294967295) charset 63 blob binary from test.u
+  = id | d
+  1 | [1, 2]
+  3 | [4, 4]
+  4 | []
+  5 | []
+  6 | \N
+  7 | 9
+  rows 6
+>>> 8362d276 s1 REPLACE INTO u VALUES (9, '[2,4,9]')
+  error 1062 23000 Duplicate entry '[2, 4, 9' for key 'u.u'
+>>> 274f8ed7 s1 SELECT id, d FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d json(4294967295) charset 63 blob binary from test.u
+  = id | d
+  1 | [1, 2]
+  3 | [4, 4]
+  4 | []
+  5 | []
+  6 | \N
+  7 | 9
+  rows 6
+>>> 6043ae4c s1 UPDATE u SET d = '[4,5]' WHERE id = 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 849c4a2a s1 UPDATE u SET d = '[5,6]' WHERE id = 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 284f906a s1 SELECT id, d FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d json(4294967295) charset 63 blob binary from test.u
+  = id | d
+  1 | [1, 2]
+  3 | [4, 4]
+  4 | []
+  5 | []
+  6 | \N
+  7 | 9
+  rows 6
+>>> 24a4a0f9 s1 CREATE TABLE c (id INT PRIMARY KEY, d JSON, KEY c ((CAST(d->'$.t' AS CHAR(5) ARRAY))))
+  ok 0
+>>> d6bc8252 s1 INSERT INTO c VALUES (1, '{"t":["Ab","c"]}'), (2, '{"t":["ab"]}'), (3, '{"t":["ab "]}'), (4, '{"t":[
+  error 3907 22001 Data too long for functional index 'c'.
+>>> 22bc7800 s1 INSERT INTO c VALUES (5, '{"t":["toolong"]}')
+  error 3907 22001 Data too long for functional index 'c'.
+>>> 31227699 s1 SELECT id FROM c WHERE 'ab' MEMBER OF (d->'$.t') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  rows 0
+>>> 654f5a12 s1 SELECT id FROM c WHERE 'été' MEMBER OF (d->'$.t') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  rows 0
+>>> 22a8130a s1 SELECT id FROM c WHERE JSON_OVERLAPS(d->'$.t', '["Ab","ab "]') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+  = id
+  rows 0
+>>> 35c6a9b9 s1 CREATE TABLE k (id INT PRIMARY KEY, d JSON, KEY a ((CAST(d->'$.d' AS DATE ARRAY))), KEY b ((CAST(d->
+  ok 0
+>>> 6705b0cf s1 INSERT INTO k VALUES (1, '{"d":["2024-01-01","2024-02-01"],"t":["10:00:00"],"m":[1.5,2],"s":[-5,5],"
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fb0230b3 s1 INSERT INTO k VALUES (3, '{"d":["2024-02-30"]}')
+  error 3751 01000 Data truncated for functional index 'a' at row 1
+>>> 871e862b s1 INSERT INTO k VALUES (3, '{"m":[12345.5]}')
+  error 3752 22003 Value is out of range for functional index 'c' at row 1
+>>> 5449053f s1 SELECT id FROM k WHERE CAST('2024-02-01' AS DATE) MEMBER OF (d->'$.d') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> ac9ebcbe s1 SELECT id FROM k WHERE CAST('10:00' AS TIME) MEMBER OF (d->'$.t') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> 29613453 s1 SELECT id FROM k WHERE 1.5 MEMBER OF (d->'$.m') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> c474ef77 s1 SELECT id FROM k WHERE 2 MEMBER OF (d->'$.m') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> a730bb90 s1 SELECT id FROM k WHERE JSON_CONTAINS(d->'$.m', '1.25') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  rows 1
+>>> 0fc915e3 s1 SELECT id FROM k WHERE -5 MEMBER OF (d->'$.s') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> dfd96703 s1 SELECT id FROM k WHERE CAST('2024-01-01 10:00:00' AS DATETIME) MEMBER OF (d->'$.w') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> 22762aba s1 SHOW CREATE TABLE k
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  k | CREATE TABLE `k` (\n  `id` int NOT NULL,\n  `d` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `a` ((cast(json_extract(`d`,_utf8mb4'$.d') as date array))),\n  KEY `b` ((cast(json_extract(`d`,_utf8mb4'$.t') as time array))),\n  KEY `c` ((cast(json_extract(`d`,_utf8mb4'$.m') as decimal(6, 2) array))),\n  KEY `s` ((cast(json_extract(`d`,_utf8mb4'$.s') as signed array))),\n  KEY `w` ((cast(json_extract(`d`,_utf8mb4'$.w') as datetime array)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 9878dc39 s1 CREATE TABLE x (d JSON, KEY k ((CAST(d AS SIGNED ARRAY)), (CAST(d AS UNSIGNED ARRAY))))
+  error 1235 42000 This version of MySQL doesn't yet support 'more than one multi-valued key part per index'
+>>> 07f4c983 s1 CREATE TABLE x (d JSON, KEY k ((CAST(d AS SIGNED ARRAY)) DESC))
+  error 1221 HY000 Incorrect usage of multi-valued index and explicit index order
+>>> ed946f6b s1 CREATE TABLE x (d JSON, PRIMARY KEY ((CAST(d AS SIGNED ARRAY))))
+  error 3756 HY000 The primary key cannot be a functional index
+>>> 71b7471a s1 CREATE TABLE x (d JSON, KEY k ((CAST(d AS CHAR ARRAY))))
+  error 1235 42000 This version of MySQL doesn't yet support 'CAST-ing data to array of char/binary BLOBs'
+>>> c9a79853 s1 CREATE TABLE x (d JSON, KEY k ((CAST(d AS DOUBLE ARRAY))))
+  error 1235 42000 This version of MySQL doesn't yet support 'CAST-ing data to array of DOUBLE'
+>>> 3eeef9d2 s1 CREATE TABLE x (d JSON, KEY k ((JSON_LENGTH(CAST(d AS SIGNED ARRAY)))))
+  error 1235 42000 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+>>> 85568728 s1 CREATE TABLE x (d JSON, g JSON AS (CAST(d AS SIGNED ARRAY)))
+  error 1235 42000 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+>>> e0efc6b9 s1 SELECT CAST('[1,2]' AS UNSIGNED ARRAY)
+  error 1235 42000 This version of MySQL doesn't yet support 'Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions'
+>>> 168b1966 s1 DROP TABLE t, u, c, k
+  ok 0

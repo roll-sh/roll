@@ -2476,6 +2476,57 @@ async fn an_index_over_a_json_array_finds_its_elements() {
     assert!(wrong.is_empty() && twice.starts_with("1062 Duplicate entry") && moved.ends_with("3\n4\n5\n6\n101") && day == "1", "{wrong}{twice}\n{moved}\n{day}");
 }
 
+/// Whatever is done to its rows, an index over arrays finds whom the documents say, in and out of the transaction that
+/// does it, and CHECK TABLE finds nothing wrong. A few hundred changes by chance, the same each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_over_arrays_keeps_up_with_any_change() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))), KEY nz (n, (CAST(d->'$.z' AS UNSIGNED ARRAY))))").await;
+    let mut seed = 20_261_228u64;
+    let mut any = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    let (mut wrong, mut open) = (String::new(), false);
+    for step in 0..400 {
+        let id = any(30);
+        let array = (0..any(5)).map(|_| any(8).to_string()).collect::<Vec<_>>().join(",");
+        let doc = match any(8) { 0 => "NULL".into(), 1 => "'{}'".into(), 2 => format!("'{{\"z\":{}}}'", any(8)), _ => format!("'{{\"z\":[{array}]}}'") };
+        let sql = match any(12) {
+            0..=3 => format!("REPLACE INTO t VALUES ({id}, {}, {doc})", any(3)),
+            4 | 5 => format!("UPDATE t SET d = {doc} WHERE id = {id}"),
+            6 => format!("UPDATE t SET n = {}, d = {doc} WHERE {} MEMBER OF (d->'$.z')", any(3), any(8)),
+            7 => format!("DELETE FROM t WHERE {} MEMBER OF (d->'$.z')", any(8)),
+            8 => format!("UPDATE IGNORE t SET id = {} WHERE id = {id}", any(30)),
+            9 => format!("INSERT INTO t VALUES ({id}, 1, {doc}) ON DUPLICATE KEY UPDATE d = VALUES(d)"),
+            10 if open => { open = false; if any(2) == 0 { "ROLLBACK".into() } else { "COMMIT".into() } }
+            10 => { open = true; "BEGIN".into() }
+            _ if open => "SAVEPOINT a; DELETE FROM t WHERE id > 15; ROLLBACK TO a".into(),
+            _ => format!("DELETE FROM t WHERE id = {id}"),
+        };
+        let said = c.run(&sql).await;
+        if said.lines().any(|l| !l.starts_with("ok ")) {
+            wrong += &format!("{step}: {sql}: {said}\n");
+        }
+        let (x, y) = (any(8), any(8));
+        for at in [format!("{x} MEMBER OF (d->'$.z')"), format!("JSON_OVERLAPS(d->'$.z', '[{x},{y}]')"), format!("JSON_CONTAINS(d->'$.z', '[{x},{y}]')"), format!("n = 1 AND JSON_OVERLAPS(d->'$.z', '[{x},{y}]')")] {
+            let ask = |hint: &str| format!("SELECT id FROM t {hint} WHERE {at} ORDER BY id");
+            // (Without it the row's elements are read from the row, all rows one after the other.)
+            for who in [&mut c, &mut other] {
+                let (by, without) = (who.run(&ask("FORCE INDEX (z, nz)")).await, who.run(&ask("USE INDEX ()")).await);
+                if by != without {
+                    wrong += &format!("{step}: after {sql}: {at}: {by:?}, not {without:?}\n");
+                }
+            }
+        }
+        assert!(wrong.len() < 2000, "{wrong}");
+    }
+    c.run("COMMIT").await;
+    let checked = c.run("CHECK TABLE t").await;
+    assert!(wrong.is_empty() && checked.contains("|OK"), "{wrong}{checked}");
+}
+
 /// CASE, IF and NULLIF make a text of an ENUM, and its position where a number is asked for; others only the text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chosen_enum_is_its_position_beside_a_number() {
