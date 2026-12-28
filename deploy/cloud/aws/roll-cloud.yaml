@@ -12,6 +12,8 @@ Metadata:
         Parameters: [ImageTag]
       - Label: { default: Fleet }
         Parameters: [Nodes, MaxNodes, InstanceType, InstanceType2, InstanceType3, OnDemandInstances, OnDemandAbovePercent, MinInstances, MaxInstances, DesiredInstances, NodeCpu, NodeMemory, DiskGiB]
+      - Label: { default: Products }
+        Parameters: [Sqlite, SqliteTrial]
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
@@ -85,6 +87,20 @@ Parameters:
     Type: Number
     Default: 2560
     Description: MiB reserved for rolld per node (soft; a t4g.medium registers about 3800).
+  Sqlite:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back). It
+      needs instances with 8 GB: rolld doesn't start with it on less, and the rule below refuses it.
+  SqliteTrial:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With Sqlite: only roll's admins have roll sqlite, and to everybody else it's a product that's
+      off. "false" opens it to everybody.
   DiskGiB:
     Type: Number
     Default: 30
@@ -286,7 +302,21 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
 
+Rules:
+  # A node that is too small doesn't start with roll sqlite, and then no node does.
+  SqliteNeedsLargeNodes:
+    RuleCondition: !Equals [!Ref Sqlite, "true"]
+    Assertions:
+      - Assert: { "Fn::Contains": [[t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType] }
+        AssertDescription: Sqlite needs an InstanceType with at least 8 GB of memory.
+      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType2] }
+        AssertDescription: Sqlite needs an InstanceType2 with at least 8 GB of memory, or none.
+      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType3] }
+        AssertDescription: Sqlite needs an InstanceType3 with at least 8 GB of memory, or none.
+
 Conditions:
+  HasSqlite: !Equals [!Ref Sqlite, "true"]
+  TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
   Bootstrapped: !Not [!Equals [!Ref ImageTag, none]]
   HasType2: !Not [!Equals [!Ref InstanceType2, ""]]
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
@@ -1012,6 +1042,13 @@ Resources:
             Status: Enabled
             Prefix: fleet/
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # roll sqlite sends large layers in parts, and a node that is killed in the middle leaves
+          # parts that nothing lists and everybody pays for (docs/databases/production-bucket.md).
+          # Never without the prefix: customers of roll storage hold uploads open in this bucket.
+          - Id: sqlite-uploads-1-day
+            Status: Enabled
+            Prefix: dblog/t/sqlite/
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
       PublicAccessBlockConfiguration:
@@ -1893,7 +1930,12 @@ Resources:
             # The most kept builds hold, the whole fleet's (they're in the bucket, every
             # project's): past it the project holding the most loses its oldest first.
             - { Name: ROLL_PREVIEWS_IMAGES_MAX_GB, Value: "200" }
-            - { Name: ROLL_PRODUCTS, Value: "postgres,redis,streams,tasks,storage,nosql,queues,code,search" }
+            - Name: ROLL_PRODUCTS
+              Value: !If
+                - HasSqlite
+                - postgres,redis,streams,tasks,storage,nosql,queues,code,search,sqlite
+                - postgres,redis,streams,tasks,storage,nosql,queues,code,search
+            - !If [TriesSqlite, { Name: ROLL_SQLITE_TRIAL, Value: "1" }, !Ref AWS::NoValue]
             # Postgres runs on roll's own engine, the build crates/rolld/src/pg-engine.json names
             # (docs/cloud/README.md, "Postgres on the fleet"), at most 512 MB a database (2 CU).
             # For roll's admins alone until the engine is ready for customers.
