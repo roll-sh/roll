@@ -1592,7 +1592,7 @@ impl Search<'_, '_, '_> {
         if let (Plan::Join { cond, .. }, false) = (&mut sub, conds.is_empty()) {
             *cond = Some(if conds.len() == 1 { conds.into_iter().next().unwrap() } else { Expr::And(conds) });
         }
-        let need: Vec<bool> = layout.iter().map(|&g| self.needed_above(g, set)).collect();
+        let need: Vec<bool> = layout.iter().map(|&g| self.given_by(g, set)).collect();
         let planned = {
             let _alt = super::super::FlagScope::set(&self.pl.pw_alt, true);
             self.pl.plan_joins_with(&mut sub, &need, None, &[])
