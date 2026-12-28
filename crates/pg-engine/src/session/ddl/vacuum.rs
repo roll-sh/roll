@@ -1612,6 +1612,7 @@ impl Ddl<'_, '_> {
 
     /// Rewrite a table in the order of one of its indexes, which becomes its clustered one.
     fn cluster_rel(&mut self, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
+        self.not_in_use(t.oid, "CLUSTER", &t.name)?;
         self.as_owner(t.owner, |d| d.cluster_rel_inner(t, ix, verbose))?;
         // (finish_heap_swap's reindex_relation opens the table again with ShareLock: a lock
         // the transaction holds besides its AccessExclusiveLock, pg_locks shows it.)
