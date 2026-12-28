@@ -494,13 +494,11 @@ impl Binder<'_> {
             self.says(n, &ty);
             return Ok(e);
         }
-        self.types.kept = to.is_string() && is_sum(e);
+        self.types.kept = is_sum(e);
         let bound = self.expr_as(e, to);
         self.types.kept = false;
         let mut bound = bound?;
-        if to.is_string() {
-            typing::with_its_digits(&mut bound);
-        }
+        typing::with_its_digits(&mut bound);
         Ok(bound)
     }
 }

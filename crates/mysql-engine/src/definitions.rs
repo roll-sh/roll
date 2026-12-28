@@ -341,7 +341,9 @@ impl Session {
                 self.engine.has_room(&table.name)?;
                 let mut env = self.env();
                 env.writing = true;
-                Some(apart(|| self.bind_query(&env, params, q)).await?)
+                let mut plan = apart(|| self.bind_query(&env, params, q)).await?;
+                plan.goes_into_columns(plan.columns.len());
+                Some(plan)
             }
             None => None,
         };

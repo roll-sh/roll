@@ -200,7 +200,7 @@ fn hands_on_from(name: &str) -> Option<usize> {
     }
 }
 
-/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own, and so have columns and aggregates.)
+/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own.)
 fn hands_on(e: &mut Expr) -> bool {
     if e.ty.kind != Kind::Decimal {
         return false;
@@ -209,8 +209,8 @@ fn hands_on(e: &mut Expr) -> bool {
         crate::walk::deeper(|| hands_on(e));
     };
     match &mut e.kind {
-        // (One that was calculated here already: `Typing::kept`.)
-        ExprKind::Const(_) => {}
+        // (A constant may have been calculated here already: `Typing::kept`. A slot has what somebody else calculated.)
+        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) => {}
         ExprKind::Call { function, args } => {
             let Some(from) = hands_on_from(function.0.name()) else { return false };
             Arc::make_mut(&mut function.0).kept = true;

@@ -560,7 +560,9 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 - What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
   the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
 - `SET column = ?` stores what was sent, as a literal would be stored.
-- A DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
+- What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
+  stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
+- So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
   `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT), a UNION's column and a derived table's have those of
   the type.
 - A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
