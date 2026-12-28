@@ -50539,3 +50539,17 @@ Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST 
 `WHERE v = 1 AND v = 1 AND nextval('s') > 6` (or `v = k AND k = 1 AND ..`) asked nextval of every row, `v = 1` after it, and gave other rows than 18.6: the class's clauses (`ec_scan_constants`) are put behind the others, and the
 conditions had been sorted before. They are sorted again when a class made some (`order_restrictions`, order_qual_clauses). Older, on tables with and without a policy. Found by agent 373. Golden `a368_class_clause_order`.
 **Open**, older: `EXISTS (.. WHERE .. AND nextval('s') > 6)` is a hash semi join here; 18.6 keeps it a SubPlan (convert_EXISTS_sublink_to_join refuses a volatile WHERE).
+
+## The join of an IN's correlated sub-select is ordered with the others (agent 368, cand/a368-49, 2026-12-28)
+
+`b.x IN (SELECT DISTINCT c.s FROM c WHERE c.x = b.id)` beside `a JOIN b ON a.x <> b.x` (or with GROUP BY, LIMIT, a set operation, windows: `any_join_lateral`'s LATERAL "ANY_subquery") was joined
+after a x b, once a joined row: 6 s where 18.6 takes 0.06 s (joins b with it first). Found by random queries, area classes. `sql/paths`:
+- `outerjoins::walk` takes such a semi join into its group (`any_subquery`; it was the one of a single row only), also beside one item alone.
+- The comparison is moved into the sub-select as it is bound: what it reads of the left side is added to the semi join's clauses, so min_lefthand is b, not all of the left side.
+- `unique_any`: distinct (rel_is_distinct_for) on what the moved equalities compare: an inner join. The built-in `=` of the two types on the bare column only: not a user's, nor under a nondeterministic
+  collation, nor of text relabeled bpchar.
+- No Memoize over a LATERAL item under a semi or anti join (get_memoize_path), as over a scan.
+- What was moved into the sub-select has a semi join's selectivity in that join's size and in its cost (`moved_sel`, `semi_factors`: outer_selec beside norm_selec), not an inner join's.
+**Left**, plans dearer than 18.6's: the same IN over the nullable side of a LEFT JOIN (18.6 makes it an inner join first: the comparison is strict); an EXISTS around it (18.6: a hash semi join with a SubPlan); a sub-select
+of one MIN or MAX that reads a value from further out stays a SubPlan; a join to a sub-select's output without statistics (`= ANY (SELECT count(*) ..)`) counts 200 values, 18.6 its rows if fewer: other estimates,
+so the same joins in another order (older, FROM sub-selects too). Golden a368_lateral_in_order.
