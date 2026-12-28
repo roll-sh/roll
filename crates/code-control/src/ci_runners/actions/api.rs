@@ -21,6 +21,7 @@ type S = State<Arc<Code>>;
 pub fn routes(code: &Arc<Code>) -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/owners/{owner}/ci/actions", get(show).put(set))
+        .route("/v1/code/repos/{owner}/{repo}/ci/actions", get(of_repo).post(move_repo))
         .route("/v1/code/ci/actions/machines/{machine}/task", post(task))
         .route("/v1/code/ci/actions/machines/{machine}/done", post(done))
         .merge(super::cache::routes(code))
@@ -109,22 +110,50 @@ async fn set(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b):
     if on && chosen.account_type.as_deref() == Some("User") {
         return Err(Error::Conflict(format!("{} is a personal account on GitHub, which can't share runners between its repositories: GitHub allows that for organisations", chosen.account)));
     }
-    let by = caller.identity().unwrap_or_else(|| "someone".into());
-    code.db.write(|c| {
-        let changed = match on {
-            true => {
-                store::turn_on(c, chosen.installation_id, &o.id, &by)?;
-                true
+    if on {
+        turn_on(&code, &o.id, &chosen, &caller)?;
+    } else {
+        let by = by(&caller);
+        code.db.write(|c| {
+            if store::turn_off(c, chosen.installation_id, &o.id)? {
+                audit(c, &o.id, &chosen, &by, "ci.actions_off")?;
             }
-            false => store::turn_off(c, chosen.installation_id, &o.id)?,
-        };
-        if changed {
-            let what = if on { "ci.actions_on" } else { "ci.actions_off" };
-            crate::bots::audit(c, &o.id, None, &by, what, &json!({ "installation_id": chosen.installation_id, "account": chosen.account }))?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
     view(&code, &o.id).await.map(Json)
+}
+
+fn by(caller: &Caller) -> String {
+    caller.identity().unwrap_or_else(|| "someone".into())
+}
+
+fn audit(c: &code_sql::Conn<'_>, owner_id: &str, b: &bindings::Binding, by: &str, what: &str) -> code_sql::Result<()> {
+    crate::bots::audit(c, owner_id, None, by, what, &json!({ "installation_id": b.installation_id, "account": b.account }))?;
+    Ok(())
+}
+
+/// The organisation's jobs run on roll from now on. The caller manages the owner, and it's an organisation.
+pub(super) fn turn_on(code: &Code, owner_id: &str, b: &bindings::Binding, caller: &Caller) -> Result<()> {
+    let by = by(caller);
+    code.db.write(|c| {
+        store::turn_on(c, b.installation_id, owner_id, &by)?;
+        audit(c, owner_id, b, &by, "ci.actions_on")
+    })?;
+    Ok(())
+}
+
+/// `GET /v1/code/repos/{owner}/{repo}/ci/actions`: which of its GitHub Actions jobs can run on roll, and
+/// what's still needed for it.
+async fn of_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    code.actions_of_repo(&r, &caller).await.map(Json)
+}
+
+/// `POST /v1/code/repos/{owner}/{repo}/ci/actions`: the pull request that moves them, and the switch.
+async fn move_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    code.move_actions(&r, &caller).await.map(Json)
 }
 
 // ── a machine's own calls ──

@@ -300,8 +300,8 @@ impl Cluster {
     /// router: the vhost is asleep here) the vhost wakes and starts its routers. A lease taken
     /// for a queue that no longer exists is given up.
     fn kick(self: &Arc<Self>, key: &str) {
-        if let Some(r) = self.routers.read().get(key) {
-            let _ = r.ctl.send(Ctl::Retarget);
+        // (One that nobody hears any more was given up while it started.)
+        if self.routers.read().get(key).is_some_and(|r| r.ctl.send(Ctl::Retarget).is_ok()) {
             return;
         }
         let Some((vhost, name, _)) = parse_key(key) else { return };

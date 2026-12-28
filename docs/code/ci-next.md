@@ -41,7 +41,7 @@ You don't pay for work roll skipped, or for the runs roll makes to test its own 
 | A second break of `main` | gets its own item, culprit and revert while the first is open | [architecture.md](architecture.md) |
 | `[main] every` | the shortest time between runs on a green `main` | [architecture.md](architecture.md) |
 | roll's checks on roll's machines | small machines kept for a repo while it's busy, asleep when it isn't | [ci-hosted.md](ci-hosted.md) |
-| GitHub Actions on roll | `runs-on: roll`: one line, a fresh machine a job, caches beside it | [ci-actions.md](ci-actions.md) |
+| GitHub Actions on roll | one button on the CI page opens the pull request that says `runs-on: roll`; a fresh machine a job, caches beside it | [ci-actions.md](ci-actions.md) |
 | Prices and free minutes | $0.0012 a minute for 2 vCPU and 8 GB, free minutes on every plan, no limit on jobs at once on paid ones | [billing.md](../billing.md#ci-prices) |
 | Fair turns | when roll's machines are full, the account with the least running goes next | [ci-hosted.md](ci-hosted.md#when-rolls-machines-are-full) |
 | Many pushes at once | one run serves every push with the same files, a newer push stops the older one's, writes and what GitHub hears go together | [ci-hosted.md](ci-hosted.md#many-pushes-at-once) |
@@ -58,7 +58,7 @@ Each of these needs something only the owner can give.
 | | What | It needs |
 |---|---|---|
 | 1.1 | Turn on `ChecksWatched` and see a hosted check's second run come back "still valid" | a change to production on AWS |
-| 1.3 | Turn on roll's machines for checks and GitHub Actions | two machines keys, the servers' new version (its guest kernel, and CI [beside the sandboxes](ci-hosted.md#on-the-servers-the-sandboxes-run-on)), and the App's "Self-hosted runners" permission |
+| 1.3 | Turn on roll's machines for checks and GitHub Actions | two machines keys, the servers' new version (its guest kernel, and CI [beside the sandboxes](ci-hosted.md#on-the-servers-the-sandboxes-run-on)), and the App's "Self-hosted runners" and "Workflows" permissions |
 | 1.4 | The GitHub Actions cache | a bucket that doesn't charge for reads |
 | 5.4 | A speed benchmark against other runners | 1.3; every † source below read in full before it's quoted |
 | 6.3 | A `roll.toml` for roll itself, beside GitHub Actions, until both agree for two weeks | a decision to run it |
