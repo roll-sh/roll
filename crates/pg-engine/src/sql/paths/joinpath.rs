@@ -10770,6 +10770,11 @@ impl Planner<'_, '_> {
                 && matches!(&plan, Plan::Scan(sp) if plannable(sp))
             {
                 for (ci, q) in s.or_restrictions(i) {
+                    // (A PlaceHolderVar computed at it: its expression, over the scan's own columns.)
+                    let q = s.inline_phvs_by(&q, &|p| p.eval_at != set);
+                    if !q.columns().into_iter().all(|c| (off..off + n).contains(&c)) {
+                        continue;
+                    }
                     let local = q.shift_cols(-(off as isize));
                     let Plan::Scan(sp) = &plan else { break };
                     let Some(r) = self.rel(sp, &lread) else { break };
