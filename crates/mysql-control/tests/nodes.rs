@@ -245,6 +245,23 @@ async fn a_node_without_the_lease_answers_nothing() {
     assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
 }
 
+/// Begin a transaction on `c` that has a lock, and sees `n` rows in table `t`: a commit that storage doesn't have yet has
+/// some of them.
+async fn begin_with_a_lock(c: &mut Conn, t: &str, n: usize) {
+    let sees = async {
+        loop {
+            c.query_drop("BEGIN").await.unwrap();
+            c.query_drop(format!("SELECT a FROM {t} WHERE a = 99 FOR UPDATE")).await.unwrap();
+            if c.query::<i64, _>(format!("SELECT a FROM {t}")).await.unwrap().len() == n {
+                return;
+            }
+            c.query_drop("ROLLBACK").await.unwrap();
+            sleep(MS * 20).await;
+        }
+    };
+    timeout(MS * 15_000, sees).await.expect("the commit is made");
+}
+
 /// A lock may come from a commit that is still on its way to storage. Its transaction reads what that wrote, and hears
 /// how it ends only when it is stored. Until then nobody else is told of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -255,10 +272,7 @@ async fn a_commit_on_its_way_is_read_by_who_may_wait_for_it() {
     writes.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
     node.bucket.hold(Some("dblog/"));
     let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO t VALUES (2)").await });
-    sleep(MS * 300).await;
-    locks.query_drop("BEGIN").await.unwrap();
-    locks.query_drop("SELECT a FROM t WHERE a = 99 FOR UPDATE").await.unwrap();
-    assert_eq!(rows(&mut locks).await, [1, 2]);
+    begin_with_a_lock(&mut locks, "t", 2).await;
     assert_eq!(rows(&mut reads).await, [1]);
     let ends = tokio::spawn(async move { locks.query_drop("COMMIT").await });
     sleep(MS * 200).await;
@@ -292,6 +306,101 @@ async fn a_commit_is_told_only_once_it_is_stored() {
     .await
     .expect("the other node takes over");
     assert_eq!(rows(&mut c).await, [1]);
+}
+
+/// What a transaction with a lock read of a commit that is never stored: its node dies, or loses the database, in the
+/// milliseconds until then. However the client ends the transaction, it isn't told that all is well. And nobody hears of
+/// such a row from a statement by itself: that is answered when the commit is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_well_with_what_was_read_of_a_commit_that_is_lost() {
+    for dies in [true, false] {
+        let (_w, mut all, id, url) = pair(&format!("mysql_never_stored_{dies}")).await;
+        let at = owner(&all, &id).await;
+        let node = all[at].node.clone();
+        let mut writes = node.connect(&url).await.unwrap();
+        writes.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+        // (By its node and through the other one.)
+        let mut open = Vec::new();
+        for _ in 0..2 {
+            for m in [&all[at], &all[1 - at]] {
+                open.push(m.node.connect(&url).await.unwrap());
+            }
+        }
+        let (mut commits, mut rolls_back) = (node.connect(&url).await.unwrap(), node.connect(&url).await.unwrap());
+        let mut alone = node.connect(&url).await.unwrap();
+        all[at].bucket.hold(Some("dblog/"));
+        let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO t VALUES (2)").await });
+        for c in open.iter_mut().chain([&mut commits, &mut rolls_back]) {
+            begin_with_a_lock(c, "t", 2).await;
+        }
+        let waits = [
+            tokio::spawn(async move { commits.query_drop("COMMIT").await }),
+            tokio::spawn(async move { rolls_back.query_drop("ROLLBACK").await }),
+            tokio::spawn(async move { alone.query_drop("SELECT a FROM t WHERE a = 2 FOR UPDATE").await }),
+        ];
+        sleep(MS * 200).await;
+        assert!(waits.iter().all(|w| !w.is_finished()), "it was answered before the commit was stored");
+        let other = if dies {
+            all.remove(at).die();
+            0
+        } else {
+            // Another has it by then, without that commit; and only then storage answers the old one.
+            all[at].cluster.fault_freeze(true);
+            let other = async {
+                loop {
+                    if let Ok(mut c) = all[1 - at].node.connect(&url).await {
+                        return rows(&mut c).await;
+                    }
+                    sleep(MS * 50).await;
+                }
+            };
+            assert_eq!(timeout(MS * 15_000, other).await.expect("the other node takes over"), [1]);
+            all[at].bucket.hold(None);
+            1 - at
+        };
+        for (w, what) in waits.into_iter().zip(["COMMIT", "ROLLBACK", "FOR UPDATE by itself"]) {
+            let r = timeout(MS * 10_000, w).await.expect("an answer").unwrap();
+            println!("dies: {dies}, {what} sent before: {:?}", r.as_ref().err().map(|e| e.to_string()));
+            assert!(r.as_ref().is_err_and(|e| code(e).is_none_or(|c| c == 1053)), "{what}: {r:?}");
+        }
+        for (n, mut c) in open.into_iter().enumerate() {
+            let what = ["ROLLBACK", "COMMIT"][n / 2];
+            let r = timeout(MS * 10_000, c.query_drop(what)).await.expect("an answer");
+            println!("dies: {dies}, {what} sent after, by {}: {:?}", ["its node", "the other"][n % 2], r.as_ref().err().map(|e| e.to_string()));
+            assert!(r.as_ref().is_err_and(|e| code(e).is_none_or(|c| c == 1053)), "{what}: {r:?}");
+        }
+        assert!(writes.await.unwrap().is_err());
+        let again = async {
+            loop {
+                match all[other].node.connect(&url).await {
+                    Ok(c) => return c,
+                    Err(_) => sleep(MS * 50).await,
+                }
+            }
+        };
+        let mut c = timeout(MS * 15_000, again).await.expect("the other node takes over");
+        assert_eq!(rows(&mut c).await, [1]);
+    }
+}
+
+/// A locking read by itself, whose rows are too many to wait here for its end, goes on its way at once. That it is over is
+/// said only when the commit they come from is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_locking_read_ends_when_what_it_read_is_stored() {
+    let (_w, all, id, url) = pair("mysql_long_lock").await;
+    let node = &all[owner(&all, &id).await];
+    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)"]).await;
+    let (mut writes, mut reads, mut locks) = (node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap());
+    node.bucket.hold(Some("dblog/"));
+    let values: Vec<String> = (0..20).map(|n| format!("({n}, REPEAT('x', 10000))")).collect();
+    let writes = tokio::spawn(async move { writes.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await });
+    begin_with_a_lock(&mut locks, "l", 20).await;
+    let reads = tokio::spawn(async move { reads.query::<(i64, String), _>("SELECT a, b FROM l FOR UPDATE").await });
+    sleep(MS * 300).await;
+    assert!(!reads.is_finished());
+    node.bucket.hold(None);
+    assert_eq!(reads.await.unwrap().unwrap().len(), 20);
+    writes.await.unwrap().unwrap();
 }
 
 /// What such a node still has of the database is another's to write. (Storage would refuse most of it. But
@@ -432,6 +541,8 @@ struct Client {
     /// It connects anew for everything it does, as functions do: so it finds a new owner at once, when
     /// those that stay connected still wait for the old one.
     brief: bool,
+    /// It changes nothing: a change is the first to find out that another node has the database, and ends all reads here.
+    only_reads: bool,
     db: Arc<Database>,
     ports: Arc<Mutex<Vec<u16>>>,
     rng: StdRng,
@@ -503,7 +614,7 @@ impl Client {
     }
 
     async fn step(&mut self, c: &mut Conn) -> Result<(), Error> {
-        match self.rng.gen_range(0..100) {
+        match self.rng.gen_range(if self.only_reads { 55 } else { 0 }..100) {
             0..45 => {
                 let mut t = Txn { id: self.db.ids.fetch_add(1, SeqCst), changed: Vec::new(), asked: None, end: End::Failed, reads: Vec::new() };
                 let r = self.transfer(c, &mut t).await;
@@ -678,7 +789,8 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
 }
 
 /// `first`: what happens to nodes, in any order, before it goes on with any of these.
-async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
+/// `readers`: those that stay connected only read.
+async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> Vec<String> {
     let flaky = if seed.is_multiple_of(2) { 0.0 } else { 0.003 };
     let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
     let mut rng = StdRng::seed_from_u64(seed);
@@ -697,7 +809,7 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
         dbs.push(db);
     }
     let over = Arc::new(AtomicBool::new(false));
-    let clients: Vec<_> = dbs.iter().flat_map(|db| (0..8).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, n))| tokio::spawn(Client { brief: n < 3, db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
+    let clients: Vec<_> = dbs.iter().flat_map(|db| (0..8).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, n))| tokio::spawn(Client { brief: n < 3, only_reads: readers && n >= 3, db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
 
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
     let mut happened = Vec::new();
@@ -768,7 +880,7 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
     *ports.lock().unwrap() = vec![judge.node.port];
     let (mut wrong, mut few) = (Vec::new(), false);
     for db in &dbs {
-        let mut c = Client { brief: false, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
+        let mut c = Client { brief: false, only_reads: true, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let last: Vec<(u32, u64, i64)> = c.query("SELECT k, v, m FROM acc").await.unwrap();
         let done: BTreeSet<u64> = c.query::<u64, _>("SELECT id FROM done").await.unwrap().into_iter().collect();
         let (txns, reads) = (db.txns.lock().unwrap(), db.reads.lock().unwrap());
@@ -792,11 +904,11 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
 
 /// `ROLL_NODES_SEEDS=from-to` runs others, `ROLL_NODES_SECONDS` longer. (Real time and real sockets: a
 /// seed says what happens, not exactly when.)
-async fn storms(from: u64, to: u64, first: &'static [usize]) {
+async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool) {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let (from, to) = std::env::var("ROLL_NODES_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
     let seconds = std::env::var("ROLL_NODES_SECONDS").map_or(12, |s| s.parse().unwrap());
-    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first))).collect();
+    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first, readers))).collect();
     let mut wrong = Vec::new();
     for s in seeds {
         wrong.extend(s.await.unwrap());
@@ -807,13 +919,14 @@ async fn storms(from: u64, to: u64, first: &'static [usize]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
-    storms(0, 2, &[0, 1, 2, 2, 3, 4]).await
+    storms(0, 2, &[0, 1, 2, 2, 3, 4], false).await
 }
 
-/// Nodes that lose what they serve, again and again, and don't notice for a while.
+/// Nodes that lose what they serve, again and again, and don't notice for a while. Whoever stays connected to them only
+/// reads: nothing but the lease tells them that another node has newer commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
-    storms(10, 11, &[2, 2, 2]).await
+    storms(10, 11, &[2, 2, 2], true).await
 }
 
 // -- the query route: "try again" is only said of what isn't stored
