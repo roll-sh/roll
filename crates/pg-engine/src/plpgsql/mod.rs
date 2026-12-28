@@ -1796,7 +1796,7 @@ fn run_routine(
             .position(|(n, _)| n.as_deref() == Some(name.as_str()))
         {
             Some(i) => i,
-            None => it.push_var(name.as_str(), ty.clone(), empty_value(ty)),
+            None => it.push_var(name.as_str(), ty.clone(), Value::Null),
         };
         if it.vars[slot].domain.is_none() {
             it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
@@ -2160,14 +2160,6 @@ pub fn table_row_type(t: &Table) -> DataType {
             .map(|c| (c.name.clone(), c.ty.clone()))
             .collect(),
     )
-}
-
-/// Initial value of a variable: composite variables start as a row of NULLs.
-fn empty_value(ty: &DataType) -> Value {
-    match ty {
-        DataType::Row(f) => Value::Record(Arc::new(vec![Value::Null; f.len()])),
-        _ => Value::Null,
-    }
 }
 
 /// A bound expression or statement.
@@ -3428,7 +3420,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 };
                 let value = match default {
                     Some(e) => self.eval(e, Some(&ty))?.0,
-                    None => empty_value(&ty),
+                    None => Value::Null,
                 };
                 // (A composite variable without a DEFAULT starts out NULL as a whole: its
                 // fields' domains have nothing to check yet.)
@@ -3723,6 +3715,11 @@ impl<'c, 'a> Interp<'c, 'a> {
                 out.push(self.cast(item, &ft, t)?);
             }
             return Ok(Value::Record(Arc::new(out)));
+        }
+        // (A composite to anything else goes through its text, as every cast without a function does.)
+        if matches!(from, DataType::Row(_) | DataType::Record) && matches!(v, Value::Record(_)) {
+            let text = crate::types::cast::cast_value(v, from, &DataType::Text, self.cx().fmt(), true)?;
+            return crate::types::cast::cast_value(text, &DataType::Text, to, self.cx().fmt(), true);
         }
         crate::types::cast::cast_value(v, from, to, self.cx().fmt(), false)
     }
@@ -5228,19 +5225,16 @@ impl<'c, 'a> Interp<'c, 'a> {
             .borrow_mut()
             .extend(child.notices.borrow_mut().drain(..));
         let coll = b.routine_collation(&f, &args)?;
-        let out = call_procedure(&self.cx(), &f, r?, coll.as_deref(), self.atomic)?;
+        let (values, cx) = (r?, self.cx());
+        let query = Frame::Query { kind: "SQL statement", text: e.text.clone(), shift: 0 };
+        let out = cx.sess.framed(query, |_| call_procedure(&cx, &f, values, coll.as_deref(), self.atomic))?;
         if let Some(row) = out {
-            let cols: Vec<OutCol> = f
-                .out_cols
-                .iter()
-                .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
-                .collect();
-            for ((t, v), c) in targets.iter().zip(row).zip(&cols) {
-                self.assign_row(
-                    std::slice::from_ref(t),
-                    Some(vec![v]),
-                    std::slice::from_ref(c),
-                )?;
+            // (Each into its variable, a composite too: not a row of one column spread over it.)
+            for ((t, v), (_, from)) in targets.iter().zip(row).zip(&f.out_cols) {
+                let p = self.place(t)?;
+                let v = self.cast(v, from, &p.ty)?;
+                let ty = if p.ty == DataType::Record { from.clone() } else { p.ty.clone() };
+                self.store(&p, v, &ty)?;
             }
         }
         Ok(())
