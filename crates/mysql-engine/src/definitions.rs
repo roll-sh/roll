@@ -707,6 +707,7 @@ impl Session {
         if x.copy {
             x.table.id = change.new_table_id().await?;
         }
+        change.tx.reads_with(crate::exec::work::Budget::reads(engine, &self.killer));
         let m = Maker::new(engine, old, x, rules).await?;
         let mut none = crate::kept::UserVars::default();
         let rows = {

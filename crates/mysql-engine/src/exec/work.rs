@@ -105,6 +105,18 @@ impl Budget {
         Budget::with(engine.work.clone(), engine.room.clone(), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
     }
 
+    /// The store asks the running statement for the room of large values before it reads them.
+    pub fn reads(engine: &crate::engine::Engine, killer: &Killer) -> kv_store::Reads {
+        // (Not the engine itself: its database has the transaction.)
+        let (work, room, killer) = (engine.work.clone(), engine.room.clone(), killer.clone());
+        let database = (engine.held.clone(), engine.turns.clone());
+        kv_store::Reads(Arc::new(move |bytes| {
+            let mut c = Charge::new(&Budget::with(work.clone(), room.clone(), killer.clone(), Some(database.clone())));
+            c.add(bytes)?;
+            Ok(Box::new(c))
+        }))
+    }
+
     fn with(work: Arc<Work>, room: Option<Arc<dyn Room>>, killer: Killer, database: Option<(All, Arc<Turns>)>) -> Arc<Budget> {
         Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false), killer, database })
     }
@@ -317,7 +329,7 @@ impl Host for Evaluation {
 
 /// The same of a file.
 pub struct DiskCharge {
-    budget: Arc<Budget>,
+    pub(super) budget: Arc<Budget>,
     bytes: u64,
 }
 

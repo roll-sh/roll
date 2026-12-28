@@ -69,7 +69,7 @@ async fn most<T>(what: &str, size: usize, times: usize, f: impl Future<Output = 
 fn large_rows() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
     rt.block_on(async {
-        for (size, rows, noise) in [(60, 1, true), (60, 1, false), (60, 8, true), (8, 1, true), (2, 1, true)] {
+        for (size, rows, noise) in [(60, 1, true), (60, 1, false), (60, 8, true), (8, 1, true), (6, 1, true), (2, 1, true)] {
             println!("== {rows} rows of {size} MB, noise {noise}");
             let size = size * MB;
             let dir = tempfile::tempdir().unwrap();
@@ -82,9 +82,12 @@ fn large_rows() {
             let tx = db.begin(TxOptions::default()).unwrap();
             for n in 0..rows {
                 let v = value(n, size, noise);
-                most("write, beside the row", size, 0, tx.load(key(n as u32), Some(v))).await.unwrap();
+                // (As the engine has it: the value and a little before and after it. Up to 8 MB it is put together.)
+                let pieces = Pieces(vec![v.slice(..3), v.slice(3..size - 1), v.slice(size - 1..)]);
+                let times = usize::from(size < 8 * MB);
+                most("write, beside the row", size, times, tx.load_pieces(key(n as u32), Some(pieces))).await.unwrap();
             }
-            most("commit", size, if size > 8 * MB - 1 { 1 } else { 4 }, tx.commit()).await.unwrap();
+            most("commit", size, if size >= 8 * MB { 1 } else { 3 }, tx.commit()).await.unwrap();
             most("flush", size, 2, db.flush()).await.unwrap();
             let tx = db.begin(TxOptions::default()).unwrap();
             let v = most("read", size, 2, tx.get(&key(0))).await.unwrap().unwrap();

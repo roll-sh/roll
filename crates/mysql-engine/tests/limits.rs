@@ -149,6 +149,7 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     a_dump_of_flags(&n).await;
     a_file_in_a_row(&n).await;
     many_at_once(&n).await;
+    large_rows_at_once(&n).await;
     what_is_bound_for_each_row(&n).await;
     many_plans(&n).await;
     // Nothing of it is still counted.
@@ -328,6 +329,40 @@ async fn words(n: &Node) {
     let (said, mb, _) = cost(&mut s, &format!("SELECT COUNT(*) FROM d WHERE MATCH (b) AGAINST ('{}' IN BOOLEAN MODE)", (0..500_000).map(|i| format!("w{i:07}")).collect::<Vec<_>>().join(" "))).await;
     assert!(said.starts_with("1041"), "{said}");
     assert!(mb < 200, "{mb} MB");
+}
+
+/// Each reads its large row, changes it and stores it. What doesn't fit beside the others waits before it is read.
+async fn large_rows_at_once(n: &Node) {
+    const N: usize = 10;
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE docs (id INT PRIMARY KEY, n INT, b LONGTEXT)").await;
+    let mut x = 88172645463325252u64;
+    let some: String = (0..1 << 20).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        char::from(b'0' + (x >> 40) as u8 % 64)
+    }).collect();
+    let some = some.replace('\\', "z");
+    for id in 0..N {
+        assert_eq!(run(&mut s, &format!("INSERT INTO docs VALUES ({id}, 0, REPEAT('{some}', 20))")).await, "");
+    }
+    for (what, want) in [("UPDATE docs SET n = n + 1 WHERE id = ", ""), ("UPDATE docs SET b = CONCAT(b, 'x') WHERE id = ", ""), ("SELECT LENGTH(b) FROM docs WHERE id = ", "20971521\n")] {
+        let mut all = Vec::new();
+        for id in 0..N {
+            all.push((n.session(Some("test")).await, format!("{what}{id}")));
+        }
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let asked: Vec<_> = all.into_iter().map(|(mut s, sql)| tokio::spawn(async move { run(&mut s, &sql).await })).collect();
+        for a in asked {
+            assert_eq!(a.await.unwrap(), want, "{what}");
+        }
+        let mb = (PEAK.load(Relaxed) - before) >> 20;
+        println!("{mb:>5} MB for {N} at once  {what}");
+        // Beside what the database may have: what the store packs for a commit.
+        assert!(mb < (SHARE as isize >> 20) + 45, "{mb} MB: {what}");
+    }
 }
 
 /// Each fits by itself and all of them together don't: every one is answered, and a change is made once. What

@@ -94,9 +94,10 @@ impl Seen {
 
 /// CHECK TABLE: every row is read, and every index has the entries that the rows make, no fewer and no others. What
 /// is wrong, a line for each index. (Not of a FULLTEXT index, whose entries are the rows' words.)
-async fn check(db: &Db, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> {
+async fn check(engine: &crate::Engine, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> {
     let layout = crate::rows::Rows::new(t.clone())?;
-    let tx = db.begin(TxOptions { isolation: Isolation::RepeatableRead, ..TxOptions::default() }).map_err(from_store)?;
+    let reads = Some(crate::exec::work::Budget::reads(engine, killer));
+    let tx = engine.db.begin(TxOptions { isolation: Isolation::RepeatableRead, reads, ..TxOptions::default() }).map_err(from_store)?;
     let looked: Vec<usize> = (1..t.indexes.len()).filter(|n| t.indexes[*n].kind != IndexKind::FullText).collect();
     let all: Vec<usize> = (0..t.columns.len()).collect();
     let indexed: Vec<usize> = all.iter().copied().filter(|c| layout.types[*c].kind != Kind::Json).collect();
@@ -198,7 +199,7 @@ impl Session {
                 }
                 T::Repair { .. } => say("note", "The storage engine for the table doesn't support repair"),
                 _ => {
-                    let wrong = check(&self.engine.db, t, &self.killer).await?;
+                    let wrong = check(&self.engine, t, &self.killer).await?;
                     wrong.iter().for_each(|w| say("Warning", w));
                     match wrong.is_empty() {
                         true => say("status", "OK"),

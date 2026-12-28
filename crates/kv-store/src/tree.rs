@@ -541,7 +541,7 @@ impl LargeWriter<'_> {
     /// The last `stored` bytes are a value.
     async fn added(&mut self, stored: usize, raw: u32) -> Result<Large> {
         let object = self.object.get_or_insert_with(|| self.out.tenant.new_key("large").into()).clone();
-        let l = Large { object, offset: (self.bytes.len() - stored) as u64, stored: stored.try_into()?, raw };
+        let l = Large { local: None, object, offset: (self.bytes.len() - stored) as u64, stored: stored.try_into()?, raw };
         if self.bytes.len() >= self.out.options.table_bytes {
             self.flush().await?;
         }
@@ -557,8 +557,9 @@ impl LargeWriter<'_> {
 }
 
 pub async fn read_large(cache: &Cache, l: &Large) -> Result<Bytes> {
-    let stored = cache.read_large(&l.object, l.offset..l.offset + u64::from(l.stored)).await?;
-    unseal(&stored, l.raw as usize).with_context(|| format!("a large value in {}", l.object))
+    let (range, raw) = (l.offset..l.offset + u64::from(l.stored), l.raw as usize);
+    let read = if l.is_whole() { unseal(&cache.read_large(&l.object, range).await?, raw) } else { cache.unpack_large(&l.object, range, raw).await };
+    read.with_context(|| format!("a large value in {}", l.object))
 }
 
 /// A commit in the log: records one after the other, each a kind and what it has. The kinds of

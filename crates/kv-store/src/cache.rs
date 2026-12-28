@@ -7,6 +7,7 @@
 //!   memory: whether one is there is asked of the file system. Objects never change, so the
 //!   files stay good over a restart. Over the budget the files unused longest go.
 
+use crate::codec::{Large, Unpack};
 use crate::table::{Block, Filter, Index, Place};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -331,6 +332,33 @@ impl Cache {
         let (d, copy) = (disk.clone(), b.clone());
         tokio::task::spawn_blocking(move || d.write(&name, 0, &copy));
         Ok(b)
+    }
+
+    /// A large value unpacked piece by piece: what is stored of it is never here as a whole.
+    pub async fn unpack_large(&self, object: &str, range: Range<u64>, raw: usize) -> Result<Bytes> {
+        let mut to = Unpack::new((range.end - range.start) as usize, raw)?;
+        if let Some(n) = object.strip_prefix(LOCAL) {
+            let path = self.spill_file(n.parse()?).context("a transaction's file, and there is no directory for them")?;
+            let read = move || {
+                use std::os::unix::fs::FileExt;
+                let (f, mut b, mut at) = (std::fs::File::open(path)?, vec![0; CHUNK as usize], range.start);
+                while at < range.end {
+                    let n = CHUNK.min(range.end - at) as usize;
+                    f.read_exact_at(&mut b[..n], at)?;
+                    to.add(&b[..n])?;
+                    at += n as u64;
+                }
+                to.finish()
+            };
+            return tokio::task::spawn_blocking(move || read().context("a transaction's large value")).await?;
+        }
+        let mut at = range.start;
+        while at < range.end {
+            let to_here = range.end.min(at + u64::from(Large::WHOLE));
+            to.add(&self.fetch(object, at..to_here).await?)?;
+            at = to_here;
+        }
+        to.finish()
     }
 
     async fn fetch(&self, key: &str, range: Range<u64>) -> Result<Bytes> {

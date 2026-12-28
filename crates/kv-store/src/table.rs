@@ -109,6 +109,20 @@ impl Local {
     }
 }
 
+impl PartialEq for Local {
+    fn eq(&self, o: &Self) -> bool {
+        self.name == o.name
+    }
+}
+
+impl Eq for Local {}
+
+impl std::fmt::Debug for Local {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} bytes)", self.name, self.bytes)
+    }
+}
+
 impl Drop for Local {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);

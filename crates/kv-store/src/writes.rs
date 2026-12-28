@@ -4,7 +4,7 @@
 //! Every change has a number. Going back to a savepoint undoes the changes with higher numbers: in
 //! memory by restoring what was there, in files by not looking at those numbers.
 
-use crate::codec::{Large, Value, seal_to};
+use crate::codec::{Large, Pieces, Value, seal_to};
 use crate::db::Store;
 use crate::mem::Row;
 use crate::merge::{Head, Merge, OWN, Run};
@@ -40,6 +40,8 @@ pub struct Writes {
     /// The last savepoint's: a key changed twice since needs only one undo.
     mark: u64,
     bytes: usize,
+    /// In files, of values that are too large to be here ([`Large::local`]).
+    pub beside: u64,
     /// On disk, oldest first, with how often each was merged.
     pub runs: Vec<(u32, Run)>,
     /// Numbers that were undone, of changes that may be on disk.
@@ -55,6 +57,15 @@ pub type OwnDrop = (u64, Bytes, Bytes);
 /// Whether change `n` of `key` was dropped by the same transaction.
 pub fn dropped(drops: &[OwnDrop], key: &[u8], n: u64) -> bool {
     drops.iter().any(|(at, from, to)| n < *at && from <= key && key < &to[..])
+}
+
+/// The file of a value that is too large for memory.
+fn local(v: &Value) -> Option<&Arc<Local>> {
+    if let Value::Large(l) = v { l.local.as_ref() } else { None }
+}
+
+fn beside(v: &Value) -> u64 {
+    local(v).map_or(0, |l| l.bytes)
 }
 
 /// What a row costs beside its bytes.
@@ -74,10 +85,14 @@ impl Writes {
     pub fn put(&mut self, key: Bytes, value: Value) {
         self.n += 1;
         self.bytes += key.len() + value.size() + OVERHEAD;
+        self.beside += beside(&value);
         let before = self.map.insert(key.clone(), Slot { n: self.n, value });
         match before {
             // Its undo is there already.
-            Some(b) if b.n > self.mark => self.bytes -= key.len() + b.value.size() + OVERHEAD,
+            Some(b) if b.n > self.mark => {
+                self.bytes -= key.len() + b.value.size() + OVERHEAD;
+                self.beside -= beside(&b.value);
+            }
             before => self.undo.push(Undo { n: self.n, key, before }),
         }
     }
@@ -96,6 +111,7 @@ impl Writes {
             };
             if let Some(g) = gone {
                 self.bytes -= u.key.len() + g.value.size() + OVERHEAD;
+                self.beside -= beside(&g.value);
             }
         }
         if !self.runs.is_empty() && self.n > to {
@@ -146,12 +162,13 @@ impl Writes {
     /// All it has on disk.
     pub fn disk_bytes(&self) -> u64 {
         let locals: BTreeMap<_, _> = self.tables().flat_map(|t| &t.local).map(|l| (&l.name, l.bytes)).collect();
-        self.tables().map(|t| t.meta.size).sum::<u64>() + locals.values().sum::<u64>()
+        self.tables().map(|t| t.meta.size).sum::<u64>() + locals.values().sum::<u64>() + self.beside
     }
 
     /// Of that its tables, and the largest of the values beside them.
     pub fn table_bytes(&self) -> (usize, usize) {
-        let largest = self.tables().flat_map(|t| &t.local).map(|l| l.largest).max();
+        let here = self.map.values().filter(|_| self.beside > 0).filter_map(|s| local(&s.value));
+        let largest = self.tables().flat_map(|t| &t.local).chain(here).map(|l| l.largest).max();
         (self.tables().map(|t| t.meta.size).sum::<u64>() as usize, largest.unwrap_or(0) as usize)
     }
 
@@ -165,6 +182,7 @@ impl Writes {
         self.map.clear();
         self.undo.clear();
         self.bytes = 0;
+        self.beside = 0;
         self.moves += 1;
     }
 }
@@ -209,14 +227,25 @@ pub async fn spill(store: Arc<Store>, rows: Vec<Row>) -> Result<Run> {
                         Some(v) => v,
                         none => none.insert(Values::new(&store)?),
                     };
-                    w.add(key, *n, &Value::Large(to.add(b)?))?;
+                    w.add(key, *n, &Value::Large(to.add(std::slice::from_ref(b))?))?;
                 }
                 v => w.add(key, *n, v)?,
             }
         }
-        to_file(&store, w, values.map(|v| Arc::new(v.local)).into_iter().collect())
+        let files = rows.iter().filter_map(|r| local(&r.2).cloned()).chain(values.map(|v| Arc::new(v.local)));
+        to_file(&store, w, files.collect())
     });
     Ok(Arc::new(vec![table.await.map_err(anyhow::Error::from)??]))
+}
+
+/// Write one value to a file of its own.
+pub async fn spill_value(store: Arc<Store>, value: Pieces) -> Result<Value> {
+    let written = tokio::task::spawn_blocking(move || {
+        let mut to = Values::new(&store)?;
+        let l = to.add(&value.0)?;
+        Ok(Value::Large(Large { local: Some(Arc::new(to.local)), ..l }))
+    });
+    written.await.map_err(anyhow::Error::from)?
 }
 
 /// `local`: where its large values may be.
@@ -261,34 +290,34 @@ impl Values {
         Ok(Values { local: Local::new(&store.cache, n, path), file, small: Vec::new() })
     }
 
-    fn add(&mut self, value: &[u8]) -> Result<Large> {
-        let offset = self.local.bytes;
-        let stored = if value.len() <= AT_ONCE {
+    fn add(&mut self, value: &[Bytes]) -> Result<Large> {
+        let (offset, raw) = (self.local.bytes, value.iter().map(Bytes::len).sum::<usize>());
+        let stored = if let [value] = value && raw <= AT_ONCE {
             self.small.clear();
             let n = seal_to(&mut self.small, value)?;
             self.file.write_all(&self.small).map(|()| n as u64)
         } else {
-            self.pack(value, offset)
+            self.pack(value, raw as u64, offset)
         };
         let stored = stored.map_err(unwritten)?;
         self.local.grew(stored);
         let fits = |n: u64| u32::try_from(n).map_err(anyhow::Error::from);
-        Ok(Large { object: self.local.name.clone(), offset, stored: fits(stored)?, raw: fits(value.len() as u64)? })
+        Ok(Large { local: None, object: self.local.name.clone(), offset, stored: fits(stored)?, raw: fits(raw as u64)? })
     }
 
     /// As [`crate::codec::seal`] does it, but straight to the file.
-    fn pack(&mut self, value: &[u8], offset: u64) -> io::Result<u64> {
+    fn pack(&mut self, value: &[Bytes], raw: u64, offset: u64) -> io::Result<u64> {
         let mut z = zstd::stream::write::Encoder::new(Summed { file: &self.file, crc: 0, n: 0 }, 1)?;
-        z.set_pledged_src_size(Some(value.len() as u64))?;
+        z.set_pledged_src_size(Some(raw))?;
         z.include_contentsize(true)?;
-        z.write_all(value)?;
+        value.iter().try_for_each(|p| z.write_all(p))?;
         let mut to = z.finish()?;
-        if to.n >= value.len() as u64 {
+        if to.n >= raw {
             // It got no smaller: as it is, then.
             self.file.seek(SeekFrom::Start(offset))?;
             self.file.set_len(offset)?;
             to = Summed { file: &self.file, crc: 0, n: 0 };
-            to.write_all(value)?;
+            value.iter().try_for_each(|p| to.write_all(p))?;
         }
         let (crc, n) = (to.crc, to.n);
         self.file.write_all(&crc.to_le_bytes())?;

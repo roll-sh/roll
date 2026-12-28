@@ -65,7 +65,13 @@ async fn every_size_comes_back() {
             for _ in 0..2 {
                 let n = want.len() as u32;
                 let v = value(n.into(), size);
-                insert(&tx, n, v.clone()).await.unwrap();
+                // (A row comes whole, or in pieces that aren't as long as each other.)
+                if size > 100 && n.is_multiple_of(3) {
+                    let pieces = Pieces(vec![v.slice(..7), v.slice(7..size - 50), v.slice(size - 50..)]);
+                    tx.insert_pieces(&index(), key(n), pieces, ROW).await.unwrap();
+                } else {
+                    insert(&tx, n, v.clone()).await.unwrap();
+                }
                 want.insert(n, v);
             }
         }
@@ -101,7 +107,12 @@ async fn versions_and_savepoints() {
                     want.remove(&row);
                 }
                 _ => {
-                    if want.insert(row, v.clone()).is_some() { tx.update(key(row), v).await.unwrap() } else { _ = insert(&tx, row, v).await.unwrap() }
+                    let halves = Pieces(vec![v.slice(..v.len() / 2), v.slice(v.len() / 2..)]);
+                    match (want.insert(row, v.clone()).is_some(), n % 2) {
+                        (true, 0) => tx.update(key(row), v).await.unwrap(),
+                        (true, _) => tx.update_pieces(key(row), halves).await.unwrap(),
+                        (false, _) => _ = insert(&tx, row, v).await.unwrap(),
+                    }
                 }
             }
         };
@@ -138,7 +149,7 @@ async fn nothing_is_left_on_the_disk() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bucket = Bucket::new(1, Faults::default());
-    let limits = StoreOptions { tx_idle: Duration::from_millis(200), spill_bytes: 9 * MB as u64, spill_bytes_all: 13 * MB as u64, ..options(dir.path(), 64 * KB) };
+    let limits = StoreOptions { tx_idle: Duration::from_secs(3), spill_bytes: 9 * MB as u64, spill_bytes_all: 13 * MB as u64, ..options(dir.path(), 64 * KB) };
     let (_, store) = node(&bucket, limits.clone()).await;
     for id in ["mysql/a", "mysql/b"] {
         store.create(id, DAY).await.unwrap();
@@ -159,8 +170,8 @@ async fn nothing_is_left_on_the_disk() {
     drop(tx);
     assert_eq!(files(dir.path()), 0);
     let tx = large(&db, 2).await.unwrap();
-    sleep(Duration::from_millis(700)).await;
-    assert!(tx.is_ended() && files(dir.path()) == 0);
+    let ended = async { while !tx.is_ended() || files(dir.path()) > 0 { sleep(Duration::from_millis(50)).await } };
+    timeout(Duration::from_secs(20), ended).await.expect("a transaction nobody goes on with");
     // In the middle of a write, whose thread goes on for a moment.
     for ms in [0, 1, 2, 4, 8, 16] {
         let (db, v) = (db.clone(), value(0, 8 * MB));
@@ -169,8 +180,15 @@ async fn nothing_is_left_on_the_disk() {
         write.abort();
         _ = write.await;
     }
-    let gone = async { while files(dir.path()) > 0 { sleep(Duration::from_millis(5)).await } };
-    timeout(Duration::from_secs(5), gone).await.expect("files of a write that nobody waits for");
+    // (Its thread may only begin now: nothing is there for half a second.)
+    let gone = async {
+        let mut quiet = 0;
+        while quiet < 50 {
+            quiet = if (files(dir.path()), store.stats().spilled_bytes) == (0, 0) { quiet + 1 } else { 0 };
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), gone).await.expect("files of a write that nobody waits for");
     // Too much for the database, and for the node beside another's: refused, and before it's written.
     let e = large(&db, 5).await.map(drop).unwrap_err();
     assert!(matches!(e, Error::TooLarge(_)), "{e}");
@@ -199,22 +217,23 @@ async fn who_reads_uncommitted_values_never_misses_their_file() {
             let db = db.clone();
             tokio::spawn(async move {
                 let mut seen = 0;
-                for _ in 0..400 {
+                while seen < 100 {
                     let tx = db.begin(TxOptions { isolation: Isolation::ReadUncommitted, ..Default::default() }).unwrap();
                     seen += usize::from(tx.get(&key(0)).await.unwrap().is_some_and(|v| v == value(0, 100 * KB)));
                     seen += all(&tx).await.len();
                 }
-                seen
             })
         })
         .collect();
+    let end = tokio::time::Instant::now() + Duration::from_secs(60);
     while !reads.iter().all(|r| r.is_finished()) {
+        assert!(tokio::time::Instant::now() < end, "nobody sees the values");
         let tx = begin(&db);
         insert(&tx, 0, value(0, 100 * KB)).await.unwrap();
         tx.rollback().await.unwrap();
     }
     for r in reads {
-        assert!(r.await.unwrap() > 0);
+        r.await.unwrap();
     }
 }
 

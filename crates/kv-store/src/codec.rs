@@ -1,6 +1,7 @@
 //! Varints, a bounded reader, and the values both the log's frames and the tables hold.
 
-use anyhow::{Result, bail};
+use crate::table::Local;
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use std::sync::Arc;
 
@@ -67,9 +68,37 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A row's bytes, in pieces that follow each other: a large value of the row is one as it is, and needn't be copied.
+#[derive(Clone, Debug, Default)]
+pub struct Pieces(pub Vec<Bytes>);
+
+impl From<Bytes> for Pieces {
+    fn from(b: Bytes) -> Self {
+        Pieces(vec![b])
+    }
+}
+
+impl Pieces {
+    pub fn size(&self) -> usize {
+        self.0.iter().map(Bytes::len).sum()
+    }
+
+    /// Whether they are the bytes of `whole`.
+    pub fn are(&self, mut whole: &[u8]) -> bool {
+        self.0.iter().all(|p| whole.split_off(..p.len()).is_some_and(|w| w == p)) && whole.is_empty()
+    }
+
+    pub fn joined(mut self) -> Bytes {
+        if self.0.len() == 1 { self.0.remove(0) } else { self.0.concat().into() }
+    }
+}
+
 /// A value that lives in an object of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Large {
+    /// The file it is in, for as long as somebody has this: of a transaction that hasn't committed, whose tables don't
+    /// name it yet.
+    pub local: Option<Arc<Local>>,
     pub object: Arc<str>,
     pub offset: u64,
     /// As stored: zstd if `raw` differs, then a checksum.
@@ -78,6 +107,18 @@ pub struct Large {
 }
 
 impl Large {
+    /// So much is read at once, as it is stored, and then unpacked.
+    pub const WHOLE: u32 = 8 << 20;
+
+    pub fn is_whole(&self) -> bool {
+        self.stored <= Large::WHOLE || self.stored.checked_sub(4) == Some(self.raw)
+    }
+
+    /// What reading it takes.
+    pub fn room(&self) -> usize {
+        self.raw as usize + if self.stored < self.raw { self.stored.min(Large::WHOLE) as usize } else { 0 }
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.object.len() + 16);
         put_bytes(&mut out, self.object.as_bytes());
@@ -90,7 +131,7 @@ impl Large {
     fn decode(b: &Bytes) -> Result<Self> {
         let mut r = Reader::new(b);
         let object = std::str::from_utf8(&r.bytes()?)?.into();
-        Ok(Self { object, offset: r.uvarint()?, stored: u32::try_from(r.uvarint()?)?, raw: u32::try_from(r.uvarint()?)? })
+        Ok(Self { local: None, object, offset: r.uvarint()?, stored: u32::try_from(r.uvarint()?)?, raw: u32::try_from(r.uvarint()?)? })
     }
 }
 
@@ -188,6 +229,63 @@ pub fn unseal(stored: &Bytes, raw: usize) -> Result<Bytes> {
     Ok(out.into())
 }
 
+/// The same of what comes in parts, one after the other.
+pub struct Unpack {
+    to: zstd::stream::write::Decoder<'static, Room>,
+    crc: u32,
+    end: Vec<u8>,
+    left: usize,
+}
+
+/// Takes `most` bytes and no more, whatever was packed.
+struct Room {
+    out: Vec<u8>,
+    most: usize,
+}
+
+impl std::io::Write for Room {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if b.len() > self.most - self.out.len() {
+            return Err(std::io::Error::other(format!("a piece has more than {} bytes", self.most)));
+        }
+        self.out.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Unpack {
+    pub fn new(stored: usize, raw: usize) -> Result<Self> {
+        let Some(left) = stored.checked_sub(4) else { bail!("corrupt object: a piece is too short") };
+        Ok(Self { to: zstd::stream::write::Decoder::new(Room { out: Vec::with_capacity(raw), most: raw })?, crc: 0, end: Vec::new(), left })
+    }
+
+    pub fn add(&mut self, part: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let (body, end) = part.split_at(part.len().min(self.left));
+        self.left -= body.len();
+        self.crc = crc32c::crc32c_append(self.crc, body);
+        self.end.extend_from_slice(end);
+        self.to.write_all(body).context("corrupt object")
+    }
+
+    pub fn finish(mut self) -> Result<Bytes> {
+        use std::io::Write;
+        self.to.flush().context("corrupt object")?;
+        let Room { out, most } = self.to.into_inner();
+        if self.left > 0 || self.end != self.crc.to_le_bytes() {
+            bail!("corrupt object: a checksum doesn't match");
+        }
+        if out.len() != most {
+            bail!("corrupt object: a piece has {} bytes, not {most}", out.len());
+        }
+        Ok(out.into())
+    }
+}
+
 /// Bytes as base64 in the manifest's JSON.
 pub mod b64 {
     use base64::Engine;
@@ -202,5 +300,35 @@ pub mod b64 {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
         let s = String::deserialize(d)?;
         STANDARD_NO_PAD.decode(s).map(Bytes::from).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_that_comes_in_parts_is_the_same_or_an_error() {
+        let raw: Vec<u8> = (0..300_000u32).map(|n| (n.wrapping_mul(n) >> 7) as u8 & 15).collect();
+        let stored = seal(&raw).unwrap();
+        assert!(stored.len() < raw.len());
+        let unpack = |stored: &[u8], raw: usize, part: usize| {
+            let mut u = Unpack::new(stored.len(), raw)?;
+            stored.chunks(part).try_for_each(|p| u.add(p))?;
+            u.finish()
+        };
+        for part in [1, 3, 1000, stored.len() - 3, stored.len()] {
+            assert!(unpack(&stored, raw.len(), part).unwrap() == raw, "in parts of {part}");
+        }
+        assert_eq!(unpack(&stored, raw.len(), 7).unwrap(), unseal(&stored.clone().into(), raw.len()).unwrap());
+        // Damaged anywhere, cut off, or of another length than was said.
+        for at in [0, 5, stored.len() / 2, stored.len() - 5, stored.len() - 1] {
+            let mut bad = stored.clone();
+            bad[at] ^= 1;
+            assert!(unpack(&bad, raw.len(), 1000).is_err(), "byte {at}");
+        }
+        assert!(unpack(&stored[..stored.len() - 1], raw.len(), 1000).is_err());
+        assert!(unpack(&stored, raw.len() - 1, 1000).is_err() && unpack(&stored, raw.len() + 1, 1000).is_err());
+        assert!(unpack(&stored[..3], raw.len(), 1000).is_err());
     }
 }

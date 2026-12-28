@@ -173,7 +173,8 @@ time, as one statement: a megabyte of `(1,0,0,1,…)` takes a few megabytes of m
 values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred bytes for each value.
 
 **One large value** is in memory more than once on its way in: in the command, of which the statement's literal is a part,
-and in the row. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
+and as the value it becomes. It isn't copied again to be in its row: from 8 MB on the row goes to the node's disk from there,
+and its commit takes one packed value at a time to object storage. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
 (`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
@@ -685,6 +686,7 @@ The engine's are in `mysql-engine/tests/`:
 - `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
 - `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
 - `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
+- `large_rows.rs`: rows of many megabytes, by every way a statement writes them, and what they take beside themselves.
 - `deep.rs`: everything that nests, as deep as it goes and beyond, in every statement that computes, keeps or explains it.
   The gate runs it and others a second time with `ROLL_STACK=tight`. Never give the tests larger stacks
   (`RUST_MIN_STACK`): that hides what they look for.

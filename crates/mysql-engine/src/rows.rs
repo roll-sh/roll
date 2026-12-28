@@ -12,10 +12,14 @@
 
 use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
-use kv_store::Span;
+use crate::exec::work::{Budget, Charge};
+use kv_store::{Pieces, Span};
 use mysql_types::codec::{self, KeyPart, Prefix};
 use mysql_types::{Error, Result, Type, Value, Work};
 use std::sync::Arc;
+
+/// A value from this size is a piece of its row by itself.
+pub(crate) const LARGE: usize = 256 << 10;
 
 /// A table with what reading and writing it needs worked out once.
 pub struct Rows {
@@ -67,17 +71,36 @@ impl Rows {
         }
     }
 
-    /// The row as the clustered index stores it.
-    pub fn encode(&self, row: &[Value]) -> Bytes {
+    fn by_id(&self, row: &[Value]) -> Vec<Value> {
         let mut by_id = vec![Value::Null; self.stored.len()];
         for (c, v) in self.table.columns.iter().zip(row) {
             by_id[c.id as usize] = v.clone();
         }
+        by_id
+    }
+
+    /// The row as the clustered index stores it.
+    pub fn encode(&self, row: &[Value]) -> Bytes {
         let mut out = Vec::new();
-        codec::encode(&by_id, &self.stored, &mut out);
+        codec::encode(&self.by_id(row), &self.stored, &mut out);
         // It stays in memory until it is in a table, and nobody counts what is to spare: a small row is copied
         // without it. A large value has next to nothing.
         if out.capacity() - out.len() > out.len() / 8 { Bytes::copy_from_slice(&out) } else { out.into() }
+    }
+
+    /// The same for the store, in pieces: a large value isn't copied to be in the row. What is made for it all the same (a
+    /// large document) is counted first, for as long as the charge is there.
+    pub fn pieces(&self, row: &[Value], budget: &Arc<Budget>) -> Result<(Pieces, Option<Charge>)> {
+        // (Where a row of a few hundred bytes is written this is all it costs.)
+        if row.iter().map(Value::heap_size).sum::<usize>() < LARGE {
+            return Ok((self.encode(row).into(), None));
+        }
+        let made: usize = row.iter().map(|v| if let Value::Json(j) = v { j.heap_size() } else { 0 }).sum();
+        let mut held = None;
+        if made >= LARGE {
+            held.insert(Charge::new(budget)).add(made)?;
+        }
+        Ok((Pieces(codec::encode_pieces(&self.by_id(row), &self.stored, LARGE)), held))
     }
 
     /// Some columns, by their places in a statement's row, as [`Rows::fill`] finds them.
