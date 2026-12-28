@@ -90,8 +90,11 @@ impl PgMeta {
     async fn write(&self, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
         let mut c = self.client().await?;
         let tx = c.transaction().await?;
+        // Writes take turns from here on, so what they find is still so when they write. (A row that
+        // isn't there yet can't be locked.)
+        let v: i64 = tx.query_one("UPDATE mq.mq_meta_version SET version = version + 1 WHERE id = 1 RETURNING version", &[]).await?.get(0);
         if let Some(exp) = expected {
-            let cur: Option<i64> = tx.query_opt("SELECT version FROM mq.mq_meta WHERE kind = $1 AND key = $2 FOR UPDATE", &[&kind, &key]).await?.map(|r| r.get(0));
+            let cur: Option<i64> = tx.query_opt("SELECT version FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key]).await?.map(|r| r.get(0));
             if cur != exp {
                 tx.rollback().await?;
                 return Ok(None);
@@ -103,7 +106,6 @@ impl PgMeta {
                 return Ok(None);
             }
         }
-        let v: i64 = tx.query_one("UPDATE mq.mq_meta_version SET version = version + 1 WHERE id = 1 RETURNING version", &[]).await?.get(0);
         match value {
             Some(val) => {
                 tx.execute(
