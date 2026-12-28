@@ -427,7 +427,8 @@ counts for both, down to 32 MB, which any database has.
   for its rows and for what its triggers bind, and only as long as those who don't wait hold enough of what it lacks: who
   would close the circle is refused at once, and the others get on. That goes for its database, and for its account and
   the whole node when they are what is full. (A row lock isn't seen: if who has the memory waits for a row that one of
-  these has locked, only the time ends it.) `SHOW PROCESSLIST` says `Waiting for memory`.
+  these has locked, only the time ends it. Nor is what sessions and open transactions keep in other databases.)
+  `SHOW PROCESSLIST` says `Waiting for memory`.
   **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
   all answered, in 7 s, and five with 185,000 (about 89 MB each), but of eight of these four or five were, and the rest
   got 1041. What waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never
