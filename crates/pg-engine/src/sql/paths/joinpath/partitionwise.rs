@@ -1494,7 +1494,9 @@ impl Search<'_, '_, '_> {
     /// on their own, partitionwise, the Append of the child joins one more path of the
     /// relation, competing with the others by add_path (`t2 ⋈ t3` partition by partition
     /// below the LEFT JOIN of an empty relation). Relations an outer join is made inside
-    /// (items of both its sides) aren't taken.
+    /// (items of both its sides) aren't taken, nor those that join a semi join's right side to
+    /// items not its left ones: that side goes in unique-ified (create_unique_path), its rows
+    /// joined as they are would give an outer row once for each match.
     pub(super) fn pw_rel_path(&mut self, ri: usize) {
         let set = self.rels[ri].set;
         let n = self.leaves.len();
@@ -1506,7 +1508,7 @@ impl Search<'_, '_, '_> {
             || self.pl.pw_limit.get().is_some()
             || !self.phvs.is_empty()
             || !self.extra.is_empty()
-            || self.sjs.iter().any(|sj| sj.syn_r & set != 0 && sj.syn_l & set != 0)
+            || self.sjs.iter().any(|sj| sj.syn_r & set != 0 && set & !sj.syn_r != 0)
             || (0..n).any(|l| set >> l & 1 == 1 && (self.leaves[l].lateral.is_some() || self.parted(l).is_none()))
         {
             return;

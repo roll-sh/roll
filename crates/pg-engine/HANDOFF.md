@@ -51641,3 +51641,16 @@ Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writ
 A NOT EXISTS pulled up as an anti join has its written equalities put back where its level had replaced them by comparisons with the outer value (`anti_written`, binder/sublink.rs), unless its FROM list still has them. What it still has was read from every join of it, a semi or anti join's own clauses included. Such a join gives its left side's columns only, so over the FROM list's row its right side's numbers are those of the item next to it: `x.k = y.k` of a view's EXISTS stood for `x.k = t.k`, and the condition between the view and `t` was checked nowhere. Only what holds for every row counts now: inner joins' clauses, and those below an outer, semi or anti join's kept side.
 - Open, older: such a NOT EXISTS stays a SubPlan where 18.6 joins it when the outer value has reached the view's own EXISTS (`Filter: (o.k = y.k)` on its right side; `sub_join` gives up there). The rows are right, the time isn't.
 Golden a365_not_exists_joins.
+
+## Writes into parts of a column's parts compute each value once (agent 365, cand/a365-97, 2026-12-29)
+
+`INSERT INTO t (n.p.x, n.p.y) VALUES (f(), g())` called f twice, and stored its second value: the part `n.p` that `n.p.y` is written into was spelled out as an expression (a field of all that is written into `n` so far), beside that very expression as the base. Three parts deep the first call ran seven times. INSERT, UPDATE, ON CONFLICT and MERGE alike, and a function in a subscript of an element whose field is written.
+
+- `assign_path` gives a nested write `Expr::CaseTest` for what it changes, as transformAssignmentIndirection does, and `Expr::Assign` sets it to the part's old value (`reads_old`). The base is computed once. Nothing may build a nested write with a copy of its base.
+- An assignment's subscripts are computed before its value now, and a NULL one is refused before it (ExecInitSubscriptingRef's order).
+Golden a365_parts_once.
+
+## A partitioned table in EXISTS, joined to another item first (agent 365, cand/a365-85, 2026-12-28)
+
+`pw_rel_path` joins a relation's items as inner joins, partition by partition. It left out relations with items of both sides of a semi join, not those that join its right side to an item that isn't on its left one, which are only legal with that side made unique (`create_unique_path`): with `enable_partitionwise_join` on, an outer row came once for each match. Such a relation has no partitionwise path now; 18.6 has one, with each partition made unique, so its plan differs there and the rows don't.
+Golden a365_partitionwise_semi.
