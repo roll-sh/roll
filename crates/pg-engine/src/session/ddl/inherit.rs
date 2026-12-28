@@ -831,7 +831,7 @@ impl Ddl<'_, '_> {
     }
 
     /// Whether partition `oid` is pending detach (find_inheritance_children leaves it out).
-    fn pending_detach(&self, oid: u32) -> bool {
+    pub(super) fn pending_detach(&self, oid: u32) -> bool {
         self.cat.tables.get(&oid).is_some_and(|t| t.detach_pending && t.partbound.is_some())
     }
 
