@@ -41,6 +41,9 @@ pub struct QueueMeta {
     #[serde(serialize_with = "ser_table")]
     pub arguments: FieldTable,
     pub created_at: i64,
+    /// Names its log. Drawn when it's declared.
+    #[serde(skip)]
+    pub generation: String,
 }
 
 impl QueueMeta {
@@ -238,6 +241,11 @@ pub struct QueueShared {
 }
 
 impl QueueShared {
+    /// Whoever looks for the queue's owner stops looking.
+    pub fn give_up(&self) {
+        self.stopping.send_replace(true);
+    }
+
     /// Whether it's asked to stop.
     pub fn is_stopping(&self) -> bool {
         *self.stopping.borrow()

@@ -168,7 +168,7 @@ export function NewChange({ repo, inside = false }: { repo: Repo; inside?: boole
       className={inside ? `flex h-8 shrink-0 items-center gap-2 rounded-lg px-2 text-[13px] text-muted transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg @max-[56rem]/rp:w-8 @max-[56rem]/rp:justify-center @max-[56rem]/rp:px-0 @max-[47.5rem]/rp:size-10 @max-[30rem]/rp:hidden` : raised}
       label={
         <>
-          <GitPullRequestCreate className="size-3.5" /> <span className={inside ? "@max-[56rem]/rp:sr-only" : "@max-[60rem]/bar:sr-only"}>New pull request</span>
+          <GitPullRequestCreate className="size-3.5" /> <span className={inside ? "@max-[56rem]/rp:sr-only" : "@max-[72rem]/bar:sr-only"}>New pull request</span>
         </>
       }
     >

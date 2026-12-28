@@ -132,7 +132,7 @@ function froms(label: string, names: readonly number[], { gap, logo }: { gap: nu
 /** What it uses, or what uses it, and a number for those there's no room for. Pointing at one brings its line and its card forward (`data-to`); a press is the card's own, as everywhere on it. */
 function Links({ says: s, linked, alone, phone, asks }: { says: Says; linked: readonly Linked[]; alone: boolean; phone: boolean; asks: Asks }) {
   if (!linked.length) return alone ? <div className="pc-links" data-alone="">No app here is connected to it</div> : null;
-  const label = s.kind === "service" ? "Uses" : s.kind === "repo" ? "Deploys" : "Used by";
+  const label = s.kind === "service" ? "Uses" : s.kind === "repo" ? "Deploys" : s.kind === "ci" ? "Tests" : "Used by";
   const short = [...linked].sort((a, b) => widthOf(a.name, 440) - widthOf(b.name, 440));
   const widths = short.map((o) => widthOf(o.name, 440));
   const near = phone

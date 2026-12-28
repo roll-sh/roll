@@ -1250,16 +1250,16 @@ export interface ActionsOnRoll {
   cache_limit_bytes: number;
 }
 
-/** Which of a repo's GitHub Actions jobs can run on roll (`GET …/ci/actions`), and the pull request that moves them (`POST`). */
+/** Which GitHub Actions jobs of a repository on GitHub can run on roll, and the pull request that moves them. */
 export interface RepoActions {
+  /** Its name on GitHub: it doesn't have to be on roll. */
   repo: string;
-  base: string | null;
-  /** Its organisation on GitHub. */
-  account: string | null;
+  account: string;
+  private: boolean;
   /** The organisation's `runs-on: roll` jobs run on roll. */
   on: boolean;
   /** What it still takes; null: the button works. */
-  needs: "machines" | "github" | "organisation" | "public" | "permission" | "manager" | "minutes" | null;
+  needs: "machines" | "organisation" | "public" | "permission" | "manager" | "minutes" | null;
   needs_because: string | null;
   /** Where an owner of the organisation gives roll's App what it needs. */
   approve_url: string | null;
@@ -1270,7 +1270,18 @@ export interface RepoActions {
   /** Jobs that say one of roll's sizes already. */
   here: number;
   /** The pull request, while it's open. */
-  change: { number: number; github_url: string | null } | null;
+  pull: { number: number; url: string } | null;
+}
+
+/** `GET /v1/code/owners/{owner}/ci/actions/repos`: the repositories of an owner's GitHub organisations that have GitHub Actions. */
+export interface OwnerRepoActions {
+  unavailable_because: string | null;
+  accounts: { installation_id: number; account: string; organisation: boolean; on: boolean }[];
+  /** Read, with no GitHub Actions. */
+  without: number;
+  /** Older ones not read: a search finds them. */
+  more: number;
+  repos: RepoActions[];
 }
 
 /** The runners a repo's checks go to (`GET …/ci/runners`). */
@@ -2784,8 +2795,9 @@ export function createCodeApi(
     /** Those who manage the owner: what its CI runs cost in a month. */
     ownerCiUsage: (owner: string, month?: string) => call<CiUsage>("GET", `/v1/code/owners/${enc(owner)}/ci/usage${qs({ month })}`),
     /** Those who manage the owner: its GitHub Actions jobs on roll's machines. */
-    repoActions: (repo: string) => call<RepoActions>("GET", `${rp(repo)}/ci/actions`),
-    moveActions: (repo: string) => call<RepoActions>("POST", `${rp(repo)}/ci/actions`),
+    ciRepos: (owner: string, q?: string) => call<OwnerRepoActions>("GET", `/v1/code/owners/${enc(owner)}/ci/actions/repos${qs({ q })}`),
+    /** The pull request on GitHub that moves `repo`'s jobs (`account/name` there). */
+    moveToRoll: (owner: string, repo: string) => call<RepoActions>("POST", `/v1/code/owners/${enc(owner)}/ci/actions/repos/${repo.split("/").map(enc).join("/")}`),
     ciActions: (owner: string) => call<ActionsOnRoll>("GET", `/v1/code/owners/${enc(owner)}/ci/actions`),
     /** Jobs that say `runs-on: roll` run on roll's machines, or stop doing so (managers of the owner). */
     setCiActions: (owner: string, on: boolean, installation_id: number) => call<ActionsOnRoll>("PUT", `/v1/code/owners/${enc(owner)}/ci/actions`, { on, installation_id }),

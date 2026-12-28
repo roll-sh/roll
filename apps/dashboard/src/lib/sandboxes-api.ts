@@ -12,7 +12,7 @@
 
 import { ApiError } from "./code-call";
 import { billingPage } from "./billing-api";
-import { getToken, requestSignIn, withSession } from "./code-token";
+import { getToken, readyToWrite, requestSignIn, withSession } from "./code-token";
 import { array, bool, decode, int, literal, nullable, num, obj, str, withDefault, type Decoder } from "./decode";
 import { machineD, sandboxPriceD, sandboxTierD, type Machine, type MachineColor, type MachineLifetime, type Millis, type SandboxPrice, type SandboxStatus, type SandboxTier, type StopReason } from "./agents-api";
 import { ROLL_API } from "./roll-api";
@@ -368,6 +368,8 @@ export function createSandboxesApi(
   doFetch: typeof fetch = (...a) => fetch(...a),
 ) {
   const call = async <T>(d: Decoder<T> | null, method: string, path: string, body?: unknown): Promise<T | null> => {
+    // The page a sandbox's preview sends its visitor to asks for their ticket as it opens.
+    await readyToWrite(method);
     const t = typeof token === "function" ? token() : token;
     const headers: Record<string, string> = t ? { authorization: `Bearer ${t}` } : {};
     if (body !== undefined) headers["content-type"] = "application/json";
