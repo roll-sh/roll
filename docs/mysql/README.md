@@ -423,6 +423,10 @@ counts for both, down to 32 MB, which any database has.
   locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
   procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
   stored function, or fires triggers) waits a third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+  **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
+  all answered, in 7 s, but of eight with 185,000 (about 89 MB each) two were, and the rest got 1041 after 30 to 60 s. What
+  waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never be free: that is
+  the likely reason, and not proven.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
