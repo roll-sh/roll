@@ -49,7 +49,9 @@ The answer:
     create the evaluator places with `X-Roll-Project` sets it; `PUT …/homes/{kind}/{ref}` moves it.
     Only kinds whose ids are never given out again have one (`HOME_KINDS`: postgres, redis,
     stream, nosql, search, service, mcp_upstream, sqlite, mysql); a product deleting the resource drops it
-    (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs;
+    (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs, and nobody
+    anything of a product that isn't released and is off on this node (`Workspace::not_yet`), or that only
+    roll's admins have yet (`Workspace::trial`: a member isn't shown an admin's card of it either);
   - what `Owners` (set by rolld) says is one of the project's **owners'** (role `owner`):
     - for the person who made the project, as before members: everything, when they're an admin
       account (`Owners::trusts`); for another owner, only what's their own (`Owners::owns`);
@@ -292,7 +294,10 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
   invites end at the delete. A product that purged what it kept drops them
   (`Workspace::forget_deleted`).
 - `PATCH` changes only the fields it has; `"icon": null` goes back to the default.
-- 400: a bad name, description, icon, kind, ref or body (`x` and `y` must be finite numbers).
+- 400: a bad name, description, icon, kind, ref or body (`x` and `y` must be finite numbers), or a new card or home of
+  something whose product isn't released and is off on this node.
+- A stored card of a kind that this server doesn't know (a newer release wrote it, before a rollback or during a deploy) is left
+  out of every answer, and its project can't be deleted here (409).
 - 404: no such project (or another owner's), or (`DELETE` of a resource) the resource isn't in
   that project.
 - 409: `{"error": "a project named X exists"}`.

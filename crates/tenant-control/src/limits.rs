@@ -220,7 +220,7 @@ impl Allowance {
 }
 
 /// `500 MB`, `1.2 GB`.
-fn size(bytes: i64) -> String {
+pub(crate) fn size(bytes: i64) -> String {
     let (of, unit) = [(TB, "TB"), (GB, "GB")].into_iter().find(|u| bytes >= u.0).unwrap_or((MB, "MB"));
     let n = bytes as f64 / of as f64;
     if n >= 100.0 || n.fract() == 0.0 { format!("{n:.0} {unit}") } else { format!("{n:.1} {unit}") }

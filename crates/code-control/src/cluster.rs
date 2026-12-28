@@ -704,29 +704,19 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
     }
     let first_node = roll_cluster::hops(&req) == 0;
     let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
-    // A machine may take 30 s to answer a command. Holding the handoff that long turns away all the
-    // owner's other requests, so past a short grace the command goes to the next holder instead,
-    // with its id: a daemon runs an id once, and reading a run's output changes nothing. One whose body isn't kept can't be sent again, and
-    // stays.
-    let grace = (small && is_machine_command(req.uri().path())).then(|| cluster.config().handoff_timeout / 15);
+    // Past the grace it goes to the next holder instead: a daemon runs a command's id once, and
+    // what's asked of a sandbox's runs either changes nothing or wasn't asked yet ([`Answered`]).
+    // A command whose body isn't kept can't be sent again, and stays; a folder on its way to a
+    // sandbox could take minutes, and fails.
+    let path = req.uri().path();
+    let grace = (waits_for_machine(path) && (small || path.ends_with("/files"))).then(|| grace(&cluster));
     let local = move |code: Arc<Code>, next: Next| {
         move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(grace) = grace else { return hold(next.run(req).await, guard) };
-            let (ending, answered) = (guard.ending(), Answered::default());
+            let answered = Answered::default();
             req.extensions_mut().insert(answered.clone());
-            let moved = async {
-                ending.await;
-                tokio::time::sleep(grace).await;
-                if answered.0.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::future::pending::<()>().await;
-                }
-            };
-            tokio::select! {
-                biased;
-                resp = next.run(req) => hold(resp, guard),
-                () = moved => roll_cluster::unavailable(Duration::from_millis(50)),
-            }
+            hold_briefly(next.run(req), guard, grace, answered).await.unwrap_or_else(|| roll_cluster::unavailable(Duration::from_millis(50)))
         }
     };
     if !first_node || !small {
@@ -770,10 +760,43 @@ impl Answered {
     }
 }
 
-/// `POST …/agents/{owner}/machines/{machine}/commands`, and `GET …/sandboxes/{id}/runs/{run}`, which
-/// waits for a command's output: the answer is the machine's to give.
-fn is_machine_command(path: &str) -> bool {
-    matches!(path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..], ["v1", "code", "agents", _, "machines", _, "commands"] | ["v1", "code", "agents", _, "sandboxes", _, "runs", _])
+/// Requests whose answer is a machine's to give: `POST …/machines/{machine}/commands`, and a
+/// sandbox's `runs` and `files`, which may wait for it to wake too.
+fn waits_for_machine(path: &str) -> bool {
+    matches!(
+        path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..],
+        ["v1", "code", "agents", _, "machines", _, "commands"] | ["v1", "code", "agents", _, "sandboxes", _, "runs", ..] | ["v1", "code", "agents", _, "sandboxes", _, "files"]
+    )
+}
+
+/// How long a handoff waits for a request whose answer is a machine's ([`hold_briefly`]).
+pub(crate) fn grace(cluster: &Cluster) -> Duration {
+    cluster.config().handoff_timeout / 15
+}
+
+/// [`hold`] for a request that waits for a machine: a command, a model's answer, a page on a
+/// sandbox. It may take minutes, and holding a handoff that long turns away everything else the
+/// owner asks and counts a failure, which undoes a deploy: calls to a model held two for 30 s
+/// (2026-12-27). So it has `grace` from when the handoff starts: `None` when nothing was answered by
+/// then, and an answer still coming breaks off (never ends as if it were whole).
+pub(crate) async fn hold_briefly(work: impl Future<Output = Response>, guard: Guard, grace: Duration, answered: Answered) -> Option<Response> {
+    let over = |ending| async move {
+        ending.await;
+        tokio::time::sleep(grace).await;
+    };
+    let cut = async {
+        over(guard.ending()).await;
+        if answered.0.load(std::sync::atomic::Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+    };
+    let resp = tokio::select! {
+        biased;
+        resp = work => resp,
+        () = cut => return None,
+    };
+    let over = Box::pin(over(guard.ending()));
+    Some(held(resp, guard, Some(over)))
 }
 
 /// Request bodies up to this size are kept so the request can be routed again.
@@ -791,15 +814,24 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 /// Keep `guard` for as long as the response body is being sent. An event stream also ends when
 /// the repo starts moving to another node (its client reconnects there).
 pub(crate) fn hold(resp: Response, guard: Guard) -> Response {
+    held(resp, guard, None)
+}
+
+type Ending = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// [`hold`], and a body that isn't an event stream breaks off at `cut`.
+fn held(resp: Response, guard: Guard, cut: Option<Ending>) -> Response {
     let stream = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
     let (parts, inner) = resp.into_parts();
-    let end: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = if stream { Some(Box::pin(guard.ending())) } else { None };
-    Response::from_parts(parts, Body::new(Held { inner, end, _guard: guard }))
+    let end: Option<Ending> = if stream { Some(Box::pin(guard.ending())) } else { cut };
+    Response::from_parts(parts, Body::new(Held { inner, end, whole: stream, _guard: guard }))
 }
 
 struct Held {
     inner: Body,
-    end: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    end: Option<Ending>,
+    /// Whether ending there is a whole answer (an event stream's reader opens it again).
+    whole: bool,
     _guard: Guard,
 }
 
@@ -811,7 +843,10 @@ impl http_body::Body for Held {
         if let Some(end) = self.end.as_mut()
             && end.as_mut().poll(cx).is_ready()
         {
-            return Poll::Ready(None);
+            self.end = None;
+            let broken = (!self.whole).then(|| Err(axum::Error::new("this server is handing its work to another")));
+            self.inner = Body::empty();
+            return Poll::Ready(broken);
         }
         Pin::new(&mut self.inner).poll_frame(cx)
     }

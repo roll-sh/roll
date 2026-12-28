@@ -307,6 +307,8 @@ fn unopened(e: OpenError) -> Error {
         // The catalog's answers (it was deleted just now) are the caller's; the rest is ours.
         OpenError::Failed(e) => e.downcast().unwrap_or_else(|e| match e.downcast_ref::<mysql_types::Error>() {
             Some(e) if e.code == 1053 => Error::Busy(MOVING.into()),
+            // (Storage failed: the engine's log says how.)
+            Some(e) if e.code == 1030 => Error::Busy(tenant_control::UNOPENED.into()),
             _ => Error::Internal(e),
         }),
     }
@@ -374,7 +376,8 @@ impl crate::Engine for Engine {
                 db.leaving().await;
                 tokio::time::sleep(self.node.cfg.grace).await;
             };
-            console::run(&db.served.0, q, leaving).await
+            let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
+            console::run(&db.served.0, self.node.cfg.cores.runs(&who), q, leaving).await
         })
     }
 

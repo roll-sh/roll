@@ -455,6 +455,35 @@ pub struct Server {
     pub addr: SocketAddr,
 }
 
+/// `my-1` is one customer's, `my-2` another's.
+struct Two(Users);
+
+impl Catalog for Two {
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
+        self.0.lookup(db, user)
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        Box::pin(async move { Some(budget::Who::new(&format!("owner of {db}"), db)) })
+    }
+}
+
+/// A node with the real engine and the databases of two customers.
+pub async fn two(cfg: Config) -> SocketAddr {
+    let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+    let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
+    for db in ["mysql/my-1", "mysql/my-2"] {
+        store.create(db, Duration::from_secs(3600)).await.unwrap();
+    }
+    let users = Users::default();
+    let engine = mysql(store, &users);
+    let node = Node::new(cfg, Arc::new(Two(users)), engine);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(node.serve_listener(listener, None));
+    addr
+}
+
 /// So many bytes, for whoever comes first.
 pub fn bytes(n: usize) -> budget::Share {
     budget::Share { node: n, owner: n, database: n }

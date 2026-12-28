@@ -40,7 +40,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `spend_cap_reached` | 402 | making a database or a branch once the account reached its spend cap (never while there are no prices) |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
-| `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
+| `busy` | 503 | the database is moving to another node, too many requests wait for it, or it can't be opened because object storage is away; nothing was done: `Retry-After` |
 | `uncertain` | 500 | the request may have been done or not: object storage did not confirm it, or the database moved to another node meanwhile. Look before you send it again |
 
 | Route | Body | Answer |
@@ -251,7 +251,7 @@ What limits a connection:
 - A client that falls silent in the middle of a packet is let go after `net_read_timeout`: 30 seconds unless set.
   One that goes on sending, however slowly, has two minutes (`net_read_timeout` if that is more), and a second more
   for every 16 KB.
-- When a client closes its connection, or only its sending half, the statement it runs ends within about half a second and is
+- When a client closes its connection, or only its sending half, the statement it runs usually ends within a second and is
   rolled back.
 - A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer

@@ -233,6 +233,98 @@ async fn an_accounts_plan_says_how_many_databases_it_has() {
     assert_eq!(status, StatusCode::CREATED, "{d}");
 }
 
+/// Tried out, roll sqlite is there for roll's admins. A person finds nothing of it, whatever they ask with, and roll mysql beside
+/// it is there for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_tried_out_is_there_for_admins_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let outbox = home.path().join("outbox");
+    let rolld = start_with(home.path(), &[("ROLL_SQLITE_TRIAL", "1"), ("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap())]).await;
+    let (_, info) = rolld.api(Method::GET, "", "/v1/info", Value::Null).await;
+    assert_eq!((&info["products"], &info["trial"]), (&json!(["mysql"]), &json!(["sqlite"])));
+
+    let http = Client::new();
+    let session = async |email: &str, admin: bool| {
+        let cookie = common::sign_in(&http, &rolld.api, ADMIN, &outbox, json!({ "email": email, "admin": admin })).await;
+        let s: Value = http.get(format!("{}/v1/accounts/session", rolld.api)).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        (cookie, s["csrf"].as_str().unwrap().to_string())
+    };
+    let (root, ada) = (session("root@example.com", true).await, session("ada@example.com", false).await);
+    let ask = async |who: &(String, String), method: Method, path: &str, project: Option<&str>, body: Value| {
+        let mut req = http.request(method, format!("{}{path}", rolld.api)).header("cookie", &who.0).header("x-roll-csrf", &who.1);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        (r.status(), r.json::<Value>().await.unwrap_or_default())
+    };
+    let ok = |(status, v): (StatusCode, Value)| {
+        assert!(status.is_success(), "{status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    let hers = ok(ask(&ada, Method::POST, "/v1/workspace/projects", None, json!({ "name": "shop" })).await)["id"].as_str().unwrap().to_string();
+    // The admin's: it's made, used by its token, and even on the person's canvas.
+    let d = ok(ask(&root, Method::POST, "/v1/sqlite/databases", None, json!({ "name": "ours" })).await);
+    let id = d["id"].as_str().unwrap();
+    assert_eq!(rolld.sql(d["auth"]["token"].as_str().unwrap(), "SELECT 42").await, json!([[42]]));
+    let card = format!("/v1/workspace/projects/{hers}/resources/sqlite/{id}");
+    ok(ask(&root, Method::PUT, &card, None, json!({ "x": 0, "y": 0 })).await);
+
+    let rules = json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "allow" } }]);
+    let wide = ok(ask(&ada, Method::POST, "/v1/access/tokens", None, json!({ "name": "wide", "rules": rules })).await);
+    let wide = wide["token"].as_str().or(wide["secret"].as_str()).unwrap_or_else(|| panic!("{wide}")).to_string();
+    let one = format!("/v1/sqlite/databases/{id}");
+    for (method, path, project, body) in [
+        (Method::GET, "/v1/sqlite", None, Value::Null),
+        (Method::GET, "/v1/sqlite/databases", None, Value::Null),
+        (Method::GET, one.as_str(), None, Value::Null),
+        (Method::DELETE, one.as_str(), None, Value::Null),
+        (Method::POST, "/v1/sqlite/databases", Some(hers.as_str()), json!({ "name": "d" })),
+        (Method::POST, "/v1/sqlite/databases", None, json!({ "name": "d" })),
+    ] {
+        let mut req = http.request(method.clone(), format!("{}{path}", rolld.api)).bearer_auth(&wide);
+        if let Some(p) = project {
+            req = req.header("x-roll-project", p);
+        }
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        let by_token = (r.status(), r.json::<Value>().await.unwrap_or_default());
+        let by_session = ask(&ada, method.clone(), path, project, body.clone()).await;
+        for (with, (status, v)) in [("her token", by_token), ("her session", by_session)] {
+            assert!(status == StatusCode::NOT_FOUND && v["error"] == "roll sqlite is off on this node (ROLL_PRODUCTS)", "{method} {path} with {with}: {status} {v}");
+        }
+    }
+    ok(ask(&ada, Method::GET, "/v1/mysql/databases", None, Value::Null).await);
+    // Not even where an admin made her project its home: a link in roll secrets would hand her its credentials. (The other's does.)
+    let m = ok(ask(&root, Method::POST, "/v1/mysql/databases", None, json!({ "name": "ours" })).await);
+    for (kind, r, field, mode, on) in [("sqlite", id, "token", "managed", false), ("sqlite", id, "url", "live", false), ("mysql", m["id"].as_str().unwrap(), "url", "managed", true)] {
+        ok(ask(&root, Method::PUT, &format!("/v1/workspace/projects/{hers}/homes/{kind}/{r}"), None, Value::Null).await);
+        ok(ask(&root, Method::PUT, &format!("/v1/workspace/projects/{hers}/resources/{kind}/{r}"), None, json!({ "x": 0, "y": 0 })).await);
+        let link = json!({ "ops": [{ "op": "set", "key": "DB", "link": { "kind": kind, "ref": r, "field": field, "mode": mode } }] });
+        let changes = format!("/v1/secrets/projects/{hers}/environments/development/changes");
+        let (status, v) = ask(&ada, Method::POST, &changes, None, link).await;
+        assert_eq!(status.is_success(), on, "{kind} {field}: {status} {v}");
+        assert!(on || status == StatusCode::FORBIDDEN, "{kind} {field}: {status} {v}");
+    }
+    let (status, no) = ask(&ada, Method::PUT, &format!("/v1/workspace/projects/{hers}/resources/sqlite/sq-1"), None, json!({ "x": 0, "y": 0 })).await;
+    assert!(status.is_client_error(), "{status} {no}");
+    let seen = ok(ask(&ada, Method::GET, "/v1/workspace/projects", None, Value::Null).await).to_string();
+    assert!(seen.contains(&hers) && !seen.contains(id), "{seen}");
+    for (who, token, has) in [("the operator", ADMIN, true), ("her token", wide.as_str(), false)] {
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let tools = http.post(format!("{}/v1/mcp", rolld.api)).bearer_auth(token).header("accept", "application/json").json(&list).send().await.unwrap().text().await.unwrap();
+        assert!(tools.contains("\"mysql_create_database\"") && tools.contains("\"sqlite_create_database\"") == has, "{who}: {}", &tools[..tools.len().min(600)]);
+    }
+    let offered = ok(ask(&ada, Method::GET, "/v1/access/catalog", None, Value::Null).await);
+    let offers = |p: &str| offered["products"].as_array().unwrap().iter().any(|o| o == p);
+    assert!(offers("mysql") && !offers("sqlite"), "{}", offered["products"]);
+}
+
 /// Neither is released: a node that wasn't told to run them has nothing of them, behind the edge
 /// either. No port, no file, no name in a certificate (public logs would show it), and no route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -261,5 +353,12 @@ async fn a_node_without_them_has_nothing_of_them() {
     for path in ["/v1/sqlite", "/v1/mysql/databases"] {
         let (status, v) = rolld.api(Method::GET, ADMIN, path, Value::Null).await;
         assert!(status == StatusCode::NOT_FOUND && v["error"].as_str().unwrap().contains("is off on this node"), "{path}: {status} {v}");
+    }
+    // Nor does a project take a card of one: a release from before them would fail on it after a rollback.
+    let (_, p) = rolld.api(Method::POST, ADMIN, "/v1/workspace/projects", json!({ "name": "shop" })).await;
+    let project = format!("/v1/workspace/projects/{}", p["id"].as_str().unwrap());
+    for (what, body) in [("resources/sqlite/sq-1", json!({ "x": 0, "y": 0 })), ("homes/mysql/my-1", Value::Null)] {
+        let (status, v) = rolld.api(Method::PUT, ADMIN, &format!("{project}/{what}"), body).await;
+        assert!(status == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("is off here"), "{what}: {status} {v}");
     }
 }

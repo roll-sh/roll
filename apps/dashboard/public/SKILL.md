@@ -107,8 +107,10 @@ don't trust. Quick reads, edits and a single small test stay where you are.
   look inside.
 - **Several commands:** make one sandbox and use it for the whole task, not one for each command.
   `roll sandbox run --in <name> -- <command>` sends the folder again and keeps what's installed.
+- **For one sitting**, add `--temporary` to `roll sandbox create`: it's deleted after 30 idle minutes
+  instead of going to sleep.
 - **Delete what you made** as soon as the work is done: `roll sandbox rm <name>`. One you forget goes to
-  sleep and is deleted after 7 days without use, but it can cost money until then. Pass `--keep` only
+  sleep and is deleted after 3 days without use, but it can cost money until then. Pass `--keep` only
   when they asked for one that stays, and check with `roll sandbox ls` before you finish.
 - **Exit code 137** most often means it ran out of memory (`roll sandbox sizes`), **124** that it ran past
   `--timeout`, an hour unless you say.

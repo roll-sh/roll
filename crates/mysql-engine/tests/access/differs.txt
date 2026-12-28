@@ -353,7 +353,6 @@ temporary caller: select * from app.vault
   ! 1142 42000 SELECT command denied to user 'caller'@'localhost' for table 'vault'
 temporary caller: select app.drops()
   ! 1305 42000 FUNCTION app.drops does not exist
-functions eve: create function mine.one() returns int deterministic return 1
 hidden lim: select 1 from app.pair join (select 77 as secret) x using (secret)
   ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
 hidden lim: select 1 from app.pair natural join (select 77 as secret) x

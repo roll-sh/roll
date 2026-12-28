@@ -255,11 +255,13 @@ impl From<MachineRole> for String {
     }
 }
 
-/// How long a temporary machine lives: `{"idle_hours": N}` (deleted N hours after it was last
-/// used) or `{"at": <ms>}` (deleted then).
+/// How long a temporary machine lives: `{"idle_minutes": N}` (a sandbox only: deleted instead of
+/// put to sleep, once nothing went on there for N minutes), `{"idle_hours": N}` (deleted N hours
+/// after it was last used) or `{"at": <ms>}` (deleted then).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineLifetime {
+    IdleMinutes(u32),
     IdleHours(u32),
     At(crate::Millis),
 }
@@ -267,9 +269,12 @@ pub enum MachineLifetime {
 impl MachineLifetime {
     /// Hours an idle lifetime may be: a year.
     pub const MAX_IDLE_HOURS: u32 = 24 * 366;
+    /// Minutes one may be: a day.
+    pub const MAX_IDLE_MINUTES: u32 = 24 * 60;
 
     pub fn check(self) -> Result<MachineLifetime, String> {
         match self {
+            MachineLifetime::IdleMinutes(m) if m == 0 || m > Self::MAX_IDLE_MINUTES => Err(format!("idle_minutes is 1 to {}", Self::MAX_IDLE_MINUTES)),
             MachineLifetime::IdleHours(h) if h == 0 || h > Self::MAX_IDLE_HOURS => Err(format!("an idle lifetime is 1 to {} hours", Self::MAX_IDLE_HOURS)),
             l => Ok(l),
         }
@@ -278,6 +283,7 @@ impl MachineLifetime {
     /// When it ends, for a machine last used at `used_at`.
     pub fn ends(self, used_at: crate::Millis) -> crate::Millis {
         match self {
+            MachineLifetime::IdleMinutes(m) => used_at.saturating_add(u64::from(m) * 60_000),
             MachineLifetime::IdleHours(h) => used_at.saturating_add(u64::from(h) * 3_600_000),
             MachineLifetime::At(at) => at,
         }
@@ -288,7 +294,8 @@ impl MachineLifetime {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Temporary {
     pub lifetime: MachineLifetime,
-    /// When it goes, as things stand (an idle lifetime moves with each use).
+    /// When it goes, as things stand (an idle lifetime moves with each use; one in minutes only
+    /// ends once the sandbox is idle, whatever this says while it works).
     pub expires_at: crate::Millis,
     /// Past its time and not deleted, and why: it hosts the gateway, or threads are running on
     /// it. It waits, and its owner was asked. Unset otherwise.

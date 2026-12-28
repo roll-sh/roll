@@ -649,7 +649,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
             N::CreateExtensionStmt(s) => self.create_extension(s)?,
             N::AlterExtensionStmt(s) => self.alter_extension(s)?,
-            N::AlterExtensionContentsStmt(s) => self.alter_extension_contents(s)?,
+            N::AlterExtensionContentsStmt(s) => self.alter_extension_contents(s)?.tag(),
             N::CommentStmt(s) => self.comment(s)?.tag(),
             N::DropStmt(s) => self.drop(s)?,
             N::TruncateStmt(s) => self.truncate(s)?,

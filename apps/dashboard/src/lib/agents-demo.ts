@@ -8,6 +8,7 @@
 import { avatarSvg } from "@roll/brand/geometry";
 import { checkProjectIcon } from "./agents-identity";
 import type {
+  MachineLifetime,
   EndpointInfo,
   ProviderId,
   NodeId,
@@ -77,6 +78,8 @@ import { reasoningLevels } from "@/lib/agents-model-options";
 const CODEX_WINDOW = 258_400;
 
 /** The demo models' windows, as the daemon's adapters report them (T3's model manifest for Claude). */
+const lifetimeEnds = (l: MachineLifetime, used: number) => ("at" in l ? l.at : used + ("idle_minutes" in l ? l.idle_minutes : l.idle_hours * 60) * 60_000);
+
 function contextWindow(model: string | null): number | null {
   if (!model) return null;
   if (model.startsWith("gpt-")) return CODEX_WINDOW;
@@ -1214,7 +1217,7 @@ export class DemoOwner implements AgentsTransport {
             info: null,
             sandbox: null,
             appearance: { color: req.color, role: req.role, tags: req.tags },
-            ...(t && { temporary: { lifetime: t, expires_at: "at" in t ? t.at : now() + t.idle_hours * 3_600_000 } }),
+            ...(t && { temporary: { lifetime: t, expires_at: lifetimeEnds(t, now()) } }),
             created_at: now(),
             last_seen: null,
           });
@@ -1352,7 +1355,7 @@ export class DemoOwner implements AgentsTransport {
           if (style.tags !== undefined) appearance.tags = style.tags;
           const next: Machine = { ...m, appearance };
           // As the relay keeps a lifetime: idle hours count from now (the demo's last use).
-          if (style.temporary !== undefined) next.temporary = style.temporary ? { lifetime: style.temporary, expires_at: "at" in style.temporary ? style.temporary.at : now() + style.temporary.idle_hours * 3_600_000 } : undefined;
+          if (style.temporary !== undefined) next.temporary = style.temporary ? { lifetime: style.temporary, expires_at: lifetimeEnds(style.temporary, now()) } : undefined;
           owner.machines.set(mid, next);
           owner.emit({ type: "machine", cursor: ++owner.cursor, machine: next });
           return next;

@@ -77,6 +77,11 @@ pub fn is_keyword(word: &str) -> bool {
     keywords::Kw::find(word.as_bytes()).is_some()
 }
 
+/// One of these before a `(` isn't read as a function of a schema's, unless the schema or quotes say so.
+pub fn is_grammars_call(word: &str) -> bool {
+    is_keyword(word) || lexer::is_spaceless(word.as_bytes())
+}
+
 /// Parses the first statement of `sql`. A server that takes several in one text runs this one, then
 /// parses `sql[next..]`: a syntax error stops only the statements from it on.
 pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {

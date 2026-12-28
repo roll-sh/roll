@@ -83,7 +83,7 @@ pub struct Budget {
     /// Little is left for its database: whoever can goes to disk.
     short: AtomicBool,
     /// The statement's, whose place in the memory this is a part of.
-    killer: Killer,
+    pub(super) killer: Killer,
     /// The database's: what all of its statements hold, and who waits off the worker threads.
     database: Option<(All, Arc<Turns>)>,
 }
@@ -272,7 +272,7 @@ impl Evaluation {
             tokio::task::block_in_place(|| {
                 // For the other thread to begin: without it this one would take the work back.
                 std::thread::sleep(Duration::from_micros(50));
-                turns::next(std::ptr::from_ref(self).addr(), &self.turns, &self.budget.work.turns, &self.killer)
+                turns::next(&self.turns, &self.budget.work.turns, &self.killer)
             })?;
         }
         self.rested();

@@ -60,7 +60,12 @@ What `mysql-control` decides:
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
-    10 seconds.
+    10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
+    by then: their way goes through the old one.
+  - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
+    own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
+    after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
+    there. The databases themselves had moved at once, and a busy client waited 0.2 to 1.6 s at most for an answer meanwhile.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
     run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
     (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
@@ -79,8 +84,9 @@ What `mysql-control` decides:
   committed before stays. MySQL goes on computing for it, with its locks, until somebody uses KILL. Here the statement's own
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
-  next piece of work, within half a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer.
+  next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
+  taken for one that left; if it has sent more ahead than the sockets take, it isn't noticed either when it does leave, until
+  that is read, because its end waits behind it (a reset is noticed). One that closes only its sending half is: MySQL would still send it the answer.
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
   as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
@@ -460,6 +466,17 @@ the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
 
+**Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
+processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
+of the last fraction of a second (for their plan), of that owner's database that had the least, and there who has waited
+longest. So a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+
+The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
+else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
+in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
+that compute, not for those that want to. What no place covers is reading what clients send and sending them answers:
+that grows with their connections, of which an owner has a bounded number.
+
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
 
@@ -539,8 +556,37 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
-in both. A change that compares a text column with a date (`DELETE … WHERE v = ?` with a date) goes through here; MySQL
-refuses it with 1292 when any row it reads has a text that is no date. The rows found are the same.
+in both.
+
+**A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with:
+a text or a number that is no date beside a DATE, no time beside a TIME, no whole number beside a YEAR or BIT, wherever it
+stands and wherever it comes from. Asked as one table of 12,105 changes. Here some more are refused, a JSON column in a
+BETWEEN with texts for one. Where a time or a year is written beside something odd, MySQL finds rows that the condition
+doesn't mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it.
+That isn't copied.
+
+**What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
+changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
+operator value` isn't among them, whether the value is written, a variable or sent. Of 4,955 changes at random over such
+columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
+
+| Condition | MySQL refuses because |
+| --- | --- |
+| `ti IN (1e0, 0x32, da, f)`, `dt IN (dt, en, vb)`, `vb NOT IN (en, ts)`, `v IN (v, '25:61:00')` with a date's type on the left: a list that mixes columns or constants of several types | one of the list, or the left side itself, is no date or time |
+| `o.i NOT IN (o.ts, o.u, t.v, …)` | a text in the list is no number |
+| `i = da` between an integer and a DATE column, in a join, a list or a subquery (`u IN (SELECT da …)`) | the integer is no date |
+| `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
+| `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
+| `NULLIF(da, 2) <> v` | 2 is no date |
+| `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
+| `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
+| a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
+| `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
+
+Queries over the same mixtures answer with other rows in 50 of 2,400 at random: a text or an ENUM column beside a date
+column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), and `i IN (SELECT da …)`. Compare columns of
+one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
+`tests/compat/sql/review`, and listed in `pending.txt`.
 
 ### What a function may take
 
@@ -561,9 +607,8 @@ value, and a document's text on its way to the client, one value at a time.
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
-another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
-processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
+another one. After that it asks every few milliseconds whether it is somebody else's turn (`exec/turns.rs`, "Many at
+once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more begins again if it can, as one that finds no memory does, and
 waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
 takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
 limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its

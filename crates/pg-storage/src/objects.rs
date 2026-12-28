@@ -59,6 +59,18 @@ impl ObjectVersion {
     }
 }
 
+/// Nothing is wrong with storage or with what is stored: others were quicker each time. It passes by itself.
+#[derive(Debug)]
+pub struct Passing(pub String);
+
+impl std::fmt::Display for Passing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Passing {}
+
 /// Serialises a local directory's emulated compare-and-swap: as strong as one process.
 fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -271,7 +283,7 @@ impl Objects {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25 << tries)).await;
         }
-        anyhow::bail!("{key} is being written by another request, and doesn't get there")
+        anyhow::bail!(Passing(format!("{key} is being written by another request, and doesn't get there")))
     }
 
     /// Compare-and-swap: replace `key` only if it's still at version `expected` (S3 `If-Match`),

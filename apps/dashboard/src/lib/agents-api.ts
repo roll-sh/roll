@@ -131,8 +131,8 @@ export const MACHINE_COLORS: readonly MachineColor[] = ["blue", "sky", "teal", "
  */
 export type MachineRole = string;
 
-/** How long a temporary machine lives: hours after it was last used, or until a time. */
-export type MachineLifetime = { idle_hours: number } | { at: Millis };
+/** How long a temporary machine lives: until its sandbox is idle this many minutes, hours after it was last used, or until a time. */
+export type MachineLifetime = { idle_minutes: number } | { idle_hours: number } | { at: Millis };
 
 /** `PATCH …/machines/{machine}`: what to set, `null` to clear it, absent to keep it (`temporary: null` is Keep). */
 export interface MachineStyle {
@@ -3148,7 +3148,7 @@ export const machineD = obj<Machine>({
     obj<MachineTemporary>({
       lifetime: Object.assign(
         (v: unknown, p: string, ctx: DecodeCtx): MachineLifetime =>
-          typeof v === "object" && v !== null && "at" in v ? obj<{ at: Millis }>({ at: int })(v, p, ctx) : obj<{ idle_hours: number }>({ idle_hours: int })(v, p, ctx),
+          typeof v === "object" && v !== null && "at" in v ? obj<{ at: Millis }>({ at: int })(v, p, ctx) : typeof v === "object" && v !== null && "idle_minutes" in v ? obj<{ idle_minutes: number }>({ idle_minutes: int })(v, p, ctx) : obj<{ idle_hours: number }>({ idle_hours: int })(v, p, ctx),
         {},
       ),
       expires_at: int,

@@ -37,7 +37,7 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `spend_cap_reached` | 402 | making a database or a branch once the account reached its spend cap (never while there are no prices) |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
-| `busy` | 503 | the database is moving to another node or too many requests wait for it, and nothing was done: `Retry-After` |
+| `busy` | 503 | the database is moving to another node, too many requests wait for it, or it can't be opened because object storage is away; nothing was done: `Retry-After` |
 | `uncertain` | 500 | the request may have been done or not: object storage did not confirm it, or the database moved to another node meanwhile. Look before you send it again |
 
 | Route | Body | Answer |

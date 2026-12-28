@@ -1194,6 +1194,27 @@ impl Views<'_, '_, '_> {
                 continue;
             }
             let e = b.in_clause(Clause::Select, |b| b.bind_expr(val)).ok()?;
+            // `(expr).*`: a column for each of the row's (ExpandRowReference).
+            if let Some(NodeEnum::AIndirection(ind)) = &val.node
+                && matches!(ind.indirection.last().and_then(|n| n.node.as_ref()), Some(NodeEnum::AStar(_)))
+            {
+                let DataType::Row(fields) = e.ty() else { return None };
+                for (i, (n, ty)) in fields.iter().enumerate() {
+                    let fe = match &e {
+                        Expr::Row(items, _) => items.get(i)?.clone(),
+                        _ => Expr::Field(Box::new(e.clone()), i, ty.clone()),
+                    };
+                    let own = match &fe {
+                        Expr::Col(c, _) if !fn_arg(b, &fe) => (b.scope().rels.iter())
+                            .flat_map(|r| r.cols.iter())
+                            .find(|x| !x.hidden && matches!(x.expr, Expr::Col(j, _) if j == *c))
+                            .map(|x| x.name.clone()),
+                        _ => None,
+                    };
+                    targets.push(Target { expr: fe, name: n.clone(), own });
+                }
+                continue;
+            }
             let own = match (&e, &val.node) {
                 (
                     Expr::Col(..) | Expr::Outer(..) | Expr::Coalesce(..),
