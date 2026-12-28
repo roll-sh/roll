@@ -137,6 +137,9 @@ def main():
         must("capabilities (effective, permitted, inheritable, ambient)", all(int(s[c], 16) == 0 for c in ("CapEff", "CapPrm", "CapInh", "CapAmb")), s["CapEff"].strip())
         must("no new privileges", s["NoNewPrivs"].strip() == "1", s["NoNewPrivs"].strip())
         must("a filter of its own beside Docker's", (s["Seccomp"].strip(), s["Seccomp_filters"].strip()) == ("2", "2"), f"mode {s['Seccomp'].strip()}, {s['Seccomp_filters'].strip()} filters")
+        # The filter goes on for all threads at once, and none can be made after it: so it's on every one of them.
+        each = [(t["NoNewPrivs"].strip(), t["Seccomp"].strip(), t["Seccomp_filters"].strip()) for t in (status(f"{w}/task/{n}") for n in os.listdir(f"/proc/{w}/task"))]
+        must("each of its threads the same", len(each) == int(s["Threads"]) and set(each) == {("1", "2", "2")}, f"{len(each)} threads, {set(each)}")
         must("the one that starts it has Docker's only", n["Seccomp_filters"].strip() == "1", n["Seccomp_filters"].strip())
         limits = {m[1].strip(): m[2] for m in re.finditer(r"^(Max [a-z ]+?)\s{2,}(\S+)", read(f"/proc/{w}/limits"), re.M)}
         saw = {k: limits.get(k) for k in ("Max open files", "Max file size", "Max core file size")}
