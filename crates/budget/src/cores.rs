@@ -76,6 +76,13 @@ pub struct Cores {
     /// Who asked for something last (where what they had is kept), and when that was last somebody else than before.
     last: AtomicUsize,
     changed: AtomicU32,
+    places: usize,
+}
+
+impl std::fmt::Debug for Cores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cores({})", self.places)
+    }
 }
 
 struct State {
@@ -120,7 +127,12 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)) })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, owners: HashMap::new(), asking: HashSet::new(), sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+    }
+
+    /// How many compute at a time.
+    pub fn places(&self) -> usize {
+        self.places
     }
 
     /// As many as this machine has cores.
@@ -258,13 +270,19 @@ impl Cores {
 }
 
 impl State {
+    /// Whose turn it is of those who wait: the owner and the database.
+    fn first(&self, now: Instant) -> Option<(Arc<str>, Arc<str>)> {
+        let least = |of: &mut dyn Iterator<Item = (&Arc<str>, f32)>| of.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.clone());
+        let name = least(&mut self.asking.iter().filter_map(|n| self.owners.get(n).map(|o| (n, o.lately(now)))))?;
+        let owner = self.owners.get(&name)?;
+        let database = least(&mut owner.asking.iter().filter_map(|n| owner.databases.get(n).map(|d| (n, d.had.get(now)))))?;
+        Some((name, database))
+    }
+
     /// A place for whoever's turn it is of those who wait.
     fn grant(&mut self, turn: Instant, now: Instant) {
-        let least = |of: &mut dyn Iterator<Item = (&Arc<str>, f32)>| of.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.clone());
-        let Some(name) = least(&mut self.asking.iter().filter_map(|n| self.owners.get(n).map(|o| (n, o.had.get(now) / f32::from(o.percent.max(1)))))) else { return };
-        let Some(owner) = self.owners.get_mut(&name) else { return };
-        let Some(database) = least(&mut owner.asking.iter().filter_map(|n| owner.databases.get(n).map(|d| (n, d.had.get(now))))) else { return };
-        let Some(ask) = owner.databases.get_mut(&database).and_then(|d| d.waiting.pop_front()) else { return };
+        let Some((name, database)) = self.first(now) else { return };
+        let Some(ask) = self.owners.get_mut(&name).and_then(|o| o.databases.get_mut(&database)).and_then(|d| d.waiting.pop_front()) else { return };
         self.one_less(&name, &database);
         // (Who goes takes its place in the queue along, under the same lock: this one is there.)
         if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(turn)) {
@@ -298,6 +316,11 @@ impl State {
 }
 
 impl Owner {
+    /// What it had, for its plan.
+    fn lately(&self, now: Instant) -> f32 {
+        self.had.get(now) * 100.0 / f32::from(self.percent.max(1))
+    }
+
     fn is_nothing(&self, now: Instant) -> bool {
         self.databases.is_empty() && self.had.get(now) < NOTHING
     }
@@ -356,7 +379,7 @@ impl Runs {
     }
 
     /// Whether its owner takes more than what is taken for granted while others are there.
-    fn is_heavy(&self) -> bool {
+    pub fn is_heavy(&self) -> bool {
         let now = Instant::now();
         self.lately[0].get(now) >= HEAVY && Lately::ms(now).wrapping_sub(self.cores.changed.load(Relaxed)) < ALONE
     }
@@ -493,6 +516,20 @@ impl Runs {
         f()
     }
 
+    /// Whether somebody waits for a place who had less than this one, by `slice` at least. (Who only looks for [`Cores::wanted`] gives
+    /// its place back to whoever asks, and asks again: that shares by turns, and not by what each of them had.)
+    pub fn yields(&self, slice: Duration) -> bool {
+        let (now, state) = (Instant::now(), self.cores.state.lock());
+        let Some((owner, database)) = state.first(now) else { return false };
+        let slice = slice.as_secs_f32() * 1e6;
+        let of = |owner: &str| state.owners.get(owner).map_or(0.0, |o| o.lately(now));
+        if owner != self.who.owner {
+            return of(&owner) + slice < of(&self.who.owner);
+        }
+        let had = state.owners.get(&owner).and_then(|o| o.databases.get(&database)).map_or(0.0, |d| d.had.get(now));
+        database != self.who.database && had + slice < self.lately[1].get(now)
+    }
+
     /// A place for work on another thread, which is counted until it's dropped.
     pub async fn beside(self: &Arc<Self>) -> Beside {
         struct Asks<'a>(&'a Arc<Runs>, Option<Arc<Ask>>);
@@ -560,6 +597,12 @@ pub struct Beside {
 }
 
 impl Beside {
+    /// What is done with it is told as it's seen ([`Runs::had`]).
+    pub fn uncounted(mut self) -> Self {
+        self.since = None;
+        self
+    }
+
     /// It is given back, after so much work: more than has passed if several threads did it, less if they waited.
     pub fn end(mut self, worked: Duration) {
         self.since = None;
