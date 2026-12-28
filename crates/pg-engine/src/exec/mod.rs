@@ -2379,6 +2379,7 @@ impl<'a> ExecCtx<'a> {
             && op.args.iter().all(|a| a.without_typmod() == t)
             && crate::sql::binder::optimize::hashable_type(&t)
             && op.coll.as_ref().is_none_or(|c| c.deterministic)
+            && !crate::sql::binder::no_collation(op)
             && !self.instrumented();
         let made = if ok {
             let rows = self.subquery_rows(s, row, None)?;
