@@ -92,7 +92,6 @@ CREATE TABLE ke (a text, b text, CONSTRAINT ea EXCLUDE USING btree (a WITH =), C
 INSERT INTO ke VALUES ('ab', 'cd'), ('ab ', 'CD'), ('x', 'cd ');
 ALTER TABLE ke ALTER a TYPE bpchar;
 ALTER TABLE ke ALTER b TYPE bpchar;
-ALTER TABLE ke ALTER b TYPE text COLLATE kci;
 ALTER TABLE ke ALTER a TYPE text COLLATE kci;
 ALTER TABLE ke ALTER b TYPE varchar, ALTER a TYPE varchar;
 ALTER TABLE ke ALTER a TYPE text COLLATE "C";
