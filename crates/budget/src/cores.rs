@@ -18,6 +18,9 @@
 //! Work that has no pause in it (a long call of a function) keeps its place on a thread beside the runtime's, and asks
 //! now and then whether it's somebody else's turn ([`Runs::go_on`]). Nothing is kept here for a database that isn't in
 //! use, but what it had lately, for some seconds.
+//!
+//! **Working time** ([`Runs::tell`]). What a command computed is told to whoever counts it: the processor's time where that
+//! may differ from what passed, and without what [`Runs::apart`] does.
 
 use crate::Who;
 use parking_lot::{Mutex, MutexGuard};
@@ -25,7 +28,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -44,6 +47,11 @@ const HEAVY: f32 = 72_000.0;
 const ALONE: u32 = 10_000;
 /// Less than this is nothing.
 const NOTHING: f32 = 100.0;
+
+/// What a command does in so much is counted by the clock on the wall: the processor's takes longer to read.
+const EXACT: Duration = Duration::from_millis(1);
+/// Working time is told when it is so much, and what is left of it with the command's end if it is [`EXACT`].
+const TOLD: Duration = Duration::from_secs(1);
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -149,7 +157,7 @@ impl Cores {
         database.users += 1;
         let had = [owner.had.clone(), database.had.clone()];
         drop(state);
-        Arc::new(Runs { cores: self.clone(), who: who.clone(), lately: had, now: Mutex::default() })
+        Arc::new(Runs { cores: self.clone(), who: who.clone(), lately: had, now: Mutex::default(), tells: OnceLock::new() })
     }
 
     /// Somebody waits for a place: who has one gives it back after a slice.
@@ -339,14 +347,24 @@ pub struct Runs {
     /// What its owner had, and its database.
     lately: [Arc<Lately>; 2],
     now: Mutex<Now>,
+    tells: OnceLock<Tells>,
 }
+
+/// Told of working time.
+pub type Tells = Arc<dyn Fn(Duration) + Send + Sync>;
 
 #[derive(Default)]
 struct Now {
     /// It computes since then.
     since: Option<Instant>,
+    /// Its thread's clock then, once it has run for a while.
+    clock: Option<Duration>,
     /// Of the command that runs.
     used: Duration,
+    /// Working time that nobody was told of yet.
+    work: Duration,
+    /// Since `since`, what isn't.
+    apart: Duration,
     /// It has a place: when the runtime had its turn before that.
     place: Option<Instant>,
     ask: Option<Arc<Ask>>,
@@ -364,6 +382,11 @@ impl Drop for Runs {
         }
         if let Some(turn) = now.place {
             self.cores.leave(turn, Instant::now());
+        }
+        if let Some(tells) = self.tells.get()
+            && !now.work.is_zero()
+        {
+            tells(now.work);
         }
         self.cores.over(&self.who);
     }
@@ -412,7 +435,50 @@ impl Runs {
             let worked = at.saturating_duration_since(since);
             now.used += worked;
             self.add(worked, at);
+            now.work += now.clock.map_or(worked, |c| thread_clock().saturating_sub(c)).saturating_sub(now.apart);
         }
+    }
+
+    fn start(now: &mut Now) {
+        now.clock = (now.used >= EXACT).then(thread_clock);
+        now.apart = Duration::ZERO;
+        now.since = Some(Instant::now());
+    }
+
+    /// From here on `tells` hears how much its commands compute, in a runtime. (What they did before is somebody else's:
+    /// opening the database, say.)
+    pub fn tell(&self, tells: &Tells) {
+        let mut now = self.now.lock();
+        if self.tells.set(tells.clone()).is_ok() {
+            if now.since.is_some() {
+                self.count(&mut now, Instant::now());
+                Self::start(&mut now);
+            }
+            now.work = Duration::ZERO;
+        }
+    }
+
+    /// Tell what is worth it.
+    fn told(&self, least: Duration) {
+        let Some(tells) = self.tells.get() else { return };
+        let mut now = self.now.lock();
+        if now.work >= least {
+            let work = std::mem::take(&mut now.work);
+            drop(now);
+            tells(work);
+        }
+    }
+
+    /// `f` isn't working time, though it takes a processor: sending an answer.
+    pub async fn apart<F: Future>(&self, f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        std::future::poll_fn(|cx| {
+            let began = Instant::now();
+            let r = f.as_mut().poll(cx);
+            self.now.lock().apart += began.elapsed();
+            r
+        })
+        .await
     }
 
     fn add(&self, worked: Duration, at: Instant) {
@@ -427,7 +493,7 @@ impl Runs {
 
     /// It has the thread.
     fn resume(&self) {
-        self.now.lock().since = Some(Instant::now());
+        Self::start(&mut self.now.lock());
     }
 
     /// Others have the thread, and its place.
@@ -436,6 +502,11 @@ impl Runs {
         self.count(&mut now, at);
         if let Some(turn) = now.place.take() {
             self.cores.leave(turn, at);
+        }
+        let much = now.work >= TOLD;
+        drop(now);
+        if much {
+            self.told(TOLD);
         }
     }
 
@@ -489,6 +560,7 @@ impl Runs {
                 self.cores.leave(turn, at);
             }
         }
+        self.told(TOLD);
         let _back = Back(self);
         let me = std::thread::current();
         loop {
@@ -572,6 +644,11 @@ impl Runs {
     }
 }
 
+fn thread_clock() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 struct Unpark(std::thread::Thread);
 
 impl Wake for Unpark {
@@ -603,6 +680,14 @@ impl Beside {
         self
     }
 
+    /// Do it here, with this place: it's working time.
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        let (runs, began) = (self.runs.clone(), thread_clock());
+        let r = f();
+        runs.now.lock().work += thread_clock().saturating_sub(began);
+        r
+    }
+
     /// It is given back, after so much work: more than has passed if several threads did it, less if they waited.
     pub fn end(mut self, worked: Duration) {
         self.since = None;
@@ -631,6 +716,12 @@ impl<'a, F> Timed<'a, F> {
     pub fn new(runs: &'a Runs, waited: Option<Instant>, f: F) -> Self {
         runs.begin(waited);
         Timed { runs, f }
+    }
+}
+
+impl<F> Drop for Timed<'_, F> {
+    fn drop(&mut self) {
+        self.runs.told(EXACT);
     }
 }
 
@@ -828,6 +919,31 @@ mod tests {
         assert!(took < Duration::from_millis(900), "{took:?}");
         drop(place);
         holds.go_on(|| Ok::<_, Infallible>(())).unwrap();
+    }
+
+    /// Of a command that computes, waits and sends, the first is working time: also if it's given up in the middle, and on
+    /// whichever thread it was.
+    #[tokio::test]
+    async fn working_time_is_what_was_computed() {
+        let cores = Cores::new(1);
+        let runs = cores.runs(&who("a", "a1"));
+        let told = Arc::new(AtomicUsize::new(0));
+        let mine = told.clone();
+        let work = std::pin::pin!(async {
+            compute(40);
+            runs.tell(&(Arc::new(move |t: Duration| _ = mine.fetch_add(t.as_micros() as usize, Relaxed)) as Tells));
+            compute(20);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            runs.apart(async { compute(100) }).await;
+            let place = runs.beside().await;
+            tokio::task::spawn_blocking(move || place.run(|| compute(20))).await.unwrap();
+            compute(20);
+            std::future::pending::<()>().await;
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(1000), Timed::new(&runs, None, work)).await.is_err());
+        let told = told.load(Relaxed);
+        // (Of what passes while others have the core, the processor's clock counts nothing.)
+        assert!((20_000..=75_000).contains(&told), "{told} µs of about 60,000");
     }
 
     /// Nothing is kept for who isn't there, after what they had is forgotten.
