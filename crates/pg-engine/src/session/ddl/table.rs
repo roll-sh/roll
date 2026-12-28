@@ -5784,16 +5784,25 @@ impl Ddl<'_, '_> {
 
     /// The indexes a column's or an attribute's new type left to be built.
     pub(super) fn build_retyped(&mut self) -> Result<()> {
-        if self.type_built.is_empty() && self.checks_again.is_empty() {
+        if self.type_built.is_empty() && self.checks_again.is_empty() && self.retyped.is_empty() {
             return Ok(());
         }
         // (Functions are run for it, and a PL/pgSQL one sees the types of the transaction's catalog.)
         self.save()?;
-        for (oid, i) in std::mem::take(&mut self.type_built) {
+        let built = std::mem::take(&mut self.type_built);
+        for &(oid, i) in &built {
             if let Some(t) = self.cat.index_table(oid) {
                 self.rebuild_if_invalid(&t, i)?;
             }
         }
+        // (An exclusion constraint's: two rows that its new entries find equal.)
+        for (oid, i) in built {
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            if let Some(c) = t.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Exclusion { index, .. } if index == i)) {
+                self.as_owner(t.owner, |d| d.validate_exclusion(&t, i, &c.name))?;
+            }
+        }
+        self.check_retyped_keys()?;
         // (ATRewriteTables: after every pass.)
         for (table, con) in std::mem::take(&mut self.checks_again) {
             self.check_again(table, con)?;
@@ -7683,6 +7692,7 @@ impl Ddl<'_, '_> {
         }
         // Re-validate constraints with the new type (made anew from their text: errors
         // carry no position).
+        self.retyped(t.oid, vec![idx]);
         self.check_rewritten_rows(&t, &[idx])?;
         Ok(t)
     }
@@ -7706,7 +7716,9 @@ impl Ddl<'_, '_> {
                 Ok(out)
             })?;
         }
-        self.check_rewritten_rows(t, &columns)
+        self.check_rewritten_rows(t, &columns)?;
+        self.retyped(t.oid, columns);
+        Ok(())
     }
 
     /// Whether `old`'s stored rows and index entries are `new`'s as they are, byte for byte,
@@ -7765,6 +7777,54 @@ impl Ddl<'_, '_> {
             for (name, expr) in &checks {
                 self.check_existing_row(t, &row, name, expr)?;
             }
+        }
+        Ok(())
+    }
+
+    /// (Without a rewrite the values are what they were.)
+    fn retyped(&mut self, table: u32, columns: Vec<usize>) {
+        if self.rewrites.contains(&table) {
+            self.retyped.push((table, columns));
+        }
+    }
+
+    /// The end of an ALTER TABLE that gave columns other values with their new types: the valid foreign keys on them, from
+    /// both sides, and the exclusion constraints hold for those, or it fails (ATPostAlterTypeCleanup makes them anew).
+    /// Once every table of the statement has its new rows and indexes.
+    fn check_retyped_keys(&mut self) -> Result<()> {
+        let mut keys: Vec<(u32, u32)> = Vec::new();
+        for (oid, columns) in std::mem::take(&mut self.retyped) {
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            let on = |cols: &[usize]| cols.iter().any(|c| columns.contains(c));
+            for c in &t.constraints {
+                match &c.kind {
+                    ConstraintKind::ForeignKey { columns, .. } if on(columns) => keys.push((oid, c.oid)),
+                    ConstraintKind::Exclusion { index, .. } if self.cat.index(*index).is_some_and(|ix| index_reads(ix, &t, &columns)) => {
+                        self.as_owner(t.owner, |d| d.validate_exclusion(&t, *index, &c.name))?;
+                    }
+                    _ => {}
+                }
+            }
+            let refs = self.cat.referencing_fks(oid).into_iter();
+            keys.extend(refs.filter(|(_, c)| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if on(ref_columns))).map(|(t, c)| (t.oid, c.oid)));
+        }
+        let mut seen = HashSet::new();
+        for (oid, con) in keys {
+            // (A partitioned table's rows are its partitions', whose copies of the key are among these or found here.)
+            let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
+            // An entry for one partition of the referenced table: the key itself is on the whole of it.
+            let mut key = t.constraints.iter().find(|c| c.oid == con);
+            while let Some(up) = key.and_then(|k| t.constraints.iter().find(|c| c.oid == k.parent)) {
+                key = Some(up);
+            }
+            let Some(key) = key.filter(|k| k.validated && k.enforced && seen.insert(k.oid)) else { continue };
+            let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, match_full, .. } = &key.kind else { continue };
+            let Some(parent) = self.cat.tables.get(ref_table).cloned() else { continue };
+            if self.pending_detach(oid) || t.partkey.is_some() {
+                continue;
+            }
+            self.note_lock(oid, lockmode::ACCESS_EXCLUSIVE)?;
+            self.validate_fk(&t, &parent, columns, ref_columns, &key.name, *match_full, key.is_period())?;
         }
         Ok(())
     }
@@ -11119,6 +11179,16 @@ fn alter_pass(cmd: &pb::AlterTableCmd) -> u8 {
         },
         _ => 11,
     }
+}
+
+/// Whether index `ix` of `t` has one of `columns`: as a key, or in an expression or its predicate.
+fn index_reads(ix: &Index, t: &Table, columns: &[usize]) -> bool {
+    let uses = |e: &str| columns.iter().any(|&c| view_mentions(e, &t.columns[c].name));
+    ix.predicate.as_ref().is_some_and(|d| uses(&d.sql))
+        || ix.columns.iter().any(|c| match &c.key {
+            IndexKey::Column(i) => columns.contains(i),
+            IndexKey::Expr(e) => uses(&e.sql),
+        })
 }
 
 /// Whether an ALTER TABLE subcommand runs in a pass before AT_PASS_OLD_INDEX (dropping,
