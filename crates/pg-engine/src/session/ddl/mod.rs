@@ -426,6 +426,8 @@ pub(crate) struct Ddl<'c, 'a> {
     pub type_rebuilds: Vec<table::TypeRebuild>,
     /// The invalid indexes among them, by table: made anew, they are built (at the end).
     pub type_built: Vec<(u32, u32)>,
+    /// The foreign keys among them whose rows are checked again at the end: (table, constraint).
+    pub key_rechecks: Vec<(u32, u32)>,
     /// Extended statistics ALTER COLUMN TYPE re-creates (in the last pass).
     pub stat_rebuilds: Vec<u32>,
     /// CREATE FOREIGN TABLE: what the table `create_table` makes is (taken by it).
@@ -480,6 +482,7 @@ macro_rules! moved {
             laid_out_rows: std::mem::take(&mut $from.laid_out_rows),
             type_rebuilds: std::mem::take(&mut $from.type_rebuilds),
             type_built: std::mem::take(&mut $from.type_built),
+            key_rechecks: std::mem::take(&mut $from.key_rechecks),
             stat_rebuilds: std::mem::take(&mut $from.stat_rebuilds),
             creating_foreign: std::mem::take(&mut $from.creating_foreign),
             defer_generated: std::mem::take(&mut $from.defer_generated),
@@ -512,6 +515,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             laid_out_rows: Vec::new(),
             type_rebuilds: Vec::new(),
             type_built: Vec::new(),
+            key_rechecks: Vec::new(),
             stat_rebuilds: Vec::new(),
             params: Vec::new(),
             param_domains: Vec::new(),

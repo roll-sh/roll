@@ -324,6 +324,7 @@ impl Ddl<'_, '_> {
             },
             layout,
         )?;
+        self.recheck_keys()?;
         self.save()?;
         Ok("ALTER TYPE".into())
     }
