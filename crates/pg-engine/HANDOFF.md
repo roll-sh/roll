@@ -42337,6 +42337,11 @@ Golden a365_view_chains.
 - Open: a hash join whose inner side has no rows doesn't read the outer side's first row, which 18.6 has read before the build where that side starts sooner than the other is hashed: an error there is lost. Reading it cured 286 of 52,000 random joins and gave 80 others an error 18.6 doesn't raise, nearly all where our plan isn't 18.6's.
 Golden a365_with_fails.
 
+## System columns in PL/pgSQL expressions (agent 365, cand/a365-76, 2026-12-29)
+
+- `s := (SELECT max(ctid) FROM t)`, IF EXISTS, RETURN (SELECT ..): ctid, xmin, xmax, cmin, cmax "does not exist". A simple expression is bound by itself (`bind_simple`), and only a statement said that its scans have to carry the system columns it names (`want_sys`).
+Golden a365_plpgsql_system_columns.
+
 ## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
 
 - **A set-returning one in FROM runs to its end once its first row is asked for** (ExecMakeTableFunctionResult's tuplestore; `ContextNode::whole`, on disk past work_mem): under a LIMIT, an EXISTS or a cursor it stopped with them, so that what it writes, and an error in a later row, was missing.

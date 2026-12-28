@@ -1,0 +1,10 @@
+-- ctid, xmin and the other system columns in a sub-select of a PL/pgSQL expression.
+CREATE SCHEMA a365_sys; SET search_path = a365_sys; CREATE TABLE t(a int); INSERT INTO t SELECT generate_series(1, 3); CREATE TABLE p(a int) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (2); CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (2) TO (9); INSERT INTO p SELECT generate_series(1, 3); ANALYZE t, p;
+DO $$ DECLARE s text; BEGIN s := (SELECT count(*) FROM t WHERE xmax::text <> '0'); RAISE NOTICE 'xmax %', s; s := (SELECT max(ctid) FROM t); RAISE NOTICE 'ctid %', s; s := 1 + (SELECT count(*) FROM t WHERE xmin IS NOT NULL AND cmin::text <> '' AND cmax::text <> ''); RAISE NOTICE 'xmin, cmin, cmax %', s; END $$;
+DO $$ BEGIN IF (SELECT count(*) FROM t WHERE tableoid = 't'::regclass) = 3 THEN RAISE NOTICE 'IF'; END IF; IF EXISTS (SELECT FROM t WHERE ctid = '(0,1)') THEN RAISE NOTICE 'IF EXISTS'; END IF; WHILE NOT EXISTS (SELECT FROM t x WHERE x.ctid = '(0,2)') LOOP EXIT; END LOOP; FOR i IN 1 .. (SELECT count(*) FROM t WHERE ctid < '(0,3)') LOOP RAISE NOTICE 'round %', i; END LOOP; END $$;
+CREATE FUNCTION g() RETURNS text LANGUAGE plpgsql AS $$ DECLARE d text := (SELECT min(ctid) FROM t); BEGIN RETURN d || ' ' || (SELECT string_agg(ctid::text, ' ' ORDER BY a) FROM t) || ' ' || (SELECT string_agg(DISTINCT tableoid::regclass::text, ' ') FROM p); END $$; SELECT g();
+-- A variable or a table's own column of that name, and one that isn't there.
+CREATE TABLE u(a int); INSERT INTO u VALUES (5); DO $$ DECLARE ctid text := 'v'; BEGIN RAISE NOTICE '%', ctid; RAISE NOTICE '%', (SELECT q.xmin FROM (SELECT a AS xmin FROM u) q); END $$; DO $$ BEGIN RAISE NOTICE '%', (SELECT q.xmin FROM (SELECT a FROM u) q); END $$; DO $$ DECLARE s text; BEGIN s := ctid; END $$;
+-- A trigger's.
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', NEW.a, (SELECT count(*) FROM t WHERE ctid <= '(0,2)'); RETURN NEW; END $$; CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION tf(); UPDATE t SET a = a + 1 WHERE a = 1;
+SET client_min_messages = error; DROP SCHEMA a365_sys CASCADE;

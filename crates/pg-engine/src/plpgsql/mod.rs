@@ -5544,6 +5544,17 @@ fn coerce_pl(b: &mut Binder, e: Expr, ty: &DataType, name: &str) -> Result<Expr>
     }
 }
 
+/// Whether a column reference in `n` has a system column's name (ctid, xmin, ..).
+fn names_sys_column(n: &Node) -> bool {
+    crate::sql::nodewalk::any(n, &mut |n| match &n.node {
+        Some(NodeEnum::ColumnRef(c)) => match c.fields.last().and_then(|f| f.node.as_ref()) {
+            Some(NodeEnum::String(s)) => crate::exec::scan::SYS_COLS.iter().any(|(name, _)| *name == s.sval),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 /// Bind the expressions of a simple SELECT; `None` if it needs a full plan after all.
 fn bind_simple(
     b: &mut Binder,
@@ -5563,6 +5574,8 @@ fn bind_simple(
         {
             return Ok(None);
         }
+        // (As for a statement: the scans of its sub-selects carry the system columns it names.)
+        b.want_sys |= names_sys_column(v);
         let e = b.bind_scalar(v, crate::sql::binder::Clause::Select)?;
         let name = if rt.name.is_empty() {
             "?column?".to_string()
