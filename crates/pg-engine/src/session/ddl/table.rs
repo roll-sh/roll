@@ -8224,11 +8224,16 @@ impl Ddl<'_, '_> {
                             continue;
                         };
                         let mut c = self.mine(&c)?;
+                        let taken = c.constraints.iter().any(|k| k.name == newname);
+                        let cname = c.name.clone();
                         if let Some(k) = c
                             .constraints
                             .iter_mut()
                             .find(|k| k.name == s.subname && k.inhcount > 0)
                         {
+                            if taken {
+                                return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{newname}\" for relation \"{cname}\" already exists")));
+                            }
                             k.name = newname.clone();
                             self.cat.put_table(c.into_table());
                         }
