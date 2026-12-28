@@ -8530,6 +8530,11 @@ impl Ddl<'_, '_> {
                     )
                     .detail("The prefix \"pg_\" is reserved for system schemas."));
                 }
+                // (Not as 18.6, whose sessions know theirs by its oid: here by its name, and one renamed would be nobody's,
+                // what is in it left for good.)
+                if sc.name.starts_with("pg_temp_") || sc.name.starts_with("pg_toast_temp_") {
+                    return Err(Error::new(code::FEATURE_NOT_SUPPORTED, format!("cannot rename temporary schema \"{}\"", sc.name)));
+                }
                 let before = Arc::new(self.cat.clone());
                 self.cat.schemas.get_mut(&sc.oid).unwrap().name = newname;
                 self.follow_renames(&before, &[super::stored::Change::Schema(sc.oid)])?;
