@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+thread-heap.workspace = true
 roll-crypto.workspace = true
 # float_roundtrip: doubles in params, sources and fixtures parse exactly, as Jackson does
 serde_json = { workspace = true, features = ["float_roundtrip"] }

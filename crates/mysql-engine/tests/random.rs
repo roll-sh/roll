@@ -46,6 +46,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use target::Session;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// What the side's second connection is asked.
 const SECOND: &str = "/*2*/ ";
 

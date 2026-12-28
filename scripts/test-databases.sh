@@ -13,7 +13,7 @@ source scripts/lib/gate.sh
 product=${1:-}
 case "$product" in
   sqlite) CRATES=(budget tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
-  mysql) CRATES=(budget tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
+  mysql) CRATES=(budget thread-heap tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
   *) echo "usage: scripts/test-databases.sh sqlite|mysql [--force]" >&2; exit 2 ;;
 esac
 shift
@@ -106,6 +106,8 @@ for c in "${CRATES[@]}"; do
 done
 rust_tests "$product" "${targets[@]}"
 if [[ $product == mysql ]]; then
+  # That a measure can't go to another thread is an example that must not compile.
+  cargo test -p thread-heap --doc
   # A stack that ends ends rolld. Once more what nests, where every look at what is left of the stack gives half of
   # what it asks for: a way that takes more ends here every time, not only on a thread of just the wrong size.
   # (Never give the tests larger stacks, RUST_MIN_STACK: that hides it.)

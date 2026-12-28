@@ -13,6 +13,10 @@ use mysql_async::prelude::Queryable;
 use std::collections::BTreeMap;
 use support::{Client, Server};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 enum Worker {
     Ours(Box<Client>),
     Theirs(mysql_async::Conn),

@@ -100,7 +100,7 @@ impl Binder<'_> {
             }
 
             A::And(list) => logic(ExprKind::And, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
-            A::Or(list) => logic(ExprKind::Or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
+            A::Or(list) => logic(or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
             A::Not(a) => self.not(a)?,
             A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
                 // The one integer whose positive half doesn't fit.
@@ -167,7 +167,7 @@ impl Binder<'_> {
                     found
                 } else if let A::Row(_) = expr.kind {
                     let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
-                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
+                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(or, pairs) }
                 } else {
                     let text = Type::varchar(0, self.types.env.collation);
                     let all: Vec<&ast::Expr> = std::iter::once(&**expr).chain(list).collect();
@@ -564,6 +564,9 @@ impl Binder<'_> {
             bound.push(its.next().expect("the left side"));
             columns.push(its);
         }
+        if crate::bounds::doubles() {
+            return Ok(None);
+        }
         let light = left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light);
         let mut made = Vec::with_capacity(rows.len());
         for r in rows {
@@ -584,7 +587,7 @@ impl Binder<'_> {
         }
         if light {
             let one = |r: Vec<(Option<Expr>, Expr)>| self.types.compare_rows(Compare::Eq, r.into_iter().map(|(x, y)| (x.expect("its own"), y)).collect(), true);
-            return Ok(Some(logic(ExprKind::Or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
+            return Ok(Some(logic(or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
         }
         Ok(Some(self.types.in_rows(bound, made)?))
     }
@@ -881,6 +884,10 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::Mod => "%",
         _ => unreachable!("comparisons are bound by themselves"),
     }
+}
+
+fn or(list: Vec<Expr>) -> ExprKind {
+    ExprKind::Or(Arc::new(list))
 }
 
 fn logic(kind: impl FnOnce(Vec<Expr>) -> ExprKind, list: Vec<Expr>) -> Expr {

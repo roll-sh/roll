@@ -32,7 +32,7 @@ unsafe impl GlobalAlloc for Counting {
 }
 
 #[global_allocator]
-static COUNTING: Counting = Counting;
+static COUNTING: thread_heap::Counting<Counting> = thread_heap::Counting(Counting);
 
 const MB: isize = 1 << 20;
 

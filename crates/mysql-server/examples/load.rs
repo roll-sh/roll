@@ -37,7 +37,7 @@ unsafe impl GlobalAlloc for Counting {
 }
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: thread_heap::Counting<Counting> = thread_heap::Counting(Counting);
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
