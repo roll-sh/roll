@@ -1,0 +1,789 @@
+> create schema a370_gc
+-- CREATE SCHEMA
+
+> set search_path = a370_gc
+-- SET
+
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table z(e text collate ci,c text, n int)
+-- CREATE TABLE
+
+> insert into z select case when g%2=0 then upper(s) else s end,s,g from (select g, repeat(chr(97+g%5),g%4+1) s from generate_series(1,20) g) q
+-- INSERT 0 20
+
+> create table ii(ia int[],b char(5),x text)
+-- CREATE TABLE
+
+> insert into ii select array[g],'a'||g%4,'a'||g%4 from generate_series(1,20) g
+-- INSERT 0 20
+
+> explain (costs off) select e,count(*) from z group by e having lower(e)='aa'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: (lower(e) = 'aa'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where lower(e)='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (lower(q.e) = 'aa'::text)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where lower(e)='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (lower(q.e) = 'aa'::text)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z union all select e from z) q where lower(e)='aa'
+QUERY PLAN:text
+Append
+  ->  Subquery Scan on "*SELECT* 1"
+        Filter: (lower("*SELECT* 1".e) = 'aa'::text)
+        ->  HashAggregate
+              Group Key: z_1.e
+              ->  Seq Scan on z z_1
+  ->  Seq Scan on z
+        Filter: (lower(e) = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select e from z union select e from z) q where lower(e)='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (lower(q.e) = 'aa'::text)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Append
+              ->  Seq Scan on z
+              ->  Seq Scan on z z_1
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e='aa'
+QUERY PLAN:text
+GroupAggregate
+  ->  Seq Scan on z
+        Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e='aa'
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on z
+        Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z union all select e from z) q where e='aa'
+QUERY PLAN:text
+Append
+  ->  Limit
+        ->  Seq Scan on z z_1
+              Filter: (e = 'aa'::text)
+  ->  Seq Scan on z
+        Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select e from z union select e from z) q where e='aa'
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: z.e COLLATE ci
+        ->  Append
+              ->  Seq Scan on z
+                    Filter: (e = 'aa'::text)
+              ->  Seq Scan on z z_1
+                    Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e<'c'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  ->  Seq Scan on z
+        Filter: (e < 'c'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e<'c'
+QUERY PLAN:text
+HashAggregate
+  Group Key: z.e
+  ->  Seq Scan on z
+        Filter: (e < 'c'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z union all select e from z) q where e<'c'
+QUERY PLAN:text
+Append
+  ->  HashAggregate
+        Group Key: z_1.e
+        ->  Seq Scan on z z_1
+              Filter: (e < 'c'::text)
+  ->  Seq Scan on z
+        Filter: (e < 'c'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select e from z union select e from z) q where e<'c'
+QUERY PLAN:text
+HashAggregate
+  Group Key: z.e
+  ->  Append
+        ->  Seq Scan on z
+              Filter: (e < 'c'::text)
+        ->  Seq Scan on z z_1
+              Filter: (e < 'c'::text)
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having length(e)=2
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: (length(e) = 2)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where length(e)=2
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (length(q.e) = 2)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where length(e)=2
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (length(q.e) = 2)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e is null
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: (e IS NULL)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e is null
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e IS NULL)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where e is null
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e IS NULL)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e::text='aa'
+QUERY PLAN:text
+GroupAggregate
+  ->  Seq Scan on z
+        Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e::text='aa'
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on z
+        Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e collate "C"='aa'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: ((e)::text = 'aa'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e collate "C"='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: ((q.e)::text = 'aa'::text)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where e collate "C"='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: ((q.e)::text = 'aa'::text)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e in ('aa','bb')
+QUERY PLAN:text
+GroupAggregate
+  Group Key: e
+  ->  Sort
+        Sort Key: e COLLATE ci
+        ->  Seq Scan on z
+              Filter: (e = ANY ('{aa,bb}'::text[]))
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e in ('aa','bb')
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: z.e COLLATE ci
+        ->  Seq Scan on z
+              Filter: (e = ANY ('{aa,bb}'::text[]))
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e like 'a%'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: (e ~~ 'a%'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e like 'a%'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e ~~ 'a%'::text)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where e like 'a%'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e ~~ 'a%'::text)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having coalesce(e,'x')='aa'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: (COALESCE(e, 'x'::text) = 'aa'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where coalesce(e,'x')='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (COALESCE(q.e, 'x'::text) = 'aa'::text)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where coalesce(e,'x')='aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (COALESCE(q.e, 'x'::text) = 'aa'::text)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having row(e,1)<row('c'::text,1)
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  ->  Seq Scan on z
+        Filter: (ROW(e, 1) < ROW('c'::text, 1))
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where row(e,1)<row('c'::text,1)
+QUERY PLAN:text
+HashAggregate
+  Group Key: z.e
+  ->  Seq Scan on z
+        Filter: (ROW(e, 1) < ROW('c'::text, 1))
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having case e when 'aa' then true end
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  ->  Seq Scan on z
+        Filter: CASE e WHEN 'aa'::text THEN true ELSE NULL::boolean END
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where case e when 'aa' then true end
+QUERY PLAN:text
+HashAggregate
+  Group Key: z.e
+  ->  Seq Scan on z
+        Filter: CASE e WHEN 'aa'::text THEN true ELSE NULL::boolean END
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e<>'aa'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  Filter: (e <> 'aa'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e<>'aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e <> 'aa'::text)
+  ->  HashAggregate
+        Group Key: z.e
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e,count(*) over (partition by e) from z) q where e<>'aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e <> 'aa'::text)
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY z.e)
+        ->  Sort
+              Sort Key: z.e COLLATE ci
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e ~<~ 'c'
+QUERY PLAN:text
+HashAggregate
+  Group Key: e
+  ->  Seq Scan on z
+        Filter: (e ~<~ 'c'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e ~<~ 'c'
+QUERY PLAN:text
+HashAggregate
+  Group Key: z.e
+  ->  Seq Scan on z
+        Filter: (e ~<~ 'c'::text)
+-- EXPLAIN
+
+> explain (costs off) select e,count(*) from z group by e having e='aa' or e='bb'
+QUERY PLAN:text
+GroupAggregate
+  Group Key: e
+  ->  Sort
+        Sort Key: e COLLATE ci
+        ->  Seq Scan on z
+              Filter: ((e = 'aa'::text) OR (e = 'bb'::text))
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e from z) q where e='aa' or e='bb'
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: z.e COLLATE ci
+        ->  Seq Scan on z
+              Filter: ((e = 'aa'::text) OR (e = 'bb'::text))
+-- EXPLAIN
+
+> explain (costs off) select ia,count(*) from ii group by ia having 5=any(ia)
+QUERY PLAN:text
+HashAggregate
+  Group Key: ia
+  Filter: (5 = ANY (ia))
+  ->  Seq Scan on ii
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct ia from ii) q where 5=any(ia)
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (5 = ANY (q.ia))
+  ->  HashAggregate
+        Group Key: ii.ia
+        ->  Seq Scan on ii
+-- EXPLAIN
+
+> explain (costs off) select * from (select ia,count(*) over (partition by ia) from ii) q where 5=any(ia)
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (5 = ANY (q.ia))
+  ->  WindowAgg
+        Window: w1 AS (PARTITION BY ii.ia)
+        ->  Sort
+              Sort Key: ii.ia
+              ->  Seq Scan on ii
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct ia from ii union all select ia from ii) q where 5=any(ia)
+QUERY PLAN:text
+Append
+  ->  Subquery Scan on "*SELECT* 1"
+        Filter: (5 = ANY ("*SELECT* 1".ia))
+        ->  HashAggregate
+              Group Key: ii_1.ia
+              ->  Seq Scan on ii ii_1
+  ->  Seq Scan on ii
+        Filter: (5 = ANY (ia))
+-- EXPLAIN
+
+> explain (costs off) select * from (select ia from ii union select ia from ii) q where 5=any(ia)
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (5 = ANY (q.ia))
+  ->  HashAggregate
+        Group Key: ii.ia
+        ->  Append
+              ->  Seq Scan on ii
+              ->  Seq Scan on ii ii_1
+-- EXPLAIN
+
+> explain (costs off) select ia,count(*) from ii group by ia having ia=array[5]
+QUERY PLAN:text
+GroupAggregate
+  ->  Seq Scan on ii
+        Filter: (ia = '{5}'::integer[])
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct ia from ii) q where ia=array[5]
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on ii
+        Filter: (ia = '{5}'::integer[])
+-- EXPLAIN
+
+> explain (costs off) select * from (select ia,count(*) over (partition by ia) from ii) q where ia=array[5]
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS ()
+  ->  Seq Scan on ii
+        Filter: (ia = '{5}'::integer[])
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct ia from ii union all select ia from ii) q where ia=array[5]
+QUERY PLAN:text
+Append
+  ->  Limit
+        ->  Seq Scan on ii ii_1
+              Filter: (ia = '{5}'::integer[])
+  ->  Seq Scan on ii
+        Filter: (ia = '{5}'::integer[])
+-- EXPLAIN
+
+> explain (costs off) select * from (select ia from ii union select ia from ii) q where ia=array[5]
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: ii.ia
+        ->  Append
+              ->  Seq Scan on ii
+                    Filter: (ia = '{5}'::integer[])
+              ->  Seq Scan on ii ii_1
+                    Filter: (ia = '{5}'::integer[])
+-- EXPLAIN
+
+> explain (costs off) select x,count(*) from ii group by x having x ~<~ 'a2'
+QUERY PLAN:text
+HashAggregate
+  Group Key: x
+  ->  Seq Scan on ii
+        Filter: (x ~<~ 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct x from ii) q where x ~<~ 'a2'
+QUERY PLAN:text
+HashAggregate
+  Group Key: ii.x
+  ->  Seq Scan on ii
+        Filter: (x ~<~ 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select x,count(*) over (partition by x) from ii) q where x ~<~ 'a2'
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY ii.x)
+  ->  Sort
+        Sort Key: ii.x
+        ->  Seq Scan on ii
+              Filter: (x ~<~ 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct x from ii union all select x from ii) q where x ~<~ 'a2'
+QUERY PLAN:text
+Append
+  ->  HashAggregate
+        Group Key: ii_1.x
+        ->  Seq Scan on ii ii_1
+              Filter: (x ~<~ 'a2'::text)
+  ->  Seq Scan on ii
+        Filter: (x ~<~ 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select x from ii union select x from ii) q where x ~<~ 'a2'
+QUERY PLAN:text
+HashAggregate
+  Group Key: ii.x
+  ->  Append
+        ->  Seq Scan on ii
+              Filter: (x ~<~ 'a2'::text)
+        ->  Seq Scan on ii ii_1
+              Filter: (x ~<~ 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select x,count(*) from ii group by x having x collate "en-US-x-icu"<'a2'
+QUERY PLAN:text
+HashAggregate
+  Group Key: x
+  ->  Seq Scan on ii
+        Filter: ((x)::text < 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct x from ii) q where x collate "en-US-x-icu"<'a2'
+QUERY PLAN:text
+HashAggregate
+  Group Key: ii.x
+  ->  Seq Scan on ii
+        Filter: ((x)::text < 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select x,count(*) over (partition by x) from ii) q where x collate "en-US-x-icu"<'a2'
+QUERY PLAN:text
+WindowAgg
+  Window: w1 AS (PARTITION BY ii.x)
+  ->  Sort
+        Sort Key: ii.x
+        ->  Seq Scan on ii
+              Filter: ((x)::text < 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct x from ii union all select x from ii) q where x collate "en-US-x-icu"<'a2'
+QUERY PLAN:text
+Append
+  ->  HashAggregate
+        Group Key: ii_1.x
+        ->  Seq Scan on ii ii_1
+              Filter: ((x)::text < 'a2'::text)
+  ->  Seq Scan on ii
+        Filter: ((x)::text < 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select x from ii union select x from ii) q where x collate "en-US-x-icu"<'a2'
+QUERY PLAN:text
+HashAggregate
+  Group Key: ii.x
+  ->  Append
+        ->  Seq Scan on ii
+              Filter: ((x)::text < 'a2'::text)
+        ->  Seq Scan on ii ii_1
+              Filter: ((x)::text < 'a2'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct e||'x' k from z) q where lower(k) = 'aax'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (lower(q.k) = 'aax'::text)
+  ->  HashAggregate
+        Group Key: (z.e || 'x'::text)
+        ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select e||'x' k, count(*) from z group by 1) q where lower(k) = 'aax'
+QUERY PLAN:text
+HashAggregate
+  Group Key: (z.e || 'x'::text)
+  Filter: (lower(((z.e || 'x'::text))) = 'aax'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct on (e) e, n from z order by e, n) q where e like 'a%'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (q.e ~~ 'a%'::text)
+  ->  Unique
+        ->  Sort
+              Sort Key: z.e COLLATE ci, z.n
+              ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from (select distinct on (e) e, n from z order by e, n) q where e = 'AA'
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: z.n
+        ->  Seq Scan on z
+              Filter: (e = 'AA'::text)
+-- EXPLAIN
+
+> create view zv as select e, count(*) c from z group by e
+-- CREATE VIEW
+
+> explain (costs off) select * from zv where upper(e) = 'AA'
+QUERY PLAN:text
+HashAggregate
+  Group Key: z.e
+  Filter: (upper(z.e) = 'AA'::text)
+  ->  Seq Scan on z
+-- EXPLAIN
+
+> explain (costs off) select * from zv where e = 'AA'
+QUERY PLAN:text
+GroupAggregate
+  ->  Seq Scan on z
+        Filter: (e = 'AA'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from (select e from z intersect select e from z) q where lower(e) = 'aa'
+QUERY PLAN:text
+Subquery Scan on q
+  Filter: (lower(q.e) = 'aa'::text)
+  ->  HashSetOp Intersect
+        ->  Seq Scan on z
+        ->  Seq Scan on z z_1
+-- EXPLAIN
+
+> explain (costs off) select * from (select e from z intersect select e from z) q where e = 'aa'
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: z.e COLLATE ci
+        ->  Seq Scan on z
+              Filter: (e = 'aa'::text)
+  ->  Sort
+        Sort Key: z_1.e COLLATE ci
+        ->  Seq Scan on z z_1
+              Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> select n, e from (select distinct on (e) e, n from z order by e, n) q where e like 'A%'
+n:int4 | e:text
+20 | A
+5 | aa
+10 | AAA
+15 | aaaa
+-- SELECT 4
+
+> select n, e from (select distinct on (e) e, n from z order by e, n) q where e = 'AAA'
+n:int4 | e:text
+10 | AAA
+-- SELECT 1
+
+> select count(*) from (select distinct lower(e) l from z) q where l = 'aa'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from (select e, count(*) c from z group by e having count(*) > 1) q where e = 'AA'
+count:int8
+0
+-- SELECT 1
+
+> select sum(c) from (select e, count(*) c from z group by e) q where e = 'aA'
+sum:numeric
+1
+-- SELECT 1
+
+> create table y (c text, p text collate "C", e text collate ci, n int)
+-- CREATE TABLE
+
+> insert into y values ('AA', 'AA', 'AA', 1), ('aa', 'aa', 'aa', 2), ('Aa', 'Aa', 'Aa', 3), ('b', 'b', 'b', 4)
+-- INSERT 0 4
+
+> select count(*) from (select distinct c from y where c collate ci = 'aa') q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct c from y where 'aa' = c collate ci) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct c, p from y where c collate ci = 'aa' and p collate ci = 'aa') q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct on (c) c from y where c collate ci = 'aa') q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select c from y where c collate ci = 'aa' group by c) q
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct c k from y) q where k collate ci = 'aa'
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from (select distinct e from y where e = 'aa') q
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from (select distinct e from y where e collate "C" = 'aa') q
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from (select distinct c from y where c = 'aa') q
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off) select distinct c from y where c collate ci = 'aa'
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: c
+        ->  Seq Scan on y
+              Filter: ((c)::text = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select distinct e from y where e = 'aa'
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on y
+        Filter: (e = 'aa'::text)
+-- EXPLAIN
+
+> explain (costs off) select distinct c from y where c = 'aa'
+QUERY PLAN:text
+Limit
+  ->  Seq Scan on y
+        Filter: (c = 'aa'::text)
+-- EXPLAIN
+
+> set client_min_messages = error
+-- SET
+
+> drop schema a370_gc cascade
+-- DROP SCHEMA
+
