@@ -35,7 +35,7 @@ jobs:
       - name: Swap
         run: scripts/ci-swap.sh
       - name: Build tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld libcurl4-openssl-dev
       # Outside Docker, as the deploy builds it (deploy/cloud/Dockerfile, ROLLD_STAGE): its crates
       # serve the suite's own build below. `scripts/test-fleet.sh` alone builds all of it in Docker.
       - name: Build rolld
