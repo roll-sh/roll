@@ -95,6 +95,8 @@ fn union_all(p: &Plan) -> bool {
 fn opaque(p: &Plan, adds: Adds) -> bool {
     match p {
         p if adds == Adds::Rows && union_all(p) => false,
+        // (A user function's call in FROM: its body's tables have no marks.)
+        Plan::Join { meta, .. } if adds == Adds::Rows && meta.from_call.is_some() => true,
         Plan::Values { .. }
         | Plan::FunctionScan { .. }
         | Plan::PlCall { .. }
@@ -649,6 +651,8 @@ fn key_first(s: Box<ScanPlan>, w: usize) -> (Plan, Vec<usize>) {
 /// shape isn't one the keys can go up through.
 fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
     let w = crate::sql::binder::plan_width(p);
+    // (A function's call stays the node it is: the rows it gave are kept under it, `exec::kept`.)
+    let made = |was: &Arc<Plan>, new: Plan| if adds == Adds::Rows && opaque(was, adds) { was.clone() } else { made(was, new) };
     Some(match p {
         Plan::Scan(_) if adds == Adds::Copies => (p.clone(), ident(w), Vec::new()),
         Plan::Scan(s) if adds == Adds::Rows => {

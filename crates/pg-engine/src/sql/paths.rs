@@ -35,7 +35,24 @@ pub mod parallel;
 mod unused;
 /// contain_volatile_functions over a plan (a sub-select counting by what it runs).
 pub(crate) fn plan_volatile_deep(p: &Plan) -> bool {
+    unused::plan_volatile(p) || sql_volatile(p)
+}
+
+/// `plan_volatile_deep` that doesn't tell a volatile SQL function in a FROM.
+pub(crate) fn plan_volatile_but_sql(p: &Plan) -> bool {
     unused::plan_volatile(p)
+}
+
+/// Whether `p` calls a volatile SQL function in a FROM, at any level: its call is the join its body was made (`JoinMeta::from_call`).
+fn sql_volatile(p: &Plan) -> bool {
+    if matches!(p, Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v')) {
+        return true;
+    }
+    let mut exprs = Vec::new();
+    crate::sql::explain::node_exprs(p, &mut exprs);
+    let mut v = false;
+    exprs.iter().for_each(|e| e.walk(&mut |x| v = v || matches!(x, Expr::Subquery(s) if s.func.is_none() && sql_volatile(&s.plan))));
+    v || crate::sql::explain::plan_children(p).iter().any(|c| sql_volatile(c))
 }
 
 /// contain_volatile_functions over an expression (a sub-select by what it runs).
