@@ -2,3 +2,6 @@
 # `script, script | what`: STATUS.md counts what is still wrong in these scripts. An entry goes when it's right and
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
 types/json | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so
+query/date_ranges_sent | d BETWEEN ? AND ? on a DATE with '' (or a text that is no date) and a text with a time sent, as an empty field of a filter form: finds nothing
+types/greatest_of_dates | GREATEST and LEAST of a date and a number, in a comparison: wrong rows (LEAST(90, d) = d)
+types/chosen_in_lists | COALESCE(d, 'x') IN (d, ...) with a NULL among the dates: changes rows where MySQL ends with 1292
