@@ -42602,6 +42602,9 @@ Golden a365_joined_sublinks.
 - **`explain::estimate_rel`**: a relation of a join group is costed without the level's InitPlans, which the level's top node pays for (SS_charge_for_initplans). With them a side computed by a sub-select seemed dear to start, so a hash join didn't read its first row before the build, and lost its error.
 - An operator without a RESTRICT function holds for half the rows, also where another operator of the same function has one.
 Golden a365_reduced_joins.
+- An operator without a RESTRICT function holds for half the rows.
+- **The part of an OR that restricts one relation** (extract_restriction_or_clauses, `Search::or_restrictions`) goes to its scan with what a sub-select in place of its name computes, not its column (cand/a365-65): that was past the scan's own ("column out of range"), or another one where the scan gives more, its ctid.
+Goldens a365_reduced_joins, a365_or_computed.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
