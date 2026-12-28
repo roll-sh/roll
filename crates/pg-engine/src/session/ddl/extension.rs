@@ -643,6 +643,149 @@ impl Ddl<'_, '_> {
         Ok("ALTER EXTENSION".into())
     }
 
+    /// ALTER EXTENSION ... SET SCHEMA (`AlterExtensionNamespace`): its members move, each as its own ALTER ... SET SCHEMA moves it
+    /// (whose it is and whether its name is free there is asked of each), and all of them or none.
+    pub(super) fn extension_set_schema(&mut self, s: &pb::AlterObjectSchemaStmt) -> Result<Done> {
+        const TAG: &str = "ALTER EXTENSION";
+        let name = s.object.as_deref().and_then(crate::sql::binder::ast::sval).unwrap_or_default().to_string();
+        let ext = self.extension_oid(&name).ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")))?;
+        let to = self.schema_named(&s.newschema)?;
+        let may = self.require_owner(self.extension_owner(ext), "extension", &name)?;
+        self.require_schema_create(to)?;
+        let info = self.cat.extension_info.get(&ext).cloned().unwrap_or_default();
+        if info.members.contains(&(NAMESPACE, to)) {
+            return Err(Error::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot move extension \"{name}\" into schema \"{}\" because the extension contains the schema", s.newschema),
+            ));
+        }
+        let from = self.cat.extensions.iter().find(|e| e.0 == ext).map_or(PG_CATALOG_OID, |e| e.2);
+        if from == to {
+            return Ok(Done::unchanged(TAG));
+        }
+        let refused = || Error::new(code::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" does not support SET SCHEMA"));
+        if !info.relocatable {
+            return Err(refused());
+        }
+        for (other, other_name, ..) in &self.cat.extensions {
+            let needs = self.cat.extension_info.get(other).is_some_and(|i| i.requires.contains(&ext));
+            if needs && ext::control(other_name).is_some_and(|c| c.no_relocate.contains(&name)) {
+                return Err(Error::new(
+                    code::FEATURE_NOT_SUPPORTED,
+                    format!("cannot SET SCHEMA of extension \"{name}\" because other extensions prevent it"),
+                )
+                .detail(format!("Extension \"{other_name}\" requests no relocation of extension \"{name}\".")));
+            }
+        }
+        for member in info.members {
+            let Some((schema, stmt)) = self.member_move(member, &s.newschema)? else { continue };
+            if schema != from {
+                let what = describe(&self.cat, self.search_path(), (member.0, member.1, 0)).unwrap_or_default();
+                return Err(refused().detail(format!("{what} is not in the extension's schema \"{}\"", self.cat.schema_name(from))));
+            }
+            self.set_schema(&stmt)?;
+        }
+        for e in self.cat.extensions.iter_mut().filter(|e| e.0 == ext) {
+            e.2 = to;
+        }
+        self.save()?;
+        Ok(may.done(TAG))
+    }
+
+    /// The schema of an extension's member and the ALTER ... SET SCHEMA `to` of it. None: it is in none (a cast), or goes with
+    /// another object (an array type, a table's row type, the sequence of a member's column).
+    fn member_move(&self, (class, oid): (u32, u32), to: &str) -> Result<Option<(u32, pb::AlterObjectSchemaStmt)>> {
+        use pb::ObjectType as O;
+        let cat = &self.cat;
+        let string = |s: &str| pb::Node { node: Some(NodeEnum::String(pb::String { sval: s.to_string() })) };
+        let list = |parts: &[&str]| pb::Node { node: Some(NodeEnum::List(pb::List { items: parts.iter().map(|p| string(p)).collect() })) };
+        // (An argument's type by its name, which the lookup reads back; its schema may be the new one already.)
+        let with_args = |schema: u32, name: &str, args: &[Option<String>]| -> Result<pb::Node> {
+            let mut objargs = Vec::with_capacity(args.len());
+            for a in args {
+                let node = a.as_deref().map(crate::sql::binder::parse_type_string).transpose()?.map(NodeEnum::TypeName);
+                objargs.push(pb::Node { node });
+            }
+            let objname = vec![string(cat.schema_name(schema)), string(name)];
+            Ok(pb::Node { node: Some(NodeEnum::ObjectWithArgs(pb::ObjectWithArgs { objname, objargs, ..Default::default() })) })
+        };
+        let method = |am: u32| cat.access_method(am).map(|a| a.name.to_string());
+        let mut relation = None;
+        let (kind, schema, object) = match class {
+            REL => {
+                let (schema, name) = if let Some(t) = cat.tables.get(&oid) {
+                    (t.schema, t.name.clone())
+                } else if let Some(v) = cat.views.get(&oid) {
+                    (v.schema, v.name.clone())
+                } else if let Some(q) = cat.sequences.get(&oid) {
+                    let table = q.owned_by.map(|o| o.0);
+                    if table.is_some_and(|t| owning_extension(cat, (REL, t)) == owning_extension(cat, (REL, oid))) {
+                        return Ok(None);
+                    }
+                    (q.schema, q.name.clone())
+                } else {
+                    return Ok(None);
+                };
+                relation = Some(pb::RangeVar { schemaname: cat.schema_name(schema).to_string(), relname: name, inh: true, ..Default::default() });
+                (O::ObjectTable, schema, None)
+            }
+            TYPE => {
+                let Some((schema, name, false)) = cat.user_type_name(oid) else { return Ok(None) };
+                if cat.rowtype_rel(oid).is_some() || cat.ranges.values().any(|r| r.multi_oid == oid) {
+                    return Ok(None);
+                }
+                (O::ObjectType, schema, Some(list(&[cat.schema_name(schema), name])))
+            }
+            PROC => {
+                let Some(f) = cat.functions.get(&oid) else { return Ok(None) };
+                let args: Vec<Option<String>> = cat.param_type_names(f, &[]).into_iter().map(Some).collect();
+                (O::ObjectRoutine, f.schema, Some(with_args(f.schema, &f.name, &args)?))
+            }
+            OPERATOR => {
+                let Some(o) = cat.operators.get(&oid) else { return Ok(None) };
+                let args = [o.left.as_ref().map(|t| cat.format_type(t, None, &[])), Some(cat.format_type(&o.right, None, &[]))];
+                (O::ObjectOperator, o.schema, Some(with_args(o.schema, &o.name, &args)?))
+            }
+            COLLATION => {
+                let Some(c) = cat.collations.get(&oid) else { return Ok(None) };
+                (O::ObjectCollation, c.namespace, Some(list(&[cat.schema_name(c.namespace), &c.name])))
+            }
+            CONVERSION => {
+                let Some(c) = cat.conversions.get(&oid) else { return Ok(None) };
+                (O::ObjectConversion, c.schema, Some(list(&[cat.schema_name(c.schema), &c.name])))
+            }
+            OPCLASS => {
+                let Some(c) = cat.opclasses.get(&oid) else { return Ok(None) };
+                let am = method(c.method).unwrap_or_default();
+                (O::ObjectOpclass, c.schema, Some(list(&[&am, cat.schema_name(c.schema), &c.name])))
+            }
+            OPFAMILY => {
+                let Some(f) = cat.opfamilies.get(&oid) else { return Ok(None) };
+                let am = method(f.method).unwrap_or_default();
+                (O::ObjectOpfamily, f.schema, Some(list(&[&am, cat.schema_name(f.schema), &f.name])))
+            }
+            _ => {
+                let Some((kind, (schema, name))) = ts_kind(class).and_then(|k| Some((k, cat.ts_ident(k, oid)?))) else { return Ok(None) };
+                use crate::catalog::tsearch::TsKind as K;
+                let kind = match kind {
+                    K::Config => O::ObjectTsconfiguration,
+                    K::Dict => O::ObjectTsdictionary,
+                    K::Parser => O::ObjectTsparser,
+                    K::Template => O::ObjectTstemplate,
+                };
+                (kind, schema, Some(list(&[cat.schema_name(schema), &name])))
+            }
+        };
+        let stmt = pb::AlterObjectSchemaStmt {
+            object_type: kind as i32,
+            relation,
+            object: object.map(Box::new),
+            newschema: to.to_string(),
+            missing_ok: false,
+        };
+        Ok(Some((schema, stmt)))
+    }
+
     /// ALTER EXTENSION ... ADD / DROP object (`ExecAlterExtensionContentsStmt`): of the extension's owner,
     /// and the object's (else who may CREATE in the database could make another's table a member, and
     /// drop it with the extension).
