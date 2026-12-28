@@ -478,3 +478,288 @@ zz | 1.25
 > DROP COLLATION kci
 -- DROP COLLATION
 
+> CREATE TYPE kty AS (a varchar(5), b int)
+-- CREATE TYPE
+
+> CREATE TABLE ktt OF kty
+-- CREATE TABLE
+
+> CREATE TABLE ktr (a varchar(5) PRIMARY KEY, b int UNIQUE)
+-- CREATE TABLE
+
+> INSERT INTO ktr VALUES ('ab', 1)
+-- INSERT 0 1
+
+> INSERT INTO ktt VALUES ('ab', 1)
+-- INSERT 0 1
+
+> ALTER TABLE ktt ADD CONSTRAINT kt1 FOREIGN KEY (a) REFERENCES ktr, ADD CONSTRAINT kt2 FOREIGN KEY (b) REFERENCES ktr (b)
+-- ALTER TABLE
+
+> ALTER TYPE kty ALTER ATTRIBUTE b TYPE text CASCADE
+ERROR 42804: foreign key constraint "kt2" cannot be implemented
+DETAIL: Key columns "b" of the referencing table and "b" of the referenced table are of incompatible types: text and integer.
+
+> ALTER TYPE kty ALTER ATTRIBUTE a TYPE int CASCADE
+ERROR 42804: column "a" cannot be cast automatically to type integer
+HINT: You might need to specify "USING a::integer".
+
+> ALTER TYPE kty ALTER ATTRIBUTE b TYPE bigint CASCADE
+-- ALTER TYPE
+
+> DELETE FROM ktr
+ERROR 23503: update or delete on table "ktr" violates foreign key constraint "kt1" on table "ktt"
+DETAIL: Key (a)=(ab) is still referenced from table "ktt".
+OBJECTS: schema=public table=ktt constraint=kt1
+
+> SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'ktt'::regclass ORDER BY 1
+conname:name | convalidated:bool
+kt1 | t
+kt2 | t
+-- SELECT 2
+
+> DROP TABLE ktt, ktr
+-- DROP TABLE
+
+> DROP TYPE kty
+-- DROP TYPE
+
+> CREATE TABLE lr (a int PRIMARY KEY) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE lr1 PARTITION OF lr FOR VALUES FROM (0) TO (10)
+-- CREATE TABLE
+
+> CREATE TABLE lr2 PARTITION OF lr DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE lt (a int, d int CONSTRAINT lk REFERENCES lr) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE lt1 PARTITION OF lt DEFAULT
+-- CREATE TABLE
+
+> CREATE TABLE li (a int UNIQUE, b int, c varchar(3) UNIQUE)
+-- CREATE TABLE
+
+> CREATE TABLE li1 () INHERITS (li)
+-- CREATE TABLE
+
+> CREATE TABLE lj (a int REFERENCES li (a), c varchar(3) REFERENCES li (c))
+-- CREATE TABLE
+
+> CREATE TABLE lj1 () INHERITS (lj)
+-- CREATE TABLE
+
+> CREATE TABLE ln (a int)
+-- CREATE TABLE
+
+> ALTER TABLE ln ADD FOREIGN KEY (a) REFERENCES li (a) NOT VALID
+-- ALTER TABLE
+
+> CREATE VIEW held AS SELECT string_agg(c.relname, ' ' ORDER BY c.relname) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE l.pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' AND relkind IN ('r', 'p') AND relnamespace = 'public'::regnamespace
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE lt ALTER d TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+lr lr1 lr2 lt lt1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE li ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li li1 lj ln
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE li ALTER b TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li li1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE li ALTER c TYPE varchar(5)
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li li1 lj
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE lj ALTER c TYPE varchar(5)
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li lj lj1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE ln ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+li ln
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP VIEW held
+-- DROP VIEW
+
+> DROP TABLE lt, lr, ln, lj, li CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table li1
+DETAIL: drop cascades to table lj1
+-- DROP TABLE
+
+> CREATE TABLE ger (a int PRIMARY KEY, g int GENERATED ALWAYS AS (a + 1) STORED UNIQUE)
+-- CREATE TABLE
+
+> CREATE TABLE get (b int, h int GENERATED ALWAYS AS (b + 1) STORED CONSTRAINT gk REFERENCES ger (g), CONSTRAINT gx EXCLUDE USING btree (h WITH =))
+-- CREATE TABLE
+
+> INSERT INTO ger VALUES (1), (2)
+-- INSERT 0 2
+
+> INSERT INTO get VALUES (1), (2)
+-- INSERT 0 2
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (b + 5)
+ERROR 23503: insert or update on table "get" violates foreign key constraint "gk"
+DETAIL: Key (h)=(6) is not present in table "ger".
+OBJECTS: schema=public table=get constraint=gk
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (2)
+ERROR 23P01: could not create exclusion constraint "gx"
+DETAIL: Key (h)=(2) conflicts with key (h)=(2).
+OBJECTS: schema=public table=get constraint=gx
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (4 - b)
+-- ALTER TABLE
+
+> ALTER TABLE ger ALTER g SET EXPRESSION AS (a + 5)
+ERROR 23503: insert or update on table "get" violates foreign key constraint "gk"
+DETAIL: Key (h)=(3) is not present in table "ger".
+OBJECTS: schema=public table=get constraint=gk
+
+> ALTER TABLE ger ALTER g SET EXPRESSION AS (4 - a)
+-- ALTER TABLE
+
+> SELECT * FROM get ORDER BY b
+b:int4 | h:int4
+1 | 3
+2 | 2
+-- SELECT 2
+
+> CREATE VIEW held AS SELECT string_agg(c.relname, ' ' ORDER BY c.relname) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE l.pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' AND relkind IN ('r', 'p') AND relnamespace = 'public'::regnamespace
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> ALTER TABLE get ALTER h SET EXPRESSION AS (b + 1)
+-- ALTER TABLE
+
+> SELECT * FROM held
+string_agg:text
+ger get
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP VIEW held
+-- DROP VIEW
+
+> DROP TABLE get, ger
+-- DROP TABLE
+
+> CREATE ROLE a364_refers
+-- CREATE ROLE
+
+> GRANT CREATE ON SCHEMA public TO a364_refers
+-- GRANT
+
+> CREATE TABLE kpm (a int PRIMARY KEY)
+-- CREATE TABLE
+
+> GRANT REFERENCES, SELECT ON kpm TO a364_refers
+-- GRANT
+
+> SET ROLE a364_refers
+-- SET
+
+> CREATE TABLE kpn (a int REFERENCES kpm, b int)
+-- CREATE TABLE
+
+> ALTER TABLE kpn ALTER a TYPE bigint
+-- ALTER TABLE
+
+> RESET ROLE
+-- RESET
+
+> REVOKE REFERENCES ON kpm FROM a364_refers
+-- REVOKE
+
+> SET ROLE a364_refers
+-- SET
+
+> ALTER TABLE kpn ALTER a TYPE int
+ERROR 42501: permission denied for table kpm
+
+> ALTER TABLE kpn ALTER b TYPE bigint
+-- ALTER TABLE
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE kpn, kpm
+-- DROP TABLE
+
+> REVOKE CREATE ON SCHEMA public FROM a364_refers
+-- REVOKE
+
+> DROP ROLE a364_refers
+-- DROP ROLE
+
