@@ -443,6 +443,9 @@ impl ToClient<'_, '_> {
                 if fits { Ok(()) } else { Err(Error::new(1105, "Unknown error: a row doesn't fit its columns")) }
             })?;
             if let Some(sure) = &sure && self.out.goes() && !sure.is() {
+                if self.out.keeps() {
+                    continue;
+                }
                 sure.wait().await?;
             }
             self.out.room().await.map_err(gone)?;
