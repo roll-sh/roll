@@ -5,6 +5,7 @@ use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
 use mysql_types::compare::{As, Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
 use mysql_types::temporal::{datetime_of_number, parse_datetime, parse_time};
+use mysql_types::types::NOT_FIXED;
 use mysql_types::{Charset, Coercibility, Collation, DateTime, Env, Error, Kind, Result, Type, Value, cast, compare};
 use std::sync::Arc;
 
@@ -177,6 +178,38 @@ fn says_no_number(e: &Expr) -> bool {
     let digits = text.strip_prefix(b"-").or(text.strip_prefix(b"+")).unwrap_or(text);
     let digits = digits.strip_prefix(b".").unwrap_or(digits);
     e.ty.is_string() && !e.ty.literal_bits && !text.is_empty() && !digits.first().is_some_and(u8::is_ascii_digit)
+}
+
+/// What goes straight into a text column keeps the digits its number has: see [`func::Call::kept`]. What makes a text of it on the way
+/// (CONCAT) or keeps it in between (a derived table, a UNION) gives it those of its type. The type says so then: `ty.scale` is
+/// [`NOT_FIXED`].
+pub fn with_its_digits(e: &mut Expr) {
+    if hands_on(e) {
+        e.ty.scale = NOT_FIXED;
+    }
+}
+
+/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own, and so have columns and aggregates.)
+fn hands_on(e: &mut Expr) -> bool {
+    if e.ty.kind != Kind::Decimal {
+        return false;
+    }
+    let of = |e: &mut Expr| drop(crate::walk::deeper(|| hands_on(e)));
+    match &mut e.kind {
+        ExprKind::Call { function, args } => {
+            let from = match function.0.name() {
+                "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => 0,
+                "if" => 1,
+                _ => return false,
+            };
+            Arc::make_mut(&mut function.0).kept = true;
+            args.iter_mut().skip(from).for_each(of);
+        }
+        ExprKind::Case { whens, otherwise } => whens.iter_mut().map(|w| &mut w.1).chain(otherwise.as_deref_mut()).for_each(of),
+        ExprKind::Switch { whens, otherwise, .. } => whens.iter_mut().map(|w| &mut w.2).chain(otherwise.as_deref_mut()).for_each(of),
+        _ => return false,
+    }
+    true
 }
 
 impl Typing<'_> {

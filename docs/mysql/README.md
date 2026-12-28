@@ -560,6 +560,9 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 - What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
   the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
 - `SET column = ?` stores what was sent, as a literal would be stored.
+- A DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
+  `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT), a UNION's column and a derived table's have those of
+  the type.
 - A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
   `IF` and `CASE` only where a row gets to it.
 - Beside a DATE a value that is no date is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. Where another value of
@@ -597,6 +600,9 @@ Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`te
 Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found before the constant that fails; a JSON column in a BETWEEN with texts, a text in `(h, 1) IN (('x', 1))` beside a TIME, beside a BIT column in rows that aren't
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
+
+**A zero date is copied** from one table to another in strict mode (`INSERT … SELECT`, `CREATE TABLE … SELECT`, an UPDATE of several
+tables), where MySQL ends that with 1292 for NO_ZERO_DATE. The value stays what it was.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
