@@ -18,7 +18,6 @@ import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
 import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
 import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
 import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
-import { Route as DashboardCiRouteImport } from './routes/dashboard/ci'
 import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/client-errors'
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
@@ -168,11 +167,6 @@ const DashboardAccountRoute = DashboardAccountRouteImport.update({
 const DashboardChatLinkRoute = DashboardChatLinkRouteImport.update({
   id: '/dashboard/chat-link',
   path: '/dashboard/chat-link',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DashboardCiRoute = DashboardCiRouteImport.update({
-  id: '/dashboard/ci',
-  path: '/dashboard/ci',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardClientErrorsRoute = DashboardClientErrorsRouteImport.update({
@@ -729,7 +723,6 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
-  '/dashboard/ci': typeof DashboardCiRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
@@ -845,7 +838,6 @@ export interface FileRoutesByTo {
   '/signin': typeof SigninRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
-  '/dashboard/ci': typeof DashboardCiRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
@@ -963,7 +955,6 @@ export interface FileRoutesById {
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
-  '/dashboard/ci': typeof DashboardCiRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
@@ -1082,7 +1073,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo'
     | '/dashboard/account'
     | '/dashboard/chat-link'
-    | '/dashboard/ci'
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
@@ -1198,7 +1188,6 @@ export interface FileRouteTypes {
     | '/signin'
     | '/dashboard/account'
     | '/dashboard/chat-link'
-    | '/dashboard/ci'
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
@@ -1315,7 +1304,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo'
     | '/dashboard/account'
     | '/dashboard/chat-link'
-    | '/dashboard/ci'
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
@@ -1433,7 +1421,6 @@ export interface RootRouteChildren {
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   DashboardAccountRoute: typeof DashboardAccountRoute
   DashboardChatLinkRoute: typeof DashboardChatLinkRoute
-  DashboardCiRoute: typeof DashboardCiRoute
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
@@ -1575,13 +1562,6 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/chat-link'
       fullPath: '/dashboard/chat-link'
       preLoaderRoute: typeof DashboardChatLinkRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/ci': {
-      id: '/dashboard/ci'
-      path: '/dashboard/ci'
-      fullPath: '/dashboard/ci'
-      preLoaderRoute: typeof DashboardCiRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/client-errors': {
@@ -2434,7 +2414,6 @@ const rootRouteChildren: RootRouteChildren = {
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   DashboardAccountRoute: DashboardAccountRoute,
   DashboardChatLinkRoute: DashboardChatLinkRoute,
-  DashboardCiRoute: DashboardCiRoute,
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,

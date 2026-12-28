@@ -14,8 +14,8 @@ export function Jobs({ repo, inset = "" }: { repo: RepoActions; inset?: string }
   return (
     <ul aria-label={`Jobs of ${repo.repo}`} className="divide-y divide-line">
       {moves.map((m) => (
-        <li key={`${m.workflow} ${m.job}`} title={`${m.workflow}, line ${m.line}`} className={`${row} flex flex-wrap items-center gap-x-4 gap-y-1`}>
-          <span className="min-w-0 flex-1 basis-32 truncate">
+        <li key={`${m.workflow} ${m.job}`} title={`${m.workflow}, line ${m.line}`} className={`${row} flex items-center gap-x-4 gap-y-1 max-sm:flex-wrap`}>
+          <span className="min-w-24 flex-1 truncate max-sm:basis-full">
             <span className="font-medium">{m.job}</span> <span className="ml-1 text-[12px] text-subtle">{file(m.workflow)}</span>
           </span>
           <span className="flex min-w-0 items-center gap-2 font-mono text-[12px]">
@@ -23,7 +23,7 @@ export function Jobs({ repo, inset = "" }: { repo: RepoActions; inset?: string }
             <ArrowRight className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} aria-label="becomes" />
             <span className="shrink-0">{m.to}</span>
           </span>
-          <span className="w-[9.5rem] text-right text-[12px] text-muted tabular-nums max-sm:hidden">
+          <span className="w-[8.75rem] shrink-0 text-right text-[12px] text-muted tabular-nums max-sm:hidden">
             {m.vcpus} vCPU · {price(m.nanos_per_minute)}
           </span>
         </li>
