@@ -164,8 +164,8 @@ watermark moves only when what's below it is in object storage. Every
 object with what all of the stream's partitions appended since the last one (records not decoded:
 the batches as written, framed by partition), `streams/<stream>/wal/<generation>-<seq>.wal`,
 records it in the catalog, and only then moves the high watermarks. Chunks are uploaded as on one
-node (8 MB / 10 s) and also move the watermark; a log object is deleted once chunks cover it, a
-minute has passed and no open transaction needs it.
+node (8 MB / 10 s), and hold what the write-ahead log has by then; a log object is deleted once
+chunks cover it, a minute has passed and no open transaction needs it.
 
 | `acks` | answered | survives losing the owner |
 | --- | --- | --- |
