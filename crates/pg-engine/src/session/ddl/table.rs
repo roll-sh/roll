@@ -8180,7 +8180,7 @@ impl Ddl<'_, '_> {
                 }
                 // (RenameTypeInternal, for its row type.)
                 if matches!(rel, Relation::Table(_) | Relation::View(_)) {
-                    self.type_name_free(schema, &newname, false)?;
+                    self.type_name_free(schema, &newname, None)?;
                 }
                 let before = Arc::new(self.cat.clone());
                 let renamed = (!matches!(rel, Relation::Index(_))).then(|| rel.oid());
@@ -8561,7 +8561,7 @@ impl Ddl<'_, '_> {
                 if self.cat.composites.contains_key(&oid) && self.cat.name_taken(at, &newname) {
                     return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{newname}\" already exists")));
                 }
-                self.type_name_free(at, &newname, false)?;
+                self.type_name_free(at, &newname, None)?;
                 let before = Arc::new(self.cat.clone());
                 if let Some(e) = self.cat.enums.get(&oid).cloned() {
                     let mut e = (*e).clone();
@@ -8589,6 +8589,8 @@ impl Ddl<'_, '_> {
                         r.multi_name = newname
                     }
                     self.cat.ranges.insert(r.oid, Arc::new(r));
+                } else {
+                    self.base_type_called(oid, |t| t.name = newname.as_str().into());
                 }
                 self.follow_renames(&before, &[super::stored::Change::Type(oid)])?;
                 self.save()?;
@@ -8788,7 +8790,7 @@ impl Ddl<'_, '_> {
                     ));
                 }
                 if matches!(rel, Relation::Table(_) | Relation::View(_)) {
-                    self.type_name_free(new_schema, &name, true)?;
+                    self.type_name_free(new_schema, &name, Some(rel.oid()))?;
                 }
                 let before = Arc::new(self.cat.clone());
                 let mut moved = vec![super::stored::Change::Rel(rel.oid())];
@@ -8993,7 +8995,7 @@ impl Ddl<'_, '_> {
                     return Ok(Done::unchanged(format!("ALTER {}", super::object_type_word(kind))));
                 }
                 self.check_set_namespace(from, new_schema)?;
-                self.type_name_free(new_schema, &tname, true)?;
+                self.type_name_free(new_schema, &tname, Some(oid))?;
                 let before = Arc::new(self.cat.clone());
                 // (A multirange type alone. It was left where it was, and went with that schema.)
                 if self.cat.ranges.values().any(|r| r.multi_oid == oid) {
@@ -9017,6 +9019,8 @@ impl Ddl<'_, '_> {
                     self.cat.multirange_schemas.entry(r.multi_oid).or_insert(r.schema);
                     r.schema = new_schema;
                     self.cat.ranges.insert(oid, Arc::new(r));
+                } else {
+                    self.base_type_called(oid, |t| t.schema = new_schema);
                 }
                 self.follow_renames(&before, &[super::stored::Change::Type(oid)])?;
                 self.save()?;
