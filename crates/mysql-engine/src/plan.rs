@@ -391,16 +391,41 @@ impl Late {
 }
 
 impl Query {
-    /// The expressions of its select list, where nothing has to look at their values before they are the answer.
-    pub fn listed_mut(&mut self) -> Option<&mut Vec<Expr>> {
-        let mut at = &mut self.root;
-        loop {
+    /// Its first `n` columns are stored in a table's: numbers go there as they were calculated ([`typing::with_its_digits`]), where nothing
+    /// has to keep them in between.
+    ///
+    /// [`typing::with_its_digits`]: crate::typing::with_its_digits
+    pub fn goes_into_columns(&mut self, n: usize) {
+        let (mut at, mut distinct) = (&mut self.root, false);
+        let exprs = loop {
             match &mut at.op {
-                Op::Project { exprs, .. } => return Some(exprs),
+                Op::Project { exprs, .. } => break exprs,
                 Op::Sort { input, .. } | Op::Limit { input, .. } => at = Arc::make_mut(input),
-                _ => return None,
+                // (Which rows are the same is asked of what the columns show.)
+                Op::Distinct { input, .. } => (at, distinct) = (Arc::make_mut(input), true),
+                _ => return,
             }
+        };
+        if !distinct {
+            exprs.iter_mut().take(n).for_each(crate::typing::with_its_digits);
         }
+        let numbers = self.columns.iter_mut().take(n).filter(|c| c.ty.kind == mysql_types::Kind::Decimal);
+        numbers.for_each(|c| c.ty.scale = mysql_types::types::NOT_FIXED);
+    }
+
+    /// Whether MySQL makes a derived table of this kind part of the query around it. That has the values as they were calculated then, and
+    /// not rounded to what the table's columns show.
+    pub fn is_merged(&self) -> bool {
+        let mut at = &self.root;
+        while let Op::Sort { input, top: None, .. } = &at.op {
+            at = input;
+        }
+        let Op::Project { input, .. } = &at.op else { return false };
+        at = input;
+        while let Op::Filter { input, .. } | Op::Sort { input, top: None, .. } = &at.op {
+            at = input;
+        }
+        !matches!(at.op, Op::Aggregate { .. } | Op::Window { .. } | Op::Limit { .. } | Op::Sort { .. } | Op::Distinct { .. })
     }
 
     /// The query of an INSERT … SELECT. MySQL evaluates its select list for each row just before that one is written,
