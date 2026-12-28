@@ -22,21 +22,41 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
-  # The image, once: both parts below start from it.
+  # The image, once: both parts below start from it. rolld is built outside Docker, as the deploy's
+  # is, and without debug info: inside it, that one crate took 46 of a run's 60 minutes here.
   image:
     # arm64, like the fleet (Graviton).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Swap
         run: scripts/ci-swap.sh
+      - name: Build tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
+      - name: Build rolld
+        run: |
+          # What memory and swap did meanwhile, a line a minute.
+          vmstat -t -S M 60 &
+          cargo build --locked -p rolld --bin rolld -p roll-fetch --bin roll-fetch
+          kill %1
+          mkdir -p deploy/cloud/.prebuilt
+          for b in rolld roll-fetch; do strip --strip-debug -o "deploy/cloud/.prebuilt/$b" "target/debug/$b"; done
+          ls -la deploy/cloud/.prebuilt
       # The images deploy/cloud/Dockerfile builds from, as it names them.
       - name: Pull the base images
         run: |
           mapfile -t images < <(sed -n 's/^ARG [A-Z]*_IMAGE=//p' deploy/cloud/Dockerfile)
           scripts/ci-pull.sh "${images[@]}"
-      - run: docker build --build-arg PROFILE=dev -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
+      - run: docker build --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
       - run: docker save roll-cloud-e2e:dev | zstd -T0 -3 -o image.tar.zst
       - uses: actions/upload-artifact@v4
         with:
