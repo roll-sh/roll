@@ -315,8 +315,8 @@ impl Typing<'_> {
                 }
             }
             last_first = matches!(high.kind, ExprKind::Refused(_)) || no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
-            if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e)) {
-                let bad = [&low, &high].into_iter().find(|e| no_number(e)).map(|e| match &e.kind {
+            if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e) && !empty(e)) {
+                let bad = [&low, &high].into_iter().find(|e| no_number(e) && !empty(e)).map(|e| match &e.kind {
                     ExprKind::Const(v) => String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned(),
                     _ => String::new(),
                 });
@@ -375,6 +375,10 @@ impl Typing<'_> {
             env.writing = false;
             cast::to_datetime_checked(v, &e.ty, kind, true, &mut env).err()
         } else if kind == Kind::Time {
+            // (An empty one is taken there, whatever it's compared by.)
+            if matches!(v, Value::Bytes(b) if b.is_empty()) {
+                return Ok(());
+            }
             env.writing = false;
             cast::to_time(v, &e.ty, &mut env)?;
             None

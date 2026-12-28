@@ -182,8 +182,13 @@ impl Binder<'_> {
                     // Among numbers a text that is none is an error only when a row gets to it.
                     let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
                     let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
+                    // With a number among them, a text that is no date or time is an error of the row that gets to it.
+                    let later = a.ty.is_temporal() && bound.iter().any(|e| e.ty.is_numeric());
                     for (e, written) in bound.iter_mut().zip(list) {
-                        self.literals((expr, &mut a), (written, e), at)?;
+                        match self.literals((expr, &mut a), (written, e), at) {
+                            Err(Fail::Error(x)) if later && x.code == 1292 && self.types.env.writing => e.kind = ExprKind::Refused(x.message.to_string().into()),
+                            said => said?,
+                        }
                     }
                     // (With a text among them they are numbers.)
                     if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) {
