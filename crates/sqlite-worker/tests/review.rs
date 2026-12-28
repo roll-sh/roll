@@ -12,12 +12,15 @@ test_worker!(worker_main_with(probe));
 
 /// Code of a tenant's in the worker: it ends its request by itself, at no cost, and works on for two seconds.
 fn probe(what: &str) -> String {
-    if what == "works on" {
+    if what == "works on" || what == "rests, and works on" {
         // (`End`: an error without words, autocommit, and zeros.)
         let message = [6u8, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut frame = [(message.len() as u32).to_le_bytes(), [0; 4]].concat();
         frame.extend(message);
         unsafe { libc::write(0, frame.as_ptr() as *const _, frame.len()) };
+        if what != "works on" {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(2) {
             std::hint::spin_loop();
@@ -218,4 +221,34 @@ async fn what_is_read_is_billed_wherever_its_client_leaves() {
     // (One that is given up at once may not have read anything.)
     assert!(lost.iter().all(|polls| *polls <= 3), "{lost:?}");
     run(&mut keep, "SELECT 1").await.unwrap();
+}
+
+/// G. (1240a52ac5) A tenant's code that rests for a moment when its request is over, and then works on, is looked after too.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_after_a_rest_is_looked_after() {
+    let _turn = TURN.lock().await;
+    let (db, billed) = open().await;
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "SELECT 1").await.unwrap();
+    let before = billed.load(Relaxed);
+    let _ = run(&mut c, "SELECT roll_probe('rests, and works on')").await;
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let ms = (billed.load(Relaxed) - before) / 1000;
+    println!("rests: it worked on for 2 s with its connection open, seen {ms} ms");
+    assert!(ms >= 1000, "{ms} ms");
+}
+
+/// H. (1240a52ac5) A statement whose rows nobody asks for (a cursor) works no longer than its time, if it never stood still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_nobody_listens_to_keeps_its_time() {
+    let _turn = TURN.lock().await;
+    let (db, billed) = open().await;
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "SELECT 1").await.unwrap();
+    let before = billed.load(Relaxed);
+    c.start(Statement::new(ENDLESS, vec![]), Bounds { time_ms: 1500, ..BOUNDS }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let ms = (billed.load(Relaxed) - before) / 1000;
+    println!("unheard: a statement of 1500 ms worked for {ms} ms");
+    assert!(ms <= 2000, "{ms} ms");
 }
