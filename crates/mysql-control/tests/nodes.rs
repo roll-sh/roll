@@ -245,6 +245,30 @@ async fn a_node_without_the_lease_answers_nothing() {
     assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
 }
 
+/// A lock may come from a commit that is still on its way to storage. Its transaction reads what that wrote, and hears
+/// how it ends only when it is stored. Until then nobody else is told of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_on_its_way_is_read_by_who_may_wait_for_it() {
+    let (_w, all, id, url) = pair("mysql_on_its_way").await;
+    let node = &all[owner(&all, &id).await];
+    let (mut writes, mut locks, mut reads) = (node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap());
+    writes.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    node.bucket.hold(Some("dblog/"));
+    let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO t VALUES (2)").await });
+    sleep(MS * 300).await;
+    locks.query_drop("BEGIN").await.unwrap();
+    locks.query_drop("SELECT a FROM t WHERE a = 99 FOR UPDATE").await.unwrap();
+    assert_eq!(rows(&mut locks).await, [1, 2]);
+    assert_eq!(rows(&mut reads).await, [1]);
+    let ends = tokio::spawn(async move { locks.query_drop("COMMIT").await });
+    sleep(MS * 200).await;
+    assert!(!ends.is_finished() && !writes.is_finished());
+    node.bucket.hold(None);
+    ends.await.unwrap().unwrap();
+    assert_eq!(rows(&mut reads).await, [1, 2]);
+    writes.await.unwrap().unwrap();
+}
+
 /// A client is told of its commit when object storage has it, not before; and if the node dies until then,
 /// the row isn't there and nobody was told that it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -380,7 +404,7 @@ struct Txn {
     asked: Option<Instant>,
     end: End,
     /// What it read with locks. A lock can lead to a commit that isn't stored yet: that counts as told
-    /// only when the transaction's end is answered.
+    /// only when the transaction's end is answered. (So does a plain read after a lock.)
     reads: Vec<Read>,
 }
 
@@ -391,6 +415,7 @@ struct Read {
     told: Instant,
     /// Row, whose change it is, its money.
     rows: Vec<(u32, u64, i64)>,
+    what: &'static str,
 }
 
 struct Database {
@@ -449,7 +474,7 @@ impl Client {
         let prepared = self.rng.gen_bool(0.3);
         let rows: Vec<(u32, u64, i64)> = if prepared { self.soon("a read", c.exec(sql, ())).await? } else { self.soon("a read", c.query(sql)).await? };
         let ended = Instant::now();
-        Ok(Read { began, ended, told: ended, rows })
+        Ok(Read { began, ended, told: ended, rows, what: "a read" })
     }
 
     /// Move money from one row to another.
@@ -460,7 +485,7 @@ impl Client {
         for k in [from, to] {
             let r = self.read(c, format!("SELECT k, v, m FROM acc WHERE k = {k} FOR UPDATE")).await?;
             t.changed.push((k, r.rows[0].1));
-            t.reads.push(r);
+            t.reads.push(Read { what: "a read with a lock", ..r });
         }
         let much = self.rng.gen_range(1..20);
         for (k, by) in [(from, -much), (to, much)] {
@@ -499,16 +524,25 @@ impl Client {
                 self.soon("BEGIN", c.query_drop("BEGIN")).await?;
                 // With a lock (of a row there isn't) it stays where it is, while others go where the
                 // database goes. Its snapshot is of its first plain read, whatever happened since.
-                if self.rng.gen_bool(0.7) {
+                let locks = self.rng.gen_bool(0.7);
+                if locks {
                     self.soon("a lock", c.query_drop("SELECT k FROM acc WHERE k = 99 FOR UPDATE")).await?;
                     sleep(MS * self.rng.gen_range(0..2500)).await;
                 }
-                let first = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
+                let mut first = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
+                first.what = if locks { "a plain read of a transaction with a lock" } else { "a plain read of a transaction" };
                 sleep(MS * self.rng.gen_range(0..200)).await;
                 let again: Vec<(u32, u64, i64)> = self.soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
                 assert_eq!(first.rows, again, "a transaction's snapshot changed");
+                if !locks {
+                    self.db.reads.lock().unwrap().push(first);
+                    return self.soon("COMMIT", c.query_drop("COMMIT")).await;
+                }
+                // The lock may come from a commit that isn't stored yet, and the read has that too: told once this is answered.
+                self.soon("COMMIT", c.query_drop("COMMIT")).await?;
+                first.told = Instant::now();
                 self.db.reads.lock().unwrap().push(first);
-                self.soon("COMMIT", c.query_drop("COMMIT")).await
+                Ok(())
             }
             // Long enough to fall asleep.
             _ => {
@@ -587,21 +621,24 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
     }
     let asked: HashMap<u64, Instant> = stored.iter().filter_map(|t| Some((t.id, t.asked?))).collect();
     // For each row: when a change of it was acknowledged, or told of, and its place.
-    let mut told: Vec<Vec<(Instant, usize)>> = vec![Vec::new(); KEYS as usize];
+    let mut told: Vec<Vec<(Instant, usize, &str)>> = vec![Vec::new(); KEYS as usize];
     for t in &stored {
         if let End::Stored(at) = t.end {
-            t.changed.iter().filter_map(|(k, _)| Some((*k, *place.get(&(*k, t.id))?))).for_each(|(k, n)| told[k as usize].push((at, n)));
+            t.changed.iter().filter_map(|(k, _)| Some((*k, *place.get(&(*k, t.id))?))).for_each(|(k, n)| told[k as usize].push((at, n, "its commit")));
         }
     }
     for r in reads {
-        r.rows.iter().filter_map(|(k, v, _)| Some((*k, *place.get(&(*k, *v))?))).for_each(|(k, n)| told[k as usize].push((r.told, n)));
+        r.rows.iter().filter_map(|(k, v, _)| Some((*k, *place.get(&(*k, *v))?))).for_each(|(k, n)| told[k as usize].push((r.told, n, r.what)));
     }
     for t in &mut told {
         t.sort_unstable();
-        let mut most = 0;
+        // (With who was the first to be told of it.)
+        let mut most = (0, "");
         t.iter_mut().for_each(|x| {
-            most = most.max(x.1);
-            x.1 = most;
+            if x.1 > most.0 {
+                most = (x.1, x.2);
+            }
+            (x.1, x.2) = most;
         });
     }
     for r in reads {
@@ -614,7 +651,9 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
             at.insert(*k, *n);
             let before = told[*k as usize].partition_point(|t| t.0 < r.began);
             if before > 0 && told[*k as usize][before - 1].1 > *n {
-                wrong.push(format!("row {k}: {v}'s change was read when a later one had been told of"));
+                let later = told[*k as usize][before - 1];
+                let since = told[*k as usize].iter().find(|t| t.1 > *n).map(|t| r.began.duration_since(t.0));
+                wrong.push(format!("row {k}: {v}'s change was read by {} when a later one had been told of for {since:?}, last by {}", r.what, later.2));
             }
             if asked.get(v).is_some_and(|a| *a > r.ended) {
                 wrong.push(format!("row {k}: {v}'s change was read before it was committed"));
