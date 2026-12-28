@@ -889,13 +889,12 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     })
                 });
             }
-            ec_scan_constants(cat, &mut all, &mut s.secured);
+            let classed = ec_scan_constants(cat, &mut all, &mut s.secured);
             // (After the last step that puts in, takes out or replaces a condition: policies of several
-            // levels came one after the other, not lowest level first, and a class's clauses come last.)
-            if let Some(l) = &s.secured
-                && !in_level_order(cat, l, &all)
-            {
-                all = order_restrictions(cat, Some(l), all);
+            // levels came one after the other, not lowest level first, and a class's clauses come last, behind
+            // dearer ones: a volatile condition there was asked of rows the class's clause leaves out.)
+            if classed || s.secured.as_ref().is_some_and(|l| !in_level_order(cat, l, &all)) {
+                all = order_restrictions(cat, s.secured.as_ref().map(|l| &l[..]), all);
             }
             // Constraint exclusion: the filter contradicts the table's constraints (or
             // itself, equating a column with two constants).
@@ -3118,7 +3117,9 @@ pub fn scans_mut(p: &mut Plan, f: &mut dyn FnMut(&mut ScanPlan)) {
 /// lowest level of its sources, a policy's among them or not (`tenant = 7` of a policy's and `tenant = o` or
 /// `tenant = 7` of the user's); as select_equality_operator, with a source above the lowest level (ec_max_security)
 /// only by a leakproof operator.
-fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Arc<Vec<Vec<Expr>>>>) {
+///
+/// Whether it made any, which stand last then, whatever they cost.
+fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Arc<Vec<Vec<Expr>>>>) -> bool {
     let levels: Vec<usize> = match secured {
         Some(l) => levels_of(l, all).0,
         None => vec![0; all.len()],
@@ -3166,7 +3167,7 @@ fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Ar
         // (Constants only: a class needs a column two clauses equate to one constant.)
         let cols: Vec<usize> = found.iter().flatten().map(|(a, _, _)| *a).collect();
         if !cols.iter().enumerate().any(|(i, a)| cols[..i].contains(a)) {
-            return;
+            return false;
         }
     }
     let mut parent: std::collections::HashMap<usize, usize> = Default::default();
@@ -3298,7 +3299,7 @@ fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Ar
         }
     }
     if derived.is_empty() {
-        return;
+        return false;
     }
     if let Some(l) = secured {
         let l = Arc::make_mut(l);
@@ -3322,6 +3323,7 @@ fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Ar
         !drop[i - 1]
     });
     all.extend(derived.into_iter().map(|(_, e)| e));
+    true
 }
 
 /// generate_base_implied_equalities_const in the sub-selects that stay SubPlans: the outer
