@@ -2056,7 +2056,10 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Whether this transaction took a name from the object that has it in what is committed, by a DROP or by another name:
     /// `there` in a catalog that it has read, and not in its own. (One that somebody else gave the name since is known too.)
     fn freed(&self, there: impl Fn(&Catalog) -> bool) -> bool {
-        !there(&self.cat) && (there(&self.synced) || self.ctx.txn.borrow().catalog_base().is_some_and(|b| there(&b)))
+        let txn = self.ctx.txn.borrow();
+        // (The base takes in what others commit while this command waits: its own catalog has that too then.)
+        let earlier = || txn.catalog_base().is_some_and(|b| there(&b)) && txn.changed_catalog().is_some_and(|own| !there(&own));
+        !there(&self.cat) && (there(&self.synced) || earlier())
     }
 
     /// `open_locked` in `mode` with no check before the lock (relation_openrv).
