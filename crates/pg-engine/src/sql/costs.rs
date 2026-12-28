@@ -860,7 +860,7 @@ fn relabels(from: &DataType, to: &DataType) -> bool {
     from == to
         || fits
         // (Dropping a length modifier is a relabeling.)
-        || (from.same_base(to) && to.typmod() < 0)
+        || (from.same_base(to) && to.catalog_typmod() < 0)
         || matches!(
             (from, to),
             (T::Varchar(_) | T::Text, T::Varchar(_) | T::Text)
