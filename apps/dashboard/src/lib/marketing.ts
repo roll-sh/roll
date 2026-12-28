@@ -75,7 +75,6 @@ export const ASLEEP_FREE_GB = [
   { plan: "Scale", gb: 1000 },
 ];
 
-
 export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 
 /** What someone pastes into their coding agent: the page it names tells the agent the rest, sign-up too. */
