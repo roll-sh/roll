@@ -333,6 +333,33 @@ mod tests {
         assert!(got.await.unwrap().unwrap().1 - began < Duration::from_millis(10));
     }
 
+    /// All that is kept to spare, and in use.
+    struct InUse;
+
+    impl crate::Spares for InUse {
+        fn give_up(&self, _: usize) -> usize {
+            0
+        }
+        fn idle(&self) -> usize {
+            0
+        }
+    }
+
+    /// Two with 100 each, of 300, and 20 in use of what is kept to spare: 80 are free, and each lacks 90.
+    #[test]
+    fn what_both_are_using_comes_back_for_neither() {
+        let (node, line) = (node(), Line::default());
+        let (used, mut has) = (Arc::new(InUse), node.nothing(&Who::new("a", "a")));
+        let keeper: Arc<dyn crate::Spares> = used;
+        has.keeps_spares(Arc::downgrade(&keeper));
+        has.grow(200).unwrap();
+        let mut spare = node.nothing(&Who::new("a", "a")).spare();
+        spare.grow(20).unwrap();
+        let (mut a, mut b) = (line.middle(), line.middle());
+        assert!(a.may(100, 90, &has, 200), "the other one doesn't wait yet");
+        assert!(!b.may(100, 90, &has, 200), "with this one gone the other has enough");
+    }
+
     #[test]
     fn nobody_asks_for_more_than_there_could_be() {
         let (all, line) = (Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: 96 << 20 }), Line::default());
