@@ -1,0 +1,100 @@
+> select string_agg(proname || ': ' || pg_get_function_arguments(oid), '; ' order by proname) from pg_proc where pronargdefaults > 0 and oid > 16384 and proname <> 'abs'
+dbl: integer, by integer DEFAULT (sh.size('x'::character varying(3)) + 1); ret: x app.mood DEFAULT 'ok'::app.mood, y integer DEFAULT sh.dbl(1, 2)
+> select string_agg(a.attname || ': ' || pg_get_expr(d.adbin, d.adrelid), '; ' order by a.attname) from pg_attrdef d join pg_attribute a on (attrelid, attnum) = (adrelid, adnum) where adrelid = 'app.t'::regclass
+g: (app.norm((o)::text) || 'x'::text); id: nextval('app.sq'::regclass); m: 'ok'::app.mood; o: app.norm(('Me'::character varying)::text)
+> select string_agg(conname || ': ' || pg_get_constraintdef(oid), '; ' order by conname) from pg_constraint where contype in ('c', 'x') and oid > 16384
+e2_v_excl: EXCLUDE USING btree (v WITH =); ex: EXCLUDE USING btree (c WITH =) WHERE ((c <> 'free'::citext)); short_check: CHECK (((app.norm((VALUE)::text) <> 'bad'::text) AND ((VALUE)::text = ANY ((ARRAY['ab'::character varying, 'abc'::character varying])::text[])))); t_m_check: CHECK (((m = ANY (ARRAY['sad'::app.mood, 'ok'::app.mood])) AND ((m)::text <> 'x'::text))); t_n_check: CHECK (((n >= 1) AND (n <= 9))); t_o_check: CHECK ((app.norm((o)::text) <> 'bad'::text))
+> select pg_get_indexdef('app.t_norm'::regclass) || '; ' || pg_get_partkeydef('app.part'::regclass) || '; ' || (select pg_get_statisticsobjdef(oid) from pg_statistic_ext) || '; ' || (select pg_get_triggerdef(oid) from pg_trigger where tgname = 'tg')
+CREATE INDEX t_norm ON app.t USING btree (app.norm((o)::text)) WHERE (id > 0); LIST (app.norm((o)::text)); CREATE STATISTICS app.st ON app.norm(o::text), (n + 1) FROM app.t; CREATE TRIGGER tg BEFORE INSERT ON app.t FOR EACH ROW WHEN (((app.norm((new.o)::text) = 'fire'::text) AND (new.m = 'ok'::app.mood))) EXECUTE FUNCTION app.note()
+> select string_agg(viewname || ': ' || definition, '; ' order by viewname) from pg_views where schemaname = 'app'
+up:  SELECT o,
+    id,
+    n
+   FROM app.t
+  WHERE (app.norm((o)::text) <> 'hidden'::text);; v:  SELECT id,
+    app.norm((o)::text) AS a,
+    (m = 'ok'::app.mood) AS ok,
+    (c = 'a'::citext) AS ca,
+        CASE c
+            WHEN 'b'::citext THEN 1
+            ELSE 0
+        END AS cb,
+    (id)::text AS tx,
+    sh.size(o) AS sz,
+    sh.dbl(2) AS d,
+    (p).b AS pb,
+    (m)::text AS mt
+   FROM app.t;; v2:  SELECT sh.joined(a) AS j,
+    'app.t'::regclass AS r,
+    'app.norm(text)'::regprocedure AS pr,
+    'app.mood'::regtype AS ty,
+    count(*) FILTER (WHERE ca) AS n
+   FROM app.v;; v3:  SELECT a,
+    b
+   FROM jsonb_to_record('{"a": "ok", "b": 5}'::jsonb) x(a app.mood, b integer);; v4:  SELECT a,
+    b
+   FROM XMLTABLE(('/r'::text) PASSING ('<r><a>ok</a></r>'::xml) COLUMNS a text, b integer DEFAULT (3));
+> select string_agg(definition, '; ' order by rulename) from pg_rules where schemaname = 'app'
+CREATE RULE r1 AS
+    ON INSERT TO app.t
+   WHERE (app.norm((new.o)::text) <> 'skip'::text) DO  INSERT INTO app.log (w, i)
+  VALUES (app.norm((new.o)::text), new.id);; CREATE RULE r2 AS
+    ON UPDATE TO app.e2 DO INSTEAD  SELECT sh.size(old.v) AS size;
+> select string_agg(policyname || ': ' || qual || ' / ' || with_check, '; ') from pg_policies
+own: ((app.norm((o)::text) = CURRENT_USER) OR (c = 'a'::citext)) / ((o)::text IS DISTINCT FROM 'no'::text)
+> select pg_get_functiondef('app.body'::regproc) || pg_get_functiondef('app.ret'::regproc)
+CREATE OR REPLACE FUNCTION app.body(x character varying)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+BEGIN ATOMIC
+ SELECT ((app.norm((x)::text) || ( SELECT string_agg(app.norm((t.o)::text), ','::text ORDER BY t.id) AS string_agg
+            FROM app.t)) || sh.dbl(3));
+END
+CREATE OR REPLACE FUNCTION app.ret(x app.mood DEFAULT 'ok'::app.mood, y integer DEFAULT sh.dbl(1, 2))
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+RETURN ((x)::text || y)
+> select string_agg(tablename || ': ' || rowfilter, '; ') from pg_publication_tables
+t: ((id > 0) AND (n < 9))
+> set role mal; set search_path = sh, app
+
+> insert into app.t(id, c) values (10, 'free'), (11, 'free'); select string_agg(o || g || s, ',') from app.t where id > 9
+
+> insert into app.t(o) values ('BAD')
+ERROR: new row for relation "t" violates check constraint "t_o_check"
+> insert into app.t(m) values ('sad')
+
+> insert into app.t(o, n) values ('q', 10)
+ERROR: new row for relation "t" violates check constraint "t_n_check"
+> insert into app.t(c) values ('a')
+ERROR: conflicting key value violates exclusion constraint "ex"
+> insert into app.t(o, s) values ('Fire', 'BAD'::app.short)
+ERROR: value for domain short violates check constraint "short_check"
+> insert into app.up(id) values (20); select o from app.up where id = 20
+up
+> insert into app.up(o) values ('HIDDEN')
+ERROR: new row violates check option for view "up"
+> insert into app.e2 values ('A')
+ERROR: conflicting key value violates exclusion constraint "e2_v_excl"
+> insert into app.part values (1, 'X'), (2, 'y'); select string_agg(tableoid::regclass || '=' || a, ',' order by a) from app.part
+part_x=1,part_d=2
+> select string_agg(concat_ws('|', id, a, ok, ca, cb, tx, sz, d, pb, mt), ',' order by id) from app.v
+1|ann|t|t|0|1|3|4|x|ok,2|mal|t|f|1|2|3|4|y|ok,4|me|f|0|4|2|4|sad,10|me|t|f|0|10|2|4|ok,11|me|t|f|0|11|2|4|ok,20|up|t|0|20|2|4|ok
+> select j || '|' || r || '|' || pr || '|' || ty || '|' || n from app.v2
+annmalmememeup|t|norm(text)|mood|1
+> select (select a::text || b from app.v3) || (select a || b from app.v4)
+late5ok3
+> update app.e2 set v = 'z'
+ERROR: permission denied for table e2
+> select string_agg(w || i, ',' order by w, i) from app.log
+me5,me10,me11,up20
+> select app.body('Q') || ' ' || app.ret()
+qann,mal,me,me,me,up6 ok2
+> reset role; set search_path = app, sh, public
+
+> select count(*) from pg_depend where refobjid = 'app.norm(text)'::regprocedure
+17
+> select count(*) from pg_depend where refobjid in ('app.norm(varchar)'::regprocedure, 'sh.size(varchar)'::regprocedure, 'sh.size(text)'::regprocedure, 'sh.dbl(int)'::regprocedure, 'sh.no(citext, citext)'::regprocedure) and deptype = 'n' and classid not in ('pg_operator'::regclass, 'pg_cast'::regclass)
+0

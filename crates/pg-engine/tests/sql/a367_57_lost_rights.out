@@ -1,0 +1,156 @@
+> create role a57l_w
+-- CREATE ROLE
+
+> create schema a57l_h
+-- CREATE SCHEMA
+
+> create schema a57l
+-- CREATE SCHEMA
+
+> grant create, usage on schema a57l to a57l_w
+-- GRANT
+
+> grant usage on schema a57l_h to a57l_w
+-- GRANT
+
+> create function a57l_h.f(int) returns int language sql immutable as 'select $1 % 10'
+-- CREATE FUNCTION
+
+> create function a57l_h.b(int) returns bool language sql immutable as 'select $1 > 0'
+-- CREATE FUNCTION
+
+> create type a57l_h.en as enum ('a')
+-- CREATE TYPE
+
+> set role a57l_w
+-- SET
+
+> set search_path = a57l
+-- SET
+
+> create table o(id int, a int)
+-- CREATE TABLE
+
+> create statistics s on (a57l_h.f(a)), id from o
+-- CREATE STATISTICS
+
+> create table c(id int, a int, check (a57l_h.b(id)))
+-- CREATE TABLE
+
+> create table i(id int, a int)
+-- CREATE TABLE
+
+> create index i_k on i ((a57l_h.f(id)))
+-- CREATE INDEX
+
+> create table p(id int, a int)
+-- CREATE TABLE
+
+> create index p_p on p (a) where a57l_h.b(id)
+-- CREATE INDEX
+
+> create table x(id int, a int, exclude using btree (a with =) where (a57l_h.b(id)))
+-- CREATE TABLE
+
+> insert into o select g, g from generate_series(1, 30) g
+-- INSERT 0 30
+
+> insert into c values (1, 1)
+-- INSERT 0 1
+
+> insert into i values (1, 1)
+-- INSERT 0 1
+
+> insert into p values (1, 1)
+-- INSERT 0 1
+
+> reset role
+-- RESET
+
+> revoke usage on schema a57l_h from a57l_w
+-- REVOKE
+
+> set role a57l_w
+-- SET
+
+> do $$ declare t text; begin foreach t in array array['o', 'c', 'i', 'p', 'x'] loop begin execute format('alter table %I alter id type bigint', t); raise notice '%: taken', t; exception when others then raise notice '%: % %', t, sqlstate, sqlerrm; end; end loop; end $$
+NOTICE 00000: o: 42501 permission denied for schema a57l_h
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: c: 42501 permission denied for schema a57l_h
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: i: 42501 permission denied for schema a57l_h
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: p: 42501 permission denied for schema a57l_h
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: x: 42501 permission denied for schema a57l_h
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> alter table c alter a type bigint
+-- ALTER TABLE
+
+> insert into c values (2, 2)
+-- INSERT 0 1
+
+> insert into i values (2, 2)
+-- INSERT 0 1
+
+> insert into p values (2, 2)
+-- INSERT 0 1
+
+> reset role
+-- RESET
+
+> analyze o
+-- ANALYZE
+
+> select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 's'
+pg_get_statisticsobjdef:text
+CREATE STATISTICS a57l.s ON id, a57l_h.f(a) FROM o
+-- SELECT 1
+
+> alter table o rename a to b
+-- ALTER TABLE
+
+> alter function a57l_h.f(int) rename to ff
+-- ALTER FUNCTION
+
+> alter function a57l_h.ff(int) set schema a57l
+-- ALTER FUNCTION
+
+> select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 's'
+pg_get_statisticsobjdef:text
+CREATE STATISTICS a57l.s ON id, ff(b) FROM o
+-- SELECT 1
+
+> drop function a57l.ff(int)
+ERROR 2BP01: cannot drop function ff(integer) because other objects depend on it
+DETAIL: statistics object s depends on function ff(integer)
+DETAIL: index i_k depends on function ff(integer)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table o alter id type bigint
+-- ALTER TABLE
+
+> alter table c alter id type bigint
+ERROR 42883: function a57l_h.b(bigint) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> analyze o
+-- ANALYZE
+
+> drop schema a57l_h, a57l cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to function ff(integer)
+DETAIL: drop cascades to table o
+DETAIL: drop cascades to table c
+DETAIL: drop cascades to table i
+DETAIL: drop cascades to table p
+DETAIL: drop cascades to table x
+DETAIL: drop cascades to function a57l_h.b(integer)
+DETAIL: drop cascades to type a57l_h.en
+-- DROP SCHEMA
+
+> drop role a57l_w
+-- DROP ROLE
+

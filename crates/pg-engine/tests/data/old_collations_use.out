@@ -1,0 +1,46 @@
+> select (select count(*) from solo where k = 'A'), (select count(*) from solo where m = 'b'), (select count(*) from solo where d = 'C'), (select count(*) from solo where c = row('A', 1)::x.ct)
+1|1|1|1
+> insert into solo values (4, 'A', 'x')
+ERROR: duplicate key value violates unique constraint "solo_pkey"
+> insert into solo values (4, 'x', 'b')
+ERROR: duplicate key value violates unique constraint "solo_m_key"
+> set enable_seqscan = off; select (select count(*) from big where k = 'b1'), (select count(*) from big where p collate x.solo = 'b1'), (select count(*) from big where upper(k) = 'Z1' and k > 'm'), (select count(*) from big where row(p, 1)::x.ct = row('b1', 1)::x.ct)
+3|3|2|3
+> reset enable_seqscan; select (select count(*) from big where k = 'b1'), (select count(*) from big where p collate x.solo = 'b1'), (select count(*) from big where upper(k) = 'Z1' and k > 'm'), (select count(*) from big where row(p, 1)::x.ct = row('b1', 1)::x.ct)
+3|3|2|3
+> insert into pl values ('A'), ('B') returning tableoid::regclass::text, k
+pl1|A
+pl2|B
+> select count(*) from pl where k = 'A'
+2
+> insert into ph values ('Q'), ('R'); select k, count(distinct tableoid), count(*) from ph where k in ('q', 'r') group by k order by k
+q|1|2
+r|1|2
+> select count(*) from v where k = 'b1' and kk = 'B1' and pp = 'b1'
+3
+> refresh materialized view concurrently mv; select count(*) from mv where k = 'b1'
+1
+> select a.attrelid::regclass::text, a.attname::text, c.collnamespace::regnamespace::text, c.collname::text from pg_attribute a join pg_collation c on c.oid = a.attcollation where a.attrelid in ('solo'::regclass, 'big'::regclass, 'pl'::regclass, 'ph'::regclass, 'v'::regclass, 'mv'::regclass, 'x.ct'::regclass, 'big_p'::regclass) and c.collname in ('solo', 'moved') order by 1, 2
+big|k|x|solo
+big_p|p|x|solo
+mv|k|x|solo
+ph|k|x|solo
+pl|k|x|solo
+solo|d|x|solo
+solo|k|x|solo
+solo|m|y|moved
+v|k|x|solo
+v|kk|x|solo
+v|pp|x|solo
+x.ct|a|x|solo
+> select pg_get_indexdef('big_p'::regclass), pg_get_partkeydef('ph'::regclass), (select collname::text from pg_type t join pg_collation c on c.oid = typcollation where typname = 'dd')
+CREATE INDEX big_p ON public.big USING btree (p COLLATE x.solo)|HASH (k)|solo
+> select indexrelid::regclass::text from pg_index where not indisvalid and indexrelid::regclass::text !~ '^(u|w)_'
+
+> drop collation y.moved
+ERROR: cannot drop collation y.moved because other objects depend on it
+> alter collation x.solo rename to s2; select (select count(*) from solo where k = 'A'), pg_get_indexdef('big_p'::regclass), pg_get_viewdef('v'::regclass)
+1|CREATE INDEX big_p ON public.big USING btree (p COLLATE x.s2)| SELECT k,
+    ((k COLLATE x.s2) || ''::text) AS kk,
+    (p COLLATE x.s2) AS pp
+   FROM big;

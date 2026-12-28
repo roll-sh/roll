@@ -1,7 +1,7 @@
 //! Row-level security (rowsecurity.c): policy USING quals filter what a statement reads or
 //! targets, WITH CHECK options validate what it writes.
 
-use super::{Binder, Clause, Level, Scope, ast, table_rel};
+use super::{Binder, Clause, Scope, table_rel};
 use crate::catalog::{Policy, Table};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::Expr;
@@ -95,14 +95,14 @@ impl Binder<'_, '_> {
             && self.cat.policies.values().any(|p| {
                 p.table == t.oid
                     && p.qual.iter().chain(p.with_check.iter()).any(|q| {
-                        ast::parse_expr(q).is_ok_and(|n| super::mentions_sys_column(&n, Some(q.len())))
+                        q.look_expr().is_ok_and(|n| n.mentions_sys_column())
                     })
             })
     }
 
     /// Bind a policy expression over `t`'s row, as a query level of its own; its system
     /// columns are at `sys` in that row.
-    fn bind_policy(&mut self, t: &Arc<Table>, sql: &str, sys: Option<usize>) -> Result<Expr> {
+    fn bind_policy(&mut self, t: &Arc<Table>, d: &crate::catalog::Def, sys: Option<usize>) -> Result<Expr> {
         if self.rls_stack.contains(&t.oid) {
             return Err(Error::new(
                 "42P17",
@@ -112,10 +112,7 @@ impl Binder<'_, '_> {
                 ),
             ));
         }
-        let n = ast::parse_expr(sql)?;
-        let mut rel = table_rel(t, &t.name, None);
-        rel.sys_col = sys;
-        self.levels.push(Level::new());
+        let (n, mode) = d.look_expr()?.apart();
         self.rls_stack.push(t.oid);
         // The policy's reads of its own table don't count as the statement's (they'd make
         // SELECT policies apply).
@@ -127,16 +124,24 @@ impl Binder<'_, '_> {
             .iter_mut()
             .find(own)
             .map(|p| p.select_cols.clone());
-        let r = self.apart(Scope { rels: vec![rel] }, |b| {
-            let e = b.as_bound(|b| b.in_clause(Clause::Policy, |b| b.bind_expr(&n)))?;
-            b.coerce_bool(e, "POLICY")
-        });
+        let r = self.with_mode(mode, |b| b.policy_expr(t, &n, sys)).0;
         if let Some(p) = self.perms.rels.iter_mut().find(own) {
             p.select_cols = before.unwrap_or_default();
         }
         self.rls_stack.pop();
-        self.levels.pop();
         r
+    }
+
+    /// A policy's expression over `t`'s row, in a level of its own (its system columns at `sys` in
+    /// that row), with names found by the binder's mode.
+    pub(crate) fn policy_expr(&mut self, t: &Arc<Table>, n: &pg_query::protobuf::Node, sys: Option<usize>) -> Result<Expr> {
+        let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
+        self.own_columns(t, &mut rel)?;
+        rel.sys_col = sys;
+        self.level_of_its_own(Scope { rels: vec![rel] }, |b| {
+            let e = b.seeing_sys(n, |b| b.in_clause(Clause::Policy, |b| b.bind_expr(n)))?;
+            b.coerce_bool(e, "POLICY")
+        })
     }
 
     /// add_security_quals: what rows of `t` a `cmd` may see, a security level each: the restrictive
@@ -145,7 +150,7 @@ impl Binder<'_, '_> {
     pub(crate) fn rls_using(&mut self, t: &Arc<Table>, cmd: char, also: Option<char>) -> Result<Option<Vec<Expr>>> {
         // Policies aren't part of a query's dependencies, nor of a query only analyzed (a
         // view's: the rewriter adds them when it runs).
-        if self.deps.is_some() || self.unplanned || !self.rls_enabled(t)? {
+        if self.deps.is_some() || self.unplanned || self.following || !self.rls_enabled(t)? {
             return Ok(None);
         }
         // (The statement's own quals now sit above a security level.)
@@ -155,14 +160,15 @@ impl Binder<'_, '_> {
             let (perm, restr) = self.rls_policies(t, cmd);
             let restrictive = restr.iter().map(|p| std::slice::from_ref(p));
             for level in restrictive.chain([&perm[..]]) {
-                let quals: Vec<&String> = level.iter().filter_map(|p| p.qual.as_ref()).collect();
+                let quals: Vec<&crate::catalog::Def> = level.iter().filter_map(|p| p.qual.as_ref()).collect();
                 if quals.is_empty() && level.iter().any(|p| !p.permissive) {
                     continue;
                 }
-                let text: Vec<String> = quals.iter().map(|q| q.to_string()).collect();
-                if texts.contains(&text) {
+                let same = |had: &Vec<crate::catalog::Def>| had.len() == quals.len() && had.iter().zip(&quals).all(|(a, b)| a.same_as(b));
+                if texts.iter().any(same) {
                     continue;
                 }
+                let text = quals.iter().map(|q| (*q).clone()).collect();
                 let mut ors = quals.into_iter().map(|q| self.bind_policy(t, q, self.rls_sys)).collect::<Result<Vec<_>>>()?;
                 levels.push(match ors.len() {
                     // (No permissive policy: nothing is allowed, whatever the others say.)
@@ -186,6 +192,10 @@ impl Binder<'_, '_> {
         conflict: bool,
         out: &mut Vec<RlsCheck>,
     ) -> Result<()> {
+        // (`Binder::stand_in`)
+        if self.following {
+            return Ok(());
+        }
         let (perm, restr) = self.rls_policies(t, cmd);
         let pick = |p: &Policy| {
             if !force_using && p.with_check.is_some() {

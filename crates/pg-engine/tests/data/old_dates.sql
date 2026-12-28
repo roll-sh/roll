@@ -1,0 +1,16 @@
+-- tests/data/old_dates.tar.gz: made by the build of b30449cf09 (catalog format 6), which read a policy's dates again under each session's DateStyle. (`old_defs.rs`)
+create role od_o; alter role od_o set datestyle = 'ISO, DMY'; create role od_u; create schema od authorization od_o; grant usage on schema od to od_u; set role od_o; set search_path = od; set datestyle = 'ISO, DMY';
+create table two(id int, d date); create table inl(id int, d date); create table chk(id int, d date); create table iso(id int, d date); create table one(id int, d date); create table same(id int, d date); create table zone(id int, d timestamptz);
+create policy p on two using (d < '03/04/2020'); create policy p on inl using (d = any ('{01/01/2020,03/04/2020}')); create policy p on chk using (true) with check (d <@ '[03/04/2020,2020-12-31]'::daterange);
+create policy p on iso using (d < '2020-04-03'); create policy p on one using (d < '25/12/2020'); create policy p on same using (d < '04/04/2020'); create policy p on zone using (d < '2020-04-03 12:00');
+create table below(id int, d date); create table deep(id int, d date); create table style(id int, i interval); create table unit(id int, i interval); create table usa(id int, d date);
+create table cast_to(id int, d date); create domain day as date check (value < '03/04/2020'); create domain day_too as day; create policy p on cast_to using (d::day_too is not null);
+create view named as select id from iso where d < '03/04/2020'; create view over_it as select id from named; create function counted() returns bigint language sql begin atomic select count(*) from iso where d < '03/04/2020'; end; create function calls_it() returns bigint language sql begin atomic select counted() from over_it limit 1; end;
+create policy p on below using (exists (select from over_it o where o.id = below.id)); create policy p on deep using (calls_it() > 0); create policy p on style using (i < '-1 2:00:00'); create policy p on unit using (i > '-1 day -2 hours');
+set datestyle = 'ISO, MDY'; create policy p on usa using (d < '12/25/2020'); set datestyle = 'ISO, DMY';
+create view v as select id from iso where d < '03/04/2020';
+insert into two values (1, '2020-03-20'); insert into inl select * from two; insert into chk select * from two; insert into iso select * from two; insert into one select * from two; insert into same select * from two; insert into zone select * from two;
+insert into below select * from two; insert into deep select * from two; insert into style values (1, '-23 hours'); insert into unit values (1, '1 hour'); insert into usa select * from two; insert into cast_to select * from two;
+alter table below enable row level security; alter table deep enable row level security; alter table style enable row level security; alter table unit enable row level security; alter table usa enable row level security; alter table cast_to enable row level security;
+alter table two enable row level security; alter table inl enable row level security; alter table chk enable row level security; alter table iso enable row level security; alter table one enable row level security; alter table same enable row level security; alter table zone enable row level security;
+grant select, insert on all tables in schema od to od_u;

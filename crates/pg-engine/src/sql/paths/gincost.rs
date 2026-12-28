@@ -160,7 +160,7 @@ fn operand(e: &Expr, ctx: &crate::exec::ExecCtx) -> Option<Option<Value>> {
                 && def.srf.is_none()
                 && args.iter().all(|a| operand(a, ctx).is_some()) =>
         {
-            crate::sql::expr::eval(e, &[], ctx).ok().map(|v| (!v.is_null()).then_some(v))
+            crate::sql::expr::eval_now(e, &[], ctx).ok().map(|v| (!v.is_null()).then_some(v))
         }
         _ => None,
     }

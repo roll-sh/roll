@@ -1,0 +1,49 @@
+> set search_path = oj
+
+> select n, body(), wide() from v
+1|1|3
+> alter table b rename q to x
+
+> select n, body(), wide() from v
+1|1|3
+> alter table p rename w to ww
+
+> select n, body(), wide() from v
+1|1|3
+> insert into go values ('1')
+
+> select writes()
+NULL
+> select * from lg order by 1
+b1
+r1
+> set role oj_u
+
+> select * from o
+1
+> reset role
+
+> alter table b rename x to y; alter table b rename w to x; alter table p rename ww to w
+
+> select n, body(), wide() from v
+1|1|3
+> insert into go values ('2')
+
+> select count(*) from lg where s = 'r1'
+2
+> set role oj_u
+
+> select * from o
+1
+> reset role
+
+> select pg_get_function_sqlbody('writes'::regproc)
+BEGIN ATOMIC
+ INSERT INTO lg (s)  SELECT ('b'::text || count(*))
+            FROM (p
+              JOIN b b(u, w, y) USING (u, w));
+ DELETE FROM lg
+    USING (p
+      JOIN b b(u, w, y) USING (u, w))
+   WHERE (lg.s = 'b9'::text);
+END
