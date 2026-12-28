@@ -192,7 +192,7 @@ fn walk(
         meta,
         ..
     } = p
-        && (params.is_empty() || matches!(kind, JoinKind::Inner | JoinKind::Left) || *kind == JoinKind::Semi && super::one_row_any(right))
+        && (params.is_empty() || matches!(kind, JoinKind::Inner | JoinKind::Left) || *kind == JoinKind::Semi && super::any_subquery(right))
         && *kind != JoinKind::Full
         && leaves.len() < 32
         // (A function called in FROM: one relation, its Function Scan.)
@@ -215,6 +215,9 @@ fn walk(
         };
         let map = |c: usize| if c < nl { off + c } else { roff + (c - nl) };
         let mut moved = Vec::new();
+        // (What an IN's sub-select compares, moved into it as it was bound: a clause of the semi join as written, so what it
+        // reads of the left side is in the join's min_lefthand.)
+        let mut compared: Vec<usize> = Vec::new();
         // (Inside a LATERAL subquery pulled up, whose join's row is dissolved: a side that is passed a row of its
         // own by a join in it gets what it reads of that one, further out, in its own too.)
         let folded = (!frame.is_empty() && !params.is_empty() && crate::exec::reads_enclosing(right, 1)).then(|| {
@@ -246,6 +249,17 @@ fn walk(
                 }
                 r => r.clone(),
             };
+            if *kind == JoinKind::Semi
+                && let Plan::Filter { pred, .. } = &item
+            {
+                pred.walk(&mut |x| {
+                    if let Expr::Outer(1, k, _) = x
+                        && let Some(e) = params.get(*k)
+                    {
+                        compared.extend(subst_frame(e.clone().remap_cols(&map), frame).columns());
+                    }
+                });
+            }
             let i = leaves.len();
             rjl.push(JItem::Leaf(i));
             // (One whose references went otherwise stays an item parameterized by them.)
@@ -309,7 +323,7 @@ fn walk(
             conds,
             inner,
             scope: l | r,
-            pushed: meta.pushed.iter().map(|&c| map(c)).collect(),
+            pushed: meta.pushed.iter().map(|&c| map(c)).chain(compared).collect(),
             kept: meta.kept.iter().map(|&c| map(c)).collect(),
             swapped,
             framed: !frame.is_empty(),

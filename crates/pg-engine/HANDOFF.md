@@ -50533,3 +50533,18 @@ So does whatever the server drops with CASCADE by itself: a temporary table's ro
 (a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+
+## The join of an IN's correlated sub-select is ordered with the others (agent 368, cand/a368-49, 2026-12-28)
+
+`b.x IN (SELECT DISTINCT c.s FROM c WHERE c.x = b.id)` beside `a JOIN b ON a.x <> b.x` (or with GROUP BY, LIMIT, a set operation, windows: `any_join_lateral`'s LATERAL "ANY_subquery") was joined
+after a x b, once a joined row: 6 s where 18.6 takes 0.06 s (joins b with it first). Found by random queries, area classes. `sql/paths`:
+- `outerjoins::walk` takes such a semi join into its group (`any_subquery`; it was the one of a single row only), also beside one item alone.
+- The comparison is moved into the sub-select as it is bound: what it reads of the left side is added to the semi join's clauses, so min_lefthand is b, not all of the left side.
+- `unique_any`: distinct (rel_is_distinct_for) on what the moved equalities compare: an inner join. The built-in `=` of the two types on the bare column only: not a user's, nor under a nondeterministic
+  collation, nor of text relabeled bpchar.
+- No Memoize over a LATERAL item under a semi or anti join (get_memoize_path), as over a scan.
+- What was moved into the sub-select has a semi join's selectivity in that join's size and in its cost (`moved_sel`, `semi_factors`: outer_selec beside norm_selec), not an inner join's.
+**Left**, plans dearer than 18.6's: the same IN over the nullable side of a LEFT JOIN (18.6 makes it an inner join first: the comparison is strict); an EXISTS around it (18.6: a hash semi join with a SubPlan); a sub-select
+of one MIN or MAX that reads a value from further out stays a SubPlan; a join to a sub-select's output without statistics (`= ANY (SELECT count(*) ..)`) counts 200 values, 18.6 its rows if fewer: other estimates,
+so the same joins in another order (older, FROM sub-selects too). Golden a368_lateral_in_order.
+of one MIN or MAX that reads a value from further out stays a SubPlan. Golden a368_lateral_in_order.
