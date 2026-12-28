@@ -190,8 +190,8 @@ redis = "rdb_…"        # roll Redis database to branch, the same
 - **Your own machines** can run a repo's checks: `roll ci runner up` on a machine with Docker,
   enabled for the repo by its managers. A run there is free, and its passes stand only for its
   own runs. See [ci-runners.md](ci-runners.md).
-- **GitHub Actions** can stay as they are and run on roll's machines: `runs-on: roll`, one switch per
-  GitHub organisation. See [ci-actions.md](ci-actions.md), and [ci-hosted.md](ci-hosted.md) for the
+- **GitHub Actions** can stay as they are and run on roll's machines: one button on the repo's CI page
+  opens the pull request that says `runs-on: roll`. See [ci-actions.md](ci-actions.md), and [ci-hosted.md](ci-hosted.md) for the
   machines roll's own checks run on.
 - **roll CI decides first.** roll sees which files a check's run used, and its pass holds until one
   of them changes: you declare nothing, and each change's receipt says what was checked and what

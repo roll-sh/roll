@@ -1842,6 +1842,7 @@ async fn ci_runner_commands_and_up() {
     // GitHub Actions on roll's machines: this server has none, and says so.
     assert!(e.ok(&["ci", "actions", "acme"]).await.contains("not available: this server has no machines"));
     assert_eq!(e.json(&["ci", "actions", "acme"]).await["available"], false);
+    assert!(e.ok(&["ci", "actions", "acme/app"]).await.contains("not yet: this server has no machines"));
     let status = e.ok(&["ci", "runner", "status", "--token-file", "runner.token"]).await;
     assert!(status.contains("runner box") && status.contains("of acme"), "{status}");
     let state = e._dir.path().join("runner-state");

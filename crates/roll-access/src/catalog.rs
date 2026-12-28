@@ -3964,6 +3964,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}/green", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/starter", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/estimate", "code", R, one(REPO, "repo")),
+    // Moving its GitHub Actions jobs to roll turns that on for its owner, who pays for them.
+    row("*", "/v1/code/repos/{owner}/{repo}/ci/actions", "code", ADMIN, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/actions", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     // A webhook's signing secret (`rlw_…`), when roll made it, is answered once.
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")).reveals(&["secret"]),
