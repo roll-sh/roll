@@ -52,6 +52,10 @@ CREATE FUNCTION sixth_s(b int) RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT
 INSERT INTO o62 SELECT i FROM four, LATERAL sixth(i) WHERE i < 3; CREATE TABLE n62 AS SELECT i FROM four, LATERAL sixth(i) WHERE i < 3; UPDATE four SET i = i FROM sixth(2); DELETE FROM four USING sixth_d(2);
 SELECT count(*) FROM sixth(2); SELECT count(*) FROM four, LATERAL sixth(i); SELECT i, (SELECT count(*) FROM sixth(i)) FROM four; SELECT i FROM four WHERE EXISTS (SELECT FROM sixth_d(i)); SELECT count(*) FROM sixth_d(2); SELECT p FROM two(2); SELECT count(*) FROM (SELECT p FROM two(9) LIMIT 1) x;
 SELECT count(*) FROM o62; SELECT count(*) FROM four; SELECT to_regclass('n62');
+-- It is planned when it is called: a constant in it that fails is no error of a statement that never calls it, and is one, rows or not, where it is called.
+CREATE FUNCTION same(l int, k int) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN k; END$$; CREATE FUNCTION tens(p int) RETURNS TABLE (a int, b int) LANGUAGE sql VOLATILE AS $$SELECT same(1, i), 1 / (p - 2) FROM four$$; CREATE FUNCTION zero() RETURNS TABLE (a int, b int) LANGUAGE sql VOLATILE AS $$SELECT i, 1 / 0 FROM four WHERE i > 90$$;
+EXPLAIN (COSTS OFF) SELECT a FROM tens(2); EXPLAIN (COSTS OFF) SELECT b FROM zero(); SELECT CASE WHEN i > 90 THEN (SELECT max(a) FROM tens(2)) END FROM four; SELECT CASE WHEN i > 90 THEN (SELECT max(b) FROM tens(2)) END FROM four; SELECT CASE WHEN i > 90 THEN (SELECT max(b) FROM zero()) END FROM four;
+SELECT a FROM tens(2); SELECT count(*) FROM tens(2); SELECT a FROM zero(); SELECT count(*) FROM zero(); SELECT count(*) FROM tens(3); SELECT count(*) FROM four, zero() WHERE i > 90; SELECT (SELECT count(*) FROM zero()) FROM four WHERE i < 3;
 -- An inlined one is part of the statement: a column nothing reads isn't computed.
 SELECT count(*) FROM sixth_s(2); INSERT INTO o62 SELECT i FROM four, LATERAL sixth_s(i) WHERE i < 3; SELECT count(*) FROM o62; SELECT i, (SELECT count(*) FROM sixth_s(i)) FROM four; SELECT * FROM sixth_s(2);
 SET client_min_messages = error; DROP SCHEMA a365_sf CASCADE;
