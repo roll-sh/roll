@@ -37,11 +37,22 @@ async fn serve(node: Node, store: &MemoryStore, name: &'static str) -> (Node, Ar
     (node, cluster)
 }
 
+/// Until each knows of the other, every database belongs on it, and moves later.
+async fn meet(a: &Cluster, b: &Cluster) {
+    let met = async {
+        while a.nodes().len() < 2 || b.nodes().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), met).await.expect("they find each other");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_through_any_node_runs_on_the_databases_owner() {
     let (shared, store) = (Shared::new("sqlite_cluster"), MemoryStore::new());
     let (a, cluster_a) = join(&shared, &store, "node-a").await;
     let (b, cluster_b) = join(&shared, &store, "node-b").await;
+    meet(&cluster_a, &cluster_b).await;
 
     let mut databases = Vec::new();
     for i in 0..12 {
@@ -120,6 +131,7 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
     let (shared, store) = (Shared::new("sqlite_lost"), MemoryStore::new());
     let (a, cluster) = join(&shared, &store, "node-a").await;
     let (b, other) = join(&shared, &store, "node-b").await;
+    meet(&cluster, &other).await;
     let id = loop {
         let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d", "token": false })).await;
         let id = d["id"].as_str().unwrap().to_string();
@@ -213,7 +225,7 @@ async fn a_database_that_moved_is_claimed_by_its_new_node() {
         };
         tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("{what}"));
     };
-    until("they find each other", &|| cluster_a.nodes().len() == 2 && cluster_b.nodes().len() == 2).await;
+    meet(&cluster_a, &cluster_b).await;
     // One that belongs on the second node, and is on the first.
     let (key, token) = loop {
         let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await;
@@ -256,12 +268,7 @@ async fn a_database_whose_worker_stands_still_moves_as_any_other() {
         // (Each is another's.)
         a.sqlite.control.paid_by(Box::new(|id| Ok(Some(tenant_control::Payer { account: id.into(), percent: 100 }))));
         let (b, cluster_b) = join(&shared, &store, "node-b").await;
-        let find = async {
-            while cluster_a.nodes().len() < 2 || cluster_b.nodes().len() < 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(20), find).await.expect("they find each other");
+        meet(&cluster_a, &cluster_b).await;
         // One that belongs on the second node and is on the first, and five that belong there.
         let (mut mine, mut others) = (None, vec![]);
         while mine.is_none() || others.len() < 5 {
@@ -342,6 +349,7 @@ async fn the_node_that_takes_over_writes_and_the_one_before_doesnt() {
     let last = last.await.unwrap();
     assert!(last.acquire(&key).unwrap().is_some());
     let (b, cluster_b) = serve(shared.node_with("node-b", Duration::from_secs(60)).await, &there, "node-b").await;
+    meet(&last, &cluster_b).await;
     last.drain(Duration::from_secs(10)).await;
     let claimed = async {
         while cluster_b.unheld(&key) != Some(true) {
