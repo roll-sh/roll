@@ -31,6 +31,7 @@ mod pathkeys;
 pub(crate) mod deepen;
 pub use pathkeys::{column_classes, constant_columns};
 mod joinpath;
+pub(crate) use joinpath::result_collation;
 pub mod parallel;
 mod unused;
 /// contain_volatile_functions over a plan (a sub-select counting by what it runs).
@@ -8922,26 +8923,16 @@ pub(super) fn bare_key(e: &Expr, coll: u32) -> Expr {
     }
 }
 
-/// The collation an expression over a table's row derives, by name, as parse_collate.c
-/// assigns it (None: not collatable): a COLLATE written in it, else a column's collation
-/// other than "default" (its declared one, or its type's: `name`'s "C"), else its type's.
+/// The collation an expression over a table's row derives, by name (`result_collation`; None: not collatable): a COLLATE in
+/// it, else a column's its value is made of (its declared one, or its type's: `name`'s "C"), else its type's.
 fn derived_collation(t: &Table, e: &Expr) -> Option<String> {
     let ty = e.ty();
     if !ty.collatable() {
         return None;
     }
-    let mut implicit = None;
-    let written = written_collation(&[e]);
-    e.walk(&mut |x| {
-        if let Expr::Col(j, cty) = x
-            && implicit.is_none()
-            && let Some(c) = t.columns.get(*j).and_then(|c| c.collation.as_deref()).or(cty.default_collation())
-            && c != "default"
-        {
-            implicit = Some(c.to_string());
-        }
-    });
-    Some(written.or(implicit).unwrap_or_else(|| ty.default_collation().unwrap_or("default").to_string()))
+    let own = |c: &crate::catalog::Column| c.collation.clone().or_else(|| c.ty.default_collation().map(str::to_string));
+    let colls: Vec<Option<String>> = t.columns.iter().map(own).collect();
+    Some(result_collation(&colls, e).map_or_else(|| ty.default_collation().unwrap_or("default").to_string(), |c| c.0))
 }
 
 /// The first COLLATE written in the operands (an explicit collation, which wins).

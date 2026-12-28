@@ -197,8 +197,8 @@ impl Ddl<'_, '_> {
                 let node = pe.expr.as_deref().unwrap();
                 let mut b = self.binder();
                 // transformPartitionSpec's parse state has no query text: no positions.
-                let e = b
-                    .bind_over_table(&ta, node, Clause::PartitionKey)
+                let (e, no_collation) = b
+                    .bind_key(&ta, node, Clause::PartitionKey)
                     .map_err(|e| e.without_position())?;
                 // CheckAttributeType (CHKATYPE_IS_PARTKEY), before anything else.
                 let ety = e.ty();
@@ -217,6 +217,13 @@ impl Ddl<'_, '_> {
                             }
                         ),
                     ));
+                }
+                if no_collation {
+                    return Err(Error::new(
+                        code::INVALID_TABLE_DEFINITION,
+                        format!("no collation was derived for partition key column {} with collatable type {}", cols.len() + 1, ety.without_typmod().display()),
+                    )
+                    .hint("Use the COLLATE clause to set the collation explicitly."));
                 }
                 // (`(x COLLATE c)` is `x COLLATE c`: the key's collation, unless it has one.)
                 let (mut x, mut collation) = (node, collation);

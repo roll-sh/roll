@@ -4050,31 +4050,11 @@ fn equal_by_bytes(cat: &crate::catalog::Catalog, t: &Table, c: &crate::catalog::
     }
 }
 
-/// The collation of an index expression without a COLLATE clause of its own (as far as it
-/// isn't the default): a COLLATE in it, else the one collation of its collatable columns.
+/// The collation of an index expression without a COLLATE clause of its own: what its value is made of derives (a COLLATE in
+/// it, a column's; not what a CASE compares). None: the default.
 fn expr_collation(t: &Table, k: &Expr) -> Option<String> {
-    let mut e = k;
-    loop {
-        match e {
-            Expr::Collate(_, name, _) => return Some(name.clone()),
-            Expr::Relabel(x, _) => e = x,
-            _ => break,
-        }
-    }
-    let mut found: Option<String> = None;
-    let mut many = false;
-    k.walk(&mut |x| {
-        if let Expr::Col(i, ty) = x
-            && ty.collatable()
-        {
-            let c = t.columns.get(*i).and_then(|c| c.collation.clone()).unwrap_or_else(|| "default".into());
-            match &found {
-                Some(f) if *f != c => many = true,
-                _ => found = Some(c),
-            }
-        }
-    });
-    if many { None } else { found }
+    let colls: Vec<Option<String>> = t.columns.iter().map(|c| c.collation.clone()).collect();
+    crate::sql::paths::result_collation(&colls, k).map(|c| c.0)
 }
 
 #[cfg(test)]
