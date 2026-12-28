@@ -1,0 +1,656 @@
+> set timezone = 'UTC'
+-- SET
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> create schema a370_o
+-- CREATE SCHEMA
+
+> create table a370_o.sc (id int, d date, ts timestamp, tz timestamptz, t text)
+-- CREATE TABLE
+
+> insert into a370_o.sc select g, date '2020-01-01' + g % 300, timestamp '2020-01-01' + g * interval '1 hour', timestamptz '2020-01-01 00:00+00' + g * interval '1 hour', (g % 100)::text from generate_series(1, 5000) g
+-- INSERT 0 5000
+
+> create index on a370_o.sc (d)
+-- CREATE INDEX
+
+> create index on a370_o.sc (ts)
+-- CREATE INDEX
+
+> create index on a370_o.sc (tz)
+-- CREATE INDEX
+
+> create index on a370_o.sc (t)
+-- CREATE INDEX
+
+> analyze a370_o.sc
+-- ANALYZE
+
+> prepare p1 as select '2020-01-02'::date::text
+-- PREPARE
+
+> execute p1
+text:text
+2020-01-02
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> execute p1
+text:text
+02.01.2020
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p1
+text:text
+2020-01-02
+-- SELECT 1
+
+> prepare p2 as select ('2020-01-02'::date)::varchar
+-- PREPARE
+
+> execute p2
+varchar:varchar
+2020-01-02
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> execute p2
+varchar:varchar
+02.01.2020
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p2
+varchar:varchar
+2020-01-02
+-- SELECT 1
+
+> prepare p3 as select '2020-01-02 03:04'::timestamp::text
+-- PREPARE
+
+> execute p3
+text:text
+2020-01-02 03:04:00
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> execute p3
+text:text
+02.01.2020 03:04:00
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p3
+text:text
+2020-01-02 03:04:00
+-- SELECT 1
+
+> prepare p4 as select array['2020-01-02'::date]::text
+-- PREPARE
+
+> execute p4
+array:text
+{2020-01-02}
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> execute p4
+array:text
+{02.01.2020}
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p4
+array:text
+{2020-01-02}
+-- SELECT 1
+
+> prepare p5 as select '2020-01-02'::date::text = '2020-01-02'
+-- PREPARE
+
+> execute p5
+?column?:bool
+t
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> execute p5
+?column?:bool
+f
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p5
+?column?:bool
+t
+-- SELECT 1
+
+> prepare p6 as select daterange('2020-01-02','2020-01-05')::text
+-- PREPARE
+
+> execute p6
+daterange:text
+[2020-01-02,2020-01-05)
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> execute p6
+daterange:text
+[02.01.2020,05.01.2020)
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p6
+daterange:text
+[2020-01-02,2020-01-05)
+-- SELECT 1
+
+> prepare p7 as select '03/02/2020'::text::date
+-- PREPARE
+
+> execute p7
+date:date
+2020-03-02
+-- SELECT 1
+
+> set datestyle = 'SQL, DMY'
+-- SET
+
+> execute p7
+date:date
+03/02/2020
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p7
+date:date
+2020-03-02
+-- SELECT 1
+
+> prepare p8 as select ('03/02/'||'2020')::date - 1
+-- PREPARE
+
+> execute p8
+?column?:date
+2020-03-01
+-- SELECT 1
+
+> set datestyle = 'SQL, DMY'
+-- SET
+
+> execute p8
+?column?:date
+02/02/2020
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p8
+?column?:date
+2020-03-01
+-- SELECT 1
+
+> prepare p9 as select '{03/02/2020}'::text::date[]
+-- PREPARE
+
+> execute p9
+date:date[]
+{2020-03-02}
+-- SELECT 1
+
+> set datestyle = 'SQL, DMY'
+-- SET
+
+> execute p9
+date:date[]
+{03/02/2020}
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> execute p9
+date:date[]
+{2020-03-02}
+-- SELECT 1
+
+> prepare p10 as select '2020-01-02 23:04+00'::timestamptz::text
+-- PREPARE
+
+> execute p10
+text:text
+2020-01-02 23:04:00+00
+-- SELECT 1
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> execute p10
+text:text
+2020-01-03 08:04:00+09
+-- SELECT 1
+
+> set timezone = 'UTC'
+-- SET
+
+> execute p10
+text:text
+2020-01-02 23:04:00+00
+-- SELECT 1
+
+> prepare p11 as select '2020-01-02 23:04+00'::timestamptz::date
+-- PREPARE
+
+> execute p11
+date:date
+2020-01-02
+-- SELECT 1
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> execute p11
+date:date
+2020-01-03
+-- SELECT 1
+
+> set timezone = 'UTC'
+-- SET
+
+> execute p11
+date:date
+2020-01-02
+-- SELECT 1
+
+> prepare p12 as select '2020-01-02'::date::timestamptz = '2020-01-02 00:00+00'
+-- PREPARE
+
+> execute p12
+?column?:bool
+t
+-- SELECT 1
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> execute p12
+?column?:bool
+f
+-- SELECT 1
+
+> set timezone = 'UTC'
+-- SET
+
+> execute p12
+?column?:bool
+t
+-- SELECT 1
+
+> prepare p13 as select '2020-01-02 23:04+00'::timestamptz::timestamp
+-- PREPARE
+
+> execute p13
+timestamp:timestamp
+2020-01-02 23:04:00
+-- SELECT 1
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> execute p13
+timestamp:timestamp
+2020-01-03 08:04:00
+-- SELECT 1
+
+> set timezone = 'UTC'
+-- SET
+
+> execute p13
+timestamp:timestamp
+2020-01-02 23:04:00
+-- SELECT 1
+
+> prepare p14 as select '03:04'::time::timetz::text
+-- PREPARE
+
+> execute p14
+text:text
+03:04:00+00
+-- SELECT 1
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> execute p14
+text:text
+03:04:00+09
+-- SELECT 1
+
+> set timezone = 'UTC'
+-- SET
+
+> execute p14
+text:text
+03:04:00+00
+-- SELECT 1
+
+> prepare p15 as select interval '1 day 2 hours'::text
+-- PREPARE
+
+> execute p15
+text:text
+1 day 02:00:00
+-- SELECT 1
+
+> set intervalstyle = iso_8601
+-- SET
+
+> execute p15
+text:text
+P1DT2H
+-- SELECT 1
+
+> reset intervalstyle
+-- RESET
+
+> execute p15
+text:text
+1 day 02:00:00
+-- SELECT 1
+
+> prepare p16 as select 'a370_o.sc'::regclass::text
+-- PREPARE
+
+> execute p16
+text:text
+a370_o.sc
+-- SELECT 1
+
+> set search_path = a370_o
+-- SET
+
+> execute p16
+text:text
+sc
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> execute p16
+text:text
+a370_o.sc
+-- SELECT 1
+
+> create function a370_o.k(p text) returns text language plpgsql as $$ declare r text := ''; begin for i in 1..2 loop execute 'set local datestyle = '||quote_literal(p); r := r||' '||'2020-01-02'::date::text; set local datestyle = 'ISO, MDY'; r := r||' '||'2020-01-02'::date::text; end loop; return r; end $$
+-- CREATE FUNCTION
+
+> select a370_o.k('German')
+k:text
+ 02.01.2020 2020-01-02 02.01.2020 2020-01-02
+-- SELECT 1
+
+> select a370_o.k('SQL, DMY')
+k:text
+ 02/01/2020 2020-01-02 02/01/2020 2020-01-02
+-- SELECT 1
+
+> do $$ declare i int; begin for k in 1..2 loop begin raise notice 'a %', '2020-01-02'::date::text; set local datestyle = 'German'; raise notice 'b %', '2020-01-02'::date::text; i := 1/0; exception when others then raise notice 'c %', '2020-01-02'::date::text; end; end loop; end $$
+NOTICE 00000: a 2020-01-02
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: b 02.01.2020
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: c 2020-01-02
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: a 2020-01-02
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: b 02.01.2020
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: c 2020-01-02
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create view a370_o.v as select '2020-01-02'::date::text x
+-- CREATE VIEW
+
+> select * from a370_o.v
+x:text
+2020-01-02
+-- SELECT 1
+
+> set datestyle = 'German'
+-- SET
+
+> select * from a370_o.v
+x:text
+02.01.2020
+-- SELECT 1
+
+> reset datestyle
+-- RESET
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> explain (costs off, verbose) select count(*) from a370_o.sc where ts < '2020-01-03'::text::timestamp
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Index Only Scan using sc_ts_idx on a370_o.sc
+        Output: ts
+        Index Cond: (sc.ts < ('2020-01-03'::cstring)::timestamp without time zone)
+-- EXPLAIN
+
+> select count(*) from a370_o.sc where ts < '2020-01-03'::text::timestamp
+count:int8
+47
+-- SELECT 1
+
+> explain (costs off, verbose) select count(*) from a370_o.sc where tz < '2020-01-03'::date::timestamptz
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Index Only Scan using sc_tz_idx on a370_o.sc
+        Output: tz
+        Index Cond: (sc.tz < ('2020-01-03'::date)::timestamp with time zone)
+-- EXPLAIN
+
+> select count(*) from a370_o.sc where tz < '2020-01-03'::date::timestamptz
+count:int8
+47
+-- SELECT 1
+
+> explain (costs off, verbose) select count(*) from a370_o.sc where d = '2020-01-03 04:00+00'::timestamptz::date
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Bitmap Heap Scan on a370_o.sc
+        Recheck Cond: (sc.d = ('2020-01-03 04:00:00+00'::timestamp with time zone)::date)
+        ->  Bitmap Index Scan on sc_d_idx
+              Index Cond: (sc.d = ('2020-01-03 04:00:00+00'::timestamp with time zone)::date)
+-- EXPLAIN
+
+> select count(*) from a370_o.sc where d = '2020-01-03 04:00+00'::timestamptz::date
+count:int8
+17
+-- SELECT 1
+
+> explain (costs off, verbose) select count(*) from a370_o.sc where t in ('2020-01-03'::date::text, '5')
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Bitmap Heap Scan on a370_o.sc
+        Recheck Cond: (sc.t = ANY (ARRAY[('2020-01-03'::date)::text, '5'::text]))
+        ->  Bitmap Index Scan on sc_t_idx
+              Index Cond: (sc.t = ANY (ARRAY[('2020-01-03'::date)::text, '5'::text]))
+-- EXPLAIN
+
+> select count(*) from a370_o.sc where t in ('2020-01-03'::date::text, '5')
+count:int8
+50
+-- SELECT 1
+
+> explain (costs off, verbose) select count(*) from a370_o.sc where tz between '2020-01-03'::timestamp::timestamptz and '2020-01-04'::timestamp::timestamptz
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Index Only Scan using sc_tz_idx on a370_o.sc
+        Output: tz
+        Index Cond: ((sc.tz >= ('2020-01-03 00:00:00'::timestamp without time zone)::timestamp with time zone) AND (sc.tz <= ('2020-01-04 00:00:00'::timestamp without time zone)::timestamp with time zone))
+-- EXPLAIN
+
+> select count(*) from a370_o.sc where tz between '2020-01-03'::timestamp::timestamptz and '2020-01-04'::timestamp::timestamptz
+count:int8
+25
+-- SELECT 1
+
+> create table a370_o.pt (d date, x int) partition by range (d)
+-- CREATE TABLE
+
+> create table a370_o.p1 partition of a370_o.pt for values from ('2020-01-01') to ('2020-06-01')
+-- CREATE TABLE
+
+> create table a370_o.p2 partition of a370_o.pt for values from ('2020-06-01') to ('2021-01-01')
+-- CREATE TABLE
+
+> insert into a370_o.pt values ('2020-07-01', 1)
+-- INSERT 0 1
+
+> explain (costs off, verbose) select count(*) from a370_o.pt where d = '2020-07-01'::text::date
+QUERY PLAN:text
+Aggregate
+  Output: count(*)
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on a370_o.p2 pt_1
+              Filter: (pt_1.d = ('2020-07-01'::cstring)::date)
+-- EXPLAIN
+
+> select count(*) from a370_o.pt where d = '2020-07-01'::text::date
+count:int8
+1
+-- SELECT 1
+
+> explain (costs off, verbose) select '2020-01-03'::date::text, 'a370_o.sc'::regclass::text from a370_o.sc limit 1
+QUERY PLAN:text
+Limit
+  Output: (('2020-01-03'::date)::text), (('a370_o.sc'::regclass)::text)
+  ->  Seq Scan on a370_o.sc
+        Output: ('2020-01-03'::date)::text, ('a370_o.sc'::regclass)::text
+-- EXPLAIN
+
+> select '2020-01-03'::date::text, 'a370_o.sc'::regclass::text from a370_o.sc limit 1
+text:text | text:text
+2020-01-03 | a370_o.sc
+-- SELECT 1
+
+> explain (costs off) select count(*) from a370_o.sc where '2020-01-03'::date::text = '2020-01-03'
+QUERY PLAN:text
+Aggregate
+  ->  Result
+        One-Time Filter: (('2020-01-03'::date)::text = '2020-01-03'::text)
+        ->  Seq Scan on sc
+-- EXPLAIN
+
+> select count(*) from a370_o.sc where '2020-01-03'::date::text = '2020-01-03'
+count:int8
+5000
+-- SELECT 1
+
+> select count(*) from a370_o.pt where d = 'x'::text::date
+ERROR 22007: invalid input syntax for type date: "x"
+
+> select 'x'::text::date from a370_o.sc where false
+date:date
+-- SELECT 0
+
+> prepare e1 as select 'x'::text::date from a370_o.sc
+-- PREPARE
+
+> execute e1
+ERROR 22007: invalid input syntax for type date: "x"
+
+> create table a370_o.dd (a text default '2020-01-02'::date::text, b timestamptz default '2020-01-02'::date)
+-- CREATE TABLE
+
+> insert into a370_o.dd default values
+-- INSERT 0 1
+
+> set datestyle = 'German'
+-- SET
+
+> insert into a370_o.dd default values
+-- INSERT 0 1
+
+> insert into a370_o.dd values ('2020-01-03'::date, '2020-01-03'::date)
+-- INSERT 0 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> select * from a370_o.dd
+a:text | b:timestamptz
+02.01.2020 | 2020-01-02 00:00:00+00
+03.01.2020 | 2020-01-03 00:00:00+00
+2020-01-02 | 2020-01-02 00:00:00+00
+-- SELECT 3
+
+> select count(*) from a370_o.sc limit '1'::text::int
+count:int8
+5000
+-- SELECT 1
+
+> create index on a370_o.sc (('a370_o.sc'::regclass::text || t))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on a370_o.sc ((d::text))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop schema a370_o cascade
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to table a370_o.sc
+DETAIL: drop cascades to function a370_o.k(text)
+DETAIL: drop cascades to view a370_o.v
+DETAIL: drop cascades to table a370_o.pt
+DETAIL: drop cascades to table a370_o.dd
+-- DROP SCHEMA
+
+> reset timezone
+-- RESET
+
+> reset datestyle
+-- RESET
+

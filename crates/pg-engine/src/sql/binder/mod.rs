@@ -3885,11 +3885,12 @@ impl<'b, 'a> Binder<'b, 'a> {
                 self.note_builtin_call(func);
             }
         }
-        // (A custom plan folds a typed value's cast only when the cast is immutable, as
-        // eval_const_expressions does: `$1::int[]` of a text value stays a call of the
-        // stable array_in, which EXPLAIN shows over the value as a cstring. A literal of
-        // unknown type takes its type as it is parsed.)
-        if self.param_consts
+        // (A typed value's cast is folded only when it is immutable, as eval_const_expressions
+        // does: a kept plan's `'2020-01-02'::date::text` goes by the DateStyle it runs under,
+        // and `$1::int[]` of a custom plan's text value stays a call of the stable array_in,
+        // which EXPLAIN shows over the value as a cstring. A literal of unknown type takes its
+        // type as it is parsed.)
+        if !self.deparse
             && matches!(e, Expr::Const(ref v, _) if !v.is_null())
             && !matches!(from, DataType::Unknown)
             && !crate::sql::expr::cast_immutable(&from, &to)
