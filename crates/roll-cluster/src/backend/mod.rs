@@ -74,6 +74,17 @@ pub struct Member {
     pub draining: bool,
 }
 
+/// What came of giving leases back ([`Backend::release`], [`Backend::delete`]).
+#[derive(Debug, Default)]
+pub struct Given {
+    /// How many it got to, in the order they were given in.
+    pub asked: usize,
+    /// Those of them that may still be this node's: writing them failed.
+    pub failed: Vec<String>,
+    /// Why, for the last of those.
+    pub error: Option<crate::Error>,
+}
+
 /// Leases the backend confirmed this node holds, and when the confirmation was sent (on
 /// [`crate::clock`]): see the module docs, "Deadlines".
 #[derive(Debug)]
@@ -129,11 +140,11 @@ pub trait Backend: Send + Sync + 'static {
     /// ([`Confirmed::asked`]).
     fn acquire(&self, keys: &[String]) -> Result<Confirmed>;
     /// Make leases of ours free at once (same holder and epoch only), so another node may take
-    /// them; nothing is deleted. How many it got to, in their order: at least one, and no more after [`Timing::piece`].
-    fn release(&self, leases: &[(String, i64)]) -> Result<usize>;
+    /// them; nothing is deleted. In their order, at least one, and no more after [`Timing::piece`].
+    fn release(&self, leases: &[(String, i64)]) -> Result<Given>;
     /// Delete leases of ours (same holder and epoch only): nobody takes them until asked to. As many as
     /// [`Backend::release`] would.
-    fn delete(&self, leases: &[(String, i64)]) -> Result<usize>;
+    fn delete(&self, leases: &[(String, i64)]) -> Result<Given>;
     /// The next page (at most `page`) of keys that may be takeable, and whether more pages
     /// follow. The backend keeps the cursor; a round ends when no more pages follow.
     fn sweep(&self, page: usize) -> Result<(Vec<String>, bool)>;

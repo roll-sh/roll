@@ -9,7 +9,7 @@
 //! takeable once its `expires_at` passed on that clock, and the statement that takes it checks
 //! that itself.
 
-use super::{Backend, Confirmed, Holder, Member, Registration, Timing};
+use super::{Backend, Confirmed, Given, Holder, Member, Registration, Timing};
 use crate::{Error, Node, Result, clock};
 use code_sql::{Conn, Db, Isolation, OptionalExtension, params};
 use parking_lot::Mutex;
@@ -289,7 +289,7 @@ impl Backend for Postgres {
         Ok(Confirmed { leases, basis, taken_over, unheld, asked })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<usize> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<Given> {
         let piece = self.me().timing.piece();
         self.write(Isolation::ReadCommitted, |c| {
             let (mut n, began) = (0, clock::now());
@@ -300,11 +300,11 @@ impl Backend for Postgres {
                 c.execute(&self.sql.release, params![k, self.id(), *e])?;
                 n += 1;
             }
-            Ok(n)
+            Ok(Given { asked: n, ..Given::default() })
         })
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<usize> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<Given> {
         let piece = self.me().timing.piece();
         self.write(Isolation::ReadCommitted, |c| {
             let (mut n, began) = (0, clock::now());
@@ -315,7 +315,7 @@ impl Backend for Postgres {
                 c.execute(&self.sql.delete_lease, params![k, self.id(), *e])?;
                 n += 1;
             }
-            Ok(n)
+            Ok(Given { asked: n, ..Given::default() })
         })
     }
 

@@ -3,7 +3,7 @@
 //! loses one, so everything it touches is its own; several nodes on one store (tests) behave as
 //! on Postgres, with the process's monotonic clock as the shared clock.
 
-use super::{Backend, Confirmed, Holder, Member, Registration, Timing};
+use super::{Backend, Confirmed, Given, Holder, Member, Registration, Timing};
 use crate::{Error, Node, Result, clock};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -198,7 +198,7 @@ impl Backend for Memory {
         Ok(Confirmed { leases, basis, taken_over, unheld, asked: keys.len() })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<usize> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<Given> {
         let (id, ..) = self.me();
         let now = clock::now();
         let mut tb = self.store.0.lock();
@@ -208,10 +208,10 @@ impl Backend for Memory {
                 l.released = true;
             }
         }
-        Ok(leases.len())
+        Ok(Given { asked: leases.len(), ..Given::default() })
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<usize> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<Given> {
         let (id, ..) = self.me();
         let mut tb = self.store.0.lock();
         for (k, e) in leases {
@@ -219,7 +219,7 @@ impl Backend for Memory {
                 tb.leases.remove(k);
             }
         }
-        Ok(leases.len())
+        Ok(Given { asked: leases.len(), ..Given::default() })
     }
 
     fn sweep(&self, page: usize) -> Result<(Vec<String>, bool)> {

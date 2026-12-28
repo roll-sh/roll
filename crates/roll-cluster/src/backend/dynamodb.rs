@@ -47,7 +47,7 @@
 //!   deadline where the last success put it, and a lease write whose outcome is unknown is read
 //!   again at the next renewal.
 
-use super::{Backend, Confirmed, Holder, Member, Registration, Timing};
+use super::{Backend, Confirmed, Given, Holder, Member, Registration, Timing};
 use crate::{Error, Node, Result, clock};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
@@ -916,42 +916,48 @@ impl Backend for DynamoDb {
         Ok(Confirmed { leases, basis, taken_over, unheld, asked })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<usize> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<Given> {
         let inc = self.inc();
-        let (mut err, mut asked, began) = (None, 0, clock::now());
+        let (mut given, began) = (Given::default(), clock::now());
         for (k, e) in leases {
-            if asked > 0 && clock::now() - began >= self.me().timing.piece() {
+            if given.asked > 0 && clock::now() - began >= self.me().timing.piece() {
                 break;
             }
-            asked += 1;
+            given.asked += 1;
             let r = self.last_rvn(k, *e).and_then(|rvn| {
                 let Some(rvn) = rvn else { return Ok(Outcome::Refused) };
                 let vals = values(vec![(":t", yes()), (":r", s(token())), (":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e)), (":old", s(rvn))]);
                 self.update("lease", k, "SET #f = :t, rvn = :r", "holder = :h AND inc = :inc AND epoch = :e AND rvn = :old", vals, &[("#f", "free")])
             });
-            err = self.ended(k, r).err().or(err);
+            if let Err(e) = self.ended(k, r) {
+                given.failed.push(k.clone());
+                given.error = Some(e);
+            }
         }
         self.state.lock().rel_due = true;
         self.tell_released();
-        err.map_or(Ok(asked), Err)
+        Ok(given)
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<usize> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<Given> {
         let inc = self.inc();
-        let (mut err, mut asked, began) = (None, 0, clock::now());
+        let (mut given, began) = (Given::default(), clock::now());
         for (k, e) in leases {
-            if asked > 0 && clock::now() - began >= self.me().timing.piece() {
+            if given.asked > 0 && clock::now() - began >= self.me().timing.piece() {
                 break;
             }
-            asked += 1;
+            given.asked += 1;
             let r = self.last_rvn(k, *e).and_then(|rvn| {
                 let Some(rvn) = rvn else { return Ok(Outcome::Refused) };
                 let vals = values(vec![(":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e)), (":old", s(rvn))]);
                 self.delete_item("lease", k, "holder = :h AND inc = :inc AND epoch = :e AND rvn = :old", vals)
             });
-            err = self.ended(k, r).err().or(err);
+            if let Err(e) = self.ended(k, r) {
+                given.failed.push(k.clone());
+                given.error = Some(e);
+            }
         }
-        err.map_or(Ok(asked), Err)
+        Ok(given)
     }
 
     /// Lease pages are read only when something may have freed a lease (a release, a node gone,
