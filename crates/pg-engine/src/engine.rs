@@ -3595,6 +3595,10 @@ impl Cluster for Engine {
     }
 
     fn proc_of(&self, pid: i32) -> Arc<crate::txn::procs::Proc> {
+        // (The engine's own session, `internal_session`: it is no backend, and takes none of the clients' slots.)
+        if pid == 0 {
+            return crate::txn::procs::Procs::fallback().assign(crate::txn::procs::ProcKind::Backend, pid);
+        }
         let registered = self.backends.lock().get(&pid).map(|b| b.proc.clone());
         match registered {
             Some(Some(p)) => p,
