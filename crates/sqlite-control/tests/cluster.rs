@@ -232,6 +232,70 @@ async fn a_database_that_moved_is_claimed_by_its_new_node() {
     assert_eq!(said["results"][0]["rows"][0][0], 0, "{status} {said}");
 }
 
+/// A database moves to another node while its worker stands still, for five others have their turns there: that waits for no turn of its.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_whose_worker_stands_still_moves_as_any_other() {
+    // How many of the processes that were started with this argument are stopped now. (Other tests have theirs.)
+    let stopped = |mark: &str| {
+        let read = |pid: u32, what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).unwrap_or_default();
+        let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        all.filter(|pid| read(*pid, "cmdline").split('\0').any(|a| a == mark) && read(*pid, "stat").contains(") T ")).count()
+    };
+    let endless = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s";
+    // (With as many places as nobody needs, none ever stands still.)
+    for places in [1000, 1] {
+        let (shared, store) = (Shared::new("sqlite_still"), MemoryStore::new());
+        let (mark, mut program) = (format!("--skip=still-{places}"), sqlite_worker::Program::test());
+        program.args.push(mark.clone().into());
+        let worker = sqlite_worker::Config { cores: sqlite_worker::Cores::new(places), ..sqlite_worker::Config::new(program) };
+        let (a, cluster_a) = serve(shared.node_of("node-a", sqlite_control::engine::IDLE, worker).await, &store, "node-a").await;
+        // (Each is another's.)
+        a.sqlite.control.paid_by(Box::new(|id| Ok(Some(tenant_control::Payer { account: id.into(), percent: 100 }))));
+        let (b, cluster_b) = join(&shared, &store, "node-b").await;
+        let find = async {
+            while cluster_a.nodes().len() < 2 || cluster_b.nodes().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), find).await.expect("they find each other");
+        // One that belongs on the second node and is on the first, and five that belong there.
+        let (mut mine, mut others) = (None, vec![]);
+        while mine.is_none() || others.len() < 5 {
+            let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await;
+            let (key, token) = (tenant_control::lease_key(sqlite_control::PRODUCT, d["id"].as_str().unwrap()), d["auth"]["token"].as_str().unwrap().to_string());
+            match cluster_a.preferred(&key).is_some_and(|n| n.id == "node-b") {
+                true if mine.is_none() && cluster_a.acquire(&key).unwrap().is_some() => mine = Some((key, token)),
+                false if others.len() < 5 => others.push(token),
+                _ => {}
+            }
+        }
+        let (key, token) = mine.unwrap();
+        assert_eq!(a.data(&token, "CREATE TABLE t (a)").await.0, StatusCode::OK);
+        let a = Arc::new(a);
+        let busy: Vec<_> = others.iter().chain([&token]).cloned().map(|t| {
+            let a = a.clone();
+            tokio::spawn(async move { a.data(&t, endless).await })
+        }).collect();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        println!("{places} places: {} of 6 workers stand still", stopped(&mark));
+        assert!(if places == 1 { (4..=6).contains(&stopped(&mark)) } else { stopped(&mark) == 0 });
+        let began = std::time::Instant::now();
+        cluster_a.handoff(&key);
+        let moves = async {
+            while cluster_b.unheld(&key) != Some(true) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), moves).await.expect("it moves");
+        let (status, said) = b.data(&token, "INSERT INTO t VALUES (1)").await;
+        println!("{places} places: written on its new node after {:?}", began.elapsed());
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        busy.iter().for_each(|b| b.abort());
+    }
+}
+
 /// A node that is cut off still takes a database for its own, which another one has by now. The first write is the new
 /// one's, or nobody's before it: the old node's is refused, though it had the database open first. And a database that
 /// nobody had is only read by a request that only reads.
