@@ -1750,6 +1750,68 @@ pub struct DummyInfo {
     pub kept_cols: Vec<(usize, Expr)>,
 }
 
+/// What failed to fold in a function's statement as it was bound, with the errors (`Plan::Context::folds`), for the plans of its
+/// calls. PostgreSQL makes those with the calls: only the first has just been made.
+#[derive(Debug)]
+pub struct Folds {
+    failed: Vec<(Expr, crate::error::Error)>,
+    seen: std::sync::atomic::AtomicU8,
+}
+
+impl Folds {
+    /// No call has been planned yet: the failures are its own.
+    const NEW: u8 = 0;
+    /// A custom plan took them; its generic plan is to be made.
+    const TAKEN: u8 = 1;
+    /// The generic plan was made: it stays as it is.
+    const PLANNED: u8 = 2;
+    /// Making it failed, so there is none: the statement is to be bound again before it runs again.
+    const NONE: u8 = 3;
+
+    pub fn new(failed: Vec<(Expr, crate::error::Error)>) -> Folds {
+        Folds { failed, seen: Self::NEW.into() }
+    }
+
+    /// The failures a custom plan of a call has seen already.
+    pub fn for_custom(&self) -> Vec<(Expr, crate::error::Error)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.seen.compare_exchange(Self::NEW, Self::TAKEN, Relaxed, Relaxed) {
+            Ok(_) => self.failed.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The error of making the generic plan `plan`: that of the first failure still in it.
+    pub fn of_generic(&self, plan: &Arc<Plan>, ctx: &crate::exec::ExecCtx) -> Option<crate::error::Error> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let error = |failed: &[(Expr, crate::error::Error)]| crate::sql::binder::planning_error(plan, failed, ctx);
+        let (e, made) = match self.seen.load(Relaxed) {
+            Self::PLANNED => return None,
+            Self::NEW => {
+                let e = error(&self.failed);
+                let made = e.is_none();
+                (e, made)
+            }
+            // (Planned later than it was bound: what they read may have changed. One that doesn't fail now is a constant of
+            // the plan once that is bound again.)
+            _ => {
+                let again = |x: &Expr| crate::sql::expr::eval(x, &[], ctx).err();
+                let failed: Vec<_> = self.failed.iter().filter_map(|(x, _)| Some((x.clone(), again(x)?))).collect();
+                let made = failed.len() == self.failed.len();
+                let e = error(&failed);
+                (e.clone(), made && e.is_none())
+            }
+        };
+        self.seen.store(if made { Self::PLANNED } else { Self::NONE }, Relaxed);
+        e
+    }
+
+    /// Whether the plan it is in isn't to be run again.
+    pub fn bind_again(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::Relaxed) == Self::NONE
+    }
+}
+
 /// A SQL function call's statement bound with its calling statement (`Plan::Context`),
 /// which functions.c plans per call through the plan cache: custom plans bind the body
 /// again with the arguments as constants, wrapped as the call's place wraps it.
@@ -1908,7 +1970,7 @@ pub enum Plan {
         definer: Option<u32>,
         /// The constants of `input` that failed to fold as it was bound, with their errors (`Binder::fold_err`): the first still
         /// in it fails the call, as its planning (`binder::planning_error`).
-        folds: Option<Arc<Vec<(Expr, crate::error::Error)>>>,
+        folds: Option<Arc<Folds>>,
     },
     Filter {
         input: Arc<Plan>,

@@ -9705,7 +9705,7 @@ impl Binder<'_, '_> {
                     self.note_proc_call(oid, args().collect(), v.clone());
                     return Ok(Expr::Const(v, ret));
                 }
-                let failed = self.known_folds.as_ref().and_then(|l| l.iter().find(|(x, _)| x.same_as(&sub))).cloned();
+                let failed = self.known_folds.iter().find(|(x, _)| x.same_as(&sub)).cloned();
                 match (failed, &mut self.fold_err) {
                     // (It ran, and failed, as the body was bound before.)
                     (Some(failed), Some(list)) => list.push(failed),
@@ -10196,7 +10196,8 @@ impl Binder<'_, '_> {
                 let own = super::perms::Perms::new(self.cat.version);
                 let outer = std::mem::replace(&mut self.perms, own);
                 // (What fails to fold in it is the call's to raise, not this statement's.)
-                let folds = self.fold_err.as_mut().map(std::mem::take);
+                // (Not where planning evaluates the call: then it is.)
+                let folds = self.fold_err.as_mut().filter(|_| !c.fold).map(std::mem::take);
                 let r = self.ctx.sess.framed(sql_fn_frame(f, c.analyze), |_| run(self));
                 self.fn_perms = Some(std::mem::replace(&mut self.perms, outer));
                 if let Some(folds) = folds {
@@ -10224,7 +10225,12 @@ impl Binder<'_, '_> {
         place: Option<(crate::sql::plan::SqlFnPlace, &[Expr])>,
     ) -> Plan {
         let mut perms = self.fn_perms.take();
-        let folds = self.fn_folds.take().filter(|l| !l.is_empty()).map(Arc::new);
+        let folds = self.fn_folds.take().filter(|l| !l.is_empty()).map(|l| Arc::new(crate::sql::plan::Folds::new(l)));
+        // (Kept by the calling statement, whose plan it is a part of.)
+        let inner = perms.as_mut().map(|p| std::mem::take(&mut p.folds)).unwrap_or_default();
+        self.perms.folds.extend(inner.into_iter().chain(folds.clone()));
+        // (Nor is that made again from a template.)
+        self.procs.folded |= folds.is_some();
         if let Some(p) = &mut perms {
             p.add_plan_locks(&plan, &self.cat, self.expanded);
         }
@@ -10275,7 +10281,7 @@ impl Binder<'_, '_> {
         ctx: &crate::exec::ExecCtx,
         c: &crate::sql::plan::SqlFnCustom,
         args: &[Value],
-        known: Option<Arc<Vec<(Expr, crate::error::Error)>>>,
+        known: Vec<(Expr, crate::error::Error)>,
     ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
