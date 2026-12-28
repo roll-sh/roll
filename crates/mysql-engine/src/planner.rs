@@ -717,22 +717,26 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     lateral_reads(f, &right, &mut needs);
     let lateral = needs.iter().any(|s| known.contains(s));
 
+    let looked_up = tree_node(f, right.clone(), inside.clone(), known, &[]);
+    // A hash table reads every text as a number, where an index is only asked for those that say one: a change may be refused
+    // by the first and not by the second.
+    let by_index = !reads_whole(&looked_up);
+    let is_text = |k: &HashKey| k.by.0.by == As::Real && (k.left.ty.is_string() || k.right.ty.is_string());
     let mut keys = Vec::new();
     let mut rest = stay.clone();
     let mut alone = Vec::new();
     for c in &inside {
-        match hash_key(c, known, right_slots) {
+        match hash_key(c, known, right_slots).filter(|k| !(by_index && is_text(k))) {
             Some(k) => keys.push(k),
             None if reads_only(c, right_slots) => alone.push(c.clone()),
             None => rest.push(c.clone()),
         }
     }
     let hashed = (!keys.is_empty() && !lateral).then(|| {
-        let whole = tree_node(f, right.clone(), alone, &BTreeSet::new(), &[]);
+        let whole = tree_node(f, right, alone, &BTreeSet::new(), &[]);
         let cost = left.cost + whole.cost + left.rows + whole.rows * 1.5;
         (whole, cost)
     });
-    let looked_up = tree_node(f, right, inside, known, &[]);
     let rows = match kind {
         Join::Left => (left.rows * looked_up.rows).max(left.rows),
         _ => left.rows * looked_up.rows,
@@ -763,10 +767,11 @@ fn reads_whole(n: &Node) -> bool {
 }
 
 /// `left = right` with a side of each, whose equality is the same as their hash keys' equality:
-/// both sides have one type, or compare as integers or as text of one collation.
+/// both sides have one type, or compare as integers, as doubles or as text of one collation.
 fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Option<HashKey> {
     let ExprKind::Compare(op @ (Compare::Eq | Compare::NullSafeEq), a, b, by) = &c.kind else { return None };
-    if !matches!(by.0.by, As::Int | As::Str(_)) && a.ty != b.ty {
+    let doubles = || by.0.by == As::Real && [a, b].iter().all(|e| e.ty.is_numeric() || e.ty.is_string());
+    if !matches!(by.0.by, As::Int | As::Str(_)) && a.ty != b.ty && !doubles() || by.0.key.is_some() || by.0.query != [false; 2] {
         return None;
     }
     let side = |e: &Expr, of: &BTreeSet<usize>| !e.slots().is_empty() && reads_only(e, of);
