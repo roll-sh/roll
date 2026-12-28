@@ -1,0 +1,135 @@
+> set client_min_messages = warning
+-- SET
+
+> create schema a57n_1
+-- CREATE SCHEMA
+
+> create schema a57n_2
+-- CREATE SCHEMA
+
+> create collation a57n_1.bc (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table a57n_k(c text) partition by list (((c || '')) collate a57n_1.bc)
+-- CREATE TABLE
+
+> create table a57n_k1 partition of a57n_k for values in ('a')
+-- CREATE TABLE
+
+> insert into a57n_k values ('A')
+-- INSERT 0 1
+
+> create table a57n_d(d text) partition by list (replace(d, 'x' collate a57n_1.bc, ''))
+-- CREATE TABLE
+
+> create table a57n_d1 partition of a57n_d for values in ('a')
+-- CREATE TABLE
+
+> insert into a57n_d values ('ax')
+-- INSERT 0 1
+
+> create table a57n_r(d text) partition by range (replace(d, 'x' collate a57n_1.bc, ''))
+-- CREATE TABLE
+
+> create table a57n_r1 partition of a57n_r for values from ('a') to ('z')
+-- CREATE TABLE
+
+> create table a57n_h(d text) partition by hash ((d || '') collate a57n_1.bc)
+-- CREATE TABLE
+
+> create table a57n_h1 partition of a57n_h for values with (modulus 1, remainder 0)
+-- CREATE TABLE
+
+> create index on a57n_d1 (replace(d, 'y' collate a57n_1.bc, ''))
+-- CREATE INDEX
+
+> create table a57n_g(d text, e text generated always as (replace(d, 'x' collate a57n_1.bc, '')) stored, check (d <> 'BAD' collate a57n_1.bc))
+-- CREATE TABLE
+
+> alter collation a57n_1.bc rename to bd
+-- ALTER COLLATION
+
+> insert into a57n_k values ('a')
+-- INSERT 0 1
+
+> insert into a57n_d values ('axX')
+-- INSERT 0 1
+
+> insert into a57n_r values ('bx')
+-- INSERT 0 1
+
+> insert into a57n_h values ('q')
+-- INSERT 0 1
+
+> insert into a57n_g values ('axX')
+-- INSERT 0 1
+
+> insert into a57n_g values ('bad')
+ERROR 23514: new row for relation "a57n_g" violates check constraint "a57n_g_d_check"
+DETAIL: Failing row contains (bad, bad).
+OBJECTS: schema=public table=a57n_g constraint=a57n_g_d_check
+
+> drop collation a57n_1.bd
+ERROR 2BP01: cannot drop collation a57n_1.bd because other objects depend on it
+DETAIL: table a57n_k depends on collation a57n_1.bd
+DETAIL: table a57n_d depends on collation a57n_1.bd
+DETAIL: table a57n_r depends on collation a57n_1.bd
+DETAIL: table a57n_h depends on collation a57n_1.bd
+DETAIL: column e of table a57n_g depends on collation a57n_1.bd
+DETAIL: constraint a57n_g_d_check on table a57n_g depends on collation a57n_1.bd
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter collation a57n_1.bd set schema a57n_2
+-- ALTER COLLATION
+
+> insert into a57n_k values ('A')
+-- INSERT 0 1
+
+> insert into a57n_d values ('ax')
+-- INSERT 0 1
+
+> insert into a57n_r values ('bX')
+-- INSERT 0 1
+
+> insert into a57n_h values ('Q')
+-- INSERT 0 1
+
+> insert into a57n_g values ('ax')
+-- INSERT 0 1
+
+> drop collation a57n_2.bd
+ERROR 2BP01: cannot drop collation a57n_2.bd because other objects depend on it
+DETAIL: table a57n_k depends on collation a57n_2.bd
+DETAIL: table a57n_d depends on collation a57n_2.bd
+DETAIL: table a57n_r depends on collation a57n_2.bd
+DETAIL: table a57n_h depends on collation a57n_2.bd
+DETAIL: column e of table a57n_g depends on collation a57n_2.bd
+DETAIL: constraint a57n_g_d_check on table a57n_g depends on collation a57n_2.bd
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop table a57n_d, a57n_r, a57n_h, a57n_g
+-- DROP TABLE
+
+> drop collation a57n_2.bd
+ERROR 2BP01: cannot drop collation a57n_2.bd because other objects depend on it
+DETAIL: table a57n_k depends on collation a57n_2.bd
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> select * from a57n_k where (c || '') collate a57n_2.bd = 'a' order by c collate "C"
+c:text
+A
+A
+a
+-- SELECT 3
+
+> select pg_get_partkeydef('a57n_k'::regclass)
+pg_get_partkeydef:text
+LIST (((c || ''::text)) COLLATE a57n_2.bd)
+-- SELECT 1
+
+> drop schema a57n_1, a57n_2 cascade
+-- DROP SCHEMA
+
+> drop table if exists a57n_k
+-- DROP TABLE
+

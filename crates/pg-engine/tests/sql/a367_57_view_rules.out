@@ -1,0 +1,381 @@
+> create role ow57 login
+-- CREATE ROLE
+
+> create role us57 login
+-- CREATE ROLE
+
+> create schema z57 authorization ow57
+-- CREATE SCHEMA
+
+> grant usage on schema z57 to us57
+-- GRANT
+
+> set role ow57
+-- SET
+
+> set search_path = z57
+-- SET
+
+> create table t(id int, o varchar(20), k int)
+-- CREATE TABLE
+
+> create table log(a text, u text default current_user)
+-- CREATE TABLE
+
+> create rule ri as on insert to t do also insert into log values ('i' || new.id)
+-- CREATE RULE
+
+> create rule ru as on update to t where new.o = 'no' do instead nothing
+-- CREATE RULE
+
+> create rule rd as on delete to t where old.id < 3 do instead insert into log values ('d' || old.id)
+-- CREATE RULE
+
+> create view v1 as select o as oo, id as ii, k from t where id < 100
+-- CREATE VIEW
+
+> create view v2 as select ii as i2, oo as o2 from v1 where oo <> 'h' and ii > 0
+-- CREATE VIEW
+
+> create view v3 as select o2 as o3, i2 as i3 from v2 where i2 <> 50 with check option
+-- CREATE VIEW
+
+> alter view v2 alter o2 set default 'dv2'
+-- ALTER VIEW
+
+> alter view v3 alter i3 set default 9
+-- ALTER VIEW
+
+> alter view v1 alter oo set default 'dv1'
+-- ALTER VIEW
+
+> alter view v1 alter k set default 4
+-- ALTER VIEW
+
+> grant select, insert, update, delete on v3, v2 to us57
+-- GRANT
+
+> set role us57
+-- SET
+
+> insert into v3(i3) values (1), (2), (3), (4)
+-- INSERT 0 4
+
+> insert into v3(o3) values ('x')
+-- INSERT 0 1
+
+> insert into v3 values ('y', 50)
+ERROR 44000: new row violates check option for view "v3"
+DETAIL: Failing row contains (id, o) = (50, y).
+
+> insert into v2 values (50, 'fifty'), (150, 'big')
+-- INSERT 0 2
+
+> insert into v3 values ('h', 7)
+ERROR 44000: new row violates check option for view "v2"
+DETAIL: Failing row contains (id, o) = (7, h).
+
+> insert into v2 values (7, 'h')
+-- INSERT 0 1
+
+> select * from v3 order by i3
+o3:varchar | i3:int4
+dv2 | 1
+dv2 | 2
+dv2 | 3
+dv2 | 4
+x | 9
+-- SELECT 5
+
+> update v3 set o3 = 'no' where i3 = 1
+-- UPDATE 0
+
+> update v3 set o3 = o3 || 'z' where i3 in (2, 50, 7)
+-- UPDATE 1
+
+> update v3 q set i3 = q.i3 + 10 where q.o3 like 'dv%' and q.i3 = 4 returning q.i3
+ERROR 0A000: cannot perform UPDATE RETURNING on relation "t"
+HINT: You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.
+
+> update v2 set o2 = default where i2 = 50
+-- UPDATE 1
+
+> delete from v3
+-- DELETE 3
+
+> delete from v2 where i2 = 7
+-- DELETE 0
+
+> delete from t
+ERROR 42501: permission denied for table t
+
+> select * from log
+ERROR 42501: permission denied for table log
+
+> merge into v3 using (values (1)) s(x) on i3 = 99 when not matched then insert (i3) values (70)
+ERROR 0A000: cannot execute MERGE on relation "t"
+DETAIL: MERGE is not supported for relations with rules.
+
+> reset role
+-- RESET
+
+> table z57.t
+id:int4 | o:varchar | k:int4
+1 | dv2 | 4
+150 | big | 4
+2 | dv2z | 4
+50 | dv2 | 4
+7 | h | 4
+-- SELECT 5
+
+> table z57.log
+a:text | u:text
+d1 | us57
+d2 | us57
+i1 | us57
+i150 | us57
+i2 | us57
+i3 | us57
+i4 | us57
+i50 | us57
+i7 | us57
+i9 | us57
+-- SELECT 10
+
+> set role ow57
+-- SET
+
+> set search_path = z57
+-- SET
+
+> truncate t, log
+-- TRUNCATE TABLE
+
+> drop rule ru on t
+-- DROP RULE
+
+> drop rule rd on t
+-- DROP RULE
+
+> create table other(i2 int, o2 text, id int)
+-- CREATE TABLE
+
+> insert into other values (1, 'one', 77), (3, 'three', 78)
+-- INSERT 0 2
+
+> create rule ru as on update to t do also insert into log values ('u' || old.id || new.id || coalesce(new.o, '-'))
+-- CREATE RULE
+
+> create rule rd as on delete to t do instead delete from t x where x.id = old.id and x.id <> 2 returning x.id, x.o, x.k
+-- CREATE RULE
+
+> create view c1 as select id as n, upper(o) as big, o as low, k + 1 as next, k from t where k is null or k > 0
+-- CREATE VIEW
+
+> create view c2 with (security_barrier) as select big as b, n, low from c1 where n < 50
+-- CREATE VIEW
+
+> grant select, insert, update, delete on c1, c2, other to us57
+-- GRANT
+
+> alter view c2 alter low set default 'c2'
+-- ALTER VIEW
+
+> create view r1 as select n as rn, low as rl from c1
+-- CREATE VIEW
+
+> create rule rr as on insert to r1 do also insert into log values ('r1' || new.rn || new.rl)
+-- CREATE RULE
+
+> create rule rq as on update to r1 do instead update c1 set low = new.rl || 'R' where n = new.rn
+-- CREATE RULE
+
+> create view r2 as select rl as x, rn as y from r1
+-- CREATE VIEW
+
+> grant select, insert, update, delete on r1, r2 to us57
+-- GRANT
+
+> set role us57
+-- SET
+
+> insert into c2(n) values (1), (2), (3)
+-- INSERT 0 3
+
+> insert into c2(n, low) select i2 + 10, o2 from other
+-- INSERT 0 2
+
+> insert into c1(n, low, k) values (60, 'k', 5) returning *
+n:int4 | big:text | low:varchar | next:int4 | k:int4
+60 | K | k | 6 | 5
+-- INSERT 0 1
+
+> insert into c2(b, n) values ('x', 4)
+ERROR 0A000: cannot insert into column "big" of view "c1"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> select * from c2 order by n
+b:text | n:int4 | low:varchar
+C2 | 1 | c2
+C2 | 2 | c2
+C2 | 3 | c2
+ONE | 11 | one
+THREE | 13 | three
+-- SELECT 5
+
+> update c2 set low = b || n where n in (select i2 from other) and b = 'C2'
+-- UPDATE 2
+
+> update c2 set low = other.o2 from other where other.i2 = c2.n and other.id > 77
+-- UPDATE 1
+
+> update c1 set low = low || next where next > 5
+-- UPDATE 1
+
+> update c2 set b = 'x'
+ERROR 0A000: cannot update column "big" of view "c1"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> insert into r2 values ('via', 20), (null, 21)
+-- INSERT 0 2
+
+> update r2 set x = 'y' where y = 20
+-- UPDATE 1
+
+> select * from r2 order by y
+x:varchar | y:int4
+C21 | 1
+c2 | 2
+three | 3
+one | 11
+three | 13
+yR | 20
+NULL | 21
+k6 | 60
+-- SELECT 8
+
+> delete from c2 where n > 10 returning *, c2.b
+ERROR 42P17: infinite recursion detected in rules for relation "t"
+
+> delete from c2 q where n = 2 returning q.n, old.b, new.b
+ERROR 42P17: infinite recursion detected in rules for relation "t"
+
+> delete from c1 where n = 60 returning big, next
+ERROR 42P17: infinite recursion detected in rules for relation "t"
+
+> with w as (select 3 as z) update c2 set low = 'w' from w where n = z
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> with w as (delete from c2 where n = 3 returning n, b) select * from w
+ERROR 42P17: infinite recursion detected in rules for relation "t"
+
+> merge into c2 using other on n = i2 when matched then delete
+ERROR 0A000: cannot execute MERGE on relation "t"
+DETAIL: MERGE is not supported for relations with rules.
+
+> reset role
+-- RESET
+
+> create function public.leak57(int) returns bool language plpgsql cost 0.0001 as $$ begin raise notice 'saw %', $1; return true; end $$
+-- CREATE FUNCTION
+
+> set role us57
+-- SET
+
+> update c2 set low = 'l' where public.leak57(n)
+NOTICE 00000: saw 2
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 11
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 13
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 1
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 3
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 21
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 20
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 2
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 11
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 13
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 1
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 3
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 21
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+NOTICE 00000: saw 20
+CONTEXT: PL/pgSQL function public.leak57(integer) line 1 at RAISE
+-- UPDATE 7
+
+> select * from log order by 1
+ERROR 42501: permission denied for table log
+
+> reset role
+-- RESET
+
+> revoke select on z57.c2 from us57
+-- REVOKE
+
+> set role us57
+-- SET
+
+> update c2 set low = 'q' where n = 1
+ERROR 42501: permission denied for view c2
+
+> update c2 set low = 'q'
+-- UPDATE 7
+
+> update c2 set low = b
+ERROR 42501: permission denied for view c2
+
+> reset role
+-- RESET
+
+> revoke all on z57.t from ow57
+-- REVOKE
+
+> set role us57
+-- SET
+
+> update c2 set low = 'q'
+ERROR 42501: permission denied for table t
+
+> insert into v3(i3) values (8)
+ERROR 42501: permission denied for table t
+
+> reset role
+-- RESET
+
+> select * from z57.t order by id
+id:int4 | o:varchar | k:int4
+1 | q | NULL
+2 | q | NULL
+3 | q | NULL
+11 | q | NULL
+13 | q | NULL
+20 | q | NULL
+21 | q | NULL
+60 | k6 | 5
+-- SELECT 8
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema z57 cascade
+-- DROP SCHEMA
+
+> drop role ow57, us57
+-- DROP ROLE
+
+> drop function public.leak57(int)
+-- DROP FUNCTION
+

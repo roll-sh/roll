@@ -1,0 +1,149 @@
+> create table d (id int primary key, w int, x int default 0)
+-- CREATE TABLE
+
+> create view vd as select id as vid, w as vw, x + 1 as x1 from d
+-- CREATE VIEW
+
+> insert into d values (1, 1)
+-- INSERT 0 1
+
+> insert into vd (vid, vw) values (1, 5) on conflict (vid) do update set vw = excluded.vw + vd.vw
+-- INSERT 0 1
+
+> select * from d
+id:int4 | w:int4 | x:int4
+1 | 6 | 0
+-- SELECT 1
+
+> insert into vd (vid, vw) values (1, 5) on conflict (id) do nothing
+ERROR 42703: column "id" does not exist (at 52)
+HINT: Perhaps you meant to reference the column "vd.vid".
+
+> insert into vd (vid, vw) values (1, 6) on conflict (vid) where vw > 0 do nothing
+-- INSERT 0 0
+
+> create view ve as select id, w from d
+-- CREATE VIEW
+
+> create function f() returns int begin atomic insert into ve (id, w) values (1, 7) on conflict (id) do update set w = excluded.w * 2 returning w; end
+-- CREATE FUNCTION
+
+> create procedure m() begin atomic merge into ve using (values (1, 3), (9, 9)) s(a, b) on a = ve.id when matched then update set w = b + ve.w when not matched then insert (id, w) values (a, b); update ve set (w, id) = (select 4, ve.id) where ve.w < 0; end
+-- CREATE PROCEDURE
+
+> select f()
+f:int4
+14
+-- SELECT 1
+
+> alter table d rename column id to nid
+-- ALTER TABLE
+
+> alter table d rename column w to nw
+-- ALTER TABLE
+
+> select f()
+f:int4
+14
+-- SELECT 1
+
+> select pg_get_functiondef('f'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.f()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO ve (id, w)
+   VALUES (1, 7) ON CONFLICT(id) DO UPDATE SET w = (excluded.w * 2)
+   RETURNING ve.w;
+END
+
+-- SELECT 1
+
+> alter view ve rename column id to vid
+-- ALTER VIEW
+
+> alter view ve rename column w to vw
+-- ALTER VIEW
+
+> select f()
+f:int4
+14
+-- SELECT 1
+
+> call m()
+-- CALL
+
+> select pg_get_functiondef('f'::regproc), pg_get_functiondef('m'::regproc)
+pg_get_functiondef:text | pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.f()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO ve (vid, vw)
+   VALUES (1, 7) ON CONFLICT(vid) DO UPDATE SET vw = (excluded.vw * 2)
+   RETURNING ve.vw AS w;
+END
+ | CREATE OR REPLACE PROCEDURE public.m()
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO ve
+    USING ( VALUES (1,3), (9,9)) s(a, b)
+    ON (s.a = ve.vid)
+    WHEN MATCHED
+     THEN UPDATE SET vw = (s.b + ve.vw)
+    WHEN NOT MATCHED
+     THEN INSERT (vid, vw)
+      VALUES (s.a, s.b);
+ UPDATE ve SET (vw, vid) = ( SELECT 4,
+             ve.vid AS id)
+   WHERE (ve.vw < 0);
+END
+
+-- SELECT 1
+
+> select * from ve order by 1
+vid:int4 | vw:int4
+1 | 17
+9 | 9
+-- SELECT 2
+
+> create procedure i() begin atomic insert into ve (vid, vw) values (20, 1); end
+-- CREATE PROCEDURE
+
+> alter view ve rename column vw to w2
+-- ALTER VIEW
+
+> call i()
+-- CALL
+
+> select * from ve order by 1
+vid:int4 | w2:int4
+1 | 17
+9 | 9
+20 | 1
+-- SELECT 3
+
+> select pg_get_functiondef('i'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE PROCEDURE public.i()
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO ve (vid, w2)
+   VALUES (20, 1);
+END
+
+-- SELECT 1
+
+> drop procedure m(), i()
+-- DROP PROCEDURE
+
+> drop function f()
+-- DROP FUNCTION
+
+> drop view vd, ve
+-- DROP VIEW
+
+> drop table d
+-- DROP TABLE
+

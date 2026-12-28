@@ -6,6 +6,8 @@
 //! written. Anything without a faithful rendering returns `None` and callers fall back to the
 //! stored source text.
 
+use super::binder::Clause;
+use super::binder::place::Place;
 use super::expr::{BoolTest, Expr, XmlExpr, XmlOp};
 use super::plan::{AggCall, SortKey};
 use crate::catalog::{Catalog, quote_ident};
@@ -187,6 +189,7 @@ fn cross_type_arg<'e>(op: &str, e: &'e Expr) -> &'e Expr {
 
 impl Deparser<'_, '_> {
     fn builtin_op_name(&self, def: &crate::sql::func::FuncDef) -> &'static str {
+        let _open = crate::catalog::seal::seal(false);
         let name = def.name;
         if name.starts_with("OPERATOR(") || self.cat.operators.is_empty() || !(1..=2).contains(&def.args.len()) {
             return name;
@@ -221,6 +224,70 @@ impl Deparser<'_, '_> {
             name
         }
     }
+}
+
+/// The types of `f`'s parameters that a call with these arguments (`names`: of the last ones, those given by
+/// name) fills, the others having defaults; None when it doesn't fit (FuncnameGetCandidates, MatchNamedCall).
+fn filled_args(f: &crate::catalog::Function, given: usize, names: &[&str]) -> Option<Vec<DataType>> {
+    if names.iter().all(|n| n.is_empty()) {
+        if f.is_variadic() || given == f.args.len() {
+            return Some(f.args.iter().map(|a| a.1.clone()).collect());
+        }
+        let rest = f.defaults.get(given..).filter(|d| given < f.args.len() && d.len() == f.args.len() - given)?;
+        return rest.iter().all(Option::is_some).then(|| f.args[..given].iter().map(|a| a.1.clone()).collect());
+    }
+    let mut at = Vec::with_capacity(given);
+    for (k, name) in names.iter().enumerate() {
+        let i = if name.is_empty() { k } else { f.args.iter().position(|a| a.0.as_deref() == Some(*name))? };
+        if i >= f.args.len() || at.contains(&i) {
+            return None;
+        }
+        at.push(i);
+    }
+    (0..f.args.len()).all(|i| at.contains(&i) || f.defaults.get(i).is_some_and(Option::is_some)).then(|| at.iter().map(|i| f.args[*i].1.clone()).collect())
+}
+
+/// generate_function_name: function `oid`, of `schema`, called with `inputs` (`names`: of those given by name,
+/// or empty): its bare name when that finds it along the path, else qualified.
+pub(crate) fn shown_function(cat: &crate::catalog::Catalog, search_path: &[String], oid: u32, schema: u32, name: &str, inputs: &[DataType], names: &[&str]) -> String {
+    let _open = crate::catalog::seal::seal(false);
+    use crate::sql::func::{FuncDef, candidate_def, registry, select_candidate};
+    use std::sync::Arc;
+    let builtin = schema == crate::catalog::PG_CATALOG_OID;
+    if cat.functions_named(name).len() <= usize::from(!builtin) && (builtin || !registry().funcs.contains_key(name) && !crate::exec::agg::is_aggregate(name)) {
+        return quote_ident(name);
+    }
+    let path = cat.routine_path(search_path);
+    let at = |s: u32| path.iter().position(|p| *p == s);
+    let mut cands: Vec<(usize, Arc<FuncDef>)> = Vec::new();
+    if let Some(i) = at(crate::catalog::PG_CATALOG_OID) {
+        let aggs = crate::exec::agg::agg_registry().sigs(name);
+        cands.extend(registry().funcs.get(name).into_iter().flatten().cloned().chain(aggs).map(|d| (i, d)));
+    }
+    for f in cat.functions_named(name) {
+        if let Some(i) = at(f.schema)
+            && let Some(args) = filled_args(f, inputs.len(), names)
+        {
+            let mut d = (*candidate_def(f.oid, args, f.ret.clone())).clone();
+            d.variadic = f.is_variadic();
+            cands.push((i, Arc::new(d)));
+        }
+    }
+    let seen = |i: usize, d: &FuncDef| !cands.iter().any(|(j, e)| *j < i && e.args == d.args && e.variadic == d.variadic);
+    let visible: Vec<Arc<FuncDef>> = cands.iter().filter(|(i, d)| seen(*i, d)).map(|(_, d)| d.clone()).collect();
+    let found = crate::types::cast::in_world(crate::types::cast::CastWorld::Catalog, || select_candidate(&visible, inputs, false));
+    // (Two of a schema that differ in what they have defaults for: the call would be ambiguous.)
+    let twice = |r: &crate::sql::func::Resolved| visible.iter().any(|d| d.oid != r.def.oid && d.args == r.def.args && d.variadic == r.def.variadic);
+    match found {
+        Ok(Some(r)) if r.def.oid != oid || twice(&r) => {}
+        Err(_) => {}
+        // (What this resolution doesn't cover: by its visibility.)
+        _ if at(schema).is_none() => {}
+        _ => return quote_ident(name),
+    }
+    let schema = cat.schema_name(schema);
+    let schema = if schema.starts_with("pg_temp_") { "pg_temp" } else { schema };
+    format!("{}.{}", quote_ident(schema), quote_ident(name))
 }
 
 fn is_operator(name: &str) -> bool {
@@ -967,6 +1034,21 @@ impl Deparser<'_, '_> {
         Some(())
     }
 
+    /// generate_operator_name of the operator `name` over `func`: with pg_catalog's schema when a
+    /// user's would be found by the bare name.
+    fn op_name(&self, name: &str, func: u32, l: Option<&Expr>, r: &Expr) -> String {
+        use crate::types::cast::{CastWorld, in_world};
+        if func >= crate::catalog::FIRST_USER_OID || !self.cat.operators.values().any(|o| o.name == name) {
+            return name.to_string();
+        }
+        let l = l.map(Expr::ty);
+        // (Read back, it is found in the catalog as it is now, whatever definition is printed.)
+        let found = in_world(CastWorld::Catalog, || super::binder::Binder::new(self.ctx, Vec::new()).found_operator(name, l.as_ref(), &r.ty()));
+        // (One whose function is the built-in's under another name is planned as that.)
+        let runs = |f: u32| self.cat.functions.get(&f).is_some_and(|f| f.language == "internal" && crate::catalog::system::builtin_by_prosrc(&f.body) == Some(func));
+        if found.is_some_and(|f| f != func && !runs(f)) { format!("OPERATOR(pg_catalog.{name})") } else { name.to_string() }
+    }
+
     /// `get_rule_expr`.
     fn expr(&mut self, e: &Expr, showimplicit: bool) -> Option<()> {
         crate::stack::grow(|| self.expr_here(e, showimplicit))
@@ -1078,7 +1160,7 @@ impl Deparser<'_, '_> {
                     self.constant(v, t, 0);
                     if t.default_collation() != Some(coll.as_str()) {
                         self.buf.push_str(" COLLATE ");
-                        self.buf.push_str(&quote_ident(coll));
+                        self.buf.push_str(&crate::types::collation::shown(self.cat, &self.ctx.search_path, coll));
                     }
                 }
                 inner if showimplicit => {
@@ -1094,7 +1176,7 @@ impl Deparser<'_, '_> {
                 self.open();
                 self.paren(inner, showimplicit, Parent::Cast)?;
                 self.buf.push_str(" COLLATE ");
-                self.buf.push_str(&quote_ident(coll));
+                self.buf.push_str(&crate::types::collation::shown(self.cat, &self.ctx.search_path, coll));
                 self.close();
             }
             Expr::SqlSyntax(inner) => match &**inner {
@@ -1112,31 +1194,6 @@ impl Deparser<'_, '_> {
                     &Expr::Cast(Box::new(args[0].clone()), args[0].ty(), ty.clone(), explicit),
                     showimplicit,
                 );
-            }
-            // A row comparison kept whole (RowCompareExpr).
-            Expr::Call(def, args, _)
-                if def.oid == 0
-                    && is_operator(def.name)
-                    && matches!(args.as_slice(), [Expr::Row(..), Expr::Row(..)]) =>
-            {
-                self.buf.push('(');
-                for (k, side) in args.iter().enumerate() {
-                    if k > 0 {
-                        self.buf.push_str(&format!(" {} ", def.name));
-                    }
-                    let Expr::Row(items, _) = side else {
-                        return None;
-                    };
-                    self.buf.push_str("ROW(");
-                    for (i, a) in items.iter().enumerate() {
-                        if i > 0 {
-                            self.buf.push_str(", ");
-                        }
-                        self.expr_toplevel(a)?;
-                    }
-                    self.buf.push(')');
-                }
-                self.buf.push(')');
             }
             // A hash key that can't be hashed shows as the key.
             Expr::Call(def, args, _)
@@ -1158,7 +1215,7 @@ impl Deparser<'_, '_> {
                     match args.as_slice() {
                         [a] => {
                             self.open();
-                            self.buf.push_str(def.name);
+                            self.buf.push_str(&self.op_name(def.name, def.oid, None, a));
                             self.buf.push(' ');
                             self.paren(a, true, Parent::Other)?;
                             self.close();
@@ -1190,7 +1247,7 @@ impl Deparser<'_, '_> {
                             let (l, r) = (as_text(l), as_text(r));
                             self.binop(def.name, &l, &r)?
                         }
-                        [l, r] => self.binop(def.name, l, r)?,
+                        [l, r] => self.binop(&self.op_name(def.name, def.oid, Some(l), r), l, r)?,
                         _ => return None,
                     }
                     return Some(());
@@ -1204,9 +1261,14 @@ impl Deparser<'_, '_> {
                         let i = r.fn_oids.iter().take(5).position(|o| *o == def.oid)?;
                         Some(if i < 2 { r.schema } else { self.cat.multirange_schema(r) })
                     });
+                let inputs = || args.iter().map(Expr::ty).collect::<Vec<_>>();
+                let named: &[&str] = if def.arg_names.len() == args.len() { &def.arg_names } else { &[] };
                 let name = match self.cat.functions.get(&def.oid) {
                     Some(f) if f.name == def.name => {
-                        self.cat.function_name(f, &self.ctx.search_path)
+                        match self.cat.function_name(f, &self.ctx.search_path) {
+                            n if n == quote_ident(&f.name) => shown_function(self.cat, &self.ctx.search_path, f.oid, f.schema, &f.name, &inputs(), named),
+                            n => n,
+                        }
                     }
                     None if let Some(schema) = ctor => {
                         self.cat.qualified_name(schema, def.name, &self.ctx.search_path)
@@ -1218,11 +1280,22 @@ impl Deparser<'_, '_> {
                     {
                         format!("information_schema.{}", quote_ident(def.name))
                     }
-                    _ => quote_ident(def.name),
+                    // (A user's function in language internal, planned as the built-in it runs but
+                    // under its own name: `Binder::user_call`.)
+                    _ if !super::binder::pin::builtin_function(def.name) => {
+                        let _open = crate::catalog::seal::seal(false);
+                        let user = self.cat.functions_named(def.name).find(|f| f.args.iter().map(|a| &a.1).eq(def.args.iter()));
+                        user.map_or_else(|| quote_ident(def.name), |f| self.cat.function_name(f, &self.ctx.search_path))
+                    }
+                    _ => shown_function(self.cat, &self.ctx.search_path, def.oid, crate::catalog::PG_CATALOG_OID, def.name, &inputs(), named),
                 };
                 self.buf.push_str(&name);
                 self.buf.push('(');
-                if def.spread
+                // (A user's VARIADIC function takes the array it is bound with: said so, whether it was written as
+                // one or as its elements, or the call wouldn't be read back.)
+                let array = (self.cat.functions.get(&def.oid))
+                    .is_some_and(|f| f.is_variadic() && args.len() == f.args.len() && def.arg_names.iter().all(|n| n.is_empty()));
+                if (def.spread || array)
                     && let Some((last, rest)) = args.split_last()
                 {
                     self.list(rest)?;
@@ -1335,6 +1408,11 @@ impl Deparser<'_, '_> {
             }
             Expr::InList(x, list, not) => {
                 let op = if *not { "<>" } else { "=" };
+                let shown = match list.first() {
+                    Some((v, eq)) if eq.oid < crate::catalog::FIRST_USER_OID => self.op_name(op, eq.oid, Some(x), v),
+                    _ => op.to_string(),
+                };
+                let op = shown.as_str();
                 if let [(only, _)] = list.as_slice() {
                     return self.binop(op, x, only);
                 }
@@ -1361,9 +1439,10 @@ impl Deparser<'_, '_> {
             } => {
                 self.open();
                 self.paren(cross_type_arg(op.name, left), true, Parent::Other)?;
+                let elem = right.ty().elem().cloned().unwrap_or(DataType::Unknown);
                 self.buf.push_str(&format!(
                     " {} {} (",
-                    op.name,
+                    self.op_name(op.name, op.oid, Some(left), &Expr::Const(Value::Null, elem)),
                     if *all { "ALL" } else { "ANY" }
                 ));
                 self.paren(right, true, Parent::Other)?;
@@ -1431,14 +1510,19 @@ impl Deparser<'_, '_> {
                     if i > 0 {
                         self.buf.push_str(", ");
                     }
-                    self.expr(a, true)?;
+                    self.expr_toplevel(a)?;
                 }
-                self.buf.push_str(&format!(") {} ROW(", rc.op));
+                // (The name of the first pair's operator does for all: get_rule_expr.)
+                let op = match rc.cmps.first()? {
+                    Expr::Call(d, args, _) if args.len() == 2 => self.op_name(self.builtin_op_name(d), d.oid, Some(&args[0]), &args[1]),
+                    _ => rc.op.to_string(),
+                };
+                self.buf.push_str(&format!(") {op} ROW("));
                 for (i, a) in rs.iter().enumerate() {
                     if i > 0 {
                         self.buf.push_str(", ");
                     }
-                    self.expr(a, true)?;
+                    self.expr_toplevel(a)?;
                 }
                 self.buf.push_str("))");
             }
@@ -1494,7 +1578,11 @@ impl Deparser<'_, '_> {
                         if i > 0 {
                             self.buf.push_str(", ");
                         }
-                        self.expr_toplevel(a)?;
+                        match a {
+                            // (A column the type got since: `Binder::coerce_unchecked`.)
+                            Expr::Const(Value::Null, DataType::Void) => self.buf.push_str("NULL"),
+                            a => self.expr_toplevel(a)?,
+                        }
                     }
                     self.buf.push(')');
                 }
@@ -1856,6 +1944,17 @@ impl Deparser<'_, '_> {
         Some(())
     }
 
+    /// The name a call of the user's function `oid` with these arguments shows (generate_function_name). None: there is none.
+    pub(super) fn user_function(&self, oid: u32, args: &[Expr]) -> Option<String> {
+        let f = self.cat.functions.get(&oid)?;
+        let name = self.cat.function_name(f, &self.ctx.search_path);
+        if name != quote_ident(&f.name) {
+            return Some(name);
+        }
+        let inputs: Vec<DataType> = args.iter().map(Expr::ty).collect();
+        Some(shown_function(self.cat, &self.ctx.search_path, f.oid, f.schema, &f.name, &inputs, &[]))
+    }
+
     fn aggregate(&mut self, a: &AggCall) -> Option<()> {
         // An ordered-set aggregate: its direct arguments (casts shown), then WITHIN GROUP.
         if !a.direct.is_empty() {
@@ -1889,10 +1988,12 @@ impl Deparser<'_, '_> {
             return self.json_aggregate(a);
         }
         if a.user.is_some() {
-            // Quoted (and qualified) when bound.
-            self.buf.push_str(a.def.sig.name);
+            let shown = self.user_function(a.def.sig.oid, &a.args).unwrap_or_else(|| a.def.sig.name.to_string());
+            self.buf.push_str(&shown);
         } else {
-            self.buf.push_str(&quote_ident(a.def.sig.name));
+            let inputs: Vec<DataType> = a.args.iter().map(Expr::ty).collect();
+            let sig = &a.def.sig;
+            self.buf.push_str(&shown_function(self.cat, &self.ctx.search_path, sig.oid, crate::catalog::PG_CATALOG_OID, sig.name, &inputs, &[]));
         }
         self.buf.push('(');
         if a.distinct {
@@ -1995,7 +2096,9 @@ impl Deparser<'_, '_> {
     fn sort_suffix(&mut self, k: &SortKey) {
         // A user operator class's ordering operator (generate_operator_name: qualified
         // when its schema isn't searched).
-        if let Some(o) = k.ordering_op().and_then(|oid| self.cat.operators.get(&oid).cloned()) {
+        if let Some(o) = (k.ordering_op().filter(|oid| !self.cat.is_default_order(*oid, &k.expr.ty())))
+            .and_then(|oid| self.cat.operators.get(&oid).cloned())
+        {
             let name = self.cat.operator_name(&o, &self.ctx.search_path);
             self.buf.push_str(" USING ");
             if name.contains('.') {
@@ -2035,7 +2138,7 @@ impl Deparser<'_, '_> {
     /// function-like expressions parentheses, so they can't be read as output-column references.
     fn sort_group_item(&mut self, e: &Expr) -> Option<()> {
         match e {
-            Expr::Col(..) => self.expr(e, false),
+            Expr::Col(..) | Expr::Outer(..) => self.expr(e, false),
             Expr::Const(v, t) => {
                 self.constant(v, t, 1);
                 Some(())
@@ -2091,7 +2194,11 @@ impl Deparser<'_, '_> {
             }
             return;
         }
-        let text = format_value(v, t, self.ctx.fmt());
+        let text = {
+            // (How an object's name shows now, whatever definition is printed.)
+            let _open = crate::catalog::seal::seal(false);
+            format_value(v, t, self.ctx.fmt())
+        };
         let mut label = match t {
             DataType::Int4 => {
                 if text.starts_with('-') {
@@ -2143,65 +2250,182 @@ impl Deparser<'_, '_> {
     }
 }
 
-/// What a stored expression is, for binding it back.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Stored<'t> {
-    /// A column default / generation expression: assignment-coerced to the column type.
-    Default(&'t DataType),
-    /// A CHECK constraint or index predicate.
-    Condition,
-    /// An index key or a bare `pg_get_expr` input.
-    Plain,
-}
-
-/// Bind stored expression text over `table` for display; `None` when it can't be rendered
-/// faithfully (callers show the stored text).
-pub fn bind_stored(
-    ctx: &ExecCtx,
-    table: &std::sync::Arc<crate::catalog::Table>,
-    node: &pg_query::protobuf::Node,
-    kind: Stored,
-) -> Option<Expr> {
-    use super::binder::{Binder, Clause};
-    let mut b = Binder::of_bound(ctx, vec![]);
-    b.deparse = true;
-    let clause = match kind {
-        Stored::Default(_) => Clause::Default,
-        Stored::Condition => Clause::Check,
-        Stored::Plain => Clause::IndexExpr,
-    };
-    let e = b.bind_over_table(table, node, clause).ok()?;
-    match kind {
-        Stored::Default(ty) => b.coerce_assign(e, ty, "").ok(),
-        _ => Some(e),
+/// The definition `d`, printed as Postgres prints its stored tree; an error when its table has no
+/// answer to a question of the printer's.
+pub fn def_text(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def, pretty: bool) -> crate::Result<String> {
+    use super::binder::decisions::take_missed;
+    // (One that can't be told what it means: as it is. But a table restored without a restrictive policy shows what that hid.)
+    let is = |x: &crate::catalog::Def| std::sync::Arc::ptr_eq(&x.uses, &d.uses);
+    if let Place::Policy(t) = place
+        && ctx.catalog().policies.values().any(|p| !p.permissive && p.table == t.oid && p.qual.iter().chain(&p.with_check).any(is))
+        && let Some(why) = untold(ctx, &d.uses)
+    {
+        return Ok(format!("false {}", remark(&format!("{why}. It was: {}", d.sql))));
+    }
+    if let Some(shown) = as_stored(ctx, &d.uses, &d.sql) {
+        return Ok(shown);
+    }
+    let (node, mode) = d.look_expr()?.apart();
+    take_missed();
+    let mut b = super::binder::Binder::new(ctx, vec![]);
+    let (shown, _) = b.with_mode(mode, |b| Ok(print_at(b, ctx, place, &node, pretty)));
+    match (shown?, take_missed()) {
+        (Some(t), _) => Ok(t),
+        (None, Some(m)) => Err(crate::error::internal(m)),
+        (None, None) => Err(unprintable()),
     }
 }
 
-/// Stored expression text (or a comma-separated list, like `pg_index.indexprs`) over `table`,
-/// printed the way Postgres prints its stored tree.
-pub fn stored_expr(
+/// `def_text` for a catalog's column: what is wrong with a definition that can't be printed shows there.
+pub fn def_shown(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def, pretty: bool) -> String {
+    def_text(ctx, place, d, pretty).unwrap_or_else(|e| e.message.to_string())
+}
+
+/// An exclusion constraint's operator over a key of type `ty`: its pg_operator oid and
+/// generate_operator_name's name for it.
+pub fn exclusion_operator(ctx: &ExecCtx, ty: &DataType, d: &crate::catalog::Def) -> Option<(u32, String)> {
+    let Expr::Call(def, ..) = def_tree(ctx, Place::Exclude(ty), d)? else { return None };
+    let cat = ctx.catalog();
+    // (The one it means, never one that has the same function: anybody may have made that.)
+    if let Some(o) = d.uses.operator()?.map(|oid| cat.operators.get(&oid)) {
+        let o = o?;
+        let shown = cat.operator_name(o, &ctx.search_path);
+        return Some((o.oid, if shown == o.name { shown } else { format!("OPERATOR({shown})") }));
+    }
+    let hidden = super::binder::Binder::new(ctx, Vec::new()).found_operator(def.name, Some(ty), ty).is_some();
+    let shown = if hidden { format!("OPERATOR(pg_catalog.{})", def.name) } else { def.name.to_string() };
+    Some((crate::sql::func::oper_row(def.name, &def).oid, shown))
+}
+
+/// Partition `t`'s constraint as a definition over it: the keys in it mean what they do in their tables,
+/// the rest is the engine's own, so of the users' functions, operators and casts only those of the keys are
+/// there to be found. `folded`: as eval_const_expressions leaves it.
+pub fn partition_constraint(
     ctx: &ExecCtx,
-    table: &std::sync::Arc<crate::catalog::Table>,
-    sql: &str,
-    kind: Stored,
+    cat: &std::sync::Arc<Catalog>,
+    t: &std::sync::Arc<crate::catalog::Table>,
+    folded: bool,
+) -> crate::Result<Option<crate::catalog::Def>> {
+    use super::binder::decisions::{Decisions, Mode};
+    use crate::catalog::partition;
+    let sql = if folded { partition::constraint_sql_folded(cat, t.oid) } else { partition::constraint_sql(cat, t.oid) };
+    let Some(sql) = sql else { return Ok(None) };
+    let node = super::binder::ast::parse_written_expr(&sql)?;
+    let keys = partition::constraint_uses(cat, t.oid)?;
+    let theirs: std::collections::HashSet<u32> = keys.users().map(|(_, oid)| oid).collect();
+    let others = (cat.functions.values().map(|f| f.oid)).chain(cat.operators.keys().copied()).filter(|o| !theirs.contains(o)).collect();
+    let mut known = (**cat).clone();
+    known.casts.retain(|_, c| keys.casts.iter().any(|(from, to, _)| (*from, *to) == (c.source, c.target)));
+    let known = std::sync::Arc::new(known);
+    let nctx = ctx.child_with_path(ctx.params, crate::catalog::names::SearchPath::engine([]));
+    let mode = {
+        let _hide = crate::catalog::seal::hide(others);
+        bind_expr_every_way(&nctx.child_over(known.clone()), &known, Place::Check(t), &node, Mode::Record(Decisions::recording()))
+    };
+    super::binder::note_catalog(cat);
+    let Mode::Record(uses) = mode? else { return Err(crate::error::internal("definition not recorded")) };
+    let uses = uses.answered_as(&keys).unwrap_or(uses);
+    Ok(Some(crate::catalog::Def { sql, uses: std::sync::Arc::new(uses) }))
+}
+
+/// The definition `d` bound as it is printed.
+pub fn def_tree(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def) -> Option<Expr> {
+    let (node, mode) = d.look_expr().ok()?.apart();
+    let mut b = super::binder::Binder::new(ctx, vec![]);
+    b.with_mode(mode, |b| Ok(bind_shown(b, place, &node))).0.ok()?
+}
+
+/// An expression bound for display. (A condition without its coercion to boolean, which isn't shown.)
+fn bind_shown(b: &mut super::binder::Binder, place: Place, node: &pg_query::protobuf::Node) -> Option<Expr> {
+    b.deparse = true;
+    match place {
+        Place::Check(t) | Place::Predicate(t) => b.bind_here_over(t, node, Clause::Check).ok(),
+        Place::Policy(t) => b.bind_here_over(t, node, Clause::Policy).ok(),
+        _ => b.bind_at(place, node).ok(),
+    }
+}
+
+/// An expression where it stands, printed; None when it can't be faithfully.
+pub(crate) fn print_at<'b, 'a>(
+    b: &mut super::binder::Binder<'b, 'a>,
+    ctx: &ExecCtx<'a>,
+    place: Place,
+    node: &pg_query::protobuf::Node,
     pretty: bool,
 ) -> Option<String> {
-    // (System columns, `tableoid`, follow the table's: `bind_over_table`.)
+    let Some(table) = place.table() else {
+        let value = ["VALUE".to_string()];
+        let operands = ["a".to_string(), "b".to_string()];
+        let cols: &[String] = match place {
+            Place::Domain(_) => &value,
+            Place::Exclude(_) => &operands,
+            _ => &[],
+        };
+        return deparse(&bind_shown(b, place, node)?, cols, ctx, pretty);
+    };
+    if matches!(place, Place::When(_)) {
+        // (pg_get_triggerdef: columns as `old.x` / `new.x`.)
+        let cols: Vec<String> =
+            ["old", "new"].iter().flat_map(|r| table.columns.iter().map(move |c| format!("{r}.{}", quote_ident(&c.name)))).collect();
+        return deparse(&bind_shown(b, place, node)?, &cols, ctx, pretty);
+    }
+    // (System columns, `tableoid`, follow the table's: `bind_here_over`.)
     let mut cols = column_names(table);
     cols.extend(crate::exec::scan::SYS_COLS.iter().map(|(n, _)| n.to_string()));
-    let mut out = Vec::new();
     // (Its whole-row reference shows as `table.*`.)
     let prev = STORED_TABLE.replace(Some((table.rowtype, table.name.clone())));
     let _restore = Restore(prev);
-    for node in super::binder::ast::parse_exprs(sql).ok()? {
-        let plain = bind_stored(ctx, table, &node, kind).and_then(|e| deparse(&e, &cols, ctx, pretty));
+    match bind_shown(b, place, node).and_then(|e| deparse(&e, &cols, ctx, pretty)) {
+        Some(t) => Some(t),
         // With a subquery (a policy's), printed as the view printer prints one.
-        out.push(match plain {
-            Some(t) => t,
-            None => query::stored_expr_query(ctx, table, &node, pretty)?,
-        });
+        None => query::stored_expr_query(b, ctx, table, node, pretty),
     }
-    Some(out.join(", "))
+}
+
+/// `bind_every_way` of an expression where it stands.
+pub(crate) fn bind_expr_every_way<'b, 'a>(
+    ctx: &'b ExecCtx<'a>,
+    cat: &std::sync::Arc<crate::catalog::Catalog>,
+    place: Place,
+    node: &pg_query::protobuf::Node,
+    mode: super::binder::decisions::Mode,
+) -> crate::Result<super::binder::decisions::Mode> {
+    use super::binder::Binder;
+    type Way<'w, 'b, 'a> = &'w dyn Fn(&mut Binder<'b, 'a>) -> crate::Result<()>;
+    let ways: [Way<'_, 'b, 'a>; 6] = [
+        &|b| b.bind_at(place, node).map(|_| ()),
+        &|b| {
+            b.unplanned = true;
+            b.bind_at(place, node).map(|_| ())
+        },
+        &|b| {
+            (b.deparse, b.deps) = (true, Some(Vec::new()));
+            b.bind_at(place, node).map(|_| ())
+        },
+        // (A trigger fired.)
+        &|b| match place {
+            Place::When(t) => b.bind_trigger_when(t, node, true).map(|_| ()),
+            _ => Ok(()),
+        },
+        &|b| {
+            print_at(b, ctx, place, node, false);
+            Ok(())
+        },
+        &|b| {
+            super::nodetree::tree_at(b, place, node);
+            Ok(())
+        },
+    ];
+    run_ways(ctx, cat, &ways, mode)
+}
+
+/// An expression already printed under the session's search path (what pg_attrdef.adbin shows), printed
+/// again.
+pub fn printed_expr(ctx: &ExecCtx, table: &std::sync::Arc<crate::catalog::Table>, shown: &str, pretty: bool) -> Option<String> {
+    let mut b = super::binder::Binder::new(ctx, vec![]);
+    let nodes = super::binder::ast::parse_written_exprs(shown).ok()?;
+    let texts: Option<Vec<String>> = nodes.iter().map(|n| print_at(&mut b, ctx, Place::Key(table), n, pretty)).collect();
+    Some(texts?.join(", "))
 }
 
 thread_local! {
@@ -2219,70 +2443,27 @@ impl Drop for Restore {
     }
 }
 
-/// The type of a stored expression (an index key, say), bound against `table`.
-pub fn stored_expr_type(
-    ctx: &ExecCtx,
-    table: &std::sync::Arc<crate::catalog::Table>,
-    sql: &str,
-    kind: Stored,
-) -> Option<crate::types::DataType> {
-    let node = super::binder::ast::parse_exprs(sql)
-        .ok()?
-        .into_iter()
-        .next()?;
-    Some(bind_stored(ctx, table, &node, kind)?.ty())
-}
-
-/// A domain's CHECK expression as `pg_get_constraintdef` prints it (the value as VALUE).
-pub fn domain_check(
-    ctx: &ExecCtx,
-    base: &crate::types::DataType,
-    sql: &str,
-    pretty: bool,
-) -> Option<String> {
-    let mut b = super::binder::Binder::of_bound(ctx, vec![]);
-    b.deparse = true;
-    let node = super::binder::ast::parse_expr(sql).ok()?;
-    let e = b.bind_domain_check(&node, base).ok()?;
-    deparse(&e, &["VALUE".to_string()], ctx, pretty)
-}
-
-/// A domain's DEFAULT as Postgres stores it (typdefault, and what `pg_get_expr` prints of
-/// typdefaultbin): the expression coerced to the base type, deparsed.
-pub fn domain_default(ctx: &ExecCtx, base: &crate::types::DataType, sql: &str) -> Option<String> {
-    let mut b = super::binder::Binder::of_bound(ctx, vec![]);
-    b.deparse = true;
-    let node = super::binder::ast::parse_expr(sql).ok()?;
-    let e = b.bind_scalar(&node, super::binder::Clause::Default).ok()?;
-    let e = b.coerce_assign(e, base, "").ok()?;
-    deparse(&e, &[], ctx, false)
-}
-
-/// A trigger's WHEN condition as `pg_get_triggerdef` prints it (columns as `old.x` / `new.x`).
-pub fn trigger_when(
-    ctx: &ExecCtx,
-    t: &std::sync::Arc<crate::catalog::Table>,
-    sql: &str,
-    pretty: bool,
-) -> Option<String> {
-    let mut b = super::binder::Binder::of_bound(ctx, vec![]);
-    b.deparse = true;
-    let e = b.bind_trigger_when(t, sql).ok()?;
-    let mut cols: Vec<String> = t
-        .columns
-        .iter()
-        .map(|c| format!("old.{}", quote_ident(&c.name)))
-        .collect();
-    cols.extend(
-        t.columns
-            .iter()
-            .map(|c| format!("new.{}", quote_ident(&c.name))),
-    );
-    deparse(&e, &cols, ctx, pretty)
-}
-
 pub fn column_names(t: &crate::catalog::Table) -> Vec<String> {
     t.columns.iter().map(|c| quote_ident(&c.name)).collect()
+}
+
+/// `text`, which must fail wherever it is read: a comment says why, and an operator without an operand sees to it.
+/// It is shown as a string, for psql takes a script apart by itself, and otherwise than the server: it sends what comes
+/// before a `;`, a function's body ends for it where it has counted as many `end`s as `begin`s and `case`s, names or not, and
+/// `:name` is a variable of its own. In a string it finds nothing.
+fn failing(text: &str, why: &str) -> String {
+    let quoted = text.replace('\\', "\\\\").replace('\'', "\'\'");
+    format!("{}'{quoted}' {} <>", if quoted.contains('\\') { "E" } else { "" }, remark(why))
+}
+
+/// A comment that ends where it ends.
+fn remark(text: &str) -> String {
+    format!("/* {} */", text.replace("*/", "* /").replace("/*", "/ *"))
+}
+
+/// A body that must fail wherever it is read, with its text (`failing`).
+pub(crate) fn failing_body(text: &str, why: &str) -> String {
+    format!("BEGIN ATOMIC\nSELECT {};\nEND", failing(text.trim(), why))
 }
 
 const STD: i32 = 8;
@@ -2294,6 +2475,35 @@ pub fn view_def(ctx: &ExecCtx, v: &crate::catalog::ViewDef, pretty: bool) -> Opt
     view_def_wrap(ctx, v, pretty, 0)
 }
 
+/// The text of an older build's definition whose names nobody can tell the meaning of (None: another's). It says so
+/// itself, in a comment that names the object, and in a warning: pg_dump shows no warnings, and what it dumps with an
+/// empty search path fails to restore there. The operator at its end, which has nothing to apply to, sees to that whatever
+/// the text says: nobody can tell that it means there what it meant here, and a statement of a body must not run by itself.
+fn as_stored(ctx: &ExecCtx, uses: &crate::sql::binder::decisions::Decisions, text: &str) -> Option<String> {
+    Some(failing(text, &untold(ctx, uses)?))
+}
+
+/// Why nobody can tell what a definition means (None: somebody can), said in a warning as well.
+fn untold(ctx: &ExecCtx, uses: &crate::sql::binder::decisions::Decisions) -> Option<String> {
+    let why = uses.trouble()?;
+    let said = format!("can't be told what it means: {}", why.detail.as_deref().unwrap_or_default());
+    ctx.notice(why.at_severity(crate::error::Severity::Warning));
+    Some(said)
+}
+
+/// The error of a definition with a shape the printer doesn't cover: never the text it is stored as.
+fn unprintable() -> crate::error::Error {
+    crate::error::internal("a stored definition can't be printed")
+}
+
+/// `view_def_wrap`; an error when it can't be printed.
+pub fn view_text(ctx: &ExecCtx, v: &crate::catalog::ViewDef, pretty: bool, wrap: usize) -> crate::Result<String> {
+    if let Some(shown) = as_stored(ctx, &v.query.uses, &v.query.sql) {
+        return Ok(format!(" {shown};"));
+    }
+    known(|| view_def_wrap(ctx, v, pretty, wrap))?.ok_or_else(unprintable)
+}
+
 /// `view_def` wrapping select-list and FROM items only past column `wrap` (0: always).
 pub fn view_def_wrap(
     ctx: &ExecCtx,
@@ -2303,7 +2513,7 @@ pub fn view_def_wrap(
 ) -> Option<String> {
     query::view_query(
         ctx,
-        &v.query,
+        v.query.look().ok()?.apart(),
         v.columns.iter().map(|c| c.0.clone()).collect(),
         pretty,
         wrap,
@@ -2311,19 +2521,142 @@ pub fn view_def_wrap(
     )
 }
 
-/// A view query's text as `pg_get_viewdef` prints it, `cols` being the view's column names.
+/// The query of a view being made, as `pg_get_viewdef` will print it, `cols` being the view's column
+/// names.
 pub fn query_def(ctx: &ExecCtx, sql: &str, cols: Vec<String>, pretty: bool) -> Option<String> {
-    query::view_query(ctx, sql, cols, pretty, 0, None)
+    let node = super::binder::ast::parse_written_stmt(sql).ok()?;
+    query::view_query(ctx, (&node, super::binder::decisions::Mode::Free), cols, pretty, 0, None)
+}
+
+/// Bind a view's query (`cols`: its columns' names) in every way it is bound later: planned, only
+/// analyzed, for its dependencies, printed and as its rule's tree, always in this order: with
+/// `Mode::Record` everything it will ask is written down, and what follows a rename asks in the order
+/// it was traced. Errors are those of a question; what fails to plan fails when it is used.
+pub(crate) fn bind_every_way<'b, 'a>(
+    ctx: &'b ExecCtx<'a>,
+    cat: &std::sync::Arc<crate::catalog::Catalog>,
+    node: &pg_query::protobuf::Node,
+    cols: &[String],
+    mode: super::binder::decisions::Mode,
+) -> crate::Result<super::binder::decisions::Mode> {
+    use super::binder::Binder;
+    type Way<'w, 'b, 'a> = &'w dyn Fn(&mut Binder<'b, 'a>) -> crate::Result<()>;
+    let ways: [Way<'_, 'b, 'a>; 5] = [
+        &|b| b.analyze_statement(node).map(|_| ()),
+        &|b| {
+            b.unplanned = true;
+            b.analyze_statement(node).map(|_| ())
+        },
+        &|b| {
+            (b.deparse, b.deps) = (true, Some(Vec::new()));
+            b.analyze_statement(node).map(|_| ())
+        },
+        &|b| {
+            query::view_query_in(b, ctx, node, cols.to_vec(), true, 0);
+            Ok(())
+        },
+        &|b| {
+            super::nodetree::view_rule_tree_in(b, node, cols);
+            Ok(())
+        },
+    ];
+    run_ways(ctx, cat, &ways, mode)
+}
+
+/// Each way of binding a definition in turn, with one mode through them all.
+fn run_ways<'b, 'a>(
+    ctx: &'b ExecCtx<'a>,
+    cat: &std::sync::Arc<crate::catalog::Catalog>,
+    ways: &[&dyn Fn(&mut super::binder::Binder<'b, 'a>) -> crate::Result<()>],
+    mode: super::binder::decisions::Mode,
+) -> crate::Result<super::binder::decisions::Mode> {
+    use super::binder::Binder;
+    let mut mode = mode;
+    // (`alone`: an older build's definition may stand beside one nobody can tell the meaning of, or a rule its
+    // statement can't run with. Its own names are asked for all the same.)
+    let reading = crate::catalog::old_defs::reading();
+    let mut left: std::collections::VecDeque<_> = ways.iter().map(|w| (w, false)).collect();
+    let mut lost = None;
+    while let Some((way, alone)) = left.pop_front() {
+        let mut b = Binder::new(ctx, Vec::new());
+        b.following = alone;
+        b.cat = cat.clone();
+        // (No function runs for it: CREATE VIEW plans nothing. Nor is what was said of the text said again.)
+        (b.skip_procs, b.nothing_runs) = (true, true);
+        b.closed_bodies = mode.renames();
+        let (r, m) = ctx.unheard(|| b.with_mode(mode, way));
+        mode = m;
+        if let Err(e) = r {
+            if std::env::var_os("ROLL_SEAL_TRACE").is_some() {
+                eprintln!("a way to bind a definition ended with {}: {}", e.code, e.message);
+            }
+            if e.code == crate::error::code::INTERNAL_ERROR {
+                return Err(e);
+            }
+            if reading && !alone {
+                left.push_front((way, true));
+            }
+            lost.get_or_insert(e);
+        }
+    }
+    // (An older build's definition is kept as it is.)
+    if let super::binder::decisions::Mode::Record(d) = &mode
+        && !crate::catalog::old_defs::reading()
+    {
+        d.storable()?;
+        // (A way may end in an error that is the text's own: a sub-select in a CHECK. But one that isn't there when the
+        // definition is read, a missing right, kept the names after it from being asked for.)
+        if let Some(e) = lost {
+            use super::binder::decisions::take_missed;
+            take_missed();
+            for way in ways {
+                let mut b = Binder::new(ctx, Vec::new());
+                b.cat = cat.clone();
+                (b.skip_procs, b.nothing_runs) = (true, true);
+                let _ = ctx.unheard(|| b.with_mode(d.stored(), way)).0;
+            }
+            if take_missed().is_some() {
+                return Err(e);
+            }
+        }
+    }
+    Ok(mode)
+}
+
+pub(crate) use query::{bind_body, body_every_way, rule_every_way, rule_part_text};
+
+/// A rule's condition and actions as they print, for pg_rewrite's row.
+pub fn rule_parts(ctx: &ExecCtx, r: &crate::catalog::Rule) -> (Option<String>, Vec<String>) {
+    query::rule_parts(ctx, r)
 }
 
 /// `pg_get_ruledef` of a CREATE RULE rule (`make_ruledef`). `None` for actions it can't print.
-pub fn rule_def(ctx: &ExecCtx, r: &crate::catalog::Rule, pretty: bool) -> Option<String> {
-    query::rule_def(ctx, r, pretty)
+pub fn rule_def(ctx: &ExecCtx, r: &crate::catalog::Rule, pretty: bool) -> crate::Result<Option<String>> {
+    known(|| query::rule_def(ctx, r, pretty))
+}
+
+/// What `print` prints of a stored definition; an error when its table has no answer to a question of
+/// the printer's.
+fn known(print: impl FnOnce() -> Option<String>) -> crate::Result<Option<String>> {
+    super::binder::decisions::take_missed();
+    match (print(), super::binder::decisions::take_missed()) {
+        (None, Some(m)) => Err(crate::error::internal(m)),
+        (shown, _) => Ok(shown),
+    }
 }
 
 /// `pg_get_function_sqlbody`: a SQL-standard function body (`RETURN …` / `BEGIN ATOMIC … END`).
-pub fn function_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> Option<String> {
-    query::function_body(ctx, f)
+pub fn function_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> crate::Result<String> {
+    if let Some(why) = untold(ctx, &f.uses) {
+        return Ok(failing_body(&f.body, &why));
+    }
+    if let Ok(Some(shown)) = known(|| query::function_body(ctx, f)) {
+        return Ok(shown);
+    }
+    // (Of a shape the printer doesn't cover, a column that is gone. Not an error: that would stop a dump of the whole database.)
+    let what = format!("the body of function {} can't be printed", f.name);
+    ctx.notice(crate::session::warning(crate::error::code::FEATURE_NOT_SUPPORTED, what.clone()));
+    Ok(failing_body(&f.body, &format!("{what}: this is how it is stored")))
 }
 
 /// `get_json_table`: a JSON_TABLE call's text. `show` renders its expressions; `pretty`, the
@@ -2512,3 +2845,4 @@ fn case_test_under(e: &Expr) -> bool {
         _ => false,
     }
 }
+
