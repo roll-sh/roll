@@ -3432,6 +3432,16 @@ impl Ddl<'_, '_> {
         } else {
             None
         };
+        if schema.is_none()
+            && let Some(first) = self.shadowing(&name)
+        {
+            let what = match self.cat.rowtype_rel(first) {
+                Some((_, false)) => "a relation's row type",
+                _ if first < crate::catalog::FIRST_USER_OID => "a built-in type",
+                _ => "an array type",
+            };
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is {what}")));
+        }
         self.cat
             .type_by_name(schema, &name, self.search_path())
             .ok_or_else(|| {
@@ -3442,9 +3452,48 @@ impl Ddl<'_, '_> {
             })
     }
 
+    /// The type `name` means when the search path finds one there that `Catalog::type_by_name` passes over (a relation's row
+    /// type, an array type, a built-in one) before the type that gives: a command that took it changed, or dropped, another.
+    /// (Until the lookup itself ends there: cand/a375-17.)
+    fn shadowing(&self, name: &str) -> Option<u32> {
+        use crate::catalog::static_rows::{oid_at, rows, text_at};
+        let given = self.cat.type_by_name(None, name, self.search_path())?;
+        for s in self.cat.effective_path(self.search_path()) {
+            if self.cat.type_by_name(Some(s), name, &[]).is_some_and(|o| o == given) {
+                return None;
+            }
+            let builtin = || {
+                let types = rows(system::SysTable::PgType);
+                types.iter().find(|r| oid_at(r, 2) == s && text_at(r, 1) == name).map(|r| oid_at(r, 0))
+            };
+            if let Some(o) = self.cat.type_by_typname(s, name).or_else(|| builtin().filter(|_| s < crate::catalog::FIRST_USER_OID)) {
+                return Some(o);
+            }
+        }
+        None
+    }
+
+    /// `type_named` of a name `shadowing` gave `first` for.
+    fn shadowing_named(&self, first: u32, tn: &pb::TypeName) -> Result<u32> {
+        if tn.array_bounds.is_empty() {
+            return Ok(first);
+        }
+        let array = match self.cat.rowtype_rel(first) {
+            Some((rel, false)) => (self.cat.tables.get(&rel).map(|t| t.array_type())).or_else(|| self.cat.views.get(&rel).map(|v| v.array_type())),
+            _ if first < crate::catalog::FIRST_USER_OID => self.type_name_oid(tn).ok(),
+            _ => None,
+        };
+        array.filter(|o| *o != 0).ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn))))
+    }
+
     /// The type a command on types names: any there is, a shell, a built-in, a row or an array type too. (`type_oid` alone
     /// takes `t[]` for `t`: DROP TYPE t[] dropped t.)
     pub(super) fn type_named(&self, tn: &pb::TypeName) -> Result<u32> {
+        if let [name] = &names(&tn.names)[..]
+            && let Some(first) = self.shadowing(name)
+        {
+            return self.shadowing_named(first, tn);
+        }
         match self.type_oid(&tn.names) {
             Ok(o) if tn.array_bounds.is_empty() => Ok(o),
             Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e),

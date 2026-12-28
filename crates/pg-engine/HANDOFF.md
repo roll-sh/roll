@@ -50457,6 +50457,10 @@ So DROP TYPE of a table's row type is 2BP01 (it was 42704, and nothing at all wi
 en[] by the owner of en were 42501. Golden a375_type_names.
 Open, older: `_t`, the array type of table t by its name, isn't found (42704), here or in a query. COMMENT ON TYPE t[] comments t (next).
 
+**DROP TYPE dropped a type further on in the search path** (agent 375, cand/a375-18, 2026-12-28; DATA LOSS, found by rv-a375-15b). `type_by_name` knows user types only and passes over a schema where the name is a relation's row type, an array type or a built-in one: with a table app.status before an enum public.status, DROP TYPE status CASCADE took
+the enum and the columns that used it, and ALTER TYPE .. DROP ATTRIBUTE another type's data (any relation of the name hides that one). This stops the damage only: `Ddl::type_named` (DROP TYPE and DOMAIN, ALTER EXTENSION) finds the type that is meant, which refuses; `type_oid` (ALTER TYPE .. VALUE, COMMENT) refuses; `Ddl::composite` ends its walk there. Golden a375_shadowed_drops.
+Still the type further on, until cand/a375-17 mends the lookup itself after the keystone: ALTER TYPE and DOMAIN RENAME, OWNER, SET SCHEMA, ALTER DOMAIN's constraints, GRANT, and the type of a new column, argument or cast. `shadowing` and `shadowing_named` go then.
+
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
 CASCADE. A table that is a member has no row type listed beside it here, so letting only its type go says "is not a member"; 18.6 does it.
