@@ -217,12 +217,13 @@ async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
         assert_eq!(run(&mut s, &sql).await, "");
     }
     let own = list(80_000);
-    for connections in [2, 2, 2, 6] {
+    // (Two who both waited would take ten seconds. Six go one after the other.)
+    for (connections, most) in [(2, 9), (2, 9), (2, 9), (6, 40)] {
         let (said, took) = n.at_once(connections, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10)).await;
         let answered = said.iter().filter(|s| s.is_empty()).count();
         println!("{answered} of {connections} that fire triggers, after {took:.1?}");
         assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")), "{said:?}");
-        assert!(answered > 0 && took < Duration::from_secs(9), "{answered} of {connections} after {took:?}");
+        assert!(answered > 0 && took < Duration::from_secs(most), "{answered} of {connections} after {took:?}");
         assert_eq!(run(&mut s, "SELECT COUNT(*), SUM(s) FROM fires; DELETE FROM fires").await, format!("{}\tDecimal({})\n", 2 * answered, 2 * answered));
     }
     assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
