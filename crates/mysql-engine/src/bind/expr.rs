@@ -131,7 +131,11 @@ impl Binder<'_> {
             },
             A::Quantified { op, all, left, query } => {
                 let op = comparison(*op).ok_or_else(|| Error::unsupported("this operator before ANY or ALL"))?;
-                self.quantified(op, *all, left, query, false)?
+                match (op, all) {
+                    // `NOT IN`.
+                    (Compare::Ne, true) => negate(self.quantified(Compare::Eq, false, left, query, true)?, true),
+                    _ => self.quantified(op, *all, left, query, false)?,
+                }
             }
             A::InQuery { expr, query, not } => {
                 let found = self.quantified(Compare::Eq, false, expr, query, *not)?;
@@ -444,7 +448,11 @@ impl Binder<'_> {
 
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
-        let a = self.truth(a)?;
+        let mut a = self.truth(a)?;
+        // `NOT (a IN (SELECT …))` is `NOT IN`.
+        if let ExprKind::Quantified { op: Compare::Eq, all: false, query, words, .. } = &mut a.kind && self.block().subqueries[*query].query.columns[0].ty.kind != Kind::Decimal {
+            *words = plan::Words::Never;
+        }
         Ok(negate(a, true))
     }
 
@@ -687,6 +695,8 @@ impl Binder<'_> {
                 Err(e) => return Err(e),
             });
         }
+        // (A table of its own is made of one.)
+        let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         let (query, columns) = self.subquery(query)?;
         let mut types = columns.iter().map(|c| &c.ty);
         let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
@@ -698,15 +708,16 @@ impl Binder<'_> {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
         let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
+        let indexed = self.block().subqueries[query].query.indexed;
         let words = match &right[..] {
-            [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match self.block().subqueries[query].query.indexed {
-                _ if not => plan::Words::Never,
+            [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match indexed {
+                _ if not || is_union => plan::Words::Never,
                 true => plan::Words::Found,
                 false => plan::Words::Compared,
             },
             _ => plan::Words::Compared,
         };
-        Ok(self.types.quantified(op, all, left, &right, query, words)?)
+        Ok(self.types.quantified(op, all, left, &right, query, words, indexed)?)
     }
 
     /// Bind a query inside this block's expression: its place, and what it answers.

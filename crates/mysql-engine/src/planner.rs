@@ -842,7 +842,8 @@ pub fn is_indexed(f: &From, exprs: &[Expr]) -> bool {
 }
 
 /// `day = integer` of two tables, where an index has the days: MySQL looks the integer up as a day, and one that is none ends a
-/// strict change, whichever row would have been found. (Without an index both are numbers, and nothing is wrong with either.)
+/// strict change, whichever row would have been found. (Without an index both are numbers, and nothing is wrong with either;
+/// nor where the days come first, on the left side of a LEFT JOIN.)
 fn asks_for_days(f: &mut From) {
     let table_of: BTreeMap<usize, usize> = f.items.iter().enumerate().flat_map(|(n, i)| item_slots(i).map(move |s| (s, n))).collect();
     let days: BTreeSet<usize> = f.items.iter().filter_map(|i| if let Item::Table { table, first_slot, hints, .. } = i { Some((table, *first_slot, hints)) } else { None })
@@ -856,18 +857,30 @@ fn asks_for_days(f: &mut From) {
     if days.is_empty() {
         return;
     }
-    for c in f.conditions_mut() {
+    // What each ON of a LEFT JOIN has on its left side.
+    fn lefts(t: &Tree, out: &mut Vec<(BTreeSet<usize>, usize)>) {
+        if let Tree::Join { left, right, kind, on } = t {
+            let (mut items, mut reads) = (Vec::new(), BTreeSet::new());
+            items_and_reads(left, &mut items, &mut reads);
+            let items = if *kind == Join::Left { items.into_iter().collect() } else { BTreeSet::new() };
+            out.push((items, on.len()));
+            crate::walk::deeper(|| lefts(left, out));
+            crate::walk::deeper(|| lefts(right, out));
+        }
+    }
+    let mut first = Vec::new();
+    f.tree.iter().for_each(|t| lefts(t, &mut first));
+    // In the order of `conditions_mut`: those of WHERE, and then each join's.
+    let of_where = f.filter.len();
+    let first: Vec<BTreeSet<usize>> = std::iter::repeat_n(BTreeSet::new(), of_where).chain(first.into_iter().flat_map(|(items, n)| std::iter::repeat_n(items, n))).collect();
+    for (c, first) in f.conditions_mut().into_iter().zip(first) {
         if let ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, a, b, by) = &mut c.kind {
             let is_day = |e: &Expr| matches!(e.kind, ExprKind::Slot(s) if days.contains(&s));
             let is_number = |e: &Expr, day: &Expr| {
                 let here = day.slots().first().and_then(|s| table_of.get(s));
-                e.ty.is_integer() && !matches!(e.kind, ExprKind::Const(_)) && !e.slots().iter().any(|s| table_of.get(s) == here)
+                e.ty.is_integer() && !matches!(e.kind, ExprKind::Const(_)) && !e.slots().iter().any(|s| table_of.get(s) == here) && !here.is_some_and(|i| first.contains(i))
             };
-            by.0.key = match () {
-                _ if is_day(a) && is_number(b, a) => Some(0),
-                _ if is_day(b) && is_number(a, b) => Some(1),
-                _ => None,
-            };
+            by.0.key = [is_day(a) && is_number(b, a), is_day(b) && is_number(a, b)];
         }
     }
 }
