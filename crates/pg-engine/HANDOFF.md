@@ -42529,7 +42529,7 @@ Goldens a365_sets_row_by_row, a365_sets_of_void.
 - **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
 - Those that run statement by statement: the section below.
   DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
-- **Its body gives every column it returns, read or not** (cand/a365-62): one that isn't inlined is a statement of its own (`child_needs` of a `Plan::Context`). The columns nothing read were made NULL, so an error in one was lost and an INSERT wrote its rows. What looks for constants that fail to fold (`fold.rs`) stops at it: it is planned when the function is called, so one never called fails nothing.
+- **Its body gives every column it returns, read or not** (cand/a365-62): one that isn't inlined is a statement of its own (`child_needs` of a `Plan::Context`). The columns nothing read were made NULL, so an error in one was lost and an INSERT wrote its rows. What looks for constants that fail to fold (`fold.rs`) stops at it: it is planned when the function is called, so one never called fails nothing. The failures of its binding stay with it (`Plan::Context::folds`), and the call raises the first that is still in its plan (`binder::planning_error`), when its first row is asked for (`FailedNode`): one a join never reads fails nothing.
 Golden a365_set_functions.
 
 ## Where a PlaceHolderVar over another one is computed (agent 365, cand/a365-71, 2026-12-29)
