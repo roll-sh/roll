@@ -916,10 +916,14 @@ impl Backend for DynamoDb {
         Ok(Confirmed { leases, basis, taken_over, unheld, asked })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<usize> {
         let inc = self.inc();
-        let mut err = None;
+        let (mut err, mut asked, began) = (None, 0, clock::now());
         for (k, e) in leases {
+            if asked > 0 && clock::now() - began >= self.me().timing.piece() {
+                break;
+            }
+            asked += 1;
             let r = self.last_rvn(k, *e).and_then(|rvn| {
                 let Some(rvn) = rvn else { return Ok(Outcome::Refused) };
                 let vals = values(vec![(":t", yes()), (":r", s(token())), (":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e)), (":old", s(rvn))]);
@@ -929,13 +933,17 @@ impl Backend for DynamoDb {
         }
         self.state.lock().rel_due = true;
         self.tell_released();
-        err.map_or(Ok(()), Err)
+        err.map_or(Ok(asked), Err)
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<usize> {
         let inc = self.inc();
-        let mut err = None;
+        let (mut err, mut asked, began) = (None, 0, clock::now());
         for (k, e) in leases {
+            if asked > 0 && clock::now() - began >= self.me().timing.piece() {
+                break;
+            }
+            asked += 1;
             let r = self.last_rvn(k, *e).and_then(|rvn| {
                 let Some(rvn) = rvn else { return Ok(Outcome::Refused) };
                 let vals = values(vec![(":h", s(self.id())), (":inc", s(&inc)), (":e", n(*e)), (":old", s(rvn))]);
@@ -943,7 +951,7 @@ impl Backend for DynamoDb {
             });
             err = self.ended(k, r).err().or(err);
         }
-        err.map_or(Ok(()), Err)
+        err.map_or(Ok(asked), Err)
     }
 
     /// Lease pages are read only when something may have freed a lease (a release, a node gone,

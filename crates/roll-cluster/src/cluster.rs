@@ -109,8 +109,18 @@ struct State {
     singleton_backoff: HashMap<String, Duration>,
     /// Keys being handed off.
     handoffs: HashSet<String>,
+    /// Leases this node no longer holds and hasn't given back yet, with their epochs, and whether they're deleted.
+    giving: std::collections::VecDeque<(String, i64, bool)>,
     /// No held lease's deadline is before this (a lower bound; `None` when nothing's held).
     earliest: Option<Duration>,
+}
+
+impl State {
+    /// The backend has lease `k` back.
+    fn given(&mut self, k: &str) {
+        self.release.remove(k);
+        self.giving.retain(|g| g.0 != k);
+    }
 }
 
 #[derive(Default)]
@@ -486,20 +496,21 @@ impl Inner {
     }
 
     /// Expire leases we held (after they've been dropped locally) so their preferred nodes take
-    /// them. Must be called with `ops` held.
+    /// them: as many as there is time for, the others stay in `release`. Must be called with `ops` held.
     fn release_rows(&self, rows: &[(String, i64)]) {
         let res = self.backend().and_then(|b| b.release(rows));
         let mut st = self.state.lock();
         match res {
-            Ok(_) => {
-                for (k, _) in rows {
-                    st.release.remove(k);
+            Ok(n) => {
+                for (k, _) in &rows[..n.min(rows.len())] {
+                    st.given(k);
                 }
             }
             Err(e) => {
                 tracing::warn!(node = %self.me(), error = %e, keys = rows.len(), "releasing leases failed; they'll be released again or expire");
                 bump(&self.counters.handoff_failures, rows.len());
                 for (k, _) in rows {
+                    st.given(k);
                     st.release.insert(k.clone());
                 }
             }
@@ -669,53 +680,45 @@ impl Inner {
         true
     }
 
-    /// Finish handoffs whose guards are gone (or that timed out): `Lost`, then expire the lease.
-    fn progress_handoffs(&self) -> bool {
+    /// Finish handoffs whose guards are gone (or that timed out): `Lost`, then expire the lease (or delete it, if it was
+    /// given up as idle). A piece of them; whether there are more, and whether some of these could go on at once.
+    fn progress_handoffs(&self) -> (bool, bool) {
         let now = clock::now();
-        let ready = |st: &State| -> Vec<(String, i64)> {
-            st.handoffs
-                .iter()
-                .filter_map(|k| st.held.get(k).map(|h| (k, h)))
-                .filter(|(_, h)| h.handoff.is_some_and(|t| h.tenure.inflight.load(Ordering::Acquire) == 0 || now >= t + self.cfg.handoff_timeout))
-                .map(|(k, h)| (k.clone(), h.epoch))
-                .collect()
-        };
-        let pending = {
+        let ready = |h: &Held| h.handoff.is_some_and(|t| h.tenure.inflight.load(Ordering::Acquire) == 0 || now >= t + self.cfg.handoff_timeout);
+        {
             let st = self.state.lock();
-            if ready(&st).is_empty() {
-                return !st.handoffs.is_empty();
+            if st.giving.is_empty() && !st.handoffs.iter().filter_map(|k| st.held.get(k)).any(ready) {
+                return (!st.handoffs.is_empty(), false);
             }
-            true
-        };
+        }
         let _ops = self.ops.lock();
-        type Rows = Vec<(String, i64)>;
-        let (rows, retired): (Rows, Rows) = {
+        let (rows, retired) = {
             let mut st = self.state.lock();
-            let rows = ready(&st);
-            let mut retired = Vec::new();
-            for (k, _) in &rows {
-                let inflight = st.held.get(k).map_or(0, |h| h.tenure.inflight.load(Ordering::Acquire));
+            // (Those that wait keep their owner until it's their turn.)
+            let room = PIECE.saturating_sub(st.giving.len());
+            let next: Vec<(String, i64)> = st.handoffs.iter().filter_map(|k| st.held.get(k).filter(|h| ready(h)).map(|h| (k.clone(), h.epoch))).take(room).collect();
+            for (k, epoch) in next {
+                let inflight = st.held.get(&k).map_or(0, |h| h.tenure.inflight.load(Ordering::Acquire));
                 bump(&self.counters.handoffs, 1);
                 if inflight > 0 {
                     tracing::warn!(node = %self.me(), key = %k, inflight, "handoff timed out waiting for requests in flight");
                     bump(&self.counters.handoff_failures, 1);
                 }
-                if let Some(h) = self.drop_held(&mut st, k, "handed off")
-                    && h.retire
-                {
-                    retired.push(k.clone());
-                }
+                let retire = self.drop_held(&mut st, &k, "handed off").is_some_and(|h| h.retire);
                 st.release.insert(k.clone());
+                st.giving.push_back((k, epoch, retire));
             }
-            rows.into_iter().partition(|(k, _)| !retired.contains(k))
+            let of = |retire| st.giving.iter().filter(|g| g.2 == retire).map(|g| (g.0.clone(), g.1)).collect::<Vec<_>>();
+            (of(false), of(true))
         };
         if !rows.is_empty() {
             self.release_rows(&rows);
-        }
-        if !retired.is_empty() {
+        } else if !retired.is_empty() {
             self.delete_rows(&retired);
         }
-        pending
+        let st = self.state.lock();
+        let more = !st.giving.is_empty() || st.handoffs.iter().filter_map(|k| st.held.get(k)).any(ready);
+        (more || !st.handoffs.is_empty(), more)
     }
 
     /// Delete leases we held (after they've been dropped locally): nobody takes them until a
@@ -724,15 +727,16 @@ impl Inner {
         let res = self.backend().and_then(|b| b.delete(rows));
         let mut st = self.state.lock();
         match res {
-            Ok(()) => {
-                for (k, _) in rows {
-                    st.release.remove(k);
+            Ok(n) => {
+                for (k, _) in &rows[..n.min(rows.len())] {
+                    st.given(k);
                     tracing::info!(node = %self.me(), key = %k, "gave a lease up");
                 }
             }
             Err(e) => {
                 tracing::warn!(node = %self.me(), error = %e, keys = rows.len(), "deleting leases failed; they're expired instead");
                 for (k, _) in rows {
+                    st.given(k);
                     st.release.insert(k.clone());
                 }
             }
@@ -903,14 +907,14 @@ impl Inner {
             if self.paused() {
                 continue;
             }
-            let handing_off = self.progress_handoffs();
+            let (handing_off, more) = self.progress_handoffs();
             let now = clock::now();
             // (A late node's sweep waits for its renewal.)
             let sweeps = if self.late() { next_renew.max(now + Duration::from_millis(10)) } else { next_sweep };
             let mut next = next_hb.min(next_renew).min(sweeps).min(next_rebalance).min(next_cleanup);
             if handing_off {
                 // Handoffs end on guard drops (which wake us) or on their timeout.
-                next = next.min(now + Duration::from_millis(50));
+                next = if more { now } else { next.min(now + Duration::from_millis(50)) };
             }
             if next > now {
                 std::thread::park_timeout(next - now);
@@ -939,10 +943,11 @@ impl Inner {
         let (rows, busy): (Vec<(String, i64)>, bool) = {
             let mut st = self.state.lock();
             let keys: Vec<String> = st.held.keys().cloned().collect();
-            let (mut rows, mut busy) = (Vec::new(), false);
+            let (mut rows, mut busy) = (st.giving.iter().map(|g| (g.0.clone(), g.1)).collect::<Vec<_>>(), false);
             for k in keys {
                 if let Some(h) = self.drop_held(&mut st, &k, "this node is leaving") {
                     if h.tenure.inflight.load(Ordering::Acquire) == 0 {
+                        st.release.insert(k.clone());
                         rows.push((k, h.epoch));
                     } else {
                         busy = true;
@@ -955,8 +960,18 @@ impl Inner {
             tracing::warn!(node = %self.me(), "a lease write is stuck; leaving without releasing leases (they expire)");
             return;
         }
-        if !rows.is_empty() {
-            self.release_rows(&rows);
+        // (Nothing else is due any more.)
+        for piece in rows.chunks(PIECE) {
+            let mut left = piece;
+            while !left.is_empty() {
+                self.release_rows(left);
+                let st = self.state.lock();
+                let n = left.iter().take_while(|(k, _)| !st.release.contains(k)).count();
+                if n == 0 {
+                    break;
+                }
+                left = &left[n..];
+            }
         }
         let released_all = !busy && self.state.lock().release.is_empty();
         if let Err(e) = self.backend().and_then(|b| b.leave(released_all)) {
@@ -1024,6 +1039,7 @@ impl Cluster {
                 subs: Vec::new(),
                 singleton_backoff: HashMap::new(),
                 handoffs: HashSet::new(),
+                giving: Default::default(),
                 earliest: None,
             }),
             ops: Mutex::new(()),
@@ -1464,7 +1480,11 @@ impl Cluster {
         }
         inner.wake_tick();
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline && !inner.state.lock().held.is_empty() {
+        let done = || {
+            let st = inner.state.lock();
+            st.held.is_empty() && st.giving.is_empty()
+        };
+        while Instant::now() < deadline && !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let left = inner.state.lock().held.len();

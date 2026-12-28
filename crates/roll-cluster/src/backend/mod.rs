@@ -129,10 +129,11 @@ pub trait Backend: Send + Sync + 'static {
     /// ([`Confirmed::asked`]).
     fn acquire(&self, keys: &[String]) -> Result<Confirmed>;
     /// Make leases of ours free at once (same holder and epoch only), so another node may take
-    /// them; nothing is deleted.
-    fn release(&self, leases: &[(String, i64)]) -> Result<()>;
-    /// Delete leases of ours (same holder and epoch only): nobody takes them until asked to.
-    fn delete(&self, leases: &[(String, i64)]) -> Result<()>;
+    /// them; nothing is deleted. How many it got to, in their order: at least one, and no more after [`Timing::piece`].
+    fn release(&self, leases: &[(String, i64)]) -> Result<usize>;
+    /// Delete leases of ours (same holder and epoch only): nobody takes them until asked to. As many as
+    /// [`Backend::release`] would.
+    fn delete(&self, leases: &[(String, i64)]) -> Result<usize>;
     /// The next page (at most `page`) of keys that may be takeable, and whether more pages
     /// follow. The backend keeps the cursor; a round ends when no more pages follow.
     fn sweep(&self, page: usize) -> Result<(Vec<String>, bool)>;

@@ -289,21 +289,33 @@ impl Backend for Postgres {
         Ok(Confirmed { leases, basis, taken_over, unheld, asked })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<usize> {
+        let piece = self.me().timing.piece();
         self.write(Isolation::ReadCommitted, |c| {
+            let (mut n, began) = (0, clock::now());
             for (k, e) in leases {
+                if n > 0 && clock::now() - began >= piece {
+                    break;
+                }
                 c.execute(&self.sql.release, params![k, self.id(), *e])?;
+                n += 1;
             }
-            Ok(())
+            Ok(n)
         })
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<usize> {
+        let piece = self.me().timing.piece();
         self.write(Isolation::ReadCommitted, |c| {
+            let (mut n, began) = (0, clock::now());
             for (k, e) in leases {
+                if n > 0 && clock::now() - began >= piece {
+                    break;
+                }
                 c.execute(&self.sql.delete_lease, params![k, self.id(), *e])?;
+                n += 1;
             }
-            Ok(())
+            Ok(n)
         })
     }
 

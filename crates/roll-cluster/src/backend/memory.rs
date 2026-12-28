@@ -198,7 +198,7 @@ impl Backend for Memory {
         Ok(Confirmed { leases, basis, taken_over, unheld, asked: keys.len() })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<usize> {
         let (id, ..) = self.me();
         let now = clock::now();
         let mut tb = self.store.0.lock();
@@ -208,10 +208,10 @@ impl Backend for Memory {
                 l.released = true;
             }
         }
-        Ok(())
+        Ok(leases.len())
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<usize> {
         let (id, ..) = self.me();
         let mut tb = self.store.0.lock();
         for (k, e) in leases {
@@ -219,7 +219,7 @@ impl Backend for Memory {
                 tb.leases.remove(k);
             }
         }
-        Ok(())
+        Ok(leases.len())
     }
 
     fn sweep(&self, page: usize) -> Result<(Vec<String>, bool)> {
