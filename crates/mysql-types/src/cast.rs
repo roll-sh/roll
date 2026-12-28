@@ -503,7 +503,8 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
                 let s = shown(&to_text(v, t, env), t);
                 env.strict(1292, format!("Truncated incorrect time value: '{s}'"))?;
             }
-            Ok(Some(c))
+            // (A text past the end is the end.)
+            Ok(Some(c).filter(|_| c == x || !t.is_numeric()))
         }
         None if v.is_null() => Ok(None),
         None if matches!(v, Value::Json(_)) => json_is_no_date(env).map(|_| None),
