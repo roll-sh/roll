@@ -42464,6 +42464,15 @@ Golden a365_with_fails.
 - Open: a constant call folded while a PL/pgSQL statement is planned reads the tables as they were before the function's own writes (18.6: after them); it matters to a function marked IMMUTABLE that reads a table.
 Golden a365_set_functions.
 
+## Which partitions a partitionwise join joins (agent 365, cand/a365-73, 2026-12-28)
+
+With `enable_partitionwise_join` on, two ways to rows 18.6 doesn't give, both silent:
+
+- **A view or sub-select among the items.** The child joins are the join tree with each item's partition in its place (`with_items`). For a group of inner joins the tree was walked otherwise than `gather` had walked it: a sub-select's projection with computed columns (or its WHERE over joins) was one item there and several here, so its first table's partition stood for the whole sub-select, and its other tables and conditions were gone. `substitute` looks through what `gather` looks through, and items left over or missing are no partitionwise join.
+- **Items with different partitions.** Which side's unmatched partitions stay was told from the last outer join that names the item. `t RIGHT JOIN (x LEFT JOIN y)` took y for the side that is kept, and x's partitions y doesn't have (a DEFAULT one) were left out. They are matched along the join tree now (`pw_match`): each outer, semi or anti join matches its two sides, each matched before; the rest are inner joins.
+- Open, older: with the setting on, many plans of joins over sub-selects still have other join orders than 18.6's, or partitionwise joins at other places; the rows are the same.
+Golden a365_partitionwise_views.
+
 ## Where a PlaceHolderVar over another one is computed (agent 365, cand/a365-71, 2026-12-29)
 
 - An expression that isn't NULL for NULL, in a sub-select an outer join nulls, is a PlaceHolderVar: computed at the lowest join of what it reads, but not below an outer join of its own sub-select that nulls that (`force` in `outerjoins.rs`' `walk`, its varnullingrels). That was looked at for a table's columns only. Where it read another PlaceHolderVar, a constant or a computed column of a sub-select further in, it was computed where that one is, below the join: `coalesce(y.v, 5)`, y the nullable side of a LEFT JOIN with `1 AS v`, came out NULL. The item it stands for is where the other is evaluated (`phv_eval_at`, `leaves_of`).
