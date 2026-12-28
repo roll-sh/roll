@@ -6,6 +6,8 @@ use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
 use crate::worker::READY;
 use crate::{Limits, MARK};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -277,6 +279,14 @@ struct Nursery {
     /// Taken when it's dropped.
     child: Option<Child>,
     running: Arc<AtomicUsize>,
+    processes: Mutex<Processes>,
+}
+
+/// The processes of a nursery's workers, as it says them.
+#[derive(Default)]
+struct Processes {
+    of: HashMap<u64, u32>,
+    said: Vec<u8>,
 }
 
 impl Nursery {
@@ -291,7 +301,7 @@ impl Nursery {
         // (It has the other end of the socket: rolld wouldn't see the nursery end.)
         drop(command);
         running.fetch_add(1, Ordering::Relaxed);
-        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running };
+        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running, processes: Mutex::default() };
         nursery.orders.set_read_timeout(Some(READY_IN))?;
         let said = line(&nursery.orders).map_err(|e| io::Error::other(format!("it wasn't ready within {} s ({e})", READY_IN.as_secs())))?;
         match said.as_str() {
@@ -309,7 +319,16 @@ impl Nursery {
         let (orders, theirs) = pair(Duration::from_millis(200))?;
         control::send(&self.orders, Order::Fork { id }, Some(theirs.as_fd()))?;
         self.running.fetch_add(1, Ordering::Relaxed);
-        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None })
+        // (So that what it says is never too much for its socket.)
+        drop(self.hear());
+        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, worked: Mutex::new(None) })
+    }
+
+    fn hear(&self) -> parking_lot::MutexGuard<'_, Processes> {
+        let mut p = self.processes.lock();
+        let more = control::processes(&self.orders, &mut p.said);
+        p.of.extend(more);
+        p
     }
 }
 
@@ -352,9 +371,29 @@ pub(crate) struct Worker {
     nursery: Arc<Nursery>,
     dead: AtomicBool,
     slot: Option<Hold>,
+    /// Its process, and how much of its processor time is counted, in microseconds, once somebody looked. The process's number is its
+    /// own while this is held and it isn't `dead`.
+    worked: Mutex<Option<(u32, u64)>>,
 }
 
 impl Worker {
+    /// Its processor time since the last look, in microseconds, of all that runs in it: the kernel's word, not its own. (Also of one
+    /// that crashed: it's reaped only when it's told to end.) Its start isn't in it: that belongs to the wake.
+    pub fn worked(&self) -> u64 {
+        let mut counted = self.worked.lock();
+        if self.dead() {
+            return 0;
+        }
+        if counted.is_none() {
+            let pid = self.nursery.hear().of.get(&self.id).copied();
+            *counted = pid.map(|pid| (pid, control::start(&self.orders).unwrap_or(0)));
+        }
+        let Some((pid, before)) = &mut *counted else { return 0 };
+        let more = processor_us(*pid).map_or(0, |now| now.saturating_sub(*before));
+        *before += more;
+        more
+    }
+
     pub fn order(&self, order: Order, socket: Option<BorrowedFd<'_>>) -> io::Result<()> {
         control::send(&self.orders, order, socket).inspect_err(|_| self.kill())
     }
@@ -369,13 +408,17 @@ impl Worker {
 
     /// End it, now. Nothing it says counts any more.
     pub fn kill(&self) {
+        let counted = self.worked.lock();
         if self.dead.swap(true, Ordering::Relaxed) {
             return;
         }
+        drop(counted);
+        self.nursery.hear().of.remove(&self.id);
         // (It says something only if it couldn't begin.)
         if self.orders.set_nonblocking(true).is_ok()
             && let Ok(why) = line(&self.orders)
             && !why.is_empty()
+            && !why.starts_with('\0')
         {
             tracing::error!(why, "a worker of SQLite's ended before it began");
         }
@@ -389,6 +432,20 @@ impl Worker {
     pub fn dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
     }
+}
+
+/// The processor time that process `pid` has had, in microseconds.
+#[cfg(target_os = "linux")]
+fn processor_us(pid: u32) -> Option<u64> {
+    let (mut clock, mut t) = (0, libc::timespec { tv_sec: 0, tv_nsec: 0 });
+    let read = unsafe { libc::clock_getcpuclockid(pid as libc::pid_t, &mut clock) == 0 && libc::clock_gettime(clock, &mut t) == 0 };
+    read.then_some(t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000)
+}
+
+/// Development only.
+#[cfg(not(target_os = "linux"))]
+fn processor_us(_: u32) -> Option<u64> {
+    None
 }
 
 impl Drop for Worker {

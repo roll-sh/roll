@@ -354,7 +354,8 @@ and no such limit by address, for any product's HTTP.
 
 A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
 the answer may take, that commits for a read-only request, or that doesn't stop. What it says a request cost is
-billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. It can make no thread,
+billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. Its working time it isn't asked: rolld has it
+from the kernel, by the clock of the worker's process, whose number the nursery says (that one never runs a tenant's SQL). It can make no thread,
 process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
 An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
 256 MiB, its schema beyond).

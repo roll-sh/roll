@@ -63,6 +63,9 @@ fn probe(what: &str) -> String {
             let rows = [1u8, 0, 0, 0, 0].repeat(12_000);
             if (0..2000).all(|_| say(&[5, 0], &rows)) { "sent" } else { "stopped" }.into()
         }
+        "spin" => loop {
+            std::hint::spin_loop();
+        },
         // It ends its request itself, and says what that cost: 2^64 - 1 rows read, and as many written.
         "bill" => {
             let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0];
@@ -239,6 +242,59 @@ async fn a_worker_cannot_write_its_own_bill() {
     let r = run(&mut c, "SELECT roll_probe('bill')").await.map(|_| ());
     println!("bill: {r:?}; {} rows", billed.load(Relaxed));
     assert!(billed.load(Relaxed) < 20_000_000_000, "{}", billed.load(Relaxed));
+}
+
+/// What a statement works for counts, however few rows it reads, also when it's stopped or its client leaves. What it waits for doesn't.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn working_time_is_counted_and_waiting_is_not() {
+    let _turn = TURN.lock().await;
+    let used = Arc::new(std::sync::Mutex::new((0, 0)));
+    let sum = used.clone();
+    let db = Db::open(&pool(|_| {}), common::database().await, move |u| {
+        let mut s = sum.lock().unwrap();
+        *s = (s.0 + u.work_us / 1000, s.1 + u.rows_read);
+    })
+    .unwrap();
+    // (Milliseconds of work, and rows, since the last time.)
+    let since = || std::mem::take(&mut *used.lock().unwrap());
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "SELECT 1").await.unwrap();
+    let first = since();
+    println!("the first statement of a worker: {first:?}");
+    assert!(first.0 < 40, "its start counts: {} ms", first.0);
+    run(&mut c, "CREATE TABLE t(a)").await.unwrap();
+    since();
+
+    let long = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(replace(hex(randomblob(1000000)), '0', 'ab'))) FROM s";
+    let began = std::time::Instant::now();
+    run(&mut c, long).await.unwrap();
+    let (took, (worked, rows)) = (began.elapsed().as_millis() as u64, since());
+    println!("a long function over few rows: {took} ms, worked {worked} ms, {rows} rows");
+    assert!(worked >= 100 && worked <= took + 50 && rows < 1000, "{worked} of {took} ms, {rows} rows");
+
+    let stopped = c.execute(Statement::new("SELECT roll_probe('spin')", vec![]), Bounds { time_ms: 300, ..BOUNDS }).await;
+    let (worked, _) = since();
+    println!("one that was ended: worked {worked} ms");
+    assert!(stopped.is_err() && worked >= 300, "{worked} ms");
+
+    let mut leaves = db.connect().await.unwrap();
+    let endless = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT count(*) FROM s";
+    let _ = tokio::time::timeout(Duration::from_millis(600), run(&mut leaves, endless)).await;
+    drop(leaves);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (worked, rows) = since();
+    println!("one whose client left: worked {worked} ms, {rows} rows");
+    assert!(worked >= 100 && rows == 0, "{worked} ms, {rows} rows");
+
+    let (mut writes, mut waits) = (db.connect().await.unwrap(), db.connect().await.unwrap());
+    run(&mut writes, "BEGIN IMMEDIATE").await.unwrap();
+    since();
+    let began = std::time::Instant::now();
+    assert!(run(&mut waits, "INSERT INTO t VALUES (1)").await.is_err(), "the lock is another's");
+    let (took, (worked, _)) = (began.elapsed().as_millis() as u64, since());
+    println!("one that waited: {took} ms, worked {worked} ms");
+    assert!(took >= 1000 && worked < took / 5, "{worked} of {took} ms");
 }
 
 /// Nor the node's threads.
