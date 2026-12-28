@@ -1966,6 +1966,10 @@ impl Ddl<'_, '_> {
             // (Of a partition made or attached, the parent's owner has the say.)
             if attach && !attaching {
                 self.require_schema_create(part.schema)?;
+                // (DefineIndex' check_not_in_use, which ALTER TABLE .. ADD CONSTRAINT turns off.)
+                if pcon.is_none() {
+                    self.not_in_use(part.oid, "CREATE INDEX", &part.name)?;
+                }
             }
             let primary = pix.primary;
             // DefineIndex on the partition: one primary key, and on a partitioned

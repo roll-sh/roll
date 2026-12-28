@@ -6955,7 +6955,8 @@ impl Ddl<'_, '_> {
                         "cannot change inheritance of a partition",
                     ));
                 }
-                if t.partkey.is_some() {
+                // (ATPrepAddInherit's: NO INHERIT looks for the parent.)
+                if t.partkey.is_some() && A::try_from(cmd.subtype) == Ok(A::AtAddInherit) {
                     return Err(Error::new(
                         code::WRONG_OBJECT_TYPE,
                         "cannot change inheritance of partitioned table",
