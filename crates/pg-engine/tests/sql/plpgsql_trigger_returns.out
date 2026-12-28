@@ -1,0 +1,214 @@
+> CREATE DOMAIN trg_pos AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE trg_plain (a int, b varchar(4), c text[])
+-- CREATE TABLE
+
+> CREATE TABLE trg_lost (x int, a int, y text, b varchar(4), c text[])
+-- CREATE TABLE
+
+> ALTER TABLE trg_lost DROP COLUMN x, DROP COLUMN y
+-- ALTER TABLE
+
+> CREATE TABLE trg_domain (a trg_pos, b varchar(4), c text[])
+-- CREATE TABLE
+
+> CREATE TYPE trg_same AS (a int, b varchar(4), c text[])
+-- CREATE TYPE
+
+> CREATE TYPE trg_wide AS (a int, b varchar(9), c text[])
+-- CREATE TYPE
+
+> DO $$
+> DECLARE t text; body text; o text; d text; at text;
+> BEGIN
+>   FOREACH body IN ARRAY ARRAY[
+>     'BEGIN RETURN ROW(7, ''row''::varchar(4), ''{r}''::text[]); END',
+>     'BEGIN RETURN ROW(''x''::text, ''row''::varchar(4), ''{r}''::text[]); END',
+>     'BEGIN RETURN ROW(7::bigint, ''row''::varchar(4), ''{r}''::text[]); END',
+>     'BEGIN RETURN ROW(7, ''much too long''::text, ''{r}''::text[]); END',
+>     'BEGIN RETURN ROW(7, ''row''::varchar(4), ''{1}''::int[]); END',
+>     'BEGIN RETURN ROW(7, ''row''::varchar(4)); END',
+>     'DECLARE r trg_same; BEGIN r := ROW(7, ''same'', NULL); RETURN r; END',
+>     'DECLARE r trg_wide; BEGIN r := ROW(7, ''too long'', NULL); RETURN r; END',
+>     'DECLARE r trg_domain; BEGIN r := ROW(7, ''dom'', NULL); RETURN r; END',
+>     'DECLARE r record; BEGIN SELECT 7, ''longer''::text, NULL::text[] INTO r; RETURN r; END',
+>     'DECLARE r record; BEGIN r := NEW; r.b := ''rec''; RETURN r; END',
+>     'DECLARE r record; BEGIN SELECT NEW.* INTO r; RETURN r; END',
+>     'BEGIN RETURN 5; END',
+>     'BEGIN RETURN NULL::int; END',
+>     'BEGIN RETURN ARRAY[NEW]; END']
+>   LOOP
+>     RAISE NOTICE '%', body;
+>     EXECUTE format('CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS %L', body);
+>     FOREACH t IN ARRAY ARRAY['trg_plain', 'trg_lost', 'trg_domain'] LOOP
+>       EXECUTE format('CREATE TRIGGER t BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION trg_f()', t);
+>       BEGIN
+>         o := NULL;
+>         EXECUTE format('INSERT INTO %s VALUES (1, ''new'', ''{n}'') RETURNING (a, b, c)::text', t) INTO o;
+>         RAISE NOTICE '  %: %', t, o;
+>       EXCEPTION WHEN OTHERS THEN
+>         GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, at = PG_EXCEPTION_CONTEXT;
+>         RAISE NOTICE '  %: % % [%] %', t, SQLSTATE, SQLERRM, d, split_part(at, E'\n', 1);
+>       END;
+>       EXECUTE format('DROP TRIGGER t ON %s', t);
+>     END LOOP;
+>     DROP FUNCTION trg_f();
+>   END LOOP;
+> END $$
+NOTICE 00000: BEGIN RETURN ROW(7, 'row'::varchar(4), '{r}'::text[]); END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: (7,row,{r})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_lost: (7,row,{r})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: BEGIN RETURN ROW('x'::text, 'row'::varchar(4), '{r}'::text[]); END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type integer in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type integer in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: BEGIN RETURN ROW(7::bigint, 'row'::varchar(4), '{r}'::text[]); END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type bigint does not match expected type integer in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type bigint does not match expected type integer in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type bigint does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: BEGIN RETURN ROW(7, 'much too long'::text, '{r}'::text[]); END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type character varying(4) in column "b" (position 2).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type character varying(4) in column "b" (position 2).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: BEGIN RETURN ROW(7, 'row'::varchar(4), '{1}'::int[]); END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer[] does not match expected type text[] in column "c" (position 3).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type integer[] does not match expected type text[] in column "c" (position 3).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: BEGIN RETURN ROW(7, 'row'::varchar(4)); END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Number of returned columns (2) does not match expected column count (3).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Number of returned columns (2) does not match expected column count (3).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: DECLARE r trg_same; BEGIN r := ROW(7, 'same', NULL); RETURN r; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: (7,same,)
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_lost: (7,same,)
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: DECLARE r trg_wide; BEGIN r := ROW(7, 'too long', NULL); RETURN r; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type character varying(9) does not match expected type character varying(4) in column "b" (position 2).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type character varying(9) does not match expected type character varying(4) in column "b" (position 2).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: DECLARE r trg_domain; BEGIN r := ROW(7, 'dom', NULL); RETURN r; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type trg_pos does not match expected type integer in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type trg_pos does not match expected type integer in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: (7,dom,)
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000: DECLARE r record; BEGIN SELECT 7, 'longer'::text, NULL::text[] INTO r; RETURN r; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type character varying(4) in column "b" (position 2).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 returned row structure does not match the structure of the triggering table [Returned type text does not match expected type character varying(4) in column "b" (position 2).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 returned row structure does not match the structure of the triggering table [Returned type integer does not match expected type trg_pos in column "a" (position 1).] PL/pgSQL function trg_f() during function exit
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: DECLARE r record; BEGIN r := NEW; r.b := 'rec'; RETURN r; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: (1,rec,{n})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_lost: (1,rec,{n})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_domain: (1,rec,{n})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000: DECLARE r record; BEGIN SELECT NEW.* INTO r; RETURN r; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: (1,new,{n})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_lost: (1,new,{n})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_domain: (1,new,{n})
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000: BEGIN RETURN 5; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 cannot return non-composite value from function returning composite type [] PL/pgSQL function trg_f() line 1 at RETURN
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 cannot return non-composite value from function returning composite type [] PL/pgSQL function trg_f() line 1 at RETURN
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 cannot return non-composite value from function returning composite type [] PL/pgSQL function trg_f() line 1 at RETURN
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000: BEGIN RETURN NULL::int; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_lost: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000:   trg_domain: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 28 at RAISE
+NOTICE 00000: BEGIN RETURN ARRAY[NEW]; END
+CONTEXT: PL/pgSQL function inline_code_block line 21 at RAISE
+NOTICE 00000:   trg_plain: 42804 cannot return non-composite value from function returning composite type [] PL/pgSQL function trg_f() line 1 at RETURN
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_lost: 42804 cannot return non-composite value from function returning composite type [] PL/pgSQL function trg_f() line 1 at RETURN
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+NOTICE 00000:   trg_domain: 42804 cannot return non-composite value from function returning composite type [] PL/pgSQL function trg_f() line 1 at RETURN
+CONTEXT: PL/pgSQL function inline_code_block line 31 at RAISE
+-- DO
+
+> CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('x'::text, 5); END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t AFTER INSERT ON trg_plain FOR EACH ROW EXECUTE FUNCTION trg_f()
+-- CREATE TRIGGER
+
+> INSERT INTO trg_plain VALUES (1, 'new', '{n}')
+ERROR 42804: returned row structure does not match the structure of the triggering table
+DETAIL: Returned type text does not match expected type integer in column "a" (position 1).
+CONTEXT: PL/pgSQL function trg_f() during function exit
+
+> DROP TRIGGER t ON trg_plain
+-- DROP TRIGGER
+
+> CREATE TRIGGER t BEFORE INSERT ON trg_plain FOR EACH STATEMENT EXECUTE FUNCTION trg_f()
+-- CREATE TRIGGER
+
+> INSERT INTO trg_plain VALUES (1, 'new', '{n}') RETURNING *
+a:int4 | b:varchar | c:text[]
+1 | new | {n}
+-- INSERT 0 1
+
+> DROP TABLE trg_plain, trg_lost, trg_domain
+-- DROP TABLE
+
+> DROP FUNCTION trg_f()
+-- DROP FUNCTION
+
+> DROP TYPE trg_same, trg_wide
+-- DROP TYPE
+
+> DROP DOMAIN trg_pos
+-- DROP DOMAIN
+

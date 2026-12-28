@@ -3701,6 +3701,7 @@ impl Binder<'_, '_> {
                 };
                 let ty = args[i].1.clone();
                 let DataType::Row(fields) = &ty else { break };
+                let domains = self.cat.row_field_domains(fields);
                 for (f, (name, fty)) in fields.iter().enumerate() {
                     let e = self.lift(
                         lvl,
@@ -3711,7 +3712,7 @@ impl Binder<'_, '_> {
                         expr: e,
                         table: 0,
                         attnum: 0,
-                        domain: None,
+                        domain: domains.as_ref().and_then(|d| d.get(f).copied().flatten()),
                     });
                 }
                 return Ok(out);
