@@ -40,6 +40,11 @@ use crate::agents::error;
 use crate::agents::store::{self as mirror, MachineRow};
 use agent_proto::automation::{Notice, NoticeLevel};
 use agent_proto::{CodeGrant, Command, ErrorCode, MachineLifetime, Reply, SandboxStatus};
+use std::time::Duration;
+
+/// How long an HTTP request waits for its sandbox to wake: with what it does then, less than the
+/// proxy in front of roll waits for an answer (about 120 s on roll cloud).
+const REQUEST_WAKE: Duration = Duration::from_secs(75);
 
 impl Code {
     /// How long a sandbox stays up with nothing going on: its lifetime's when it goes then, else its
@@ -148,7 +153,7 @@ impl Code {
     pub(crate) async fn machine_command_capped(&self, m: &MachineRow, id: String, by: String, command: Command, grant: Option<CodeGrant>, ceiling: Option<agent_proto::RuntimeMode>) -> Reply {
         if m.sandbox.is_some()
             && self.sandboxes.backend.is_some()
-            && let Some(reply) = self.wake(m).await
+            && let Some(reply) = self.wake(m, self.config.sandboxes.wake_timeout).await
         {
             return reply;
         }
@@ -159,9 +164,19 @@ impl Code {
     /// Wake an asleep sandbox for a stream to the pool it hosts (`tunnel.rs`), waiting for its link
     /// as a command would.
     pub(crate) async fn wake_for_stream(&self, m: &MachineRow) -> Result<(), String> {
+        self.wake_within(m, self.config.sandboxes.wake_timeout).await
+    }
+
+    /// [`Self::wake_for_stream`] for an HTTP request, answered before the proxy in front of roll
+    /// gives up on it ([`REQUEST_WAKE`]). The sandbox goes on waking: asked again, it's likely up.
+    pub(crate) async fn wake_for_request(&self, m: &MachineRow) -> Result<(), String> {
+        self.wake_within(m, self.config.sandboxes.wake_timeout.min(REQUEST_WAKE)).await
+    }
+
+    async fn wake_within(&self, m: &MachineRow, within: Duration) -> Result<(), String> {
         if m.sandbox.is_some()
             && self.sandboxes.backend.is_some()
-            && let Some(Reply::Error(e)) = self.wake(m).await
+            && let Some(Reply::Error(e)) = self.wake(m, within).await
         {
             // Who waits here sends no command of its own: it just tries again.
             return Err(e.message.trim_end_matches(SEND_AGAIN).to_string());
@@ -171,7 +186,7 @@ impl Code {
 
     /// Make sure a sandbox machine is up for a command: at once when it runs and is connected;
     /// else set it running and wait for its daemon's link. `Some` is the reply to give instead.
-    async fn wake(&self, m: &MachineRow) -> Option<Reply> {
+    async fn wake(&self, m: &MachineRow, wait: Duration) -> Option<Reply> {
         let offline = |why: &str| Some(error(ErrorCode::MachineOffline, why));
         // Noted before the desired state is read (the module doc's race).
         self.agents.touch(&m.id);
@@ -225,7 +240,6 @@ impl Code {
             }
             self.sandboxes.stopped_links.lock().remove(&s.machine_id).flatten()
         };
-        let wait = self.config.sandboxes.wake_timeout;
         if self.agents.linked(&m.id, stale, tokio::time::Instant::now() + wait).await {
             return None;
         }

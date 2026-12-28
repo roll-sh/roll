@@ -54,7 +54,7 @@ export function OwnerPanels({
       {manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
       <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
       {manage && <AccessTokens owner={owner} reload={tokensTick} />}
-      {manage && <GithubActions owner={owner} onAvailable={onActions} />}
+      {manage && <GithubActions owner={owner} repos={repos} onAvailable={onActions} />}
       {manage && <OwnerRunners owner={owner} />}
       <div id="review-apps" className="scroll-mt-36">
         <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />

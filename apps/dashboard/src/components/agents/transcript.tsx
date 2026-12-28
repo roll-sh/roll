@@ -9,6 +9,7 @@
  */
 
 import { useReducedMotion } from "@roll/brand";
+import { saidFrom } from "@/lib/here";
 import { copyOrSay } from "@/lib/notice";
 import {
   ArrowRight,
@@ -202,7 +203,7 @@ function RunHeader({ run, providers, work, ctx }: { run: Run; providers?: readon
       <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-0.5 px-1 text-[12px] text-muted tabular-nums">
         {!run.idle_compaction && (
           <span className="flex min-w-0 max-w-full items-center gap-2 text-[13px] font-medium tracking-[-0.01em] text-fg" title={model?.name ?? run.model ?? name}>
-            <ProviderLogo provider={{ id: run.provider, name }} colored />
+            <ProviderLogo provider={{ id: run.provider, name }} />
             <span className="truncate">{model?.short_name ?? model?.name ?? run.model ?? name}</span>
           </span>
         )}
@@ -386,8 +387,9 @@ function UserMessage({ run, steers, editFrom }: { run: Run; steers: readonly str
   const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
   useEscapeLayer(confirming, () => setConfirming(false));
-  const long = run.prompt.length > 600 || run.prompt.split("\n").length > 8;
-  const files = placedFiles(run.prompt, run.attachments);
+  const { text: prompt, from } = saidFrom(run.prompt);
+  const long = prompt.length > 600 || prompt.split("\n").length > 8;
+  const files = placedFiles(prompt, run.attachments);
   // Show full message / Show less: the text's height eases between the two.
   const text = useRef<HTMLParagraphElement>(null);
   useHeightGlide(text, String(open));
@@ -399,7 +401,7 @@ function UserMessage({ run, steers, editFrom }: { run: Run; steers: readonly str
           ref={text}
           className={`text-[14px] leading-[1.55] wrap-anywhere whitespace-pre-wrap ${long ? "overflow-hidden" : ""} ${long && !open ? "max-h-44 [mask-image:linear-gradient(to_bottom,black_70%,transparent)]" : ""}`}
         >
-          <PromptWithFiles text={run.prompt} files={files} />
+          <PromptWithFiles text={prompt} files={files} />
         </p>
         {long && (
           <button onClick={() => setOpen((o) => !o)} className="mt-1 text-[12px] text-muted hover:text-fg">
@@ -435,7 +437,12 @@ function UserMessage({ run, steers, editFrom }: { run: Run; steers: readonly str
             <time className="mr-1 tabular-nums">
               <LocalTime at={run.requested_at} format={clock} />
             </time>
-            {run.prompt && <CopyButton text={promptWithNames(run.prompt, run.attachments)} label="Copy the message" />}
+            {from?.what && (
+              <span className="mr-1 max-w-64 truncate" title={`It was told: ${from.name}, ${from.what}`}>
+                Knows {from.name}
+              </span>
+            )}
+            {prompt && <CopyButton text={promptWithNames(prompt, run.attachments)} label="Copy the message" />}
             {editFrom && (
               <MetaButton onClick={() => setConfirming(true)} label="Edit from here">
                 <Pencil className="size-3.5" />

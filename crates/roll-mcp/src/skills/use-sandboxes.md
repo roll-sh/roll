@@ -59,6 +59,10 @@ Get code there by cloning it on the sandbox. If the user's changes aren't pushed
 
 - **137**: it was killed, most often out of memory. Use a larger size, or fewer jobs at once.
 - **124**: it ran past its time limit. Give it a longer one only if it was getting somewhere.
+- **"Update it"**: the sandbox is older than its commands. `roll sandbox update <name>` or
+  `agents_update_sandbox` keeps its files and ends what runs on it. Do that to your own, and ask
+  about one that isn't yours.
+- **Still waking up**: ask again in a moment. It goes on starting by itself.
 - After `roll sandbox run` fails, the sandbox is kept asleep for an hour. Look inside with
   `roll sandbox exec <name> -- <command>`, then delete it.
 - A test that fails there may fail without your change too. Compare before you blame it.

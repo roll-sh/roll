@@ -228,11 +228,11 @@ export function ModelPicker({
           <span className="flex shrink-0 -space-x-1" aria-hidden>
             {[...new Set(many.map((c) => c.provider))].slice(0, 3).map((id) => {
               const p = providers.find((x) => x.id === id);
-              return p ? <ProviderLogo key={id} provider={p} colored className="size-4 rounded-full bg-panel" /> : null;
+              return p ? <ProviderLogo key={id} provider={p} className="size-4 rounded-full bg-panel" /> : null;
             })}
           </span>
         ) : (
-          info && <ProviderLogo provider={info} colored={!!composer} className={composer ? "size-4" : "size-3.5"} />
+          info && <ProviderLogo provider={info} className={composer ? "size-4" : "size-3.5"} />
         )}
         <span className={cn("max-w-48 min-w-0 truncate", launcher?.singleLine && (many || info) && "@max-[27rem]/composer:hidden")}>
           {launcher && !launcher.singleLine && many ? `${many.length} models` : label}
@@ -704,7 +704,7 @@ function Sidebar({ tabs, tab, providers, rail, searching, onSelect, onFocusSearc
       {tabs.includes("favorites") && button("favorites", "Favorites", <Star className={rail ? "size-5 fill-current" : "size-3.5"} />)}
       {tabs.includes("recent") && button("recent", "Recent", <Clock className={rail ? "size-5" : "size-3.5"} />)}
       {lead > 0 && <div className={cn("h-px shrink-0 bg-line", rail ? "my-0.5" : "mx-2 my-1")} aria-hidden />}
-      {providers.map((p) => button({ provider: p.id }, p.name, <ProviderLogo provider={p} colored={rail} className={rail ? "size-5" : "size-3.5"} />, status(p)))}
+      {providers.map((p) => button({ provider: p.id }, p.name, <ProviderLogo provider={p} className={rail ? "size-5" : "size-3.5"} />, status(p)))}
     </div>
   );
 }
@@ -745,7 +745,7 @@ function ModelRow({
       aria-selected={selected}
       title={why ? `${provider.name}: ${why}` : limit === "Limit reached" ? (usageSummary(provider, Date.now()) ?? undefined) : undefined}
     >
-      {mixed && <span className="shrink-0 text-muted"><ProviderLogo provider={provider} colored={rail} className={rail ? "size-4" : "size-3.5"} /></span>}
+      {mixed && <span className="shrink-0 text-muted"><ProviderLogo provider={provider} className={rail ? "size-4" : "size-3.5"} /></span>}
       <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
         {/* The name keeps its room; a "via" tag gives way first. */}
         <span className="flex min-w-0 max-w-full items-center gap-2 leading-snug">

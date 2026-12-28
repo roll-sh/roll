@@ -24,6 +24,17 @@ It finds Claude Code, Cursor, VS Code and Codex, and adds roll to each with OAut
 server already named `roll` is left alone. `--client cursor` (repeat it) picks some. For Claude
 Code it also adds the rule in [Claude Code](#claude-code) to `~/.claude/settings.json`.
 
+## Agents that use the terminal
+
+```sh
+roll skill install
+```
+
+It puts roll's skill (what's at https://roll.sh/SKILL.md) in `~/.claude/skills` for Claude Code and
+in `~/.agents/skills` for Codex, Cursor and VS Code, so their sessions know roll's commands and when
+to use a sandbox. Run it again after updating roll. It leaves another skill called `roll` alone.
+`roll skill show` prints it.
+
 ## One client
 
 `roll mcp config <client>` prints that client's config. `<client>` is `claude-code` (the default),

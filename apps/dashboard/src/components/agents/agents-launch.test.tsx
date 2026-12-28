@@ -140,7 +140,7 @@ describe("launching from the surface", () => {
   it("\"New agent\" or ⌘⇧O opens the launcher over the canvas; Enter opens the new thread and closes it", async () => {
     const h = surface();
     await userEvent.keyboard("{Meta>}{Shift>}o{/Shift}{/Meta}");
-    expect(agentsSurface.get()).toEqual({ open: true, view: { kind: "new" } });
+    expect(agentsSurface.get()).toMatchObject({ open: true, view: { kind: "new" } });
     const page = screen.getByRole("main");
     // The canvas stays under it.
     expect(within(page).getByLabelText("Agents canvas")).toBeInTheDocument();

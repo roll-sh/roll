@@ -15,6 +15,12 @@ export interface CanvasFolds {
   drill?: (project: string) => void;
   /** The project whose space the canvas is, if it is one. */
   drilled?: string | null;
+  /** Only this machine and what's on it. */
+  enter?: (machine: string) => void;
+  /** The machine the canvas is, if it is one. */
+  entered?: string;
+  /** Machines have no cards here: a project's card says which one it's on. */
+  loose?: boolean;
 }
 
 const Ctx = createContext<CanvasFolds>({ folded: new Map(), toggle: () => {} });

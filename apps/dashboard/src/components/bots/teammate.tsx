@@ -5,6 +5,7 @@ import { Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode 
 import { useKept } from "@/components/agents/ui/kept";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Link } from "@/components/link";
+import { useHere } from "@/lib/use-here";
 import { sameHome, viewerBots, type BotRow, type SessionSummary } from "@/lib/bots-api";
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
@@ -412,6 +413,10 @@ export function Conversation({ bot: b, ctx, c, form, landing, onAccess }: { bot:
   const going = c.going;
   const label = c.question ? `Reply to ${b.display_name}` : `Message ${b.display_name}`;
   const placeholder = off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : (c.pause ?? (going && !c.question ? "Tell it something while it works" : label));
+  // Beside a page, it's told which one; as its own page, there's none. Left out of this page's messages once dismissed.
+  const page = useHere();
+  const [unsaid, setUnsaid] = useState<string | null>(null);
+  const here = form === "dock" && page && page.href !== unsaid ? page : null;
   const plan = chat && going ? planOf(chat) : [];
   const column = form === "page" ? "max-w-[960px] px-4 sm:px-6" : "px-4";
   const ctxChat: ChatContext | null = chat
@@ -484,7 +489,9 @@ export function Conversation({ bot: b, ctx, c, form, landing, onAccess }: { bot:
           draft={b.id}
           placeholder={placeholder}
           disabled={off || !chat || !!c.pause}
-          onSend={(m) => c.send(m)}
+          here={here}
+          onForget={() => setUnsaid(page?.href ?? null)}
+          onSend={(m) => c.send(m, null, here)}
           stopping={c.stopping}
           onStop={() => void c.stop().catch(() => null)}
         />
