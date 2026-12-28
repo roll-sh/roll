@@ -721,8 +721,16 @@ two products only once there are prices.
 - **Waking** a database with one write is 3 PUTs today, $15 per million (`tenant-log` is to bring that
   to 1, and a wake that only reads to none). It isn't charged. One woken every minute of a month
   costs $0.66, which is why a free database needs a limit on wakes before it's offered.
-- **What decides it.** Usage counts `commits` and `wakes` beside rows, by database and day, so that the
+- **What decides it.** Usage counts `commits`, `wakes` and working time (`work_ms`) beside rows, by database and day, so that the
   prices can be set on real numbers: a price for each commit or wake, or rows only.
+- **Working time is counted and has no price**, as nothing has one yet. It is the processor time that a database's statements had on
+  roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
+  client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
+  merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
+  aren't in it.
+- **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
+  minute. And rows of a request whose client left before its end are counted nowhere, only its working time: without a price
+  for that, whoever reads a hundred million rows and leaves just before the answer pays nothing.
 - **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
   million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
   block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in
