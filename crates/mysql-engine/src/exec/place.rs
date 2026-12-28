@@ -5,22 +5,21 @@
 //! a larger place that is kept for it, and is parsed and runs in that ([`crate::session::Anew`]). So nobody waits for
 //! memory while they hold some, and whoever fits by themselves is served however many come at once. What has no text of
 //! its own (SET, DO, a procedure's statements) goes back to where it began and keeps its tree. One that can't begin again
-//! waits a while where it is, off the worker threads.
+//! waits a while where it is, off the worker threads. Who waits, for how much, and who goes when they wait for each other is
+//! [`budget::line`]'s.
 
 use super::turns::{self, Placed, Turns};
 use crate::api::Killer;
-use budget::{Full, Hold, Stays};
+use budget::{Full, Hold};
 use mysql_types::Result;
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// The least that is waited for.
-pub const LEAST: usize = 2 << 20;
-/// So long a statement waits for its place; and one whose transaction has locks, for which others may wait who have
-/// the memory.
+/// So long a statement waits for one place, and for all it needs, to be parsed and to run; and one whose transaction has locks,
+/// for which others may wait who have the memory. In the middle of its work it waits a third of the first.
 pub const LONG: Duration = Duration::from_secs(30);
+const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -60,127 +59,10 @@ struct Kept {
 /// A statement that is cancelled ends without a word.
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.all.fetch_sub(self.hold.size(), Relaxed);
-    }
-}
-
-/// What a database's statements hold who wait for more where they are, keeping what they have.
-///
-/// They never all wait for each other: one waits as long as those who don't hold enough of what it lacks. Whoever would be
-/// the last is refused, and gives back what it has. It is asked again and again, as what is lacking turns out to be more,
-/// and those who could help are over. (A lock isn't seen here: if who has the memory waits for a row that one of these has
-/// locked, only the time ends it.) The same holds for all databases of an owner and of the node, which may be what is full:
-/// there the budget counts those who wait ([`Stays`]).
-///
-/// Those who have to do something once more for it, as binding, do that one after the other: all at once each would get a
-/// part, and none enough.
-#[derive(Default)]
-pub struct Stuck(Mutex<Line>);
-
-#[derive(Default)]
-struct Line {
-    holds: usize,
-    /// In the order they came: a number for each, and what it lacks as far as it knows.
-    line: VecDeque<(u64, usize)>,
-    came: u64,
-    /// Whose turn it is, and the place of its statement: that may wait for something else in the middle of its turn.
-    turn: Option<(u64, usize)>,
-}
-
-/// One of them, or not yet: what it holds of that, and its number in the line.
-pub struct Waits<'a> {
-    of: &'a Stuck,
-    holds: usize,
-    number: Option<u64>,
-    /// Since when it has seemed that nobody in its database could help.
-    alone: Option<Instant>,
-    /// The same in the budget, of which other databases have parts.
-    stays: Option<Stays>,
-}
-
-/// So long it may seem so. What is held and what statements hold of that aren't counted at one moment: a place that is given to
-/// somebody in the queue is held, and only theirs when they wake up.
-const UNSURE: Duration = Duration::from_millis(500);
-
-impl Stuck {
-    pub fn nobody(&self) -> Waits<'_> {
-        Waits { of: self, holds: 0, number: None, alone: None, stays: None }
-    }
-}
-
-impl Waits<'_> {
-    /// Whether `place` may wait (on) for `lacks` bytes more in `room`, beside all `statements` of its database.
-    pub fn may(&mut self, place: &Place, lacks: usize, room: &Hold, statements: &All) -> bool {
-        let has = place.holds();
-        {
-            let mut all = self.of.0.lock().unwrap();
-            all.holds -= std::mem::take(&mut self.holds);
-            // (What is free of the node or for the owner is another question: what is full there others may give back.)
-            let (most, held) = room.of_database();
-            if statements.load(Relaxed).saturating_sub(all.holds + has) + most.saturating_sub(held) >= lacks {
-                all.holds += has;
-                (self.holds, self.alone) = (has, None);
-            } else if self.alone.get_or_insert_with(Instant::now).elapsed() >= UNSURE {
-                return false;
-            }
-        }
-        self.stays.get_or_insert_with(|| room.stays()).may(has, lacks)
-    }
-
-    /// It found no room (once more), though what it lacked may have been there: then it goes to the end of the line, or nobody
-    /// behind it would ever try. It has the turn no longer.
-    pub fn was_refused(&mut self, though_it_fits: bool) {
-        let mut all = self.of.0.lock().unwrap();
-        let Some(me) = self.number else { return };
-        all.turn.take_if(|t| t.0 == me);
-        if though_it_fits && let Some(at) = all.line.iter().position(|w| w.0 == me) && let Some(it) = all.line.remove(at) {
-            all.line.push_back(it);
-        }
-    }
-
-    /// Whether it is its turn to try once more: nobody else does, and of those who came before there is room for nobody
-    /// (`fits`, by what one lacks). It has the turn until it [`Waits::was_refused`] or is dropped, and doesn't wait meanwhile.
-    pub fn is_its_turn(&mut self, place: &Place, lacks: usize, fits: impl Fn(usize) -> bool) -> bool {
-        let its = std::ptr::from_ref(place).addr();
-        let (me, turn, least_before) = {
-            let mut all = self.of.0.lock().unwrap();
-            let me = *self.number.get_or_insert_with(|| {
-                all.came += 1;
-                let me = all.came;
-                all.line.push_back((me, lacks));
-                me
-            });
-            all.line.iter_mut().filter(|w| w.0 == me).for_each(|w| w.1 = lacks);
-            all.turn.take_if(|t| t.0 == me);
-            (me, all.turn, all.line.iter().take_while(|w| w.0 != me).map(|w| w.1).min())
-        };
-        // (Asked without the lock, and no more than twice: whoever keeps what can go is asked for it in turn.)
-        let may = match turn {
-            Some((_, whose)) => whose == its && fits(lacks),
-            None => fits(lacks) && !least_before.is_some_and(fits),
-        };
-        let mut all = self.of.0.lock().unwrap();
-        // Somebody else may have it by now.
-        if !may || all.turn.is_some_and(|(_, whose)| whose != its) {
-            return false;
-        }
-        all.turn.get_or_insert((me, its));
-        all.holds -= std::mem::take(&mut self.holds);
-        drop(all);
-        self.alone = None;
-        self.stays.iter_mut().for_each(Stays::go_on);
-        true
-    }
-}
-
-impl Drop for Waits<'_> {
-    fn drop(&mut self) {
-        let mut all = self.of.0.lock().unwrap();
-        all.holds -= self.holds;
-        if let Some(me) = self.number {
-            all.line.retain(|w| w.0 != me);
-            all.turn.take_if(|t| t.0 == me);
-        }
+        // In this order: whoever looks between the two mustn't think that it stays.
+        let n = self.hold.size();
+        self.hold.shrink_to(0);
+        self.all.fetch_sub(n, Relaxed);
     }
 }
 
@@ -291,7 +173,7 @@ impl Place {
     }
 
     /// And with that what the store holds for it.
-    fn holds(&self) -> usize {
+    pub fn holds(&self) -> usize {
         self.has() + self.drawn.load(Relaxed)
     }
 
@@ -305,9 +187,10 @@ impl Place {
         if self.brief.load(Relaxed) { BRIEF } else { LONG }
     }
 
-    /// The same, less what it has waited already for the places before this one.
+    /// The same, if so much is left after what it has waited for the places before this one.
     pub fn patience_left(&self) -> Duration {
-        self.patience().saturating_sub(Duration::from_millis(self.waited.load(Relaxed)))
+        let in_all = if self.brief.load(Relaxed) { BRIEF } else { IN_ALL };
+        in_all.saturating_sub(Duration::from_millis(self.waited.load(Relaxed))).min(self.patience())
     }
 
     pub fn has_waited(&self, long: Duration) {
@@ -372,64 +255,5 @@ impl Place {
 fn count(all: Option<&All>, f: impl Fn(&AtomicUsize) -> usize) {
     if let Some(a) = all {
         f(a);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A place that was just given to somebody in the queue is held, and no statement's yet.
-    #[test]
-    fn who_seems_to_be_alone_asks_for_a_while_before_it_is_refused() {
-        let all = budget::Budget::new(budget::Share { node: 800, owner: 400, database: 300 });
-        let mut room = all.nothing(&budget::Who::new("a", "a"));
-        room.must_grow(290);
-        let (stuck, place, statements) = (Stuck::default(), Place::default(), All::default());
-        let mut waits = stuck.nobody();
-        assert!(waits.may(&place, 50, &room, &statements));
-        statements.store(290, Relaxed);
-        assert!(waits.may(&place, 50, &room, &statements));
-        // Nobody's statement has it, and that stays so.
-        statements.store(0, Relaxed);
-        assert!(waits.may(&place, 50, &room, &statements));
-        std::thread::sleep(UNSURE);
-        assert!(!waits.may(&place, 50, &room, &statements));
-        // It is more than there will be room for with everybody gone.
-        statements.store(290, Relaxed);
-        assert!(!waits.may(&place, 301, &room, &statements) && waits.may(&place, 300, &room, &statements));
-    }
-
-    #[test]
-    fn those_who_wait_try_one_after_the_other_in_the_order_they_came() {
-        let (stuck, places) = (Stuck::default(), [(); 4].map(|()| Place::default()));
-        let [mut a, mut b, mut c, mut again] = [(); 4].map(|()| stuck.nobody());
-        // Nobody has room for what they lack: they stand in the line.
-        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 10) && !b.is_its_turn(&places[1], 30, |n| n <= 10) && !c.is_its_turn(&places[2], 30, |n| n <= 10));
-        // The first lacks more than there is, and holds up nobody who would fit. The one who came later waits.
-        assert!(!c.is_its_turn(&places[2], 30, |n| n <= 40));
-        assert!(b.is_its_turn(&places[1], 30, |n| n <= 40));
-        // While that one tries nobody else does, but its own statement, which may wait in the middle of it.
-        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90) && !c.is_its_turn(&places[2], 30, |n| n <= 90));
-        assert!(again.is_its_turn(&places[1], 5, |n| n <= 90));
-        drop(again);
-        // It was refused once more, as it lacks more than it knew, and asks again: whoever came first is next.
-        b.was_refused(false);
-        assert!(!b.is_its_turn(&places[1], 60, |n| n <= 90));
-        assert!(a.is_its_turn(&places[0], 50, |n| n <= 90));
-        // That one is refused though there seems to be room for it: the others try before it does again.
-        a.was_refused(true);
-        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90));
-        assert!(b.is_its_turn(&places[1], 60, |n| n <= 90));
-        b.was_refused(true);
-        assert!(!a.is_its_turn(&places[0], 50, |n| n <= 90) && c.is_its_turn(&places[2], 30, |n| n <= 90));
-        c.was_refused(false);
-        // Who is through, refused or killed leaves the line, whether it had the turn or not.
-        drop(a);
-        drop(b);
-        assert!(c.is_its_turn(&places[2], 30, |n| n <= 40));
-        drop(c);
-        let all = stuck.0.lock().unwrap();
-        assert!(all.line.is_empty() && all.turn.is_none() && all.holds == 0);
     }
 }
