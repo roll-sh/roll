@@ -45,6 +45,8 @@ pub struct Place {
     turn: Mutex<Option<Placed>>,
     /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
     waited: AtomicU64,
+    /// And in the middle of its work.
+    waited_midway: AtomicU64,
 }
 
 /// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
@@ -103,6 +105,7 @@ impl Place {
         self.end();
         self.long.store(false, Relaxed);
         self.waited.store(0, Relaxed);
+        self.waited_midway.store(0, Relaxed);
     }
 
     pub fn is_taken(&self) -> bool {
@@ -189,8 +192,20 @@ impl Place {
 
     /// The same, if so much is left after what it has waited for the places before this one.
     pub fn patience_left(&self) -> Duration {
-        let in_all = if self.brief.load(Relaxed) { BRIEF } else { IN_ALL };
-        in_all.saturating_sub(Duration::from_millis(self.waited.load(Relaxed))).min(self.patience())
+        self.in_all().saturating_sub(Duration::from_millis(self.waited.load(Relaxed))).min(self.patience())
+    }
+
+    fn in_all(&self) -> Duration {
+        if self.brief.load(Relaxed) { BRIEF } else { IN_ALL }
+    }
+
+    /// How long it may wait in the middle of its work now: a third of that, and as long as for places in all.
+    pub fn patience_midway(&self) -> Duration {
+        self.in_all().saturating_sub(Duration::from_millis(self.waited_midway.load(Relaxed))).min(self.patience() / 3)
+    }
+
+    pub fn has_waited_midway(&self, long: Duration) {
+        self.waited_midway.fetch_add(long.as_millis() as u64, Relaxed);
     }
 
     pub fn has_waited(&self, long: Duration) {

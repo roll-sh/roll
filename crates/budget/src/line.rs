@@ -1,13 +1,16 @@
 //! Who of a database's statements waits for more memory, how much each asks for, and who goes when they wait for each other.
 //!
 //! 1. **How much.** A statement asks for twice what it was refused; on the second try for three quarters of what its database
-//!    may have, but for no more than could be free now beside what others hold, if that is at least twice what it was refused.
+//!    may have, but for no more than seven eighths of what could be free now beside what others hold, if that is at least twice
+//!    what it was refused. (All of it would never be free again: whoever comes then waits behind it, and keeps their text.)
 //!    If it was refused more than all of that: for just this and a little more ([`Line::asks`]).
 //! 2. **The queue.** Who can begin again gives everything back but the text, and waits in the budget's queue, in order.
 //! 3. **In the middle.** Who can't begin again gives back only the last step, keeps the rest, and tries when there is room for
 //!    what it lacks: one at a time, the first that fits.
-//! 4. **The middle comes first.** As long as somebody of a database stands in the middle, waiting or trying, nobody of it in the
-//!    queue gets a place: they would take the room that comes free, and soon stand in the middle too.
+//! 4. **The middle comes first.** As long as somebody of a database stands in the middle, waiting or trying, no statement of it in
+//!    the queue gets a place: it would take the room that comes free, and soon stand in the middle too. Whoever has to wait for
+//!    something else than memory leaves the middle for so long ([`InMiddle::leaves`]). Commands that are still coming in wait in
+//!    the same queue, and not for this.
 //! 5. **Who goes.** In the middle, whoever was refused and can't be helped by those of its database who don't wait goes at once,
 //!    if somebody else in the middle would fit with the others gone. Or it waits: other databases may give something back.
 //! 6. **In the queue** the last one goes, after [`STILL`] and then every [`NEXT`], when only the texts of those who wait there are
@@ -101,6 +104,7 @@ impl Line {
             (l.middle.iter().filter(|m| m.waits).map(|m| m.has).sum::<usize>(), l.queue.iter().map(|q| q.text).sum::<usize>())
         };
         let could = r.all.min(room.could_have(statements.saturating_sub(r.text + middle + texts))).saturating_sub(r.in_use);
+        let could = could - could / 8;
         // Less wouldn't do, probably: rather wait until others are gone than get stuck in the middle with it. (Those who wait
         // already keep their texts.)
         let could = if could / 2 >= r.wanted { could } else { r.all.saturating_sub(r.in_use + texts) };
@@ -132,7 +136,8 @@ impl InMiddle<'_> {
             let mut l = self.line.0.lock();
             let number = self.number(&mut l, lacks);
             let me = l.middle.iter_mut().find(|m| m.number == number).expect("in the line until it is dropped");
-            // (Not counted while it isn't sure: of two who ask at one moment one sees the other.)
+            // (It isn't counted before it's sure that it stays. So of two who ask at one moment at most one sees the other, and at
+            // most one goes.)
             (me.has, me.lacks, me.waits) = (has, lacks, false);
             let others: Vec<(usize, usize)> = l.middle.iter().filter(|m| m.waits).map(|m| (m.has, m.lacks)).collect();
             // A place that was just given to somebody in the queue is held, and theirs only when they wake up.
@@ -158,6 +163,17 @@ impl InMiddle<'_> {
             l.middle.push(Middle { number: l.came, has: 0, lacks, waits: false });
             l.came
         })
+    }
+
+    /// It has something else to wait for, a table's lock say: nobody is to wait for it meanwhile. It is among the last when it comes
+    /// back.
+    pub fn leaves(&mut self) {
+        self.stays = None;
+        if let Some(me) = self.number.take() {
+            let mut l = self.line.0.lock();
+            l.middle.retain(|m| m.number != me);
+            l.turn.take_if(|t| t.0 == me);
+        }
     }
 
     /// It found no room (once more), though what it lacked may have been there: then it goes to the end of the line, or nobody
@@ -203,11 +219,7 @@ impl InMiddle<'_> {
 
 impl Drop for InMiddle<'_> {
     fn drop(&mut self) {
-        let mut l = self.line.0.lock();
-        if let Some(me) = self.number {
-            l.middle.retain(|m| m.number != me);
-            l.turn.take_if(|t| t.0 == me);
-        }
+        self.leaves();
     }
 }
 
@@ -242,7 +254,12 @@ impl InQueue<'_> {
 
 impl Drop for InQueue<'_> {
     fn drop(&mut self) {
-        self.line.0.lock().queue.retain(|q| q.number != self.number);
+        let mut l = self.line.0.lock();
+        l.queue.retain(|q| q.number != self.number);
+        // Whoever comes then begins to wait anew.
+        if l.queue.len() < 2 {
+            l.still = None;
+        }
     }
 }
 
@@ -321,9 +338,20 @@ mod tests {
         assert!(a.may(100, 150, &has, 200));
         let soon = tokio::time::Instant::now() + Duration::from_secs(5);
         let (one, other) = (all.nothing(&Who::new("a", "a")), all.nothing(&Who::new("b", "b")));
-        let got = tokio::spawn(async move { one.wait_more(50, soon).await.map(|h| (h, tokio::time::Instant::now())) });
-        assert!(other.wait_more(50, soon).await.is_ok(), "another database's does");
+        let got = tokio::spawn(async move { one.wait_for_place(50, soon).await.map(|h| (h, tokio::time::Instant::now())) });
+        assert!(other.wait_for_place(50, soon).await.is_ok(), "another database's does");
         tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!got.is_finished());
+        // A command that is being read has nothing to do with that, nor is it one of those who wait for a place.
+        let command = all.nothing(&Who::new("a", "a"));
+        assert!(command.wait_more(50, soon).await.is_ok() && command.in_queue() == 1);
+        // Who waits for a lock leaves, and may come back.
+        a.leaves();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(got.is_finished() && a.may(100, 150, &has, 200));
+        let one = all.nothing(&Who::new("a", "a"));
+        let got = tokio::spawn(async move { one.wait_for_place(50, soon).await.map(|h| (h, tokio::time::Instant::now())) });
+        tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!got.is_finished());
         drop(a);
         let began = tokio::time::Instant::now();
@@ -337,10 +365,10 @@ mod tests {
         let (room, mut others) = (all.nothing(&Who::new("a", "a")), all.nothing(&Who::new("b", "b")));
         let asks = |wanted, again, in_use| line.asks(Refused { wanted: wanted * MB, text: 0, again, all: 96 * MB, in_use }, &room, 0) / MB;
         assert_eq!([asks(0, false, 0), asks(5, false, 0), asks(50, false, 0), asks(5, true, 0), asks(80, true, 0)], [2, 10, 72, 72, 82]);
-        assert_eq!(asks(5, true, 40 * MB), 56);
+        assert_eq!(asks(5, true, 40 * MB), 49);
         // 256 of the node are open to who holds much, and others have 203.
         others.must_grow(203 * MB);
-        assert_eq!([asks(5, true, 0), asks(26, true, 0), asks(40, true, 0)], [53, 53, 72]);
+        assert_eq!([asks(5, true, 0), asks(26, true, 0), asks(40, true, 0)], [46, 72, 72]);
         others.must_grow(100 * MB);
         assert_eq!(asks(5, true, 0), 72, "there is next to nothing now: until they are gone");
     }

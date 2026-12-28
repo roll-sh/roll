@@ -423,13 +423,14 @@ counts for both, down to 32 MB, which any database has.
     DO, SELECT INTO, and what a procedure runs.
   - **One that can't begin again** (it has sent rows, given a variable a value, taken a named lock, called a stored
     function, or fires triggers) waits in the middle of its work, for its rows and for what its triggers bind, and keeps
-    what it has. It comes before the queue. When those who wait like that hold together what one of them lacks, whoever is
+    what it has. It comes before the queue, except while it waits for a lock on a name. When those who wait like that hold together what one of them lacks, whoever is
     refused goes at once, so that the others get on.
-  - **How long:** 10 s in the middle, 30 s for one place in the queue, and 40 s for all places a statement needs, however
-    often it is parsed again. In a transaction that has locks it's 0.7 s and 2 s. `KILL` ends that, and
+  - **How long:** 10 s for each wait in the middle, not for each statement, and 40 s for all of these together; 30 s for one
+    place in the queue, and 40 s for all places a statement needs, however often it is parsed again. In a transaction that
+    has locks it's 0.7 s, and 2 s for each of the others. `KILL` ends that, and
     `max_execution_time` for a query that had begun. `SHOW PROCESSLIST` says `Waiting for memory`.
   - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
-    keeps their row locks while they wait, so whoever wants such a row waits up to 10 s longer; and if who has the memory
+    keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
     waits for such a row, only the time ends it.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
