@@ -1228,54 +1228,90 @@ fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx)
     let db = &ctx.sess.db;
     let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
     let fp = fingerprint(&nopred);
-    if let Some(st) = db.watch.state(t.oid, crate::txn::watch::slot(bix.index.oid, false)) {
-        let mut g = held(&st, ctx)?;
-        if g.downcast_ref::<TooBig>().is_some_and(|b| b.0 == fp) {
-            return Ok(None);
-        }
-        if let Some(p) = g.downcast_mut::<P>()
-            && p.fingerprint() == fp
-            && let Some(writes) = db.watch.pending(t.oid, crate::txn::watch::slot(bix.index.oid, false), &st)
-        {
-            let budget = budget(ctx);
-            for (k, v) in writes {
-                p.written();
-                if let Some(v) = v {
-                    let v = spliced(db, &k, v);
-                    p.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
-                    // (Given up in a place of its own: a nearest-first walk goes on with the one it has.)
-                    if p.too_big(budget) {
-                        let none: State = Arc::new(parking_lot::Mutex::new(Box::new(TooBig(fp))));
-                        db.watch.register(t.oid, crate::txn::watch::slot(bix.index.oid, false), none);
-                        return Ok(None);
+    let at = crate::txn::watch::slot(bix.index.oid, false);
+    // (Again where somebody else made it anew, or gave it up, while this search waited for it: one makes it, the rest use that.)
+    loop {
+        let seen = db.watch.state(t.oid, at);
+        if let Some(st) = &seen {
+            let mut g = held(st, ctx)?;
+            if g.downcast_ref::<TooBig>().is_some_and(|b| b.0 == fp) {
+                return Ok(None);
+            }
+            if let Some(p) = g.downcast_mut::<P>()
+                && p.fingerprint() == fp
+                && let Some(writes) = db.watch.pending(t.oid, at, st)
+            {
+                let budget = budget(ctx);
+                let mut big = false;
+                for (k, v) in writes {
+                    p.written();
+                    if let Some(v) = v {
+                        let v = spliced(db, &k, v);
+                        p.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+                        big = p.too_big(budget);
+                        if big {
+                            break;
+                        }
                     }
                 }
-            }
-            if !p.stale() {
-                drop(g);
-                return Ok(Some(st));
+                if big {
+                    // (Given up in a place of its own: a nearest-first walk goes on with the one it has.)
+                    let none: State = Arc::new(parking_lot::Mutex::new(Box::new(TooBig(fp.clone()))));
+                    if db.watch.replace(t.oid, at, Some(st), none, false) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if !p.stale() {
+                    drop(g);
+                    return Ok(Some(st.clone()));
+                }
             }
         }
+        if let Some(made) = build::<P>(t, &nopred, sh, &fp, seen, ctx)? {
+            return Ok(made);
+        }
     }
-    build::<P>(t, &nopred, sh, fp, ctx)
 }
 
-/// Builds index `bix`'s structure: registered (so every commit after is logged for it),
-/// then the table's rows read as of a time every commit before is visible at. (`bix`: `placed_by`'s.)
-fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &ExecCtx) -> Result<Option<State>> {
+/// How many structures were built (for tests).
+#[doc(hidden)]
+pub static BUILT_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Registers `st` for what is in `slot` of table `t`, in place of `seen`, so that every commit after is logged for it, and pins
+/// the time every commit before is visible at. None: somebody else was first (`Watch::replace`).
+pub(super) fn registered(t: &Table, slot: u64, seen: Option<State>, st: &State, ctx: &ExecCtx) -> Result<Option<crate::storage::SnapshotPin>> {
     let db = &ctx.sess.db;
-    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
-    let mut g = st.lock();
-    let last = db.store.with_commit_lock(|last| {
-        db.watch.register(t.oid, crate::txn::watch::slot(bix.index.oid, false), st.clone());
-        last
-    });
+    // (Most who come too late are told without the commit lock.)
+    let now = db.watch.state(t.oid, slot);
+    if !match (&now, &seen) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    } {
+        return Ok(None);
+    }
+    let last = db.store.with_commit_lock(|last| db.watch.replace(t.oid, slot, seen.as_ref(), st.clone(), true).then_some(last));
+    // (What was there goes before the new one grows beside it.)
+    drop((now, seen));
+    let Some(last) = last else { return Ok(None) };
     if let Err(e) = db.store.wait_visible(last) {
-        db.watch.forget_index(t.oid, crate::txn::watch::slot(bix.index.oid, false));
+        db.watch.forget_index(t.oid, slot, st);
         return Err(e);
     }
-    let pin = db.store.pin_visible();
-    let mut p = P::make(sh.clone(), fp, pin.ts);
+    Ok(Some(db.store.pin_visible()))
+}
+
+/// Builds index `bix`'s structure in place of `seen`: registered, then the table's rows read. (`bix`: `placed_by`'s.) Outer None:
+/// somebody else is at it. A builder that is cancelled leaves nothing registered: the first of those who waited makes it then.
+fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: &str, seen: Option<State>, ctx: &ExecCtx) -> Result<Option<Option<State>>> {
+    let db = &ctx.sess.db;
+    let at = crate::txn::watch::slot(bix.index.oid, false);
+    let st: State = Arc::new(parking_lot::Mutex::new(Box::new(())));
+    let mut g = st.lock();
+    let Some(pin) = registered(t, at, seen, &st, ctx)? else { return Ok(None) };
+    BUILT_FOR_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut p = P::make(sh.clone(), fp.to_string(), pin.ts);
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     let budget = budget(ctx);
@@ -1293,13 +1329,14 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     match read {
         Ok(true) => {}
         // (Too big to hold: the scans read every row, as before, without trying again until
-        // the table's log overflows.)
+        // many more are written. It reads no log.)
         Ok(false) => {
-            *g = Box::new(TooBig(fingerprint(bix)));
-            return Ok(None);
+            *g = Box::new(TooBig(fp.to_string()));
+            db.watch.replace(t.oid, at, Some(&st), st.clone(), false);
+            return Ok(Some(None));
         }
         Err(e) => {
-            db.watch.forget_index(t.oid, crate::txn::watch::slot(bix.index.oid, false));
+            db.watch.forget_index(t.oid, at, &st);
             return Err(e);
         }
     }
@@ -1307,7 +1344,7 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     tracing::debug!(table = t.oid, index = bix.index.oid, bytes = p.heap_bytes(), "search structure built");
     *g = Box::new(p);
     drop(g);
-    Ok(Some(st))
+    Ok(Some(Some(st)))
 }
 
 /// Conditions on an index's columns as the structures take them: (index column, operator,

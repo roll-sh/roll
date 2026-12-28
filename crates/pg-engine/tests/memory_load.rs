@@ -575,6 +575,116 @@ fn a_search_holds_a_few_rows_at_a_time() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Many searches that come upon a structure to be given up or made again wait for the one that does it, and use what it made: each built its own once,
+/// and twenty at a time took the server down. One that is cancelled at it leaves it to the next, who doesn't get its error.
+#[test]
+fn searches_wait_for_one_builder() {
+    use pg_engine::exec::search::{BUDGET_FOR_TEST, BUILT_FOR_TEST};
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(options(dir.path())).unwrap();
+    let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let client = || PgClient::connect(&addr, "postgres", "", "postgres").unwrap();
+    let mut c = client();
+    let mut run = |sql: &str| format!("{:?}", c.simple_query(sql).unwrap());
+    run("CREATE TABLE h (id int, a text[]); CREATE INDEX h_a ON h USING gin (a)");
+    let rows = |from: usize, to: usize| {
+        format!("INSERT INTO h SELECT g, ARRAY['k' || g % 10, repeat(md5(g::text), 30), repeat(md5((-g)::text), 30)] FROM generate_series({from}, {to}) g")
+    };
+    // N searches at once: their answers, how many built, and the heap they took at the most.
+    let find = "SELECT 'found', count(*) FROM h WHERE a @> ARRAY['k3']";
+    let mut others: Vec<PgClient> = (0..N).map(|_| client()).collect();
+    for o in &mut others {
+        o.simple_query("SET enable_seqscan = off").unwrap();
+    }
+    let mut at_once = |first: Option<&str>| {
+        let (built, before) = (BUILT_FOR_TEST.load(Relaxed), CUR.load(Relaxed));
+        PEAK.store(before, Relaxed);
+        let go = Barrier::new(N);
+        let each = |(i, o): (usize, &mut PgClient)| {
+            // (The one that is to be cancelled goes first.)
+            if let Some(sql) = first.filter(|_| i == 0) {
+                o.simple_query(sql).unwrap();
+            }
+            go.wait();
+            if first.is_some() && i > 0 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            format!("{:?}", o.simple_query(find).unwrap())
+        };
+        let each = &each;
+        let said: Vec<String> = std::thread::scope(|sc| {
+            let all: Vec<_> = others.iter_mut().enumerate().map(|x| sc.spawn(move || each(x))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        (said, BUILT_FOR_TEST.load(Relaxed) - built, PEAK.load(Relaxed).saturating_sub(before) as f64 / MB)
+    };
+    let right = |said: &[String], n: usize| said.iter().all(|s| s.contains(&format!("\"{n}\"")) || s.contains(&format!("{:?}", n.to_string().as_bytes())));
+    // Missing: one builds.
+    run(&rows(1, 4000));
+    let (said, built, _) = at_once(None);
+    assert!(right(&said, 400) && built == 1, "missing: {built} built, {said:?}");
+    // Piled up: one builds it again. (Twice as many rows and 4,096 more than it was built of.)
+    run(&rows(4001, 17000));
+    let (said, built, _) = at_once(None);
+    assert!(right(&said, 1700) && built == 1, "stale: {built} built, {said:?}");
+    // Past its limit by what was added: nobody builds.
+    BUDGET_FOR_TEST.store(24 << 20, Relaxed);
+    run("INSERT INTO h SELECT g, ARRAY['x' || g] FROM generate_series(1, 10) g");
+    let (said, built, peak) = at_once(None);
+    assert!(right(&said, 1700) && built == 0, "given up: {built} built, {said:?}");
+    eprintln!("{N} searches as it is given up: {peak:.0} MB");
+    // (16 at a time read a few rows each.)
+    assert!(peak < 200.0, "{N} searches took {peak:.0} MB");
+    BUDGET_FOR_TEST.store(0, Relaxed);
+    // Cancelled as it builds: the next one does, and only the first has the error.
+    for ms in [5, 20, 60] {
+        run("DROP INDEX h_a; CREATE INDEX h_a ON h USING gin (a)");
+        let (said, built, _) = at_once(Some(&format!("SET statement_timeout = {ms}")));
+        let timeout = said[0].contains("57014");
+        assert!(right(&said[1..], 1700) && (timeout || right(&said[..1], 1700)), "cancelled after {ms} ms: {said:?}");
+        assert!(built <= 1 + timeout as usize, "cancelled after {ms} ms: {built} built");
+        eprintln!("cancelled after {ms} ms: {timeout}, {built} built");
+        at_once(Some("RESET statement_timeout"));
+    }
+}
+
+/// What a table's writes take in the log its structures follow has a limit, and a structure that was given up keeps nothing in it.
+#[test]
+fn a_structures_log_is_bounded() {
+    use pg_engine::exec::search::BUDGET_FOR_TEST;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "log");
+    s.query("CREATE TABLE l (id int, a text[]); CREATE INDEX l_a ON l USING gin (a); SET enable_seqscan = off; INSERT INTO l SELECT g, ARRAY['k' || g % 10] FROM generate_series(1, 1000) g").unwrap();
+    let find = "SELECT count(*)::text FROM l WHERE a @> ARRAY['k3']";
+    // (Rows of 1.8 kB that don't compress: a longer value is stored beside its row, and the log has what points at it.)
+    let more = "INSERT INTO l SELECT g, ARRAY['k' || g % 10, (SELECT string_agg(md5((g * 100 + x)::text), '') FROM generate_series(1, 56) x)] FROM generate_series(1, 1000) g";
+    let db = s.state.db.clone();
+    let mut held = |limit: usize, turns: usize| {
+        BUDGET_FOR_TEST.store(limit, Relaxed);
+        s.query(find).unwrap();
+        let mut most = 0;
+        for _ in 0..turns {
+            s.query(more).unwrap();
+            most = most.max(db.watch.log_bytes());
+        }
+        let n = s.query(find).unwrap().pop().unwrap().rows;
+        (most as f64 / MB, db.watch.log_bytes() as f64 / MB, format!("{n:?}"))
+    };
+    let (most, _, n) = held(0, 90);
+    eprintln!("a structure's log: {most:.0} MB");
+    assert!(most > 50.0 && most < 160.0, "{most:.0} MB of log");
+    assert!(n.contains("9100"), "{n}");
+    held(1 << 20, 1);
+    // (The index's size model reads the log as well, as a query is planned: nothing is left then.)
+    let (_, left, n) = held(1 << 20, 10);
+    BUDGET_FOR_TEST.store(0, Relaxed);
+    eprintln!("one given up: {left:.0} MB left");
+    assert!(left < 1.0 && n.contains("10200"), "{left:.0} MB of log, {n}");
+}
+
 /// A build, and the model of what it built, end at a timeout and a cancel wherever they are.
 #[test]
 fn an_index_builds_model_ends_at_a_cancel() {
