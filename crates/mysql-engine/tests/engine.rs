@@ -2305,8 +2305,8 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
         }
     }
     // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
-    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = ''").await;
-    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2")] {
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = '', @nought = 0, @bare = '0'").await;
+    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2"), ("d > ?", "@nought", "1 2 3"), ("s > ?", "@nought", "1 2 3"), ("d >= ? AND d <= '2024-01-15'", "@nought", "2"), ("d BETWEEN ? AND '2024-01-15'", "@nought", "2"), ("d > ?", "@bare", "")] {
         let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
         let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
         if ours != theirs {
@@ -2327,6 +2327,18 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
         if ours != theirs || !right {
             wrong += &format!("{at} {with}: {said}, not {theirs}; {gone}\n");
         }
+    }
+    // What is wrong with a value is said each time it is sent.
+    c.run("PREPARE p FROM 'SELECT id FROM k WHERE id = ?'").await;
+    for _ in 0..2 {
+        let said = c.run("EXECUTE p USING @x; SHOW WARNINGS").await;
+        if !said.contains("1292|Truncated incorrect INTEGER value: 'x'") {
+            wrong += &format!("a warning: {said}\n");
+        }
+    }
+    // One too small for a decimal isn't 0.
+    if c.run("SET @tiny = 1e-320; PREPARE p FROM 'SELECT 1 FROM k WHERE id - 1 = ? OR id = ?'; EXECUTE p USING @tiny, @tiny").await.contains('1') {
+        wrong += "1e-320 is 0\n";
     }
     // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
     c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;

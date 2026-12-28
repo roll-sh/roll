@@ -157,7 +157,7 @@ impl Binder<'_> {
                 // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value.
                 return if self.skipped { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
-            self.note(at, 1292, message);
+            self.note_sent(at, 1292, message);
         }
         if self.stored && let Value::Decimal(d) = &made {
             let digits = match v {
@@ -193,7 +193,7 @@ impl Binder<'_> {
             if self.types.env.writing && self.types.env.mode.strict {
                 return Err(Error::new(1292, message).into());
             }
-            self.note(at, 1292, message);
+            self.note_sent(at, 1292, message);
         }
         if want.kind == Kind::Bit || !self.types.env.writing {
             return Ok(sent);
@@ -213,8 +213,11 @@ impl Binder<'_> {
         let mut env = self.types.env.clone();
         env.writing = false;
         env.warnings.clear();
+        // (The zero date is one, and as a number it's before all days.)
+        if number && cast::to_f64(v, &sent.ty, &mut env)? == 0.0 {
+            return Ok(sent);
+        }
         let text = cast::to_text(v, &sent.ty, &env);
-        // (The zero date is one.)
         let zero = text.trim_ascii().starts_with(b"0000");
         if let Ok(d) = cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env) {
             // A number that says one is one, also in a list with others.
@@ -250,7 +253,7 @@ impl Binder<'_> {
         if self.types.env.writing && self.types.env.mode.strict {
             return Err(Error::new(1292, message).into());
         }
-        self.note(at, 1292, message);
+        self.note_sent(at, 1292, message);
         Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
     }
 
@@ -280,7 +283,7 @@ impl Binder<'_> {
         if changes {
             return Err(Error::new(1292, message).into());
         }
-        self.note(at, 1292, message);
+        self.note_sent(at, 1292, message);
         Ok(typing::constant(made.map_or(Value::Null, Value::Time), ty))
     }
 

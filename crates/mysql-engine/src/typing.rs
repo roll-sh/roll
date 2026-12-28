@@ -455,7 +455,8 @@ impl Typing<'_> {
     /// a list or a range, where the server finds that row and its neighbours.
     pub fn exactly(self, v: &Value, ty: &Type, like: &Type, sent: bool) -> Option<(Value, Type)> {
         let d = match v {
-            Value::Real(r) => mysql_types::Decimal::from_f64(*r)?,
+            // (One that is smaller than any decimal isn't 0.)
+            Value::Real(r) => mysql_types::Decimal::from_f64(*r).filter(|d| !d.is_zero() || *r == 0.0)?,
             Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
                 let mut env = self.env.clone();
                 env.writing = false;
