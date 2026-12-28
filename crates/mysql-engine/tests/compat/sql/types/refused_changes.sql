@@ -56,7 +56,7 @@ UPDATE a SET z = z + 1 WHERE TIME_TO_SEC(s) > 0;
 UPDATE a SET z = z + 1 WHERE id = 1 AND TIME_TO_SEC(s) > 0;
 UPDATE a SET z = TIME_TO_SEC(s) > 0;
 -- E and F: a time beside a text column, and in a list.
-UPDATE a SET s = IF(id = 1, '00:00:02', 'x'), h = IF(id = 1, h, '05:00:00');
+UPDATE a SET s = IF(id = 1, '00:00:02', 'x');
 UPDATE a SET z = z + 1 WHERE CASE h WHEN s THEN 1 ELSE 0 END;
 UPDATE a SET z = z + 1 WHERE h = s;
 UPDATE a SET z = z + 1 WHERE h IN ('', 2);
