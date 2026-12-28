@@ -50481,3 +50481,8 @@ A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was 
 - A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
 - cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
 Golden `plpgsql_values_that_do_not_fit`.
+
+### Triggers on a table that lost a column (agent 374, cand/a374-7t, 2026-12-28)
+
+`table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored the values after the lost column one place off. That was so before the conversion through text for some ways through a variable, and with it for more of them, which had raised 42846 or 42804.
+Rows stored that way stay as they are: for a release note. Golden `plpgsql_lost_column`.
