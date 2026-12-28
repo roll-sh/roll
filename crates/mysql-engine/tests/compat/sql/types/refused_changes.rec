@@ -100,10 +100,10 @@
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
 >>> 805e0aa0 s1 UPDATE a SET z = TIME_TO_SEC(s) > 0
   error 1292 22007 Truncated incorrect time value: '2024-02-30'
->>> 9b31fbcb s1 UPDATE a SET s = IF(id = 1, '00:00:02', 'x')
+>>> 9c679a98 s1 UPDATE a SET s = IF(id = 1, '00:00:02', 'x'), h = IF(id = 1, h, '05:00:00')
   ok 2 Rows matched: 2  Changed: 2  Warnings: 0
 >>> 37070025 s1 UPDATE a SET z = z + 1 WHERE CASE h WHEN s THEN 1 ELSE 0 END
-  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+  error 1292 22007 Truncated incorrect time value: 'x'
 >>> 9c5bd27a s1 UPDATE a SET z = z + 1 WHERE h = s
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
 >>> 35599700 s1 UPDATE a SET z = z + 1 WHERE h IN ('', 2)
@@ -134,7 +134,7 @@
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
 # z long(11) charset 63 from test.a
   = id | z
-  1 | 6
+  1 | 5
   2 | 0
   rows 2
 >>> 18fea8da s1 DROP TABLE a

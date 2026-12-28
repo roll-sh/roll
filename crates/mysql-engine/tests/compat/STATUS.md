@@ -96,7 +96,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 10 | 215 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
+| 0 | 10 | 216 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 7 | 63 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 7 | 30 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
 | 0 | 5 | 23 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
@@ -207,7 +207,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 7096 of 7755 answers right (342 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 7095 of 7755 answers right (342 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -219,7 +219,7 @@ What applications meet first comes first (`before_on.txt`).
 | 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
 | 21 | 27 | a YEAR beside a text or a date column in a change is refused where MySQL does it (y = '2024-01-01', y = d); a constant YEAR beside a date finds wrong rows | types/year_and_texts |
 | 12 | 16 | GREATEST and LEAST of a date and a constant that is no date, or a number: wrong values and rows, also in UPDATE | types/greatest_of_dates |
-| 57 | 68 | changes that MySQL ends with 1292 and ours makes: a choice between a date column and what is no date, NULLIF, GREATEST/LEAST, a text read as a time, and a constant that no row gets to | types/refused_changes |
+| 58 | 68 | changes that MySQL ends with 1292 and ours makes: a choice between a date column and what is no date, NULLIF, GREATEST/LEAST, a text read as a time, and a constant that no row gets to | types/refused_changes |
 
 ### What the applications' wrong answers are
 
@@ -448,7 +448,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/json | 21 | 29 | 13 |
 | types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
-| types/refused_changes | 11 | 68 | 0 |
+| types/refused_changes | 10 | 68 | 0 |
 | types/strict | 47 | 49 | 0 |
 | types/words_by_length | 71 | 113 | 0 |
 | types/year_and_texts | 6 | 27 | 0 |
