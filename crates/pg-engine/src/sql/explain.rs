@@ -5882,7 +5882,7 @@ impl Builder<'_, '_> {
                                 a.columns().is_empty()
                                     && a.has_outer_refs()
                                     && !b.has_outer_refs()
-                                    && b.columns() == vec![0]
+                                    && b.columns().len() == 1
                                     && self.ctx.catalog().type_hashable(&a.ty())
                             }
                             _ => false,

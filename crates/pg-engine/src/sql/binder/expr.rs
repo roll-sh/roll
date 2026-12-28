@@ -3444,14 +3444,17 @@ impl Binder<'_, '_> {
                 })
             }
             // make_row_comparison_op: an operator of no btree family has no row meaning.
-            _ => Err(with_pos(
-                Error::new(
-                    code::UNDEFINED_FUNCTION,
-                    format!("could not determine interpretation of row comparison operator {op}"),
-                )
-                .hint("Row comparison operators must be associated with btree operator families."),
-                loc,
-            )),
+            _ => {
+                for (a, b) in ls.into_iter().zip(rs) {
+                    let ty = self.binop(op, a, b, loc)?.ty();
+                    if ty != DataType::Bool {
+                        let e = Error::new(code::DATATYPE_MISMATCH, format!("row comparison operator must yield type boolean, not type {}", ty.display()));
+                        return Err(with_pos(e, loc));
+                    }
+                }
+                let e = Error::new(code::FEATURE_NOT_SUPPORTED, format!("could not determine interpretation of row comparison operator {op}"));
+                Err(with_pos(e.hint("Row comparison operators must be associated with btree operator families."), loc))
+            }
         }
     }
 
@@ -5313,6 +5316,58 @@ impl Binder<'_, '_> {
         Ok((lefts, ops, plan))
     }
 
+    /// An ANY / ALL / ROWCOMPARE sublink where a column's comparison is a user-defined operator (an extension's too): the
+    /// subquery's plan with the whole comparison as its one column (the left operands passed in), its params, and the `=` that
+    /// tests that column against true. None: every comparison is a built-in's. (`op` is looked for in `op_scope`.)
+    #[allow(clippy::type_complexity)]
+    fn user_op_sublink(
+        &mut self,
+        op: &str,
+        left: &[Expr],
+        cols: &[OutCol],
+        plan: &Arc<Plan>,
+        params: &[Expr],
+        loc: i32,
+    ) -> Result<Option<(Arc<Plan>, Vec<Expr>, Arc<FuncDef>)>> {
+        if self.deparse || !self.asks_operators() {
+            return Ok(None);
+        }
+        if left.len() > 1 {
+            let mut any = false;
+            for (l, c) in left.iter().zip(cols) {
+                any |= self.has_user_op(op, &l.ty(), &c.ty, loc)?;
+            }
+            if !any {
+                return Ok(None);
+            }
+        }
+        let seeded = params.to_vec();
+        let (test, params) = self.in_level(|b| {
+            b.level().params = seeded;
+            let depth = b.levels.len() - 2;
+            let ls: Vec<Expr> = left.iter().map(|l| b.lift(depth, l.clone())).collect();
+            let rs = cols.iter().enumerate().map(|(i, c)| Expr::Col(i, c.ty.clone()));
+            if let [l] = ls.as_slice() {
+                return b.user_operator(None, op, Some(l.clone()), Expr::Col(0, cols[0].ty.clone()), loc);
+            }
+            if !matches!(op, "=" | "<>") {
+                return b.row_compare(op, ls, rs.collect(), loc).map(Some);
+            }
+            let mut parts = Vec::with_capacity(ls.len());
+            for (l, r) in ls.into_iter().zip(rs) {
+                // (A stored one's text has the schema of the first column's operator, printed for the whole row.)
+                if matches!(b.mode, super::decisions::Mode::Free) {
+                    b.check_op_schema(op, &l, &r.ty(), loc)?;
+                }
+                parts.push(b.binop(op, l, r, loc)?);
+            }
+            Ok(Some(if op == "=" { Expr::And(parts) } else { Expr::Or(parts) }))
+        })?;
+        let Some(test) = test else { return Ok(None) };
+        let eq = func::planner_op("=", &DataType::Bool, &DataType::Bool).map_err(|e| with_pos(e, loc))?;
+        Ok(Some((Arc::new(Plan::Project { input: plan.clone(), exprs: vec![test] }), params, eq.def)))
+    }
+
     /// `ROW(a, b, ...) op (SELECT x, y, ...)` (ROWCOMPARE_SUBLINK): the subquery's one row
     /// (NULL without one) compared with the row column by column. Uncorrelated, it is an
     /// InitPlan whose columns the comparison reads as values (`(InitPlan n).colk`, the
@@ -5378,7 +5433,14 @@ impl Binder<'_, '_> {
         if !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
             return Err(crate::error::unsupported("this row comparison with a subquery"));
         }
-        let (left, ops, plan) = self.sublink_comparisons(op, left, &cols, plan, false, false, loc)?;
+        let own_params = params.len();
+        let (left, ops, plan, params, test_op) = match self.user_op_sublink(op, &left, &cols, &plan, &params, loc)? {
+            Some((plan, params, eq)) => (vec![Expr::Const(Value::Bool(true), DataType::Bool)], vec![eq], plan, params, Some(own_params)),
+            None => {
+                let (left, ops, plan) = self.sublink_comparisons(op, left, &cols, plan, false, false, loc)?;
+                (left, ops, plan, params, None)
+            }
+        };
         Ok(Expr::Subquery(Box::new(Subquery {
             id,
             kind: SubqueryKind::RowCompare,
@@ -5389,7 +5451,7 @@ impl Binder<'_, '_> {
             ty: DataType::Bool,
             func: None,
             call: None,
-            test_op: None,
+            test_op,
             names: Default::default(),
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
@@ -5642,64 +5704,28 @@ impl Binder<'_, '_> {
                 let schema = self.op_schema(&s.oper_name, loc)?;
                 // A user-defined operator: each row's comparison runs inside the subquery
                 // (`x op c` over its column, `x` passed in), and the sublink tests those
-                // results against true. (Of a row's columns: make_row_comparison_op's AND, or OR of `<>`.)
-                let users = left.len() == 1
-                    || self.in_ops(scope.clone(), |b| {
-                        let found = left.iter().zip(&cols).map(|(l, c)| Ok(b.user_op_def(&op, &l.ty(), &c.ty, loc)?.is_some()));
-                        Ok(found.collect::<Result<Vec<bool>>>()?.contains(&true))
-                    })?;
-                if users && left.len() > 1 && op != "=" && op != "<>" {
-                    return Err(with_pos(crate::error::unsupported(format!("a row compared by a user's operator {op} with a subquery")), loc));
-                }
-                if users && !self.deparse && self.asks_operators() {
-                    let types: Vec<DataType> = cols.iter().map(|c| c.ty.clone()).collect();
-                    let seeded = params.clone();
-                    let own_params = params.len();
-                    let (test, params2) = self.in_level(|b| {
-                        b.level().params = seeded;
-                        let depth = b.levels.len() - 2;
-                        let los: Vec<Expr> = left.iter().map(|l| b.lift(depth, l.clone())).collect();
-                        b.in_ops(scope.clone(), |b| {
-                            let mut pairs: Vec<(Expr, Expr)> = los.into_iter().zip(types.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t))).collect();
-                            if pairs.len() == 1 {
-                                let (l, c) = pairs.remove(0);
-                                return b.user_operator(None, &op, Some(l), c, loc);
-                            }
-                            let tests = pairs.into_iter().map(|(l, c)| b.binop(&op, l, c, loc)).collect::<Result<Vec<_>>>()?;
-                            Ok(Some(if op == "=" { Expr::And(tests) } else { Expr::Or(tests) }))
-                        })
-                    })?;
-                    if let Some(test) = test {
-                        let eq = func::planner_op("=", &DataType::Bool, &DataType::Bool)
-                            .map_err(|e| with_pos(e, loc))?;
-                        return Ok(Expr::Subquery(Box::new(Subquery {
-                            id,
-                            kind: if all {
-                                SubqueryKind::All
-                            } else {
-                                SubqueryKind::Any
-                            },
-                            plan: Arc::new(Plan::Project {
-                                input: plan,
-                                exprs: vec![test],
-                            }),
-                            params: params2,
-                            left: vec![Expr::Const(Value::Bool(true), DataType::Bool)],
-                            ops: vec![eq.def],
-                            ty: DataType::Bool,
-                            func: None,
-
-                            call: None,
-                            test_op: Some(own_params),
-                            names: Default::default(),
-                            qual: self.binding_qual(),
-                            tlist: self.binding_tlist(),
-                            joined,
-                        })));
-                    }
+                // results against true. (Of a row's columns: make_row_comparison_op's AND, OR of `<>`, or RowCompareExpr.)
+                let own_params = params.len();
+                if let Some((plan, params, eq)) = self.in_ops(scope.clone(), |b| b.user_op_sublink(&op, &left, &cols, &plan, &params, loc))? {
+                    return Ok(Expr::Subquery(Box::new(Subquery {
+                        id,
+                        kind: if all { SubqueryKind::All } else { SubqueryKind::Any },
+                        plan,
+                        params,
+                        left: vec![Expr::Const(Value::Bool(true), DataType::Bool)],
+                        ops: vec![eq],
+                        ty: DataType::Bool,
+                        func: None,
+                        call: None,
+                        test_op: Some(own_params),
+                        names: Default::default(),
+                        qual: self.binding_qual(),
+                        tlist: self.binding_tlist(),
+                        joined,
+                    })));
                 }
                 if let Some(sc) = schema.as_deref().filter(|s| *s != "pg_catalog")
-                    && let [l] = left.as_slice()
+                    && let [l, ..] = left.as_slice()
                     && !self.deparse
                 {
                     return Err(no_such_op(Some(&l.ty()), &format!("{sc}.{op}"), &cols[0].ty, loc));
