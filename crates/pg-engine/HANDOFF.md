@@ -42341,10 +42341,10 @@ Golden a365_with_fails.
 
 - **A SQL function of several statements, with a SET clause, or calling itself, in a select list** gives its last statement's rows one by one (fmgr_sql's lazyEval), as one of a single statement did: it ran to its end, so that it wrote too much under a LIMIT or an EXISTS, and what runs between two rows saw the wrong state. `plpgsql::SqlSet`: the statements before run at the first row; the last one stays open (`LastStatement`), and its owner, SET clauses, snapshot and frame are put back for each row. One that writes still runs to its end.
 - **One that gives no set** stops at its last statement's first row; a void one runs to its end.
-- **RETURNS SETOF void** in a select list runs to its end and gives no rows. (In FROM it still doesn't run at all: the binder, `range_fn_body`; the next candidate.)
+- **RETURNS SETOF void** in a select list runs to its end and gives no rows. In FROM it does so too: no function of that kind, SQL or PL/pgSQL, ran there at all, and what it should have written was missing (`range_fn_body` had an empty relation for it). `ARRAY(SELECT f())` over void is refused as in 18.6 (42704).
 - **A function in FROM is called when its first row is asked for** (`CallNode`, `FunctionScanNode::start`), not when the plan is opened: `SELECT * FROM f() LIMIT 0` and DECLARE CURSOR ran it.
 - Open: a select list computes all its sets before its other columns, 18.6 in the list's order (`SELECT f(), g()`, f volatile and no set: f first); two equal volatile sets are one here (cured by cand/a365-47c).
-Golden a365_sets_row_by_row.
+Goldens a365_sets_row_by_row, a365_sets_of_void.
 
 ## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
 

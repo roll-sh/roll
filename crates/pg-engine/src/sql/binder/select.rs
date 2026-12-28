@@ -9268,16 +9268,12 @@ impl Binder<'_, '_> {
             *expand = Some(outs);
             return Ok((body, bcols));
         }
-        // A void result: what the body returns is thrown away (no rows of a SETOF
-        // one).
+        // A void result: what the body returns is thrown away. (A SETOF one runs when
+        // called, and gives no rows.)
         if fdef.ret == DataType::Void {
-            let plan = if fdef.returns_set {
-                Plan::Empty { ncols: 1, cols: None, info: None }
-            } else {
-                Plan::Project {
-                    input: Arc::new(body),
-                    exprs: vec![Expr::Const(Value::Null, DataType::Void)],
-                }
+            let plan = Plan::Project {
+                input: Arc::new(body),
+                exprs: vec![Expr::Const(Value::Null, DataType::Void)],
             };
             return Ok((plan, vec![OutCol::new(name.clone(), DataType::Void)]));
         }
