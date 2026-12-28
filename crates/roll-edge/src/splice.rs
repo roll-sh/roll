@@ -23,8 +23,9 @@ use roll_crypto::ring::hmac;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -77,15 +78,45 @@ fn keep_alive(tcp: &TcpStream) {
     }
 }
 
+/// The socket under a hop, to ask the kernel something about it while it is open. Bytes go only through its stream.
+#[derive(Clone)]
+pub struct Under(Arc<Mutex<Option<RawFd>>>);
+
+impl Under {
+    /// `None` once it is closed: its number may be another's then. It isn't closed while `ask` runs.
+    pub fn with<T>(&self, ask: impl FnOnce(BorrowedFd<'_>) -> T) -> Option<T> {
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: it is open for as long as its number is there ([`Open`]), which is locked.
+        open.map(|fd| ask(unsafe { BorrowedFd::borrow_raw(fd) }))
+    }
+}
+
+/// The stream's side of an [`Under`].
+struct Open(Under);
+
+impl Open {
+    fn new(tcp: &TcpStream) -> Open {
+        Open(Under(Arc::new(Mutex::new(Some(tcp.as_raw_fd())))))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// An upgraded connection with [`keep_alive`]: its socket is taken back out of the HTTP server, of
-/// either kind of listener. `false`: it is of neither, and goes unwatched.
-fn watched(up: Upgraded) -> (Box<dyn Io>, bool) {
+/// either kind of listener. `None`: it is of neither, and goes unwatched.
+fn watched(up: Upgraded) -> (Box<dyn Io>, Option<Under>) {
     use hyper_util::server::conn::auto::upgrade::downcast;
     let up = match downcast::<TokioIo<SkipHeader<TcpStream>>>(up) {
         Ok(parts) => {
             let io = parts.io.into_inner();
             keep_alive(io.get_ref());
-            return (Box::new(Ahead { first: parts.read_buf, io }), true);
+            let open = Open::new(io.get_ref());
+            let under = open.0.clone();
+            return (Box::new(Ahead { first: parts.read_buf, _open: open, io }), Some(under));
         }
         Err(up) => up,
     };
@@ -93,11 +124,13 @@ fn watched(up: Upgraded) -> (Box<dyn Io>, bool) {
         Ok(parts) => {
             let io = parts.io.into_inner();
             keep_alive(&io);
-            (Box::new(Ahead { first: parts.read_buf, io }), true)
+            let open = Open::new(&io);
+            let under = open.0.clone();
+            (Box::new(Ahead { first: parts.read_buf, _open: open, io }), Some(under))
         }
         Err(up) => {
             debug!("splice: a hop's socket is of an unknown kind and has no keepalive");
-            (Box::new(TokioIo::new(up)), false)
+            (Box::new(TokioIo::new(up)), None)
         }
     }
 }
@@ -105,6 +138,8 @@ fn watched(up: Upgraded) -> (Box<dyn Io>, bool) {
 /// A stream with bytes that were read from it already.
 struct Ahead<S> {
     first: Bytes,
+    /// Before `io`: it goes first.
+    _open: Open,
     io: S,
 }
 
@@ -220,18 +255,31 @@ pub async fn splice<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, node: &str
 
 /// A product's side of a hop: serve the stream as if the client had connected here.
 pub type Handler = Arc<dyn Fn(Box<dyn Io>, Hop) -> BoxFuture<'static, ()> + Send + Sync>;
+/// The same for a product whose connections stay ([`Hop::stays`]): it gets the socket under the stream too, if that was
+/// found.
+pub type StayingHandler = Arc<dyn Fn(Box<dyn Io>, Hop, Option<Under>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+#[derive(Clone)]
+enum Kind {
+    Usual(Handler),
+    Staying(StayingHandler),
+}
 
 /// The handlers products register, by [`Hop::product`]. Registering after the router is built is
 /// fine (products start after the API does).
 #[derive(Clone, Default)]
-pub struct Handlers(Arc<RwLock<HashMap<String, Handler>>>);
+pub struct Handlers(Arc<RwLock<HashMap<String, Kind>>>);
 
 impl Handlers {
     pub fn register(&self, product: &str, handler: Handler) {
-        self.0.write().unwrap().insert(product.to_string(), handler);
+        self.0.write().unwrap().insert(product.to_string(), Kind::Usual(handler));
     }
 
-    fn get(&self, product: &str) -> Option<Handler> {
+    pub fn register_staying(&self, product: &str, handler: StayingHandler) {
+        self.0.write().unwrap().insert(product.to_string(), Kind::Staying(handler));
+    }
+
+    fn get(&self, product: &str) -> Option<Kind> {
         self.0.read().unwrap().get(product).cloned()
     }
 }
@@ -253,8 +301,11 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
     tokio::spawn(async move {
         match on.await {
             Ok(up) => {
-                let io = if hop.stays() { watched(up).0 } else { Box::new(TokioIo::new(up)) };
-                handler(io, hop).await
+                let (io, under) = if hop.stays() { watched(up) } else { (Box::new(TokioIo::new(up)) as Box<dyn Io>, None) };
+                match handler {
+                    Kind::Usual(handler) => handler(io, hop).await,
+                    Kind::Staying(handler) => handler(io, hop, under).await,
+                }
             }
             Err(e) => debug!(error = %e, "splice: upgrade failed"),
         }
@@ -293,11 +344,14 @@ mod tests {
         let app = axum::Router::new().route("/", axum::routing::get(move |mut req: Request| async move {
             let on = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
-                let (mut io, found) = watched(on.await.unwrap());
+                let (mut io, under) = watched(on.await.unwrap());
+                let port = || under.as_ref()?.with(|fd| socket2::SockRef::from(&fd).peer_addr().unwrap().as_socket().unwrap().port());
                 let mut got = [0; 10];
                 io.read_exact(&mut got).await.unwrap();
                 io.write_all(b"back").await.unwrap();
-                tell.send((got, found)).unwrap();
+                let while_open = port();
+                drop(io);
+                tell.send((got, while_open, port())).unwrap();
             });
             (StatusCode::SWITCHING_PROTOCOLS, [(header::CONNECTION, "upgrade"), (header::UPGRADE, PROTOCOL)])
         }));
@@ -313,7 +367,8 @@ mod tests {
             let n = c.read(&mut head).await.unwrap();
             assert!(head[..n].starts_with(b"HTTP/1.1 101"));
             c.write_all(b" then").await.unwrap();
-            assert_eq!(told.recv().await.unwrap(), (*b"first then", true));
+            // And it is this one, for as long as it's open.
+            assert_eq!(told.recv().await.unwrap(), (*b"first then", Some(c.local_addr().unwrap().port()), None));
             c.read_exact(&mut head[..4]).await.unwrap();
             assert_eq!(&head[..4], b"back");
         }
