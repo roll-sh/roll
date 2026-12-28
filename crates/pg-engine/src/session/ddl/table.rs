@@ -4829,30 +4829,15 @@ impl Ddl<'_, '_> {
         let into = s.into.as_ref().unwrap();
         let rv = into.rel.as_ref().unwrap();
         let matview = pb::ObjectType::try_from(s.objtype) == Ok(pb::ObjectType::ObjectMatview);
-        self.check_on_commit(into.on_commit, rv)?;
-        let (schema, name) = self.create_target(rv)?;
-        if self.cat.name_taken(schema, &name) {
-            if s.if_not_exists {
-                self.notice_code(
-                    code::DUPLICATE_TABLE,
-                    format!("relation \"{name}\" already exists, skipping"),
-                );
-                return Ok(if matview {
-                    "CREATE MATERIALIZED VIEW".into()
-                } else {
-                    "CREATE TABLE AS".into()
-                });
-            }
-            return Err(Error::new(
-                code::DUPLICATE_TABLE,
-                format!("relation \"{name}\" already exists"),
-            ));
-        }
         let q = s.query.as_deref().unwrap();
         let mut b = self.binder();
         // WITH NO DATA isn't planned. A materialized view is created WITH NO DATA and then
         // refreshed, which plans its query: what fails then has taken the view's oids.
-        b.unplanned = into.skip_data || matview;
+        // (The query is analyzed, then the target looked for, then the query planned: where the target can't be made, only the
+        // first is done here.)
+        let refused = !matches!(self.ctx.unheard(|| self.target_exists(rv, true)), Ok(false));
+        let unplanned = into.skip_data || matview || refused;
+        b.unplanned = unplanned;
         (b.persistent, b.transitions) = (matview, Transitions::Seen);
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut bq = b.bind_statement(q)?;
@@ -4862,13 +4847,24 @@ impl Ddl<'_, '_> {
             drop(b);
             self.refresh_catalog()?;
             b = self.binder();
-            b.unplanned = into.skip_data || matview;
+            b.unplanned = unplanned;
             (b.persistent, b.transitions) = (matview, Transitions::Seen);
             let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
             if was.perms.locks != bq.perms.locks {
                 self.ctx.txn.borrow_mut().release_locks_since(mark);
                 crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
             }
+        }
+        // (By the path as it is after the wait.)
+        if self.target_exists(rv, s.if_not_exists)? {
+            return Ok(if matview { "CREATE MATERIALIZED VIEW".into() } else { "CREATE TABLE AS".into() });
+        }
+        if refused && !into.skip_data && !matview {
+            // (Another took the target away meanwhile.)
+            drop(b);
+            b = self.binder();
+            b.transitions = Transitions::Seen;
+            bq = b.bind_statement(q)?;
         }
         // What the query names is locked: READ COMMITTED reads what the transactions waited for
         // committed (CREATE TABLE AS is analyzed, and those relations locked, before PostgreSQL takes
@@ -4910,6 +4906,9 @@ impl Ddl<'_, '_> {
             };
             collations.push(b.stored_collation(c, &ty, true)?);
         }
+        // (DefineRelation: who may make it there.)
+        self.check_on_commit(into.on_commit, rv)?;
+        let (schema, name) = self.create_target(rv)?;
         super::super::super::sql::binder::check_unique_names(
             cols.iter().map(|c| c.name.as_str()),
             |n| {
