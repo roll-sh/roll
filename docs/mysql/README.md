@@ -174,7 +174,8 @@ values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred 
 
 **One large value** is in memory more than once on its way in: in the command, of which the statement's literal is a part,
 and as the value it becomes. It isn't copied again to be in its row: from 8 MB on the row goes to the node's disk from there,
-and its commit takes one packed value at a time to object storage. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
+and its commit takes one packed value at a time to object storage. To change a row takes it as it was and as it is, so one
+of more than about 40 MB can be put in and not be changed any more. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
 (`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or

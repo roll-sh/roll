@@ -95,7 +95,7 @@ impl Work {
     }
 
     /// To make tables of `runs` of a transaction's files. `large`: so many bytes for values of their own objects. They go
-    /// one after the other, so that is the largest there is, or as many smaller ones as an object has.
+    /// one after the other, so that is the largest there is, or an object of smaller ones and the next of them.
     pub async fn files(&self, runs: usize, large: usize) -> Turn<'_> {
         self.files.take(&self.slow, self.merging(runs, large)).await
     }
