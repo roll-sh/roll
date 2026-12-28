@@ -1,0 +1,182 @@
+> CREATE DATABASE locale_eqr LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_eqr
+
+> create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create table t (v text collate ci, a text[] collate ci, b bpchar[], c text, n int, m int)
+-- CREATE TABLE
+
+> insert into t select w, array[w], array[(w || repeat(' ', g % 3))::bpchar], lower(w), g * 7919 % 4001, g from (select g, case when g % 2 = 0 then 'W' else 'w' end || g % 101 w from generate_series(1, 4000) g) q
+-- INSERT 0 4000
+
+> create index on t (v, n)
+-- CREATE INDEX
+
+> create index on t (a, n)
+-- CREATE INDEX
+
+> create index on t (b, n desc, m)
+-- CREATE INDEX
+
+> create index on t (c, n)
+-- CREATE INDEX
+
+> analyze t
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select n from t where v = 'w7' order by n limit 5
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using t_v_n_idx on t
+        Index Cond: (v = 'w7'::text)
+-- EXPLAIN
+
+> select n from t where v = 'w7' order by n limit 5
+n:int4
+182
+372
+373
+563
+564
+-- SELECT 5
+
+> select n from t where v = 'w7' order by n desc limit 5
+n:int4
+3993
+3992
+3802
+3612
+3611
+-- SELECT 5
+
+> select v, n from t where v = 'w7' order by v, n limit 5
+v:text | n:int4
+W7 | 182
+w7 | 372
+W7 | 373
+w7 | 563
+W7 | 564
+-- SELECT 5
+
+> select min(n), max(n) from t where v = 'w7'
+min:int4 | max:int4
+182 | 3993
+-- SELECT 1
+
+> select n from t where a = array['w7'] collate ci order by n limit 5
+n:int4
+182
+372
+373
+563
+564
+-- SELECT 5
+
+> select n from t where b = array['w7'::bpchar] order by n limit 5
+n:int4
+372
+563
+754
+945
+1134
+-- SELECT 5
+
+> select n from t where b = array['w7'::bpchar] order by n desc, m limit 5
+n:int4
+3993
+3802
+3611
+3420
+3231
+-- SELECT 5
+
+> select n from t where c = 'w7' order by n limit 5
+n:int4
+182
+372
+373
+563
+564
+-- SELECT 5
+
+> select md5(string_agg(n || '.' || r, ',' order by r)) from (select n, row_number() over (order by n) r from t where v = 'w7') q
+md5:text
+1729482694bb2c56aef7863298f8034d
+-- SELECT 1
+
+> select distinct on (n) n from t where v = 'W7' and n > 3000 order by n limit 4
+n:int4
+3039
+3040
+3230
+3231
+-- SELECT 4
+
+> select n from t where v = 'w7' and n between 500 and 1500 order by n
+n:int4
+563
+564
+753
+754
+944
+945
+1134
+1135
+1325
+1326
+-- SELECT 10
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select count(*), sum(n) from (select n from t where v = 'w7' order by n offset 0) x join (select n from t order by n offset 0) y using (n)
+count:int8 | sum:int8
+40 | 83681
+-- SELECT 1
+
+> create index t1 on t (v)
+-- CREATE INDEX
+
+> drop index t_v_n_idx
+-- DROP INDEX
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_nestloop
+-- RESET
+
+> select v, m from t where v = 'w7' and m < 1000
+v:text | m:int4
+W7 | 108
+W7 | 310
+W7 | 512
+W7 | 714
+W7 | 916
+w7 | 209
+w7 | 411
+w7 | 613
+w7 | 7
+w7 | 815
+-- SELECT 10
+
+> reset all
+-- RESET
+
+> \c postgres
+
+> DROP DATABASE locale_eqr
+-- DROP DATABASE
+
