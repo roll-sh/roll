@@ -260,8 +260,9 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
   work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
   - **Places.** One that works a quarter of the time or more needs places, of which the node has as many as cores: one for
-    each of its statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then
-    by database, it gives one back.
+    each of its statements, at most all of them. When somebody waits who had less since anybody waits, first by owner for
+    their plan, then by database, it gives one back. The places are the same for both products: an owner's work in
+    roll mysql counts here, and the other way round.
   - **How.** With fewer places than statements, or beside others of whom that is true, it's bound to as many cores. With none
     it stands still (`SIGSTOP`) until its next turn. rolld signals it by a handle of the process (a pidfd), so no signal can
     reach another. Nothing of this asks the worker anything: it holds for one that a tenant's code is in too.

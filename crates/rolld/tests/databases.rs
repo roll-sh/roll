@@ -31,7 +31,10 @@ async fn start(home: &Path) -> Rolld {
 }
 
 async fn start_with(home: &Path, env: &[(&str, &str)]) -> Rolld {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+    start_by(Command::new(env!("CARGO_BIN_EXE_rolld")), home, env).await
+}
+
+async fn start_by(mut cmd: Command, home: &Path, env: &[(&str, &str)]) -> Rolld {
     cmd.env_clear().env("PATH", home).env("ROLL_HOME", home).env("ROLL_PRODUCTS", "sqlite,mysql").env("ROLL_ADMIN_TOKEN", ADMIN).envs(env.iter().copied());
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home);
     let mut child = cmd.spawn().expect("rolld starts");
@@ -353,6 +356,108 @@ async fn what_is_tried_out_is_there_for_admins_alone() {
     let offered = ok(ask(&ada, Method::GET, "/v1/access/catalog", None, Value::Null).await);
     let offers = |p: &str| offered["products"].as_array().unwrap().iter().any(|o| o == p);
     assert!(offers("mysql") && !offers("sqlite"), "{}", offered["products"]);
+}
+
+/// The node's cores are shared by owner over both products together: beside one who is busy in both, another's statement in
+/// roll sqlite has half of the only core. (With cores of its own for each product it had a quarter of that, or less. gVisor holds
+/// no process to a core: there this says little.) And small statements are answered in both.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_busy_in_both_products_has_as_much_as_another() {
+    use std::os::unix::process::CommandExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+    const SOME: &str = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200000) SELECT count(*) FROM s";
+    const JOIN: &str = "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT COUNT(*) FROM n a, n b WHERE a.i + b.i = -1";
+    let home = tempfile::tempdir().unwrap();
+    let outbox = home.path().join("outbox");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+    // Safety: it asks the kernel for this process's cores, and leaves it one of them. Nothing is allocated.
+    unsafe {
+        cmd.pre_exec(|| {
+            let (mut set, size) = (std::mem::zeroed::<libc::cpu_set_t>(), size_of::<libc::cpu_set_t>());
+            if libc::sched_getaffinity(0, size, &mut set) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let last = (0..8 * size).rev().find(|c| libc::CPU_ISSET(*c, &set)).unwrap_or(0);
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(last, &mut set);
+            if libc::sched_setaffinity(0, size, &set) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        });
+    }
+    let rolld = Arc::new(start_by(cmd, home.path(), &[("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap())]).await);
+    let http = Client::new();
+    let ask = async |who: &(String, String), path: &str, project: &str, body: Value| {
+        let mut req = http.post(format!("{}{path}", rolld.api)).header("cookie", &who.0).header("x-roll-csrf", &who.1).json(&body);
+        if !project.is_empty() {
+            req = req.header("x-roll-project", project);
+        }
+        let r = req.send().await.unwrap();
+        let (status, v) = (r.status(), r.json::<Value>().await.unwrap_or_default());
+        assert!(status.is_success(), "{path}: {status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    // Of each: a database of roll sqlite's, by its token, and one of roll mysql's, by its owner's session.
+    let mut all = vec![];
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = common::sign_in(&http, &rolld.api, ADMIN, &outbox, json!({ "email": email })).await;
+        let s: Value = http.get(format!("{}/v1/accounts/session", rolld.api)).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        let who = (cookie, s["csrf"].as_str().unwrap().to_string());
+        let project = ask(&who, "/v1/workspace/projects", "", json!({ "name": "shop" })).await["id"].as_str().unwrap().to_string();
+        let sqlite = ask(&who, "/v1/sqlite/databases", &project, json!({ "name": "s" })).await["auth"]["token"].as_str().unwrap().to_string();
+        let mysql = ask(&who, "/v1/mysql/databases", &project, json!({ "name": "m" })).await["id"].as_str().unwrap().to_string();
+        all.push((who, sqlite, format!("{}/v1/mysql/databases/{mysql}/query", rolld.api)));
+    }
+    let (bob, ada) = (all.pop().unwrap(), all.pop().unwrap());
+    async fn in_mysql(http: &Client, who: &((String, String), String, String), sql: &str) {
+        let r = http.post(&who.2).header("cookie", &who.0.0).header("x-roll-csrf", &who.0.1).json(&json!({ "sql": sql })).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+    rolld.sql(&bob.1, SOME).await;
+    in_mysql(&http, &bob, "SELECT 1").await;
+    // How many of his statements end in so long.
+    let bobs = async |long: Duration| {
+        let (began, mut n) = (Instant::now(), 0.0);
+        while began.elapsed() < long {
+            rolld.sql(&bob.1, SOME).await;
+            n += 1.0;
+        }
+        n / began.elapsed().as_secs_f64()
+    };
+    let alone = bobs(Duration::from_secs(2)).await;
+    let (ended, mut busy) = (Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]), tokio::task::JoinSet::new());
+    for _ in 0..4 {
+        let (n, http, ada) = (ended.clone(), http.clone(), ada.clone());
+        busy.spawn(async move {
+            loop {
+                in_mysql(&http, &ada, JOIN).await;
+                n[0].fetch_add(1, Relaxed);
+            }
+        });
+        let (n, rolld, token) = (ended.clone(), rolld.clone(), ada.1.clone());
+        busy.spawn(async move {
+            loop {
+                rolld.sql(&token, SOME).await;
+                n[1].fetch_add(1, Relaxed);
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let beside = bobs(Duration::from_secs(4)).await;
+    let mut took = [vec![], vec![]];
+    for _ in 0..30 {
+        for (n, took) in took.iter_mut().enumerate() {
+            let began = Instant::now();
+            if n == 0 { in_mysql(&http, &bob, "SELECT 1").await } else { drop(rolld.sql(&bob.1, "SELECT 1").await) }
+            took.push(began.elapsed());
+        }
+    }
+    took.iter_mut().for_each(|t| t.sort());
+    println!("bob has {beside:.1} statements a second beside ada, {alone:.1} alone; SELECT 1 in roll mysql {:.1?} (longest {:.1?}), in roll sqlite {:.1?} ({:.1?}); ada's: {ended:?}", took[0][15], took[0][29], took[1][15], took[1][29]);
+    assert!(ended.iter().all(|n| n.load(Relaxed) > 0), "{ended:?}");
+    assert!(beside / alone > 0.35, "{beside} beside, {alone} alone");
+    assert!(took.iter().all(|t| t[15] < Duration::from_millis(300)), "{took:?}");
 }
 
 /// Neither is released: a node that wasn't told to run them has nothing of them, behind the edge
