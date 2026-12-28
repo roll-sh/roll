@@ -2150,6 +2150,7 @@ impl Session {
             && *sp == path
             && *w == who
             && (!(b.procs.deferred || b.procs.ends) || self.defer_procs)
+            && !b.perms.bind_again()
         {
             return Ok(b.clone());
         }
@@ -2174,7 +2175,7 @@ impl Session {
             p.bound
                 .lock()
                 .as_ref()
-                .filter(|(.., w, _)| *w == who)
+                .filter(|(.., w, b)| *w == who && !b.perms.bind_again())
                 .and_then(|(_, sp, _, b)| Some((sp.clone(), b.procs.calls.clone()?)))
         };
         let memo = memo.and_then(|(sp, c)| {
