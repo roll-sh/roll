@@ -167,6 +167,12 @@ struct Args {
     /// otherwise: for trying them out.
     #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
     databases_on_small_nodes: bool,
+    /// roll sqlite is being tried out: to anyone but roll's admins it's a product that's off.
+    #[arg(long, env = "ROLL_SQLITE_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    sqlite_trial: bool,
+    /// roll mysql is being tried out: the same.
+    #[arg(long, env = "ROLL_MYSQL_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    mysql_trial: bool,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,
@@ -461,6 +467,11 @@ impl Args {
     }
 
     fn products(&self) -> anyhow::Result<Products> {
+        self.products_on(databases::small(self.databases_on_small_nodes))
+    }
+
+    /// `small`: a node that is too small for some of them.
+    fn products_on(&self, small: bool) -> anyhow::Result<Products> {
         Products::resolve(products::Switches {
             products: self.products.clone(),
             no_storage: self.no_storage,
@@ -472,7 +483,13 @@ impl Args {
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
             eval: self.eval.is_some(),
+            small,
         })
+    }
+
+    /// The products that only roll's admins have yet (`roll_access::Config::trial`).
+    fn trial(&self) -> Products {
+        [(self.sqlite_trial, Product::Sqlite), (self.mysql_trial, Product::Mysql)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect()
     }
 }
 
@@ -584,7 +601,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
     let regions = region::Settings::resolve(&args.region)?;
     let on = match &regions {
-        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released())?,
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released(databases::small(args.databases_on_small_nodes)))?,
         _ => args.products()?,
     };
     // A read region's system database is its replica: every product's pool on it is read-only,
@@ -606,7 +623,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // roll packages' owners are roll code's (docs/packages/README.md).
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
-    info!(products = %on, "starting");
+    let trial = on.both(args.trial());
+    info!(products = %on, %trial, "starting");
+    // What a larger node would run without being told.
+    let left_out = args.products_on(false)?.without(args.products()?);
+    if left_out != Products::default() {
+        tracing::warn!(products = %left_out, "left out: they need a node with 8 GB of memory. ROLL_DATABASES_ON_SMALL_NODES=true starts them here, for trying them out");
+    }
     cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
@@ -714,6 +737,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
     workspace.not_yet(workspace::not_yet(on));
+    workspace.trial(workspace::kinds_of(trial));
     // A branch is at home in its parent's workspace project, as search's are.
     if let Some(r) = &redis {
         let follow = databases::branch_follows(workspace.clone(), roll_workspace::Kind::Redis);
@@ -844,6 +868,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    if let Some(d) = &databases {
+        d.mailed_by(&workspace, &accounts, &args.web_url);
+    }
     // roll code emails people what their inbox says (their settings choose), through their account.
     if let Some(c) = &code {
         c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
@@ -884,7 +911,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     router = router.merge(roll_accounts::router(accounts.clone()));
     // The products this node runs, as rules name them: MCP lists their tools, the token builder
     // offers them.
-    let mut mcp_products: Vec<String> = Product::ALL.into_iter().filter(|p| on.on(*p)).map(|p| p.name().to_string()).collect();
+    // (The token builder, "who can" and bots leave out what is only tried out.)
+    let trial_products: Vec<String> = trial.iter().map(|p| p.name().to_string()).collect();
+    let mut mcp_products: Vec<String> = on.without(trial).iter().map(|p| p.name().to_string()).collect();
     if on.on(Product::Code) {
         mcp_products.push("agents".into());
     }
@@ -902,6 +931,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         &home,
         &auth,
         &mcp_products,
+        &trial_products,
         access::Products {
             postgres: postgres.as_ref().map(|p| p.control.clone()),
             redis: redis.as_ref().map(|r| r.control.clone()),
@@ -1450,7 +1480,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         }));
     }
     let platform_products = mcp_products.clone();
-    let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
+    let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, trial: trial_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
     door.set_gated(gated.clone());
     // roll secrets' links act through the gate as whoever asked (a Postgres link's rotation
@@ -1490,7 +1520,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // 404 without CORS reads in a browser as rolld being unreachable.
     let router = router.fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     let router = on
-        .info_route(cluster.node_id().to_string())
+        .info_route(trial, cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
         .merge(auth.gate("api", router));

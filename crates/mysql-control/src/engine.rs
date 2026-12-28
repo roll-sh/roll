@@ -307,6 +307,8 @@ fn unopened(e: OpenError) -> Error {
         // The catalog's answers (it was deleted just now) are the caller's; the rest is ours.
         OpenError::Failed(e) => e.downcast().unwrap_or_else(|e| match e.downcast_ref::<mysql_types::Error>() {
             Some(e) if e.code == 1053 => Error::Busy(MOVING.into()),
+            // (Storage failed: the engine's log says how.)
+            Some(e) if e.code == 1030 => Error::Busy(tenant_control::UNOPENED.into()),
             _ => Error::Internal(e),
         }),
     }

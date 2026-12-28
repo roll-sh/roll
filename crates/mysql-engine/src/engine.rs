@@ -86,7 +86,7 @@ impl Engine {
         if !thread_heap::counts() {
             return Err(mysql_types::Error::new(1105, "Unknown error: roll mysql needs the program's allocator to be a thread_heap::Counting"));
         }
-        let db = options.store.open_claiming(&options.tenant, claim).await.map_err(from_store)?;
+        let db = options.store.open_claiming(&options.tenant, claim).await.map_err(|e| crate::error::unopened(&options.tenant, e))?;
         if let Some(room) = options.room.clone() {
             db.counts_in(move || room.hold());
         }

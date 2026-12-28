@@ -1,5 +1,6 @@
 //! Review rv-log (8e2e4afc2a): a merge's state is stored, and storage's answer is lost. The database goes on with the layers it had, and
 //! its next state names them again. So they have to be there still, also when it was branched from a database that is deleted.
+//! The same for a state that waits for its turn meanwhile: a flush's beside a merge, and a large commit's.
 //! (The clock is the process's: one test a file.)
 
 mod common;
@@ -20,6 +21,8 @@ use tenant_log::{At, Log, LogConfig, Tuning};
 const SOON: Duration = Duration::from_secs(20);
 const DAY: Duration = Duration::from_secs(86_400);
 const PAGES: u32 = 200;
+/// A commit of so many pages brings layers of its own, which a merge folds in, not a flush.
+const SPILL: u32 = 160;
 const MANIFEST: &str = "dblog/t/sqlite/b/manifest.json";
 
 static AHEAD: AtomicI64 = AtomicI64::new(0);
@@ -29,7 +32,7 @@ fn now() -> i64 {
 }
 
 /// One node's way to storage. 1: the first manifest that doesn't name `layer` is stored, and that isn't answered. 2: after that nothing is,
-/// for the manifest.
+/// for the manifest. 3: once that state was given up, what is asked of the manifest waits.
 #[derive(Debug)]
 struct Lossy {
     s3: Arc<S3>,
@@ -46,14 +49,28 @@ impl std::fmt::Display for Lossy {
 
 impl Lossy {
     fn lost(&self) -> Error {
-        self.refused.fetch_add(1, SeqCst);
+        // (Written once, and five times more.)
+        if self.refused.fetch_add(1, SeqCst) + 1 == TRIES {
+            self.how.store(3, SeqCst);
+        }
         Error::Generic { store: "test", source: "the network".into() }
+    }
+}
+
+const TRIES: u64 = 6;
+
+impl Lossy {
+    async fn turn(&self, key: &Path) {
+        while key.as_ref() == MANIFEST && self.how.load(SeqCst) == 3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl ObjectStore for Lossy {
     async fn put_opts(&self, to: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.turn(to).await;
         if to.as_ref() == MANIFEST && self.how.load(SeqCst) == 2 {
             return Err(self.lost());
         }
@@ -68,6 +85,7 @@ impl ObjectStore for Lossy {
         self.s3.put_multipart_opts(to, opts).await
     }
     async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
+        self.turn(from).await;
         if from.as_ref() == MANIFEST && self.how.load(SeqCst) == 2 {
             return Err(self.lost());
         }
@@ -89,7 +107,7 @@ impl ObjectStore for Lossy {
 
 async fn node(name: &str, objects: Objects) -> Arc<Store> {
     let log = Log::start(name, objects, LogConfig { min_gap: Duration::ZERO, quarantine: DAY, answer: Duration::from_secs(10), ..Default::default() }).await.unwrap();
-    Store::start(log, StoreConfig { flush_commits: 1, ..Default::default() }).unwrap()
+    Store::start(log, StoreConfig { flush_commits: 1, spill_bytes: SPILL as usize * PAGE, ..Default::default() }).unwrap()
 }
 
 fn noise(round: u64, p: u32) -> Bytes {
@@ -106,8 +124,16 @@ async fn commit(db: &Db, round: u64, pages: std::ops::RangeInclusive<u32>) {
     db.durable(v).await.unwrap();
 }
 
+/// What waits for its turn to store a state while the one before, a merge's then, isn't answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Second {
+    Nobody,
+    Flush,
+    LargeCommit,
+}
+
 /// `deleted`: the database it was branched from is, for longer than the quarantine.
-async fn play(deleted: bool) -> (bool, Vec<bool>) {
+async fn play(deleted: bool, second: Second) -> (bool, Vec<bool>) {
     let s3 = S3::new(Duration::ZERO);
     let plain = Objects::over(s3.clone(), "back");
     let way = Arc::new(Lossy { s3: s3.clone(), how: AtomicU64::new(0), layer: Default::default(), refused: AtomicU64::new(0) });
@@ -135,37 +161,68 @@ async fn play(deleted: bool) -> (bool, Vec<bool>) {
     }
     let names = async || String::from_utf8(plain.get(MANIFEST).await.unwrap().unwrap().to_vec()).unwrap();
     let first = names().await;
-    assert!(theirs.iter().any(|k| first.contains(k.as_str())), "it still needs what it was branched with");
+    let theirs: Vec<String> = theirs.into_iter().filter(|k| first.contains(k.as_str())).collect();
+    assert!(!theirs.is_empty(), "it still needs what it was branched with");
 
     way.layer.set(theirs[0].clone()).unwrap();
     way.how.store(1, SeqCst);
-    commit(&b, 2, 1..=150).await;
-    // (Written once, and five times more.)
-    let lost = async {
-        while way.refused.load(SeqCst) < 6 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    // (Behind a flush's state, which has a commit more, the log refuses one from before. Not behind a merge's.)
+    let last = if second == Second::Nobody { 150 } else { SPILL };
+    commit(&b, 2, 1..=last).await;
+    let refused = async |n: u64| {
+        let there = async {
+            while way.refused.load(SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), there).await.expect("a state without them is stored, and not answered");
     };
-    tokio::time::timeout(Duration::from_secs(10), lost).await.expect("a state without them is stored, and not answered");
+    refused(1).await;
+    // Whoever comes now waits.
+    let waits = (second != Second::Nobody).then(|| {
+        let b = b.clone();
+        tokio::spawn(async move {
+            let mut w = b.write(None, SOON).await.unwrap();
+            let pages = if second == Second::Flush { 3..=3 } else { 1..=PAGES };
+            w.put(pages.map(|p| (p, noise(4, p))).collect()).await.unwrap();
+            let v = w.commit(vec![], PAGES).await?.version;
+            b.durable(v).await
+        })
+    });
+    refused(TRIES).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    way.how.store(0, SeqCst);
     let stored = names().await;
     assert!(theirs.iter().all(|k| !stored.contains(k.as_str())), "that state is stored, without them");
     let passed = one.log().collect_garbage().await.unwrap();
-    let there = keys().await == theirs;
+    let left = keys().await;
+    let there = theirs.iter().all(|k| left.contains(k));
+    way.how.store(0, SeqCst);
     // (A database that says that it can't go on is opened again, as sqlite-control does.)
     let gave_up = tokio::time::timeout(Duration::from_millis(100), b.lost()).await.is_ok();
-    let b = if gave_up { two.open("sqlite/b").await.unwrap() } else { b };
+    let heard = match waits {
+        Some(w) => Some(tokio::time::timeout(SOON, w).await.unwrap().unwrap()),
+        None => None,
+    };
+    let b = if gave_up {
+        assert!(b.close().await.is_err());
+        two.open("sqlite/b").await.unwrap()
+    } else {
+        b
+    };
     commit(&b, 3, 2..=2).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let again = names().await;
-    println!("deleted {deleted}: opened again: {gave_up}; {} gone in the pass, all of a's there: {there}; named again: {}", passed.gone, theirs.iter().any(|k| again.contains(k.as_str())));
+    println!("deleted {deleted}, {second:?} waited and heard {heard:?}: opened again: {gave_up}; {} gone in the pass, all of a's there: {there}; named again: {}", passed.gone, theirs.iter().any(|k| again.contains(k.as_str())));
     // That node is gone. All of this was acknowledged.
     drop(b);
     let three = node("three", plain.clone()).await;
     let c = three.open("sqlite/b").await.unwrap();
     let mut right = Vec::new();
-    for (p, round) in [(1, 2), (2, 3), (150, 2), (151, 1), (PAGES, 1)] {
+    // Of a large commit that failed nothing is there; a small one is in the log, whatever became of the state.
+    let third = if second == Second::Flush { 4 } else { 2 };
+    assert!(second != Second::Flush || matches!(heard, Some(Ok(()))), "{heard:?}");
+    assert!(second != Second::LargeCommit || matches!(heard, Some(Err(_))), "{heard:?}");
+    for (p, round) in [(1, 2), (2, 3), (3, third), (150, 2), (last + 1, 1), (PAGES, 1)] {
         let read = c.snapshot().unwrap().read(&[p]).await;
         if let Err(e) = &read {
             println!("deleted {deleted}: page {p}: {e}");
@@ -178,7 +235,10 @@ async fn play(deleted: bool) -> (bool, Vec<bool>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_state_whose_answer_was_lost_does_not_cost_the_layers_before_it() {
     Tuning { clock: now, ..Tuning::DEFAULT }.set();
-    assert_eq!(play(false).await, (true, vec![true; 5]), "with the database there that it was branched from");
-    let (there, right) = play(true).await;
-    assert_eq!(right, vec![true; 5], "with that one deleted; its layers were kept: {there}");
+    let all = vec![true; 6];
+    for second in [Second::Nobody, Second::Flush, Second::LargeCommit] {
+        assert_eq!(play(false, second).await, (true, all.clone()), "{second:?}, with the database there that it was branched from");
+        let (there, right) = play(true, second).await;
+        assert_eq!((there, right), (false, all.clone()), "{second:?}, with that one deleted, and its layers");
+    }
 }

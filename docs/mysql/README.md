@@ -60,7 +60,12 @@ What `mysql-control` decides:
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
-    10 seconds.
+    10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
+    by then: their way goes through the old one.
+  - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
+    own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
+    after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
+    there. The databases themselves had moved at once, and a busy client waited 0.2 to 1.6 s at most for an answer meanwhile.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
     run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
     (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
@@ -410,12 +415,14 @@ counts for both, down to 32 MB, which any database has.
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
 - A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
-  sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
-  budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
-  database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
-  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. What the store keeps of its changes and locks is in that place too. One that can't begin again (it has
-  sent rows, given a variable a value, taken a named lock, called a stored function, or fires triggers) waits a
-  third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+  sent nothing and changed nothing that shows, it goes back to its text and gives back all it holds, the parsed text too:
+  who waits with a part keeps from the others what they wait for. It waits in the budget's queue for a larger place, and is
+  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, then for
+  all there is beside what sessions and transactions keep. It waits up to 30 s each time, or 2 s in a transaction that has
+  locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
+  locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
+  procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
+  stored function, or fires triggers) waits a third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
@@ -576,6 +583,7 @@ columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
 | `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
 | `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
 | `NULLIF(da, 2) <> v` | 2 is no date |
+| `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
 | `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
 | a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
 | `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |

@@ -11449,6 +11449,7 @@ dependencies = [
  "code-sql",
  "futures",
  "hex",
+ "object_store",
  "parking_lot",
  "pg-storage",
  "roll-auth",
@@ -11467,6 +11468,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tower",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

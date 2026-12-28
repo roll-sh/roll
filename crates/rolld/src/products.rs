@@ -11,8 +11,6 @@
 //! need no product, so an evaluation node is just those two, and takes no switch.
 
 use axum::Json;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use clap::ValueEnum;
 use serde_json::json;
 
@@ -38,6 +36,9 @@ impl Product {
 
     /// Not released yet: only naming one starts it.
     pub const UNRELEASED: [Product; 2] = [Product::Sqlite, Product::Mysql];
+
+    /// Those that need a node with 8 GB (`databases.rs`).
+    pub const LARGE: [Product; 2] = [Product::Sqlite, Product::Mysql];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -105,9 +106,11 @@ pub struct Switches {
     pub search_only: bool,
     /// `--eval`: no product, and no switch may name one.
     pub eval: bool,
+    /// The node is too small for [`Product::LARGE`].
+    pub small: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Products(u16);
 
 impl Products {
@@ -116,9 +119,22 @@ impl Products {
         Products::from_iter(Product::ALL)
     }
 
-    /// What runs where nobody said: every released product.
-    pub fn released() -> Products {
-        Products::from_iter(Product::ALL.into_iter().filter(|p| !Product::UNRELEASED.contains(p)))
+    /// What runs where nobody said: every released product, but on a `small` node none of [`Product::LARGE`]. (One that is
+    /// named there is refused: somebody wants it.)
+    pub fn released(small: bool) -> Products {
+        Self::unnamed(&Product::UNRELEASED, small)
+    }
+
+    fn unnamed(unreleased: &[Product], small: bool) -> Products {
+        Product::ALL.into_iter().filter(|p| !unreleased.contains(p) && !(small && Product::LARGE.contains(p))).collect()
+    }
+
+    pub fn without(self, other: Products) -> Products {
+        Products(self.0 & !other.0)
+    }
+
+    pub fn both(self, other: Products) -> Products {
+        Products(self.0 & other.0)
     }
 
     pub fn resolve(s: Switches) -> anyhow::Result<Products> {
@@ -133,7 +149,7 @@ impl Products {
             (Some(_), Some(p)) => anyhow::bail!("--{p}-only and ROLL_PRODUCTS (--products) can't both be set: ROLL_PRODUCTS={p} is the same"),
             (Some(list), None) => Products::from_iter(list.iter().copied()),
             (None, Some(p)) => Products::from_iter([*p]),
-            (None, None) => Products::released(),
+            (None, None) => Products::released(s.small),
         };
         for (off, p) in [(s.no_storage, Product::Storage), (s.no_queues, Product::Queues), (s.no_nosql, Product::Nosql), (s.no_search, Product::Search)] {
             if off {
@@ -170,10 +186,7 @@ impl Products {
     pub fn off_routes(self) -> axum::Router {
         let mut r = axum::Router::new();
         for p in self.off() {
-            let off = move || async move {
-                let msg = format!("roll {p} is off on this node (ROLL_PRODUCTS)");
-                (StatusCode::NOT_FOUND, Json(json!({ "error": msg, "product": p.name() }))).into_response()
-            };
+            let off = move || async move { roll_auth::product_off(p.name()) };
             for pre in p.prefixes() {
                 r = r.route(pre, axum::routing::any(off)).route(&format!("{pre}/{{*rest}}"), axum::routing::any(off));
             }
@@ -182,15 +195,17 @@ impl Products {
     }
 
     /// `GET /v1/info`: this node's version and the products it runs (the dashboard hides the
-    /// rest), and what's deployed: the commit its image was built from and when it was made
+    /// rest), those of them that are being tried out (`trial`, `roll_access::Config::trial`:
+    /// they aren't among `products`, and roll's admins have them all the same), and what's deployed: the commit its image was built from and when it was made
     /// (`ROLL_COMMIT`, `ROLL_COMMITTED_AT`, set in the roll cloud image; null elsewhere), and when
     /// this node started.
-    pub fn info_route(self, node: String) -> axum::Router {
+    pub fn info_route(self, trial: Products, node: String) -> axum::Router {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let body = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "node": node,
-            "products": self.names(),
+            "products": self.without(trial).names(),
+            "trial": self.both(trial).names(),
             "commit": env("ROLL_COMMIT"),
             "committed_at": env("ROLL_COMMITTED_AT"),
             "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -234,6 +249,14 @@ mod tests {
         assert_eq!(resolve(Switches { eval: true, ..Default::default() }).unwrap(), "", "secrets and access need no product");
         assert!(resolve(Switches { eval: true, products: Some(vec![Product::Tasks]), ..Default::default() }).is_err());
         assert!(resolve(Switches { eval: true, no_storage: true, ..Default::default() }).is_err());
+    }
+
+    /// (As it will be once the two are released.)
+    #[test]
+    fn a_small_node_runs_what_nobody_named_but_the_large_ones() {
+        assert_eq!(Products::unnamed(&[], false), Products::all());
+        assert_eq!(Products::unnamed(&[], true).to_string(), "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages");
+        assert_eq!(resolve(Switches { small: true, products: Some(vec![Product::Sqlite]), ..Default::default() }).unwrap(), "sqlite", "what is named isn't left out");
     }
 
     #[test]
