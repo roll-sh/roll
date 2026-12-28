@@ -497,6 +497,15 @@ who fills the node gets fewer point reads done than without all this: on arm64 1
 one on x86-64, most of them with working time counted too). Measurements of the same code differ by 1 to 2% on arm64. Of long statements it's about as many; four at once were 3 to
 4% fewer in one measurement, whose runs differed by more than that.
 
+Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
+customer's join takes 1.05 to 1.1 times as long as its fair share of two processors would let it, beside six such customers and
+beside thirty (x86-64 and arm64, medians of six runs).
+
+**Before larger nodes:** with four processors it doesn't come to its share. The same join had 0.32 of a processor beside six
+such customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is. The fleet's nodes have two. Why isn't known: that a
+statement gives back its place after each 5 ms, and somebody's long piece has it then, isn't it, or not alone (the branch
+`feat/mysql-cores-keep` lets it keep the place, and changed nothing).
+
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
 
