@@ -240,6 +240,23 @@ fn an_event_trigger_drops_nothing_as_a_session_ends() {
     }
 }
 
+/// Nothing of a terminated session whose client can't be sent to is committed (`exec::client_end`), but the server's removal of its
+/// temporary objects is, also when the connection's thread is left with that still known.
+#[test]
+fn a_clients_end_does_not_keep_its_sessions_temporary_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut t = e.connect(2, "postgres", "postgres", "t").unwrap();
+    run(&mut t, "CREATE TEMP TABLE tt (a int); CREATE TYPE pg_temp.e AS ENUM ('a')");
+    let error = || pg_engine::error::Error::new("57P01", "terminating connection due to administrator command").fatal();
+    pg_engine::exec::set_client_end(Some(Box::new(move || Some(pg_engine::exec::ClientEnd { error: error(), unsent: true }))));
+    drop(t);
+    assert!(pg_engine::exec::client_end().is_some());
+    pg_engine::exec::set_client_end(None);
+    assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}
+
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for f in std::fs::read_dir(from).unwrap() {

@@ -1104,6 +1104,14 @@ impl Session {
             let _ = self.finish_txn(false);
             return Err(e);
         }
+        // (What it raised couldn't be sent, and nothing looked since: the interrupt PostgreSQL takes at the send.)
+        if commit
+            && self.txn.is_some()
+            && let Some(end) = crate::exec::client_end().filter(|e| e.unsent)
+        {
+            let _ = self.finish_txn(false);
+            return Err(end.error);
+        }
         // XACT_EVENT_PRE_COMMIT: postgres_fdw's remote transactions commit first (a failure
         // aborts the local one).
         if commit
@@ -2816,6 +2824,10 @@ impl Session {
                 } else {
                     drop(put);
                     made = collect(&bq.plan, ctx, None)?;
+                }
+                // (A cancel while the last row went out.)
+                if sent.is_some() {
+                    ctx.txn.borrow().check_cancel()?;
                 }
                 if let (Some(a), Some(ae_start)) = (&ae, ae_start) {
                     let secs = ae_start.elapsed().as_secs_f64();
