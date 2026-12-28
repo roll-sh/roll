@@ -4,8 +4,8 @@
     "why": "every page, public ones too: 479 KiB on 2026-12-26 in 5 files, when the bundler was told which modules share a file (chunks.ts); 507 in 41 before, mostly names of files"
   },
   "home": {
-    "kib": 912,
-    "why": "the dashboard's first page: 895 KiB on 2026-12-26 in 13 files (chunks.ts), 982 in 144 before; its two tabs, Overview and Explore, are 2 more; with roll sqlite and roll mysql 912: 2 are what Home knows of them, 3 are files that chunks.ts groups otherwise beside theirs"
+    "kib": 914,
+    "why": "the dashboard's first page: 895 KiB on 2026-12-26 in 13 files (chunks.ts), 982 in 144 before; its two tabs, Overview and Explore, are 2 more; with roll sqlite and roll mysql 912: 2 are what Home knows of them, 3 are files that chunks.ts groups otherwise beside theirs; 913 with CI's row in the sidebar"
   },
   "home-opened": {
     "kib": 1390,
