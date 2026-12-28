@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createSandboxesApi, formatAsleep, formatHourly, formatRate, sandboxListD, type Sandbox } from "./sandboxes-api";
 import type { SandboxPrice } from "./agents-api";
+import { setCsrf, setSessionLoader } from "./code-token";
 import { decode } from "./decode";
 
 /** A standard size's hour: running, and asleep (its disk). */
@@ -87,6 +88,19 @@ describe("sandboxes api", () => {
     await expect(api.create("acme")).rejects.toMatchObject({ status: 422, message: "acme has 5 sandboxes; delete one first" });
     await expect(api.list("acme")).rejects.toMatchObject({ status: 401 });
     expect(unauthorized).toBe(1);
+  });
+
+  // The page is opened by a redirect, before anything has asked who's signed in: refused without the session's CSRF token.
+  it("asks for a preview's ticket once the session has answered", async () => {
+    setSessionLoader(async () => setCsrf("c1"));
+    let sent: string | null = null;
+    const api = createSandboxesApi("https://api", undefined, undefined, (async (_: string, init: RequestInit) => {
+      sent = new Headers(init.headers).get("x-roll-csrf");
+      return new Response(JSON.stringify({ url: "https://sbx-1-3000.roll.site/__roll/visit?ticket=t" }));
+    }) as unknown as typeof fetch);
+    expect((await api.visit("https://sbx-1-3000.roll.site/", "st")).url).toContain("ticket=t");
+    expect(sent).toBe("c1");
+    setCsrf(null);
   });
 
   it("decodes strictly what the server sends", () => {
