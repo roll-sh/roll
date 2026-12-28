@@ -310,6 +310,8 @@ struct IndexInfo {
     /// Per key column, the collation its entries are in the order of (`BoundIndex::colls`;
     /// None: bytes).
     kcolls: Vec<Option<crate::storage::keys::KeyColl>>,
+    /// Per key column: whether values that `=` finds equal may have entries apart (`entries_apart`).
+    apart: Vec<bool>,
     /// Per key column: the collation its expression derives (exprCollation, by name; None:
     /// not collatable), the index's collation when it has no COLLATE.
     key_colls: Vec<Option<String>>,
@@ -742,6 +744,7 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
                 })
             })
             .collect();
+        let apart = b.keys.iter().zip(&ix.columns).map(|(k, c)| entries_apart(&cat, c.opclass, &k.ty())).collect();
         out.push(IndexInfo {
             ix,
             am,
@@ -757,6 +760,7 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
             fam_ops,
             colls,
             kcolls: b.colls.clone(),
+            apart,
             key_colls: b.keys.iter().map(|k| derived_collation(t, k)).collect(),
             gin: if am == Am::Gin { crate::exec::sizing::gin_stats(t, b, &bound, ctx) } else { None },
         });
@@ -3522,6 +3526,10 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
     let mut keys = Vec::new();
     for (i, k) in ii.keys.iter().enumerate() {
         if eq_const(rel, k, index_collation(ii, i)) {
+            // (The entries of the values equal to it aren't in the order of the columns after it.)
+            if ii.apart.get(i) == Some(&true) {
+                break;
+            }
             continue;
         }
         let c = &ii.ix.columns[i];
@@ -8889,6 +8897,9 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
     let mut out = Vec::new();
     for (i, k) in b.keys.iter().enumerate() {
         if const_equated(&rel, k) {
+            if entries_apart(&cat, ix.columns[i].opclass, &k.ty()) {
+                break;
+            }
             continue;
         }
         let c = &ix.columns[i];
@@ -8926,6 +8937,13 @@ fn class_order(cat: &crate::catalog::Catalog, class: u32, ty: &DataType) -> Opti
         }
         None => lt(None),
     }
+}
+
+/// Whether an index by `class` on type `ty` may have the entries of values that `=` finds equal in different places: `=` over a
+/// composite or an array asks the made default class of what is inside, the index keys it by its bytes. (An index by a made class
+/// itself is put in that class's order as it is read, `Reordered`.)
+fn entries_apart(cat: &crate::catalog::Catalog, class: u32, ty: &DataType) -> bool {
+    !cat.opclasses.is_empty() && user_order(cat, class).is_none() && crate::types::collation::for_operator(cat, ty).is_some_and(|c| c.by_function())
 }
 
 /// The name of `<` in the order of an index that no operator has.
