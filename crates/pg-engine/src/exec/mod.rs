@@ -1353,26 +1353,12 @@ fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
     read.into_inner().iter().any(|id| !own.contains(id))
 }
 
-/// A statement starts: its waits' limits from the session's settings (lock_timeout,
-/// deadlock_timeout, statement_timeout's deadline from now), before anything it does can wait
-/// (its snapshot: a SERIALIZABLE READ ONLY DEFERRABLE transaction's wait for a safe one).
-/// statement_timeout only counts when it is shorter than transaction_timeout
-/// (enable_statement_timeout); transaction_timeout runs from the transaction's start, or
-/// from the first statement after a SET turned it on (assign_transaction_timeout).
-pub fn arm_statement_waits(t: &mut crate::txn::Txn, settings: &crate::session::settings::Settings) {
-    let ms = |v: i64| std::time::Duration::from_millis(v as u64);
-    let lt = settings.lock_timeout();
-    t.lock_timeout = (lt > 0).then(|| ms(lt));
-    let hot = settings.hot();
-    t.deadlock_timeout = ms(hot.deadlock_timeout.max(1));
-    let st = settings.statement_timeout();
-    let tt = hot.transaction_timeout;
-    t.deadline = (st > 0 && (tt <= 0 || st < tt)).then(|| Instant::now() + ms(st));
-    if tt <= 0 {
-        t.txn_deadline = None;
-    } else if t.txn_deadline.is_none() {
-        t.txn_deadline = Some(Instant::now() + ms(tt));
-    }
+/// A statement starts: statement_timeout's deadline from now, before anything it does can wait (its snapshot: a SERIALIZABLE
+/// READ ONLY DEFERRABLE transaction's wait for a safe one). It only counts when it is shorter than transaction_timeout
+/// (enable_statement_timeout). A change while the statement runs is for the next one, unlike those of `Limits`.
+pub fn arm_statement_timeout(t: &mut crate::txn::Txn, settings: &crate::session::settings::Settings) {
+    let (st, tt) = (settings.statement_timeout(), settings.hot().transaction_timeout);
+    t.deadline = (st > 0 && (tt <= 0 || st < tt)).then(|| Instant::now() + std::time::Duration::from_millis(st as u64));
 }
 
 impl<'a> ExecCtx<'a> {
@@ -1401,9 +1387,8 @@ impl<'a> ExecCtx<'a> {
         let catalog = txn.borrow().catalog();
         let (search_path, path_role) = usable_path(&catalog, sess, &search_path.into());
         let settings = sess.settings.borrow();
-        // statement_timeout's deadline: armed with the statement's other waits when it
-        // started (`arm_statement_waits`, before its snapshot: a safe-snapshot wait is ended
-        // by it too).
+        // statement_timeout's deadline: armed when it started (`arm_statement_timeout`, before
+        // its snapshot: a safe-snapshot wait is ended by it too).
         let deadline = txn.try_borrow().ok().and_then(|t| t.deadline);
         crate::stack::set_max_depth_kb(match settings.max_stack_depth() {
             0 => 2048,

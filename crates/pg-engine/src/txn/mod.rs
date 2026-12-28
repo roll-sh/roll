@@ -6,6 +6,7 @@ pub(crate) mod catmerge;
 mod bulklocks;
 mod wkey;
 use wkey::{WK, WKey};
+pub mod limits;
 pub mod locks;
 pub mod multixact;
 pub mod procs;
@@ -799,10 +800,8 @@ impl Database {
             spec_token: 0,
             savepoints: Vec::new(),
             cancel,
-            lock_timeout: None,
-            deadlock_timeout: Duration::from_secs(1),
+            limits: Default::default(),
             deadline: None,
-            txn_deadline: None,
             lock_peer: None,
             vxid: procs::Vxid::default(),
             backend_proc: None,
@@ -1439,14 +1438,10 @@ pub struct TxnState {
     spec_token: u32,
     savepoints: Vec<Savepoint>,
     pub cancel: Arc<AtomicBool>,
-    pub lock_timeout: Option<Duration>,
-    /// deadlock_timeout: how long a lock wait lasts before checking for a deadlock.
-    pub deadlock_timeout: Duration,
+    /// lock_timeout, deadlock_timeout and transaction_timeout, which its session's settings keep (`Settings::start_limits`).
+    pub limits: Arc<limits::Limits>,
     /// When the running statement times out (statement_timeout).
     pub deadline: Option<Instant>,
-    /// When the transaction times out (transaction_timeout, from its start or from the SET
-    /// that turned it on: the session ends).
-    pub txn_deadline: Option<Instant>,
     /// The session's own lock owner (session-level advisory locks), whose locks don't
     /// conflict with this transaction's.
     pub lock_peer: Option<u64>,
@@ -4687,10 +4682,10 @@ impl TxnState {
         Waits {
             policy,
             cancel: &self.cancel,
-            lock_timeout: self.lock_timeout,
+            lock_timeout: self.limits.lock_timeout(),
             deadline: self.deadline,
-            txn_deadline: self.txn_deadline,
-            deadlock_timeout: self.deadlock_timeout,
+            txn_deadline: self.limits.deadline(),
+            deadlock_timeout: self.limits.deadlock_timeout(),
         }
     }
 
@@ -6277,7 +6272,7 @@ impl TxnState {
                 "canceling statement due to user request",
             ));
         }
-        if self.txn_deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.limits.deadline().is_some_and(|d| Instant::now() >= d) {
             return Err(locks::transaction_timeout());
         }
         Ok(())
