@@ -28,7 +28,7 @@ fn by_operators(a: &[Value], c: &FnCtx) -> Result<Value> {
             args: &args,
             coll: c.coll,
         };
-        Ok((res.def.imp)(&[x, y], &fc)? == Value::Bool(true))
+        Ok(res.def.run(&[x, y], &fc)? == Value::Bool(true))
     };
     Ok(Value::Int4(if op("<", &a[0], &a[1])? {
         -1

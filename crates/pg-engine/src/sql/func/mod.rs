@@ -65,6 +65,27 @@ pub type FnImpl = fn(&[Value], &FnCtx) -> Result<Value>;
 pub type SrfIter = Box<dyn Iterator<Item = Result<Vec<Value>>> + Send>;
 pub type SrfImpl = fn(&[Value], &FnCtx) -> Result<SrfIter>;
 
+/// The engine's code of a function. Nothing outside this module gets at it but through its `FuncDef`: `run` and `rows` ask
+/// whether the current user may, `kernel` gives none for a function that has to be asked for.
+#[derive(Clone, Copy)]
+pub struct Code(FnImpl);
+
+impl Code {
+    pub const fn new(f: FnImpl) -> Code {
+        Code(f)
+    }
+}
+
+/// `Code` of a set-returning function.
+#[derive(Clone, Copy)]
+pub struct RowsCode(SrfImpl);
+
+impl RowsCode {
+    pub const fn new(f: SrfImpl) -> RowsCode {
+        RowsCode(f)
+    }
+}
+
 fn no_scalar(_: &[Value], _: &FnCtx) -> Result<Value> {
     Err(crate::error::internal(
         "set-returning function called in a scalar context",
@@ -94,16 +115,17 @@ pub struct FuncDef {
     pub spread: bool,
     pub ret: Ret,
     pub strict: bool,
-    /// A built-in PUBLIC may not run (pg_proc's initial ACL): asked for again where it runs, so that no
-    /// statement that forgot what it binds can run one.
+    /// To be asked for again wherever it runs, whatever holds it (a call, an operator of an IN, ANY or NULLIF ..): a built-in
+    /// PUBLIC may not run (pg_proc's initial ACL), or a function of the user's with code of the engine's that was refused to
+    /// who bound it (`Binder::refused`), under its own oid.
     pub closed: bool,
     /// 'i' immutable, 's' stable, 'v' volatile.
     pub volatility: char,
-    pub imp: FnImpl,
+    pub imp: Code,
     /// Minimum number of arguments (for defaults).
     pub min_args: usize,
     /// Set-returning implementation.
-    pub srf: Option<SrfImpl>,
+    pub srf: Option<RowsCode>,
     /// Output columns of a set-returning function with more than one column.
     pub out_cols: Vec<(&'static str, DataType)>,
     /// Parameter names (for named-argument calls like make_interval(days => 1)).
@@ -121,6 +143,26 @@ fn builtin_signature(oid: u32) -> Option<&'static crate::catalog::system::ProcSi
 }
 
 impl FuncDef {
+    /// The function's value, asked for first if it has to be.
+    #[inline]
+    pub fn run(&self, args: &[Value], c: &FnCtx) -> Result<Value> {
+        crate::sql::expr::asked(self, c.exec)?;
+        (self.imp.0)(args, c)
+    }
+
+    /// `run` of a set-returning one (None: it isn't).
+    pub fn rows(&self, args: &[Value], c: &FnCtx) -> Option<Result<SrfIter>> {
+        let f = self.srf?;
+        Some(crate::sql::expr::asked(self, c.exec).and_then(|()| (f.0)(args, c)))
+    }
+
+    /// The code, to know it by or to put something faster in its place: none if the function has to be asked for, which
+    /// `run` does.
+    #[inline]
+    pub fn kernel(&self) -> Option<FnImpl> {
+        (!self.closed).then_some(self.imp.0)
+    }
+
     /// Once the overload is known, use the same flags as pg_proc for both the
     /// named function and its operators. Only synthetic built-ins keep defaults.
     fn assign_builtin_oid(&mut self, oid: u32) {
@@ -379,7 +421,7 @@ impl Registry {
             strict: true,
             closed: false,
             volatility: 'i',
-            imp,
+            imp: Code(imp),
             min_args: n,
             srf: None,
             out_cols: Vec::new(),
@@ -434,7 +476,7 @@ impl Registry {
             Ret::Fixed(ret),
             imp.unwrap_or(no_scalar),
         );
-        d.srf = srf;
+        d.srf = srf.map(RowsCode);
         if sig.out.len() > 1 {
             d.out_cols = sig
                 .out
@@ -459,7 +501,7 @@ impl Registry {
         imp: SrfImpl,
     ) -> &mut FuncDef {
         let mut d = self.mk(name, args, Ret::Fixed(ret), no_scalar);
-        d.srf = Some(imp);
+        d.srf = Some(RowsCode(imp));
         self.add_func(d)
     }
 
@@ -471,7 +513,7 @@ impl Registry {
         imp: SrfImpl,
     ) -> &mut FuncDef {
         let mut d = self.mk(name, args, ret, no_scalar);
-        d.srf = Some(imp);
+        d.srf = Some(RowsCode(imp));
         self.add_func(d)
     }
 
@@ -484,7 +526,7 @@ impl Registry {
         imp: SrfImpl,
     ) -> &mut FuncDef {
         let mut d = self.mk(name, args, Ret::Fixed(DataType::Record), no_scalar);
-        d.srf = Some(imp);
+        d.srf = Some(RowsCode(imp));
         d.out_cols = cols;
         self.add_func(d)
     }
@@ -1609,7 +1651,7 @@ pub fn call2_typed(def: &FuncDef, a: Value, b: Value, ty: &DataType, rty: &DataT
         .as_ref()
         .filter(|_| matches!(ty, DataType::Range(_) | DataType::Multirange(_)))
         .map(|c| crate::types::range::under(Some(c.clone())));
-    (def.imp)(&[a, b], &fc)
+    def.run(&[a, b], &fc)
 }
 
 // ── helpers for implementations ──
@@ -1677,7 +1719,7 @@ pub fn candidate_def(oid: u32, args: Vec<DataType>, ret: DataType) -> Arc<FuncDe
         strict: true,
         closed: false,
         volatility: 'i',
-        imp: display_only,
+        imp: Code(display_only),
         srf: None,
         out_cols: vec![],
         arg_names: vec![],
@@ -1700,7 +1742,7 @@ pub fn display_op(name: &str, args: Vec<DataType>, ret: DataType) -> Arc<FuncDef
         strict: true,
         closed: false,
         volatility: 'i',
-        imp: display_only,
+        imp: Code(display_only),
         srf: None,
         out_cols: vec![],
         arg_names: vec![],
@@ -1722,7 +1764,7 @@ pub fn display_def(f: &crate::catalog::Function) -> Arc<FuncDef> {
         strict: f.strict,
         closed: false,
         volatility: f.volatility,
-        imp: display_only,
+        imp: Code(display_only),
         min_args: f.args.len(),
         srf: None,
         out_cols: vec![],

@@ -3166,7 +3166,7 @@ pub(super) fn arith_kernels<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option
             Expr::Call(def, args, ret @ (crate::types::DataType::Date | crate::types::DataType::Text))
                 if def.strict && !def.spread && def.coll.is_none() && let [x, y] = args.as_slice() =>
             {
-                let f = crate::sql::func::ops::projection_op(def.imp, &x.ty(), &y.ty(), ret)?;
+                let f = crate::sql::func::ops::projection_op(def.kernel()?, &x.ty(), &y.ty(), ret)?;
                 Some(K::Call {
                     f, args: Box::new([super::kernel::compile(x)?, super::kernel::compile(y)?]),
                     strict: true, ret: ret.clone(),
@@ -4276,11 +4276,10 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
         args: &call.args,
         coll: call.func.coll.as_deref(),
     };
-    crate::sql::expr::asked(&call.func, ctx)?;
-    match call.func.srf {
-        Some(f) => f(&args, &fc),
+    match call.func.rows(&args, &fc) {
+        Some(rows) => rows,
         None => {
-            let v = (call.func.imp)(&args, &fc)?;
+            let v = call.func.run(&args, &fc)?;
             let row = match (&v, call.ncols) {
                 (Value::Record(fields), n) if n > 1 => fields.as_ref().clone(),
                 _ => vec![v],

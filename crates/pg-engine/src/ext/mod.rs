@@ -477,7 +477,7 @@ pub fn call_native(
 ) -> Option<crate::Result<crate::types::Value>> {
     let def = crate::sql::binder::Binder::native_def(f)?;
     let given: Vec<_> = types.iter().map(|t| crate::sql::expr::Expr::Const(crate::types::Value::Null, t.clone())).collect();
-    Some((def.imp)(args, &crate::sql::func::FnCtx { exec: ctx, ret: &f.ret, args: &given, coll: None }))
+    Some(def.run(args, &crate::sql::func::FnCtx { exec: ctx, ret: &f.ret, args: &given, coll: None }))
 }
 
 /// `json_categorize_type`'s JSONTYPE_CAST for a value of an extension's native type: its

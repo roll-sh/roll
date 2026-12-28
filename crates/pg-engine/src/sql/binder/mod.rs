@@ -4166,7 +4166,7 @@ fn binary_coercion_call(e: Expr, to: &DataType) -> Expr {
         ret: crate::sql::func::Ret::Fixed(to.clone()),
         strict: true,
         volatility: 'i',
-        imp,
+        imp: crate::sql::func::Code::new(imp),
         min_args: 1,
         srf: None,
         out_cols: Vec::new(),

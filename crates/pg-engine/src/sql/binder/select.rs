@@ -5551,7 +5551,7 @@ impl Binder<'_, '_> {
                 let out = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
                 let func = FuncDef {
                     name: crate::sql::func::admin::SEQUENCE_ROW,
-                    srf: Some(crate::sql::func::admin::sequence_row),
+                    srf: Some(crate::sql::func::RowsCode::new(crate::sql::func::admin::sequence_row)),
                     out_cols: out.to_vec(),
                     volatility: 's',
                     ..(*crate::sql::func::candidate_def(0, vec![DataType::Oid], DataType::Record)).clone()
@@ -5644,7 +5644,7 @@ impl Binder<'_, '_> {
         let out = [("chunk_id", T::Oid), ("chunk_seq", T::Int4), ("chunk_data", T::Bytea)];
         let def = FuncDef {
             name: "pg_toast",
-            srf: Some(crate::sql::func::admin::toast_table_rows),
+            srf: Some(crate::sql::func::RowsCode::new(crate::sql::func::admin::toast_table_rows)),
             out_cols: out.to_vec(),
             volatility: 'v',
             ..(*crate::sql::func::candidate_def(0, vec![T::Oid], T::Record)).clone()
@@ -6054,6 +6054,7 @@ impl Binder<'_, '_> {
                 && !matches!(fdef.ret, DataType::Record | DataType::Row(_))
                 && args.iter().all(|a| matches!(a, Expr::Const(..)))
                 && !b.deparse
+                && !b.unplanned
                 && let Some(node) = l.items.first()
                 && let Ok(e) = b.in_clause(Clause::FromFunction, |b| b.bind_expr(node))
                 // (An immutable call of constants is evaluated while planning.)
@@ -6624,8 +6625,9 @@ impl Binder<'_, '_> {
         }
         // A C function: its native code, as a built-in function in FROM runs.
         if fdef.language == "c"
-            && let Some(def) = Self::native_def(fdef)
+            && let Some(mut def) = Self::native_def(fdef)
         {
+            self.close_refused(fdef, &mut def);
             self.load_library(fdef);
             if !record {
                 if fdef.out_cols.len() > 1 {
@@ -7811,7 +7813,7 @@ fn const_srf(e: Expr) -> SrfCall {
         ret: crate::sql::func::Ret::Fixed(ty.clone()),
         strict: false,
         volatility: 'v',
-        imp: |a, _| Ok(a[0].clone()),
+        imp: crate::sql::func::Code::new(|a, _| Ok(a[0].clone())),
         min_args: 1,
         srf: None,
         out_cols: Vec::new(),
@@ -7841,7 +7843,7 @@ fn record_check_def(from: DataType, to: DataType) -> Arc<FuncDef> {
         ret: crate::sql::func::Ret::Fixed(to),
         strict: false,
         volatility: 'v',
-        imp: record_checked,
+        imp: crate::sql::func::Code::new(record_checked),
         min_args: 2,
         srf: None,
         out_cols: Vec::new(),
@@ -8254,7 +8256,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
         ret: crate::sql::func::Ret::Fixed(DataType::Int4),
         strict: false,
         volatility: 'i',
-        imp: |a, _| {
+        imp: crate::sql::func::Code::new(|a, _| {
             let mask = a[0].as_i64().unwrap_or(0);
             let ng = a[1].as_i64().unwrap_or(0);
             let mut out = 0i64;
@@ -8263,7 +8265,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
                 out = (out << 1) | ((mask >> (ng - 1 - p)) & 1);
             }
             Ok(Value::Int4(out as i32))
-        },
+        }),
         min_args: 0,
         srf: None,
         out_cols: Vec::new(),
@@ -8288,7 +8290,7 @@ fn grouping_of_keys(groups: &[Expr], pos: &[usize]) -> Expr {
         ret: crate::sql::func::Ret::Fixed(DataType::Int4),
         strict: false,
         volatility: 'i',
-        imp: |_, _| Ok(Value::Int4(0)),
+        imp: crate::sql::func::Code::new(|_, _| Ok(Value::Int4(0))),
         min_args: 0,
         srf: None,
         out_cols: Vec::new(),

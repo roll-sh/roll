@@ -248,7 +248,7 @@ pub fn expr_num(e: &Expr, row: &[Value]) -> Option<Option<(i128, u32)>> {
             }
         }
         Expr::Call(def, args, DataType::Numeric(_)) if args.len() == 2 && def.strict => {
-            let op = crate::sql::func::ops::num_op(def.imp)?;
+            let op = crate::sql::func::ops::num_op(def.kernel()?)?;
             let (a, b) = (expr_num(&args[0], row)?, expr_num(&args[1], row)?);
             let (Some((x, sx)), Some((y, sy))) = (a, b) else {
                 return Some(None);
@@ -382,7 +382,7 @@ fn pure_call(def: &crate::sql::func::FuncDef, ty: &DataType) -> Option<PureFn> {
     {
         return None;
     }
-    pure(def.imp)
+    pure(def.kernel()?)
 }
 
 /// A string comparison (=, <>, <, <=, >, >=, bpchar's) called under a collation in which it
@@ -396,9 +396,9 @@ fn collated_bytes(def: &crate::sql::func::FuncDef, args: &[Expr]) -> Option<Pure
     if def.spread || !args.iter().all(|a| string(&a.ty())) || crate::catalog::partition::comparator_fn(c).is_some() {
         return None;
     }
-    let f = pure(def.imp)?;
+    let f = pure(def.kernel()?)?;
     crate::sql::func::ops::str_cmp(f)?;
-    (c.bytewise() || (c.deterministic && crate::sql::func::ops::str_eq_op(def.imp))).then_some(f)
+    (c.bytewise() || (c.deterministic && def.kernel().is_some_and(crate::sql::func::ops::str_eq_op))).then_some(f)
 }
 
 /// A filter of comparisons, one or ANDed, of a column with a constant, with a column of the
@@ -1059,7 +1059,7 @@ pub fn compile_bound(e: &Expr, ctx: &super::ExecCtx) -> Option<K> {
 pub(super) fn scaled_integer(e: &Expr) -> Option<K> {
     use DataType as T;
     let Expr::Call(def, args, T::Numeric(-1)) = e else { return None };
-    if !def.strict || def.spread || def.coll.is_some() || !crate::sql::func::ops::is_numeric_division(def.imp) {
+    if !def.strict || def.spread || def.coll.is_some() || !def.kernel().is_some_and(crate::sql::func::ops::is_numeric_division) {
         return None;
     }
     let [Expr::Cast(x, T::Int2 | T::Int4 | T::Int8, T::Numeric(-1), _),
@@ -1101,14 +1101,14 @@ fn compile_node(e: &Expr) -> Option<K> {
         // (`a IS [NOT] DISTINCT FROM b`, the comparison that takes NULLs: by the terms above,
         // `is_distinct`.)
         Expr::IsDistinct(a, b, neg, eq) => is_distinct(a, b, *neg, eq)?,
-        Expr::Call(def, args, DataType::Float8) if args.len() == 2 && def.strict && !def.spread && let Some(f) = crate::ext::vector::distance_kernel(def.imp) => {
+        Expr::Call(def, args, DataType::Float8) if args.len() == 2 && def.strict && !def.spread && let Some(f) = def.kernel().and_then(crate::ext::vector::distance_kernel) => {
             K::Dist(f, Box::new([compile(&args[0])?, compile(&args[1])?]))
         }
         Expr::Call(def, args, ty)
             if args.len() == 2
                 && def.strict
                 && matches!(ty, DataType::Numeric(_))
-                && let Some(op) = crate::sql::func::ops::num_op(def.imp) =>
+                && let Some(op) = def.kernel().and_then(crate::sql::func::ops::num_op) =>
         {
             K::Num {
                 op,
@@ -1121,7 +1121,7 @@ fn compile_node(e: &Expr) -> Option<K> {
                 && def.strict
                 && matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8)
                 && args.iter().all(|a| matches!(a.ty(), DataType::Int2 | DataType::Int4 | DataType::Int8))
-                && let Some(op) = crate::sql::func::ops::int_op(def.imp) =>
+                && let Some(op) = def.kernel().and_then(crate::sql::func::ops::int_op) =>
         {
             K::Int {
                 op,
@@ -1137,7 +1137,7 @@ fn compile_node(e: &Expr) -> Option<K> {
                 && args.iter().all(|a| {
                     matches!(a.ty(), DataType::Numeric(_) | DataType::Int2 | DataType::Int4 | DataType::Int8)
                 })
-                && let Some(test) = crate::sql::func::ops::cmp_op(def.imp) =>
+                && let Some(test) = def.kernel().and_then(crate::sql::func::ops::cmp_op) =>
         {
             K::NumCmp {
                 test,
@@ -1151,7 +1151,7 @@ fn compile_node(e: &Expr) -> Option<K> {
                 && !def.spread
                 && def.coll.as_ref().is_none_or(|c| c.deterministic)
                 && matches!(args[0].ty(), DataType::Text | DataType::Varchar(_))
-                && let Some(neg) = crate::sql::func::string::like_kind(def.imp)
+                && let Some(neg) = def.kernel().and_then(crate::sql::func::string::like_kind)
                 && let Expr::Const(Value::Text(p), _) = &args[1] =>
         {
             let pat = crate::sql::func::string::LikePattern::new(p, Some('\\')).ok()?;
@@ -1160,7 +1160,7 @@ fn compile_node(e: &Expr) -> Option<K> {
         Expr::Call(def, args, DataType::Text)
             if args.len() == 3
                 && def.strict
-                && crate::sql::func::string::is_substr(def.imp)
+                && def.kernel().is_some_and(crate::sql::func::string::is_substr)
                 && let (Expr::Const(Value::Int4(start), _), Expr::Const(Value::Int4(count), _)) = (&args[1], &args[2])
                 && *count >= 0 =>
         {
@@ -1171,7 +1171,7 @@ fn compile_node(e: &Expr) -> Option<K> {
             if args.len() == 2
                 && pure_call(def, ty).is_some()
                 && let Expr::Const(Value::Text(u), _) = &args[0]
-                && let Some(f) = crate::sql::func::datetime::extract_date_field(def.imp, u) =>
+                && let Some(f) = def.kernel().and_then(|k| crate::sql::func::datetime::extract_date_field(k, u)) =>
         {
             K::Call { f, args: Box::new([compile(&args[0])?, compile(&args[1])?]), strict: def.strict, ret: ty.clone() }
         }
@@ -1635,7 +1635,7 @@ mod tests {
     fn scaled_integer_matches_numeric_division() {
         use crate::sql::{expr::Expr, func};
         use crate::types::{DataType as T, Numeric, Value};
-        let div = func::registry().binops["/"].iter().find(|f| func::ops::is_numeric_division(f.imp)).unwrap();
+        let div = func::registry().binops["/"].iter().find(|f| f.kernel().is_some_and(func::ops::is_numeric_division)).unwrap();
         let quotient = |d: &str| {
             let x = Expr::Cast(Box::new(Expr::Col(0, T::Int8)), T::Int8, T::NUMERIC, false);
             let y = Expr::Const(Value::numeric(Numeric::parse_pg(d).unwrap()), T::NUMERIC);

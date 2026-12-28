@@ -2291,8 +2291,8 @@ impl Binder<'_, '_> {
                 let def = self.collated(def, &[&l, &r]);
                 let consts = l.is_const() && r.is_const() && def.volatility == 'i';
                 let e = Expr::NullIf(Box::new(l), Box::new(r), def, ty.clone());
-                // eval_const_expressions evaluates a NULLIF over constants.
-                if consts && !self.deparse {
+                // eval_const_expressions evaluates a NULLIF over constants (not a statement that is only analyzed).
+                if consts && !self.deparse && !self.unplanned {
                     match eval_now(&e, &[], self.ctx) {
                         Ok(v) => return Ok(Expr::Const(v, ty)),
                         Err(err) => self.fold_failed(&e, err)?,
@@ -2509,8 +2509,12 @@ impl Binder<'_, '_> {
         if !self.asks_operators() {
             return Ok(None);
         }
+        // (NULLs only for their types: a strict function's call isn't to be folded to one.)
         let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
-        Ok(match self.user_operator(None, op, Some(probe(lt)), probe(rt), loc)? {
+        let planned = std::mem::replace(&mut self.unplanned, true);
+        let probed = self.user_operator(None, op, Some(probe(lt)), probe(rt), loc);
+        self.unplanned = planned;
+        Ok(match probed? {
             Some(Expr::Call(def, args, _)) if args.len() == 2 => {
                 let types = args.iter().map(Expr::ty).collect();
                 Some((def, types))
@@ -3272,7 +3276,7 @@ impl Binder<'_, '_> {
             && let Some(imp) = needs
         {
             return Arc::new(func::FuncDef {
-                imp,
+                imp: func::Code::new(imp),
                 srf: None,
                 ..(*def).clone()
             });
@@ -3826,7 +3830,7 @@ impl Binder<'_, '_> {
             Expr::ArrayOp { left, right, op, .. } => left.is_const() && right.is_const() && op.volatility == 'i',
             _ => false,
         };
-        if self.deparse || !constant {
+        if self.deparse || self.unplanned || !constant {
             return Ok(e);
         }
         match eval_now(&e, &[], self.ctx) {
@@ -5211,7 +5215,7 @@ impl Binder<'_, '_> {
                             Some(imp) => {
                                 let hashed = !all && op == "=" && uncorrelated;
                                 Arc::new(func::FuncDef {
-                                    imp: if hashed { indeterminate::<7> } else { imp },
+                                    imp: func::Code::new(if hashed { indeterminate::<7> } else { imp }),
                                     srf: None,
                                     ..(*res.def).clone()
                                 })
@@ -7149,7 +7153,7 @@ impl Binder<'_, '_> {
                     Some(super::Coll::None | super::Coll::Conflict(..)) => {
                         let lt = func::family_op("<", t)?.def;
                         Some(Arc::new(FuncDef {
-                            imp: indeterminate::<0>,
+                            imp: func::Code::new(indeterminate::<0>),
                             ..(*lt).clone()
                         }))
                     }
@@ -7662,7 +7666,7 @@ impl Binder<'_, '_> {
                 super::Coll::None => {
                     let lt = func::family_op("<", &ty)?.def;
                     using = Some(Arc::new(FuncDef {
-                        imp: indeterminate::<0>,
+                        imp: func::Code::new(indeterminate::<0>),
                         ..(*lt).clone()
                     }));
                 }
@@ -8649,7 +8653,7 @@ impl Binder<'_, '_> {
                         ret: func::Ret::Fixed(c.ret.clone()),
                         strict: c.strict,
                         volatility: c.volatility,
-                        imp: |_, _| Err(crate::error::internal("inlined function")),
+                        imp: func::Code::new(|_, _| Err(crate::error::internal("inlined function"))),
                         min_args: if expand {
                             ps.len()
                         } else {
@@ -9368,8 +9372,8 @@ impl Binder<'_, '_> {
             ret: func::Ret::Fixed(fdef.ret.clone()),
             strict: fdef.strict,
             volatility: fdef.volatility,
-            imp: n.imp,
-            srf: n.srf,
+            imp: func::Code::new(n.imp),
+            srf: n.srf.map(func::RowsCode::new),
             out_cols: fdef
                 .out_cols
                 .iter()
@@ -9404,9 +9408,9 @@ impl Binder<'_, '_> {
         if !refused {
             return Ok(Expr::Call(d, args, ty));
         }
-        let e = Expr::Call(Arc::new(FuncDef { oid: f.oid, closed: true, ..(*d).clone() }), args, ty);
+        let e = Expr::Call(d, args, ty);
         // (evaluate_function asks, of what a statement being planned says itself.)
-        match self.fold_err.is_some() && !self.bound_before && !self.defer_procs {
+        match self.fold_err.is_some() && !self.unplanned && !self.bound_before && !self.defer_procs {
             true => self.fold_call(e),
             false => Ok(e),
         }
@@ -9421,12 +9425,13 @@ impl Binder<'_, '_> {
         loc: i32,
     ) -> Result<Expr> {
         self.load_library(fdef);
-        let Some(def) = Self::native_def(fdef) else {
+        let Some(mut def) = Self::native_def(fdef) else {
             return Err(with_pos(
                 crate::error::unsupported(format!("functions in language {}", fdef.language)),
                 loc,
             ));
         };
+        self.close_refused(fdef, &mut def);
         let def = self.input_collation_def(Arc::new(def), &coerced);
         let ret = fdef.ret.clone();
         if fdef.returns_set {
@@ -9469,8 +9474,10 @@ impl Binder<'_, '_> {
         {
             self.check_srf_placement(loc)?;
             let ty = if fdef.out_cols.len() > 1 { DataType::row(fdef.out_cols.clone()) } else { fdef.ret.clone() };
+            let mut def = (*def).clone();
+            self.close_refused(fdef, &mut def);
             let i = self.push_srf(SrfCall {
-                func: def,
+                func: Arc::new(def),
                 args: coerced,
                 ty: ty.clone(),
                 ncols: fdef.out_cols.len().max(1),
@@ -9503,7 +9510,7 @@ impl Binder<'_, '_> {
                     }
                     let mut d = (*func::display_def(fdef)).clone();
                     d.name = "text";
-                    d.imp = to_text;
+                    d.imp = func::Code::new(to_text);
                     def = Some(Arc::new(d));
                 }
             }
@@ -9541,6 +9548,7 @@ impl Binder<'_, '_> {
         if crate::sql::paths::parallel::func_parallel(&self.cat, d.oid) != fdef.parallel {
             d.oid = fdef.oid;
         }
+        self.close_refused(fdef, &mut d);
         d.min_args = d.args.len();
         // A void built-in declared to return an integer gives its (Datum) 0 as that.
         let zero = match &fdef.ret {
@@ -9744,7 +9752,7 @@ impl Binder<'_, '_> {
         // for as the statement starts, or with the first row.)
         if let Some(err) = refused {
             let runs = matches!(&sub, Expr::Subquery(s) if fdef.volatility == 'i' && fdef.ret != DataType::Record && s.params.iter().all(Expr::is_const));
-            if runs && !self.bound_before && !self.defer_procs && self.fold_err.is_some() && fdef.ret_domain.is_none() {
+            if runs && !self.unplanned && !self.bound_before && !self.defer_procs && self.fold_err.is_some() && fdef.ret_domain.is_none() {
                 self.fold_failed(&sub, err)?;
             }
             return Ok(sub);
@@ -11082,7 +11090,7 @@ pub(crate) fn indeterminate_eq(eq: Expr) -> Expr {
         Expr::Call(def, args, ty) => match needs_collation(&def, &args) {
             Some(imp) => Expr::Call(
                 Arc::new(func::FuncDef {
-                    imp,
+                    imp: func::Code::new(imp),
                     srf: None,
                     ..(*def).clone()
                 }),
@@ -11150,13 +11158,13 @@ pub(crate) fn hash_key(eq: &Expr, key: Expr) -> Expr {
             args: vec![ty.clone()],
             ret: func::Ret::Fixed(ty.clone()),
             strict: true,
-            imp: nondeterministic_key,
+            imp: func::Code::new(nondeterministic_key),
             srf: None,
             ..(**def).clone()
         };
         return Expr::Call(Arc::new(d), vec![key], ty);
     }
-    if !std::ptr::fn_addr_eq(def.imp, indeterminate::<0> as func::FnImpl) {
+    if !def.kernel().is_some_and(|k| std::ptr::fn_addr_eq(k, indeterminate::<0> as func::FnImpl)) {
         return key;
     }
     let ty = key.ty();
@@ -11165,7 +11173,7 @@ pub(crate) fn hash_key(eq: &Expr, key: Expr) -> Expr {
         args: vec![ty.clone()],
         ret: func::Ret::Fixed(ty.clone()),
         strict: false,
-        imp: indeterminate_hash,
+        imp: func::Code::new(indeterminate_hash),
         srf: None,
         ..(**def).clone()
     };
@@ -11183,7 +11191,7 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
         args: vec![ty.clone()],
         ret: func::Ret::Fixed(ty.clone()),
         strict: false,
-        imp: indeterminate_hash,
+        imp: func::Code::new(indeterminate_hash),
         srf: None,
         ..(*eq.def).clone()
     };
@@ -11192,7 +11200,7 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
 
 /// Whether a sort key's comparison is one that fails for want of a collation.
 pub(crate) fn is_indeterminate(def: &func::FuncDef) -> bool {
-    std::ptr::fn_addr_eq(def.imp, indeterminate::<0> as func::FnImpl)
+    def.kernel().is_some_and(|k| std::ptr::fn_addr_eq(k, indeterminate::<0> as func::FnImpl))
 }
 
 fn indeterminate_hash(args: &[Value], _: &func::FnCtx) -> Result<Value> {
@@ -11362,7 +11370,7 @@ fn check_merge_keys_mut(ctx: &crate::exec::ExecCtx, plan: &mut Plan) -> Result<(
                                     args: vec![ty.clone(), ty],
                                     ret: func::Ret::Fixed(DataType::Bool),
                                     strict: true,
-                                    imp: indeterminate::<0>,
+                                    imp: func::Code::new(indeterminate::<0>),
                                     ..(*d).clone()
                                 };
                                 Expr::Call(Arc::new(def), vec![l, r], DataType::Bool)
@@ -11519,7 +11527,7 @@ pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, stric
         ret: func::Ret::Fixed(if strict { DataType::Text } else { ret }),
         strict,
         volatility: 'i',
-        imp,
+        imp: func::Code::new(imp),
         srf: None,
         out_cols: vec![],
         arg_names: vec![],

@@ -33,7 +33,7 @@ fn unlink(oid_text: &str, ctx: &ExecCtx) -> Result<()> {
         args: &[],
         coll: None,
     };
-    (def.imp)(&[Value::Oid(oid)], &fc).map(|_| ())
+    def.run(&[Value::Oid(oid)], &fc).map(|_| ())
 }
 
 fn lo_manage(t: TriggerData, ctx: &ExecCtx) -> Result<Option<Row>> {
