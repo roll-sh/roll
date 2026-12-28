@@ -13,7 +13,8 @@
 //! everybody else waiting. What they had too much stays.
 //!
 //! What runs counts from when it was let in, or whoever asks for many places at once would have all before the first one's time is
-//! known.
+//! known. And who only lets the runtime have its turn keeps its place if it would be the next again ([`Runs::soon`]): what
+//! it left for a moment would be somebody's for a whole piece.
 //!
 //! **Small work needs none.** The first [`FREE`] of a command run at once, unless its owner had more than a quarter of a
 //! core lately ([`HEAVY`]): or many short statements would get around it. While nobody else asks for anything ([`ALONE`])
@@ -368,12 +369,14 @@ impl Cores {
         self.next(state, place.turn, now);
     }
 
-    /// Whether `who` keeps a place, as what it was used for is counted now: if nobody waits.
+    /// Whether `who` keeps a place, as what it was used for is counted now: if nobody waits who had less. (Of the same database it's
+    /// somebody else's turn.)
     fn keeps(&self, who: &Who, place: &mut Place, now: Instant) -> bool {
         let mut state = self.state.lock();
         state.counted(who, place.counted, Some(now));
         place.counted = Some(now);
-        state.waiting == 0
+        let Some((owner, database)) = state.first(now) else { return true };
+        !state.is_next(who, &owner, &database, 0.0, now)
     }
 
     /// Whoever's turn it is has the place, unless it's the runtime's.
@@ -476,7 +479,8 @@ impl State {
         Some((name, database))
     }
 
-    /// Whether these, who are the first of those who wait, had less than `who`, by `slice` at least.
+    /// Whether these, who are the first of those who wait, had less than `who`, by `slice` at least. Within one database whoever waits is
+    /// next, but nobody gives back a place for that (`slice`) who doesn't have to.
     fn is_next(&mut self, who: &Who, owner: &str, database: &str, slice: f64, now: Instant) -> bool {
         let (last, era) = (self.last, self.era);
         let mut of = |owner: &str| self.owners.get_mut(owner).map_or(0.0, |o| o.line.stands_in(o.percent, last, era, now));
@@ -486,7 +490,7 @@ impl State {
         let Some(o) = self.owners.get_mut(owner) else { return false };
         let last = o.last;
         let mut of = |database: &str| o.databases.get_mut(database).map_or(0.0, |d| d.line.stands_in(100, last, era, now));
-        database != &*who.database && of(database) + slice < of(&who.database)
+        if database == &*who.database { slice == 0.0 } else { of(database) + slice < of(&who.database) }
     }
 
     /// A place of `who` isn't counted since `was`, and from here on since `from`.
@@ -579,6 +583,8 @@ struct Now {
     /// Of the command that runs.
     used: Duration,
     place: Option<Place>,
+    /// It is about to let the runtime have its turn, and goes on after that.
+    soon: bool,
     ask: Option<Arc<Ask>>,
     /// It asks for so many beside.
     beside: usize,
@@ -686,8 +692,29 @@ impl Runs {
     fn pause(&self) {
         let (at, mut now) = (Instant::now(), self.now.lock());
         self.count(&mut now, at);
+        let soon = std::mem::take(&mut now.soon);
+        if let Some(mut place) = now.place.take() {
+            if soon && self.cores.keeps(&self.who, &mut place, at) {
+                // (The runtime has its turn meanwhile.)
+                place.turn = at;
+                now.place = Some(place);
+            } else {
+                self.cores.leave(&self.who, place, at);
+            }
+        }
+    }
+
+    /// The command that runs lets the runtime have its turn next, and waits for nothing: it may keep its place meanwhile.
+    pub fn soon(&self) {
+        self.now.lock().soon = true;
+    }
+
+    /// The command is over, or given up.
+    fn stops(&self) {
+        let mut now = self.now.lock();
+        now.soon = false;
         if let Some(place) = now.place.take() {
-            self.cores.leave(&self.who, place, at);
+            self.cores.leave(&self.who, place, Instant::now());
         }
     }
 
@@ -787,7 +814,7 @@ impl Runs {
     pub fn yields(&self, slice: Duration) -> bool {
         let (now, mut state) = (Instant::now(), self.cores.state.lock());
         let Some((owner, database)) = state.first(now) else { return false };
-        state.is_next(&self.who, &owner, &database, slice.as_micros() as f64, now)
+        state.is_next(&self.who, &owner, &database, slice.as_micros().max(1) as f64, now)
     }
 
     /// A place for work on another thread, which is counted until it's dropped. A command that asks gives back its own.
@@ -904,6 +931,13 @@ impl<'a, F> Timed<'a, F> {
     /// `waited`: since when it was waited for ([`waited`]).
     pub fn new(runs: &'a Runs, waited: Option<Instant>, f: F) -> Self {
         Timed { runs, begins: Some(waited), f }
+    }
+}
+
+impl<F> Drop for Timed<'_, F> {
+    fn drop(&mut self) {
+        // (It may have a place still, if it was given up while it let the runtime have its turn.)
+        self.runs.stops();
     }
 }
 
@@ -1216,6 +1250,35 @@ mod tests {
         over.store(true, Relaxed);
         let longest = short[1].load(Relaxed);
         assert!(longest < 200, "a command of 4 ms took {longest}");
+    }
+
+    /// A statement that lets the runtime have its turn after each slice doesn't lose its place to long pieces by that, while it is
+    /// the one who had less; and somebody of its own database has the next slice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slice_isnt_followed_by_somebodys_long_piece() {
+        let (cores, over) = (Cores::new(1), Arc::new(AtomicBool::new(false)));
+        let long = sleepers(&cores, "long", 2, 100, &over);
+        let slices: Vec<_> = (0..2).map(|_| {
+            let (runs, over, had) = (cores.runs(&who("slices", "d")), over.clone(), Arc::new(AtomicUsize::new(0)));
+            let mine = had.clone();
+            tokio::spawn(async move {
+                let work = std::pin::pin!(async {
+                    while !over.load(Relaxed) {
+                        compute(5);
+                        mine.fetch_add(5, Relaxed);
+                        runs.soon();
+                        tokio::task::yield_now().await;
+                    }
+                });
+                Timed::new(&runs, None, Gate::new(&runs, work)).await;
+            });
+            had
+        }).collect();
+        tokio::time::sleep(4000 * MS).await;
+        over.store(true, Relaxed);
+        let (had, others) = (slices.iter().map(|h| h.load(Relaxed)).collect::<Vec<_>>(), long[0].load(Relaxed));
+        assert!((had[0] + had[1]) * 3 > others * 2, "slices {had:?}, pieces of 100 ms {others}");
+        assert!(had[0].min(had[1]) * 2 > had[0].max(had[1]), "{had:?}");
     }
 
     /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.

@@ -105,6 +105,9 @@ impl<'a> Cx<'a> {
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
         if self.since.elapsed() >= SLICE {
+            if let Some(runs) = self.killer.runs() {
+                runs.soon();
+            }
             tokio::task::yield_now().await;
             let place = self.killer.place();
             if place.is_long() {
