@@ -37,6 +37,12 @@ pub(in crate::sql::paths) struct PwJoin {
     colls: Vec<Option<Arc<crate::types::collation::Collation>>>,
 }
 
+/// Whether two partition schemes' key columns have the same collations (find_partition_scheme): under others the same bounds
+/// hold other rows.
+fn same_colls(a: &[Option<Arc<crate::types::collation::Collation>>], b: &[Option<Arc<crate::types::collation::Collation>>]) -> bool {
+    a.iter().map(|c| c.as_ref().map(|c| &c.name)).eq(b.iter().map(|c| c.as_ref().map(|c| &c.name)))
+}
+
 /// The group at `p` (its items as `outerjoins::walk` finds them when `general`, else as
 /// `gather` does) with `items` in their places, in that order. None when the tree hasn't
 /// just as many: an item would be put in the place of another one, or of a whole join.
@@ -494,6 +500,7 @@ impl Planner<'_, '_> {
         if parted.iter().any(|p| {
             p.strategy != first.strategy
                 || p.types.len() != first.types.len()
+                || !same_colls(&p.colls, &first.colls)
                 || p.types
                     .iter()
                     .zip(&first.types)
@@ -1339,6 +1346,7 @@ impl Planner<'_, '_> {
         if llevel.strategy != rlevel.strategy
             || llevel.types.len() != rlevel.types.len()
             || llevel.types.iter().zip(&rlevel.types).any(|(a, b)| a.without_typmod() != b.without_typmod())
+            || !same_colls(&llevel.colls, &rlevel.colls)
             || lbounds != rbounds
             || llevel.colls.iter().chain(&rlevel.colls).flatten().any(|c| !c.exact())
             || [llevel.parent.rowtype, rlevel.parent.rowtype]

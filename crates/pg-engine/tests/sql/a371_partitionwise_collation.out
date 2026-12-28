@@ -1,0 +1,145 @@
+> set enable_partitionwise_join = on
+-- SET
+
+> create table pa(k text collate "C", i int) partition by range (k)
+-- CREATE TABLE
+
+> create table pa1 partition of pa for values from (minvalue) to ('a')
+-- CREATE TABLE
+
+> create table pa2 partition of pa for values from ('a') to ('b')
+-- CREATE TABLE
+
+> create table pa3 partition of pa for values from ('b') to (maxvalue)
+-- CREATE TABLE
+
+> create table pb(k text collate "de-x-icu", i int) partition by range (k)
+-- CREATE TABLE
+
+> create table pb1 partition of pb for values from (minvalue) to ('a')
+-- CREATE TABLE
+
+> create table pb2 partition of pb for values from ('a') to ('b')
+-- CREATE TABLE
+
+> create table pb3 partition of pb for values from ('b') to (maxvalue)
+-- CREATE TABLE
+
+> create table pc(k text collate "de-x-icu", i int) partition by range (k)
+-- CREATE TABLE
+
+> create table pc1 partition of pc for values from (minvalue) to ('a')
+-- CREATE TABLE
+
+> create table pc2 partition of pc for values from ('a') to ('b')
+-- CREATE TABLE
+
+> create table pc3 partition of pc for values from ('b') to (maxvalue)
+-- CREATE TABLE
+
+> insert into pa select v, i from unnest(array['A', 'B', 'a', 'b', 'ab', 'Z', 'z', 'ä', '_']) with ordinality q(v, i)
+-- INSERT 0 9
+
+> insert into pb select * from pa
+-- INSERT 0 9
+
+> insert into pc select * from pa
+-- INSERT 0 9
+
+> select count(*) from pa, pb where pa.k = pb.k collate "C"
+count:int8
+9
+-- SELECT 1
+
+> select count(*) from pa, pb where pa.k = pb.k collate "de-x-icu"
+count:int8
+9
+-- SELECT 1
+
+> select count(*) from pb, pc where pb.k = pc.k
+count:int8
+9
+-- SELECT 1
+
+> select count(*) from pb, pc where pb.k = pc.k collate "C"
+count:int8
+9
+-- SELECT 1
+
+> select count(pb.k), count(*) from pa left join pb on pa.k = pb.k collate "C"
+count:int8 | count:int8
+9 | 9
+-- SELECT 1
+
+> select count(*) from pa full join pb on pa.k = pb.k collate "C"
+count:int8
+9
+-- SELECT 1
+
+> select count(*) from pa where not exists (select from pb where pa.k = pb.k collate "C")
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from pa, pb, pc where pa.k = pb.k collate "C" and pb.k = pc.k
+count:int8
+9
+-- SELECT 1
+
+> select count(*) from pa, lateral (select * from pb where pa.k = pb.k collate "C" limit 1) q
+count:int8
+9
+-- SELECT 1
+
+> explain (costs off) select count(*) from pa, pb where pa.k = pb.k collate "C"
+QUERY PLAN:text
+Finalize Aggregate
+  ->  Gather
+        Workers Planned: 2
+        ->  Partial Aggregate
+              ->  Parallel Hash Join
+                    Hash Cond: (pa.k = (pb.k)::text)
+                    ->  Parallel Append
+                          ->  Parallel Seq Scan on pa1 pa_1
+                          ->  Parallel Seq Scan on pa2 pa_2
+                          ->  Parallel Seq Scan on pa3 pa_3
+                    ->  Parallel Hash
+                          ->  Parallel Append
+                                ->  Parallel Seq Scan on pb1 pb_1
+                                ->  Parallel Seq Scan on pb2 pb_2
+                                ->  Parallel Seq Scan on pb3 pb_3
+-- EXPLAIN
+
+> explain (costs off) select count(*) from pb, pc where pb.k = pc.k
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        ->  Merge Join
+              Merge Cond: (pb_1.k = pc_1.k)
+              ->  Sort
+                    Sort Key: pb_1.k COLLATE "de-x-icu"
+                    ->  Seq Scan on pb1 pb_1
+              ->  Sort
+                    Sort Key: pc_1.k COLLATE "de-x-icu"
+                    ->  Seq Scan on pc1 pc_1
+        ->  Merge Join
+              Merge Cond: (pb_2.k = pc_2.k)
+              ->  Sort
+                    Sort Key: pb_2.k COLLATE "de-x-icu"
+                    ->  Seq Scan on pb2 pb_2
+              ->  Sort
+                    Sort Key: pc_2.k COLLATE "de-x-icu"
+                    ->  Seq Scan on pc2 pc_2
+        ->  Merge Join
+              Merge Cond: (pb_3.k = pc_3.k)
+              ->  Sort
+                    Sort Key: pb_3.k COLLATE "de-x-icu"
+                    ->  Seq Scan on pb3 pb_3
+              ->  Sort
+                    Sort Key: pc_3.k COLLATE "de-x-icu"
+                    ->  Seq Scan on pc3 pc_3
+-- EXPLAIN
+
+> drop table pa, pb, pc
+-- DROP TABLE
+
