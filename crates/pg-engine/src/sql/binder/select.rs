@@ -264,7 +264,13 @@ impl Binder<'_, '_> {
         // (A FOR UPDATE pushed down into this level from a query above locks its FROM
         // items, not its CTEs: markQueryForLocking skips RTE_CTE.)
         let saved_push = self.pushed_lock.take();
+        // (Statements of their own, that write through the statement's view or beside its rules as any does: what is done with
+        // the statement now, its rows bound for its rules' actions or a rule applied, isn't done with them.)
+        let events = self.rule_events.split_off(self.events_around.min(self.rule_events.len()));
+        let target = self.rule_target.take();
         let defined = self.define_ctes(w);
+        self.rule_target = target;
+        self.rule_events.extend(events);
         self.pushed_lock = saved_push;
         let (mut plans, mut cte_names) = defined?;
         // (The body is planned now: its CTE Scans' sizes are the queries' estimates.)
@@ -279,7 +285,8 @@ impl Binder<'_, '_> {
         drop(pushed);
         let (body_plan, cols) = r?;
         // (Those inlined are no CTEs of the plan; nor, SS_process_ctes, a SELECT nothing
-        // references, which is never planned: nothing it would fold fails.)
+        // references, which is never planned: nothing it would fold fails. A write that a rule
+        // made a SELECT is one, whatever its own WITH writes.)
         let inlined: Vec<usize> = self
             .ctes
             .last()
@@ -289,7 +296,7 @@ impl Binder<'_, '_> {
                         c.inline.is_some()
                             || (!self.deparse
                                 && !c.used.get()
-                                && plans.iter().any(|(id, p)| *id == c.id && !p.modifies()))
+                                && plans.iter().any(|(id, p)| *id == c.id && !writes_itself(p)))
                     })
                     .map(|c| c.id)
                     .collect()
@@ -9141,6 +9148,15 @@ fn materialize_virtuals(plan: Plan, mut scope: Scope) -> (Plan, Scope) {
             scope,
         ),
         None => (plan, scope),
+    }
+}
+
+/// Whether a query is a data-modifying statement, what its own WITH writes aside (`plan_inputs` leaves that out).
+fn writes_itself(p: &Plan) -> bool {
+    match p {
+        Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
+        Plan::Context { .. } => false,
+        p => crate::sql::explain::plan_inputs(p).into_iter().any(|p| writes_itself(p)),
     }
 }
 

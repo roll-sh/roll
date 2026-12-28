@@ -1532,6 +1532,7 @@ impl Binder<'_, '_> {
         // (Another statement: no check option is its.)
         let saved_through = std::mem::take(&mut self.written_through);
         let saved_as = self.check_as.replace(owner);
+        let saved_around = std::mem::replace(&mut self.events_around, self.rule_events.len());
         let mut lvl = Level::new();
         lvl.barrier = true;
         self.levels.push(lvl);
@@ -1549,6 +1550,7 @@ impl Binder<'_, '_> {
         });
         self.levels.pop();
         self.check_as = saved_as;
+        self.events_around = saved_around;
         self.written_through = saved_through;
         self.back_in_statement(saved_reach);
         self.rule_src = saved_src;
