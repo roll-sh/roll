@@ -670,14 +670,15 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
         } else {
             Vec::new()
         };
+        // (Of the index's columns: an expression that comes down to one, an SQL function's body, is no column of it.)
         let mut canreturn = Vec::new();
+        let column = |c: &crate::catalog::IndexColumn| match c.key {
+            crate::catalog::IndexKey::Column(i) => Some(i),
+            _ => None,
+        };
         match am {
             Am::Btree => {
-                for k in &b.keys {
-                    if let Expr::Col(c, _) = k {
-                        canreturn.push(*c);
-                    }
-                }
+                canreturn.extend(ix.columns.iter().filter_map(column));
                 canreturn.extend(ix.include.iter().copied());
             }
             // gistcanreturn / spgcanreturn: a column whose operator class can give its
@@ -687,14 +688,14 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
                 let has = |c: &crate::catalog::userobj::ClassInfo, n: i16| {
                     cat.opmembers_of(true, c.family).iter().any(|m| m.left == c.intype && m.right == c.intype && m.number == n)
                 };
-                for (k, c) in b.keys.iter().zip(&classes) {
+                for (k, c) in ix.columns.iter().zip(&classes) {
                     let Some(c) = c else { continue };
                     let ok = match am {
                         Am::Gist => has(c, 9) || !has(c, 3),
                         _ => c.oid != 10087,
                     };
-                    if let (true, Expr::Col(col, _)) = (ok, k) {
-                        canreturn.push(*col);
+                    if let (true, Some(col)) = (ok, column(k)) {
+                        canreturn.push(col);
                     }
                 }
                 canreturn.extend(ix.include.iter().copied());
