@@ -1,0 +1,31 @@
+-- a cast to a domain declared with a collation has that collation, as an index's key too: a unique one refuses what the collation
+-- takes for equal, and serves the queries that compare the cast
+create collation dkc (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+create domain dkd as text collate dkc;
+create domain dkn as text collate dkc check (value <> 'none');
+create domain dkp as text;
+create domain dko as dkd;
+create table dk(k text, n int);
+insert into dk values ('a', 1), ('B', 2), ('c', 3);
+create unique index dki on dk ((k::dkd));
+create unique index dkni on dk ((k::dkn));
+create index dkpi on dk ((k::dkp));
+create index dkoi on dk ((lower(k::dko)));
+create index dkci on dk (((k::dkd) collate "C"));
+insert into dk values ('A', 4);
+insert into dk values ('C', 5) on conflict ((k::dkd)) do update set n = dk.n + excluded.n returning *;
+insert into dk select 'x' || g, g from generate_series(1, 2000) g;
+analyze dk;
+select * from dk where k::dkd = 'X5';
+select * from dk where k::dkn = 'X5';
+select * from dk where k::dkp = 'X5';
+select * from dk where lower(k::dko) = 'X5';
+select k from dk order by k::dkd limit 4;
+explain (costs off) select * from dk where k::dkn = 'X5';
+explain (costs off) select k from dk order by k::dkd limit 4;
+drop table dk;
+drop domain dko;
+drop domain dkd;
+drop domain dkn;
+drop domain dkp;
+drop collation dkc;
