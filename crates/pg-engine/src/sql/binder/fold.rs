@@ -81,6 +81,15 @@ pub(crate) fn proc_call(s: &Subquery) -> Option<&crate::catalog::Function> {
     .then_some(f)
 }
 
+/// The plan of sub-select `s` as planning looks into it: of a call it evaluates or inlines, the function's statement. (One that is
+/// planned when it is called, `Plan::Context` anywhere else, isn't looked into.)
+fn looked_into(s: &Subquery) -> &Plan {
+    match &*s.plan {
+        Plan::Context { input, .. } if s.call.as_ref().is_some_and(|c| c.inline) => input,
+        p => p,
+    }
+}
+
 struct Cx<'a, 'c> {
     ctx: &'a ExecCtx<'c>,
     pending: &'a [(Expr, Error)],
@@ -305,7 +314,7 @@ impl Cx<'_, '_> {
     /// Plan a sub-select, its parameters' constants in place of its outer references.
     fn sub(&self, s: &Subquery, exists: bool) -> Option<Error> {
         let cx = self.under(&s.params);
-        crate::stack::grow(|| if exists { cx.exists_plan(&s.plan) } else { cx.plan(&s.plan) })
+        crate::stack::grow(|| if exists { cx.exists_plan(looked_into(s)) } else { cx.plan(looked_into(s)) })
     }
 
     /// A call over constants and outer references that stand for constants: folded with
@@ -578,7 +587,7 @@ fn push_candidates(e: &Expr, out: &mut Vec<Expr>) {
             && !s.call.as_ref().is_some_and(|c| !c.inline)
         {
             let read = s.kind != SubqueryKind::Exists || !exists_simplified(&s.plan);
-            crate::stack::grow(|| candidates_go(&s.plan, &vec![read; crate::sql::binder::plan_width(&s.plan)], out));
+            crate::stack::grow(|| candidates_go(looked_into(s), &vec![read; crate::sql::binder::plan_width(&s.plan)], out));
         }
     });
 }
@@ -657,7 +666,7 @@ fn const_fold(e: &Expr) -> bool {
         }
         Expr::Cast(a, ..) if a.is_const() => e.is_immutable(),
         Expr::Cast(a, ..) => const_fold(a),
-        Expr::Subquery(s) if s.params.iter().any(Expr::is_const) || const_params(&s.plan) => true,
+        Expr::Subquery(s) if s.params.iter().any(Expr::is_const) || const_params(looked_into(s)) => true,
         _ => e.children().into_iter().any(const_fold),
     })
 }
