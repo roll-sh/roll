@@ -364,14 +364,17 @@ impl Cluster {
         // A store that says when something changed (Postgres' notifications) is read then, and
         // every `SAFETY` besides in case one was missed; others every `config.follow`.
         const SAFETY: Duration = Duration::from_secs(5);
+        // After something failed.
+        const AGAIN: Duration = Duration::from_secs(1);
         let mut changed = self.meta.changed();
         loop {
             let mut gone = false;
+            let Some(missed) = self.broker().map(|b| b.picture.has_missed()) else { return };
             match changed.as_mut() {
                 Some(rx) => {
                     tokio::select! {
                         r = rx.changed() => gone = r.is_err(),
-                        _ = tokio::time::sleep(SAFETY) => {}
+                        _ = tokio::time::sleep(if missed { AGAIN } else { SAFETY }) => {}
                     }
                     // A burst of writes (a client declaring its topology) is read as one batch.
                     tokio::time::sleep(self.config.follow.min(Duration::from_millis(20))).await;
@@ -385,25 +388,24 @@ impl Cluster {
                 return;
             }
             let from = self.version.load(Ordering::Acquire) as i64;
-            let (changes, latest) = match self.meta.changes_since(from).await {
+            let read = self.meta.changes_since(from).await;
+            let Some(broker) = self.broker() else { return };
+            broker.picture.read(read.is_ok());
+            let (changes, latest) = match read {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(error = %e, "change feed read failed");
+                    tokio::time::sleep(AGAIN).await;
                     continue;
                 }
             };
-            let Some(broker) = self.broker() else { return };
-            let mut seen = HashSet::new();
-            for ch in changes {
-                // Reconcile each key once per batch; it reads the current value anyway.
-                if seen.insert((ch.kind.clone(), ch.key.clone()))
-                    && let Err(e) = broker.apply_change(&ch.kind, &ch.key).await
-                {
-                    warn!(kind = %ch.kind, key = %ch.key, error = %e, "failed to apply metadata change");
-                }
-                if ch.kind == mq_core::meta::kind::QUEUE {
-                    self.keep_log(&ch.key).await;
-                }
+            let queues: Vec<String> = changes.iter().filter(|ch| ch.kind == mq_core::meta::kind::QUEUE).map(|ch| ch.key.clone()).collect();
+            // Those that fail stay with the broker, which tries them again the next time.
+            if missed || !changes.is_empty() {
+                broker.apply_changes(changes.into_iter().map(|ch| (ch.kind, ch.key)).collect()).await;
+            }
+            for row in queues {
+                self.keep_log(&row).await;
             }
             self.version.store(latest.max(from) as u64, Ordering::Release);
         }
@@ -723,11 +725,18 @@ impl Cluster {
                 });
             }
             Req::Delete { if_unused, if_empty, .. } => {
+                let here = parse_key(&key).and_then(|(vhost, name, _)| self.broker()?.vhost(&vhost).and_then(|vh| Some((vh.queue(&name)?, vh))));
                 tokio::spawn(async move {
                     let (tx, rx) = oneshot::channel();
                     let r = match q.send(QueueCmd::Delete { if_unused, if_empty, reply: tx }).await {
                         Ok(()) => rx.await.unwrap_or_else(|_| Err(AmqpError::not_found("queue gone"))),
                         Err(e) => Err(e),
+                    };
+                    // One node sees to the row: this one. (That of a queue in parts goes after the last
+                    // of them, and whoever deletes them sees to it.)
+                    let r = match (r, here) {
+                        (Ok(n), Some((q, vh))) if q.is_deleted() => vh.row_gone(&q).await.map(|()| n),
+                        (r, _) => r,
                     };
                     match r {
                         Ok(n) => reply.reply(rpc::ok_frame(id, json!(n), vec![])),

@@ -107,6 +107,20 @@ pub trait MetaStore: Send + Sync {
         self.delete(kind, key).await?;
         Ok(true)
     }
+    /// Delete a queue's row if it's at `version`, and its bindings' rows with it: from then on another
+    /// node may declare it anew and bind that one. Whether it was.
+    async fn delete_queue(&self, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {
+        let bindings = self.list_vhost(kind::BINDING, vhost).await?;
+        if !self.delete_at(kind::QUEUE, &key(&[vhost, name]), version).await? {
+            return Ok(false);
+        }
+        for (k, _) in bindings {
+            if matches!(split_key(&k)[..], [_, _, "q", to, ..] if to == name) {
+                self.delete(kind::BINDING, &k).await?;
+            }
+        }
+        Ok(true)
+    }
     /// Current value and version.
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>>;
     /// Changes after `version` (deletes included), oldest first, and the latest version.
