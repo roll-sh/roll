@@ -519,6 +519,9 @@ impl Planner<'_, '_> {
         );
         let mut k = old;
         match old {
+            // (A function in FROM that isn't SETOF gives a row, of NULLs where its body has none: a scan's, no join of 18.6's. A
+            // condition above leaves it out only after the other relations have been read for it.)
+            JoinKind::Left if meta.from_call.is_some() && matches!(**left, Plan::One) => {}
             JoinKind::Left if rneeds => k = JoinKind::Inner,
             JoinKind::Right if lneeds => k = JoinKind::Inner,
             JoinKind::Full => {
