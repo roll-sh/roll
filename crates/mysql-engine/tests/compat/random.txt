@@ -62,8 +62,8 @@ Known, and left as they are (whoever finds them again needn't report them):
   - IF, CASE and COALESCE in a query show each value with its own decimals there, all with the same here: IF(x > 1, 3 / x, x) is 0.4138 there
     and 0.413793 here. A quotient of what they choose ends earlier there: COALESCE(q, 0.5) / 7 is 0.0714285710, here 0.0714285714.
   - optimizer_switch: derived_merge and derived_condition_pushdown aren't followed.
-  - An ENUM column compared with the numbers of a sub-select (e IN (SELECT i ...), NOT IN too): by the member's position there, not so here. Other
-    rows are found, and changed or deleted. To be repaired first after roll mysql is switched on.
+  - An ENUM column compared with the numbers of a sub-select (e IN (SELECT i ...), NOT IN too) finds other rows here than there, and
+    changes or deletes those. To be repaired first after roll mysql is switched on.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
