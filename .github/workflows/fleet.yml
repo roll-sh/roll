@@ -24,5 +24,5 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: b, ref: 104f0d906a2ed71ac4579cfaa944cd1d76651ce6 }
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get install -y -q valgrind > /dev/null
+      - run: sudo apt-get update -q > /dev/null && sudo apt-get install -y -q valgrind > /dev/null
       - run: bash m/scripts/bench-scripts.sh
