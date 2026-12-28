@@ -572,8 +572,8 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 - What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
   stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
 - So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
-  `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT), a UNION's column and a derived table's have those of
-  the type.
+  `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT), a UNION's column, and one of a derived
+  table that is kept for itself (with a LIMIT, groups or DISTINCT) have those of the type.
 - A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
   `IF` and `CASE` only where a row gets to it.
 - Beside a DATE a value that is no date is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. Where another value of
