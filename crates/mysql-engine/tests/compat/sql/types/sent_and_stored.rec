@@ -1,0 +1,430 @@
+>>> 3471e5e3 s1 CREATE TABLE k (id INT PRIMARY KEY, n DECIMAL(6,2), i INT, y YEAR, v VARCHAR(60))
+  ok 0
+>>> ee67e869 s1 INSERT INTO k VALUES (1, 1, 1, 2001, 'a'), (2, 7.5, 7, 2007, 'b'), (3, NULL, NULL, NULL, 'c')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ae222094 s1 CREATE TABLE w (id INT, v VARCHAR(60))
+  ok 0
+>>> e3f4fcb9 s1 UPDATE k SET v = COALESCE(n, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> d9962a9c s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1.00
+  2 | 7.50
+  3 | 7
+  rows 3
+>>> 3fdffab2 s1 UPDATE k SET v = IFNULL(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> da962c2f s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1.00
+  2 | 7.50
+  3 | 7
+  rows 3
+>>> e60a1e26 s1 UPDATE k SET v = IF(id = 1, ?, n)
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> db962dc2 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> ec95d511 s1 UPDATE k SET v = CASE WHEN id = 1 THEN ? ELSE n END
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> dc962f55 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> cd1f5ff9 s1 UPDATE k SET v = GREATEST(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> d5962450 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 4f9fccd2 s1 UPDATE k SET v = COALESCE(i, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> d69625e3 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> fa70c5f0 s1 INSERT INTO w SELECT id, COALESCE(n, ?) FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5b594aa4 s1 UPDATE k SET v = COALESCE(n, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> d7962776 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1.00
+  2 | 7.50
+  3 | 7.25
+  rows 3
+>>> 28dd2f65 s1 UPDATE k SET v = IFNULL(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> d8962909 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1.00
+  2 | 7.50
+  3 | 7.25
+  rows 3
+>>> 97b45c11 s1 UPDATE k SET v = IF(id = 1, ?, n)
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> e1963734 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7.25
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 002fd6dc s1 UPDATE k SET v = CASE WHEN id = 1 THEN ? ELSE n END
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e29638c7 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7.25
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> f9aa1e64 s1 UPDATE k SET v = GREATEST(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 396774cd s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7.25
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> a54e4b85 s1 UPDATE k SET v = COALESCE(i, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 3867733a s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7.25
+  rows 3
+>>> 2705381f s1 INSERT INTO w SELECT id, COALESCE(n, ?) FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dd8aa7db s1 UPDATE k SET v = COALESCE(n, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 376771a7 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1.00
+  2 | 7.50
+  3 | 7
+  rows 3
+>>> 8fc054cc s1 UPDATE k SET v = IFNULL(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 36677014 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1.00
+  2 | 7.50
+  3 | 7
+  rows 3
+>>> f23a4ad0 s1 UPDATE k SET v = IF(id = 1, ?, n)
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> 35676e81 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 87f8c2f3 s1 UPDATE k SET v = CASE WHEN id = 1 THEN ? ELSE n END
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 34676cee s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 6b25091b s1 UPDATE k SET v = GREATEST(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 33676b5b s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> fddc806c s1 UPDATE k SET v = COALESCE(i, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 326769c8 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> ba8a041a s1 INSERT INTO w SELECT id, COALESCE(n, ?) FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4e0948ac s1 UPDATE k SET v = COALESCE(n, ?)
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> 31676835 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 2.5
+  rows 3
+>>> 7e9fd3b3 s1 UPDATE k SET v = IFNULL(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 306766a2 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 2.5
+  rows 3
+>>> 842e6677 s1 UPDATE k SET v = IF(id = 1, ?, n)
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> 9f6a53f6 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 2.5
+  2 | 7.5
+  3 | \N
+  rows 3
+>>> 44362194 s1 UPDATE k SET v = CASE WHEN id = 1 THEN ? ELSE n END
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> a06a5589 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 2.5
+  2 | 7.5
+  3 | \N
+  rows 3
+>>> 8058066c s1 UPDATE k SET v = GREATEST(n, ?)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 9d6a50d0 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 2.5
+  2 | 7.5
+  3 | \N
+  rows 3
+>>> 83316ad3 s1 UPDATE k SET v = COALESCE(i, ?)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 9e6a5263 s1 SELECT id, v FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v var_string(240) charset 255 from test.k
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 2.5
+  rows 3
+>>> 143825ad s1 INSERT INTO w SELECT id, COALESCE(n, ?) FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 94954456 s1 SELECT id, v FROM w ORDER BY id, v
+# id long(11) charset 63 from test.w
+# v var_string(240) charset 255 from test.w
+  = id | v
+  1 | 1
+  1 | 1.00
+  1 | 1.00
+  1 | 1.00
+  2 | 7.5
+  2 | 7.50
+  2 | 7.50
+  2 | 7.50
+  3 | 2.5
+  3 | 7
+  3 | 7
+  3 | 7.25
+  rows 12
+>>> e125761f s1 SELECT id, COALESCE(n, ?) FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# COALESCE(n, ?) newdecimal(67,30) charset 63 binary
+  = id | COALESCE(n, ?)
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 0.000000000000000000000000000000
+  rows 3
+>>> 97f266da s1 SELECT id, IF(id = 1, ?, n) FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# IF(id = 1, ?, n) newdecimal(67,30) charset 63 binary
+  = id | IF(id = 1, ?, n)
+  1 | n/a
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 6c3abbcb s1 SELECT id, CASE WHEN id = 1 THEN ? ELSE n END FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# CASE WHEN id = 1 THEN ? ELSE n END newdecimal(67,30) charset 63 binary
+  = id | CASE WHEN id = 1 THEN ? ELSE n END
+  1 | n/a
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 2b7c6286 s1 SELECT id, COALESCE(n, ?) FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# COALESCE(n, ?) newdecimal(67,30) charset 63 binary
+  = id | COALESCE(n, ?)
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.000000000000000000000000000000
+  rows 3
+>>> bfa08d53 s1 SELECT id, IF(id = 1, ?, n) FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# IF(id = 1, ?, n) newdecimal(67,30) charset 63 binary
+  = id | IF(id = 1, ?, n)
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> f0cabcba s1 SELECT id, CASE WHEN id = 1 THEN ? ELSE n END FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# CASE WHEN id = 1 THEN ? ELSE n END newdecimal(67,30) charset 63 binary
+  = id | CASE WHEN id = 1 THEN ? ELSE n END
+  1 | 7
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 15f761ed s1 SELECT id, COALESCE(n, ?) FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# COALESCE(n, ?) newdecimal(67,30) charset 63 binary
+  = id | COALESCE(n, ?)
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 0.000000000000000000000000000000
+  rows 3
+>>> b8f4b39e s1 SELECT id, IF(id = 1, ?, n) FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# IF(id = 1, ?, n) newdecimal(67,30) charset 63 binary
+  = id | IF(id = 1, ?, n)
+  1 | 
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 68989681 s1 SELECT id, CASE WHEN id = 1 THEN ? ELSE n END FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# CASE WHEN id = 1 THEN ? ELSE n END newdecimal(67,30) charset 63 binary
+  = id | CASE WHEN id = 1 THEN ? ELSE n END
+  1 | 
+  2 | 7.50
+  3 | \N
+  rows 3
+>>> 96d57a3e s1 UPDATE k SET y = CAST(? AS YEAR) WHERE id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 7ae77ff4 s1 SELECT y FROM k WHERE id = 1
+# y year(4) charset 63 unsigned zerofill from test.k
+  = y
+  2001
+  rows 1
+>>> 39468590 s1 UPDATE k SET y = CAST(? AS YEAR) WHERE id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 7be78187 s1 SELECT y FROM k WHERE id = 1
+# y year(4) charset 63 unsigned zerofill from test.k
+  = y
+  2001
+  rows 1
+>>> a2f494e4 s1 UPDATE k SET y = CAST(? AS YEAR) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7ce7831a s1 SELECT y FROM k WHERE id = 1
+# y year(4) charset 63 unsigned zerofill from test.k
+  = y
+  2024
+  rows 1
+>>> 8e9d027f s1 UPDATE k SET y = CAST(? AS YEAR) WHERE id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 7de784ad s1 SELECT y FROM k WHERE id = 1
+# y year(4) charset 63 unsigned zerofill from test.k
+  = y
+  2024
+  rows 1
+>>> d3b4d46f s1 CREATE TABLE z (id INT PRIMARY KEY, zd DATE, zt DATETIME, zm DATETIME(3))
+  ok 0
+>>> e2235b91 s1 CREATE TABLE z2 LIKE z
+  ok 0
+>>> 39bee740 s1 SET @was = @@sql_mode
+  ok 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> af4a10c4 s1 INSERT INTO z VALUES (1, '0000-00-00', '0000-00-00', '0000-00-00'), (2, '2024-01-01', '2024-01-01', 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3665bbce s1 SET sql_mode = @was
+  ok 0
+>>> d07336d0 s1 INSERT INTO z2 (id, zd) SELECT id + 10, zd FROM z
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'zd' at row 1
+>>> bba6fb97 s1 REPLACE INTO z2 (id, zd) SELECT id, zd FROM z
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'zd' at row 1
+>>> 816961af s1 UPDATE z a JOIN z b ON a.id = b.id SET a.zd = b.zd
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'zd' at row 1
+>>> a6cbdd6e s1 UPDATE z SET zd = zd
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5ec88250 s1 INSERT INTO z2 (id, zt) SELECT id + 10, zt FROM z
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 'zt' at row 1
+>>> 6ed57757 s1 REPLACE INTO z2 (id, zt) SELECT id, zt FROM z
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 'zt' at row 1
+>>> de52d76f s1 UPDATE z a JOIN z b ON a.id = b.id SET a.zt = b.zt
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 'zt' at row 1
+>>> 26246dee s1 UPDATE z SET zt = zt
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c59c2634 s1 INSERT INTO z2 (id, zm) SELECT id + 10, zm FROM z
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00.000' for column 'zm' at row 1
+>>> 3d7ce489 s1 REPLACE INTO z2 (id, zm) SELECT id, zm FROM z
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00.000' for column 'zm' at row 1
+>>> 2999cd0d s1 UPDATE z a JOIN z b ON a.id = b.id SET a.zm = b.zm
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00.000' for column 'zm' at row 1
+>>> 2889ee0c s1 UPDATE z SET zm = zm
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2666a6bb s1 INSERT INTO z2 SELECT * FROM z
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'zd' at row 1
+>>> f86a554c s1 INSERT INTO z2 SELECT * FROM z WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7a7a95a3 s1 INSERT IGNORE INTO z2 SELECT * FROM z
+  ok 1 Records: 2  Duplicates: 1  Warnings: 4
+  warning 1264 Out of range value for column 'zd' at row 1
+  warning 1264 Out of range value for column 'zt' at row 1
+  warning 1264 Out of range value for column 'zm' at row 1
+  warning 1062 Duplicate entry '2' for key 'z2.PRIMARY'
+>>> ac8bc074 s1 SELECT * FROM z2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.z2
+# zd date(10) charset 63 binary from test.z2
+# zt datetime(19) charset 63 binary from test.z2
+# zm datetime(23,3) charset 63 binary from test.z2
+  = id | zd | zt | zm
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 0000-00-00 00:00:00.000
+  2 | 2024-01-01 | 2024-01-01 00:00:00 | 2024-01-01 00:00:00.000
+  rows 2
+>>> 7eff1a49 s1 CREATE TABLE z3 SELECT zd FROM z
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'zd' at row 1
+>>> bb499be5 s1 DROP TABLE k, w, z, z2
+  ok 0
