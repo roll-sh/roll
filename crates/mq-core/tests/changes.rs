@@ -1,0 +1,418 @@
+//! What other nodes change reaches this one, also when it can't be read or done at once.
+
+use bytes::Bytes;
+use mq_core::exchange::Dest;
+use mq_core::log::{Log, LogStore, MemStore};
+use mq_core::meta::{Change, MemMeta, MetaStore, kind};
+use mq_core::queue::ConfirmTicket;
+use mq_core::value::FieldValue as Arg;
+use mq_core::vhost::{DeclareQueue, VHost};
+use mq_core::{Broker, BrokerConfig, FieldTable, Message, Properties};
+use parking_lot::Mutex;
+use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+/// The nodes' metadata as this node reads it: some reads fail.
+struct Meta {
+    all: Arc<MemMeta>,
+    /// `get`, `list`, `put` or `delete`, the kind, a part of the key, and how often.
+    fails: Mutex<Vec<(&'static str, &'static str, &'static str, usize)>>,
+    /// What one that fails takes, in seconds.
+    takes: AtomicU64,
+    /// How often a vhost's rows were listed.
+    lists: AtomicU64,
+}
+
+impl Meta {
+    fn new() -> Arc<Meta> {
+        Arc::new(Meta { all: MemMeta::new(), fails: Mutex::default(), takes: AtomicU64::new(0), lists: AtomicU64::new(0) })
+    }
+
+    fn fail(&self, what: &'static str, kind: &'static str, key: &'static str, times: usize) {
+        self.fails.lock().push((what, kind, key, times));
+    }
+
+    async fn read(&self, what: &str, kind: &str, key: &str) -> anyhow::Result<()> {
+        let fails = self.fails.lock().iter_mut().find(|f| f.0 == what && f.1 == kind && key.contains(f.2) && f.3 > 0).map(|f| f.3 -= 1);
+        if fails.is_some() {
+            tokio::time::sleep(Duration::from_secs(self.takes.load(Ordering::Relaxed))).await;
+            anyhow::bail!("connection closed");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl MetaStore for Meta {
+    async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
+        self.read("get", kind, key).await?;
+        self.all.get(kind, key).await
+    }
+    async fn put(&self, kind: &str, key: &str, value: &Value) -> anyhow::Result<i64> {
+        self.read("put", kind, key).await?;
+        self.all.put(kind, key, value).await
+    }
+    async fn delete(&self, kind: &str, key: &str) -> anyhow::Result<()> {
+        self.read("delete", kind, key).await?;
+        self.all.delete(kind, key).await
+    }
+    async fn list(&self, kind: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        self.all.list(kind).await
+    }
+    async fn list_vhost(&self, kind: &str, vhost: &str) -> anyhow::Result<Vec<(String, Value)>> {
+        self.read("list", kind, vhost).await?;
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.all.list_vhost(kind, vhost).await
+    }
+    async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &Value) -> anyhow::Result<Option<i64>> {
+        self.all.cas(kind, key, expected, value).await
+    }
+    async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
+        self.all.get_versioned(kind, key).await
+    }
+    async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<Change>, i64)> {
+        self.all.changes_since(version).await
+    }
+    fn describe(&self) -> String {
+        "memory".into()
+    }
+}
+
+/// Two nodes with "/" awake: `there` everything is declared, `here` reads through `meta`.
+struct Nodes {
+    _other: Arc<Broker>,
+    there: Arc<VHost>,
+    b: Arc<Broker>,
+    here: Arc<VHost>,
+    meta: Arc<Meta>,
+    from: i64,
+}
+
+impl Nodes {
+    async fn start() -> Nodes {
+        Nodes::start_with(MemStore::new()).await
+    }
+
+    async fn start_with(logs: Arc<dyn LogStore>) -> Nodes {
+        let meta = Meta::new();
+        let other = Broker::start(BrokerConfig::default(), meta.all.clone(), MemStore::new()).await.unwrap();
+        let b = Broker::start(BrokerConfig::default(), meta.clone(), logs).await.unwrap();
+        let from = meta.changes_since(0).await.unwrap().1;
+        Nodes { there: other.vhost("/").unwrap(), _other: other, here: b.vhost("/").unwrap(), b, meta, from }
+    }
+
+    /// What `mq-cluster` does with the feed.
+    async fn follow(&mut self) {
+        let (changes, latest) = self.meta.changes_since(self.from).await.unwrap();
+        self.b.apply_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect()).await;
+        self.from = latest;
+    }
+
+    /// Until nothing is left to try again, or a minute is over.
+    async fn settle(&mut self) {
+        for _ in 0..60 {
+            self.follow().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+async fn exchange(vh: &VHost, name: &str, kind: &str) {
+    let mut args = FieldTable::new();
+    if kind == "x-delayed-message" {
+        args.insert("x-delayed-type", Arg::from("fanout"));
+    }
+    vh.declare_exchange(name, kind, true, false, false, args, false).await.unwrap();
+}
+
+async fn queue(vh: &VHost, name: &str) {
+    let d = DeclareQueue { name: name.into(), durable: true, exclusive_owner: None, auto_delete: false, args: Default::default(), passive: false };
+    vh.declare_queue(d).await.unwrap();
+}
+
+async fn bind(vh: &VHost, exchange: &str, queue: &str) {
+    vh.bind(exchange, Dest::queue(queue), "", FieldTable::default(), None).await.unwrap();
+}
+
+/// How many queues it went to, and what its sender hears.
+async fn publish(vh: &VHost, exchange: &str, delay: Option<i64>) -> (usize, bool) {
+    let (tx, confirmed) = oneshot::channel();
+    let ticket = ConfirmTicket::new(move |ok| {
+        let _ = tx.send(ok);
+    });
+    let mut props = Properties { delivery_mode: Some(2), ..Default::default() };
+    if let Some(ms) = delay {
+        let mut headers = FieldTable::new();
+        headers.insert("x-delay", Arg::from(ms));
+        props.headers = Some(headers);
+    }
+    let sent = vh.publish(exchange, Message::new(exchange, "", props, Bytes::from_static(b"x")), Some(ticket)).await.unwrap();
+    if let Some(t) = sent.confirm {
+        t.settle(true);
+    }
+    (sent.routed, confirmed.await.unwrap_or(false))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_cant_be_read_is_tried_again() {
+    let failures: [&[(&str, &str, &str)]; 7] = [
+        &[("get", kind::QUEUE, "jobs")],
+        &[("get", kind::BINDING, "jobs")],
+        // The bindings of an exchange, and those of a queue.
+        &[("list", kind::BINDING, "/")],
+        &[("list", kind::BINDING, "/"), ("list", kind::BINDING, "/")],
+        // Its binding comes through, and has nothing to hold on to.
+        &[("get", kind::EXCHANGE, "all")],
+        &[("get", kind::EXCHANGE, "all"), ("get", kind::QUEUE, "jobs")],
+        &[("get", kind::EXCHANGE, "all"), ("get", kind::QUEUE, "jobs"), ("get", kind::BINDING, "jobs")],
+    ];
+    for fails in failures {
+        for declared_here_too in [false, true] {
+            let mut n = Nodes::start().await;
+            exchange(&n.there, "all", "fanout").await;
+            queue(&n.there, "jobs").await;
+            bind(&n.there, "all", "jobs").await;
+            for (what, kind, key) in fails {
+                n.meta.fail(what, kind, key, 1);
+            }
+            n.follow().await;
+            assert!(n.b.picture.has_missed(), "{fails:?}");
+            // Without its bindings it isn't shown: what's sent to them would go nowhere.
+            assert_eq!(n.here.queue("jobs").is_none(), fails.iter().any(|f| f.1 == kind::QUEUE) || fails.len() == 2 && fails[0].0 == "list", "{fails:?}");
+            if declared_here_too {
+                // As clients do when they connect.
+                exchange(&n.here, "all", "fanout").await;
+            }
+            n.settle().await;
+            assert!(!n.b.picture.has_missed(), "{fails:?}");
+            assert_eq!(publish(&n.here, "all", None).await, (1, true), "{fails:?}, declared here too: {declared_here_too}");
+            assert_eq!(n.here.queue("jobs").unwrap().shared.messages(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_that_always_fail_hold_up_no_others() {
+    let mut n = Nodes::start().await;
+    for i in 0..6 {
+        queue(&n.there, &format!("bad{i}")).await;
+    }
+    n.meta.fail("get", kind::QUEUE, "bad", usize::MAX);
+    n.meta.takes.store(10, Ordering::Relaxed);
+    n.follow().await;
+    exchange(&n.there, "all", "fanout").await;
+    queue(&n.there, "jobs").await;
+    bind(&n.there, "all", "jobs").await;
+    n.settle().await;
+    assert_eq!(publish(&n.here, "all", None).await, (1, true));
+    assert!(n.b.picture.has_missed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_deleted_before_its_change_is_read_stays_deleted() {
+    let mut n = Nodes::start().await;
+    queue(&n.there, "jobs").await;
+    n.meta.fail("get", kind::QUEUE, "jobs", 3);
+    n.follow().await;
+    n.there.delete_queue("jobs", false, false, None).await.unwrap();
+    n.settle().await;
+    assert!(n.here.queue("jobs").is_none());
+    assert!(!n.b.picture.has_missed());
+}
+
+/// While the vhost wakes up its changes are kept, and one that fails afterwards is, too.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_came_while_the_vhost_woke_up_is_tried_again() {
+    let meta = Meta::new();
+    let other = Broker::start(BrokerConfig::default(), meta.all.clone(), MemStore::new()).await.unwrap();
+    let there = other.vhost("/").unwrap();
+    exchange(&there, "all", "fanout").await;
+    queue(&there, "slow").await;
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "slow", fails: Mutex::new(("", 0)) });
+    let b = Broker::start(BrokerConfig { vhost_idle_suspend_ms: 300_000, ..Default::default() }, meta.clone(), logs).await.unwrap();
+    let waking = tokio::spawn({
+        let b = b.clone();
+        async move { b.open_vhost("/").await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let from = meta.changes_since(0).await.unwrap().1;
+    queue(&there, "jobs").await;
+    bind(&there, "all", "jobs").await;
+    let changes = meta.changes_since(from).await.unwrap().0;
+    b.apply_changes(changes.into_iter().map(|c| (c.kind, c.key)).collect()).await;
+    meta.fail("get", kind::BINDING, "jobs", 1);
+    meta.fail("get", kind::QUEUE, "jobs", 1);
+    let here = waking.await.unwrap();
+    assert!(b.picture.has_missed());
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        b.apply_changes(Vec::new()).await;
+    }
+    assert_eq!(publish(&here, "all", None).await, (1, true));
+}
+
+/// Logs in memory: some take a second to open, some can't be opened for a while.
+struct Logs {
+    all: Arc<MemStore>,
+    slow: &'static str,
+    fails: Mutex<(&'static str, usize)>,
+}
+
+#[async_trait::async_trait]
+impl LogStore for Logs {
+    async fn open(&self, key: &str, epoch: u64) -> anyhow::Result<Arc<dyn Log>> {
+        if key.contains(self.slow) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        {
+            let mut f = self.fails.lock();
+            if f.1 > 0 && key.starts_with(f.0) {
+                f.1 -= 1;
+                anyhow::bail!("an object of the log isn't there");
+            }
+        }
+        self.all.open(key, epoch).await
+    }
+    fn describe(&self) -> String {
+        "memory".into()
+    }
+}
+
+/// Without its log a delayed exchange can't keep a message: it refuses it rather than sending it
+/// on at once.
+#[tokio::test(start_paused = true)]
+async fn a_delayed_exchange_whose_log_opens_later_delays() {
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "none", fails: Mutex::new(("d/", 1)) });
+    let mut n = Nodes::start_with(logs).await;
+    exchange(&n.there, "later", "x-delayed-message").await;
+    queue(&n.there, "jobs").await;
+    bind(&n.there, "later", "jobs").await;
+    n.follow().await;
+    assert!(!publish(&n.here, "later", Some(5_000)).await.1);
+    assert_eq!(n.here.queue("jobs").unwrap().shared.messages(), 0);
+    n.settle().await;
+    assert!(publish(&n.here, "later", Some(5_000)).await.1);
+}
+
+/// A vhost's bindings are read once for all the queues a node hears of, not once for each.
+#[tokio::test(start_paused = true)]
+async fn many_new_queues_read_the_bindings_once() {
+    let mut n = Nodes::start().await;
+    exchange(&n.there, "all", "fanout").await;
+    for i in 0..50 {
+        let name = format!("jobs{i}");
+        queue(&n.there, &name).await;
+        bind(&n.there, "all", &name).await;
+    }
+    n.meta.lists.store(0, Ordering::Relaxed);
+    n.follow().await;
+    assert_eq!(n.meta.lists.load(Ordering::Relaxed), 1);
+    assert_eq!(publish(&n.here, "all", None).await, (50, true));
+}
+
+/// Deleted, declared and bound again before this node looks: it has the new queue, and it's bound.
+#[tokio::test(start_paused = true)]
+async fn a_queue_made_anew_is_bound_as_it_was_there() {
+    let mut n = Nodes::start().await;
+    exchange(&n.there, "all", "fanout").await;
+    queue(&n.there, "jobs").await;
+    bind(&n.there, "all", "jobs").await;
+    n.follow().await;
+    let first = n.here.queue("jobs").unwrap().meta.generation.clone();
+    n.there.delete_queue("jobs", false, false, None).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    queue(&n.there, "jobs").await;
+    bind(&n.there, "all", "jobs").await;
+    n.follow().await;
+    assert_ne!(n.here.queue("jobs").unwrap().meta.generation, first);
+    assert_eq!(publish(&n.here, "all", None).await, (1, true));
+}
+
+/// A queue whose row can't be deleted is still there for every other node. So it is here, too, and
+/// whoever deleted it hears that.
+#[tokio::test(start_paused = true)]
+async fn a_queue_whose_row_can_not_be_deleted_is_still_there() {
+    for times in [1, usize::MAX] {
+        let n = Nodes::start().await;
+        exchange(&n.here, "all", "fanout").await;
+        queue(&n.here, "jobs").await;
+        bind(&n.here, "all", "jobs").await;
+        n.meta.fail("delete", kind::QUEUE, "jobs", times);
+        let deleted = n.here.delete_queue("jobs", false, false, None).await;
+        assert_eq!(deleted.is_ok(), times == 1, "{deleted:?}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(n.here.queue("jobs").is_none(), times == 1);
+        if times == 1 {
+            continue;
+        }
+        assert_eq!(publish(&n.here, "all", None).await, (1, true));
+        n.meta.fails.lock().clear();
+        n.here.delete_queue("jobs", false, false, None).await.unwrap();
+        assert!(n.here.queue("jobs").is_none() && n.meta.all.get(kind::QUEUE, "/\u{1f}jobs").await.unwrap().is_none());
+    }
+}
+
+/// What the metadata didn't take isn't so on this node either.
+#[tokio::test(start_paused = true)]
+async fn what_fails_changes_nothing() {
+    let n = Nodes::start().await;
+    exchange(&n.here, "all", "fanout").await;
+    queue(&n.here, "jobs").await;
+    let to = || Dest::queue("jobs");
+    n.meta.fail("put", kind::BINDING, "jobs", 1);
+    assert!(n.here.bind("all", to(), "", FieldTable::default(), None).await.is_err());
+    assert_eq!(publish(&n.here, "all", None).await, (0, true));
+    bind(&n.here, "all", "jobs").await;
+    assert_eq!(n.meta.all.list(kind::BINDING).await.unwrap().len(), 1, "the second try is stored");
+    n.meta.fail("delete", kind::BINDING, "jobs", 1);
+    assert!(n.here.unbind("all", to(), "", FieldTable::default(), None).await.is_err());
+    assert_eq!(publish(&n.here, "all", None).await, (1, true));
+    // What was never stored doesn't need the metadata to go.
+    let d = DeclareQueue { name: "mine".into(), durable: false, exclusive_owner: None, auto_delete: false, args: Default::default(), passive: false };
+    n.here.declare_queue(d).await.unwrap();
+    bind(&n.here, "all", "mine").await;
+    n.meta.fail("delete", kind::BINDING, "mine", 1);
+    n.here.unbind("all", Dest::queue("mine"), "", FieldTable::default(), None).await.unwrap();
+    n.meta.fail("delete", kind::EXCHANGE, "all", 1);
+    assert!(n.here.delete_exchange("all", false).await.is_err());
+    assert_eq!(publish(&n.here, "all", None).await, (1, true));
+}
+
+/// Clients that connect again declare what's there: that doesn't wait for a store that hangs.
+#[tokio::test(start_paused = true)]
+async fn what_is_there_is_declared_without_the_metadata() {
+    let mut n = Nodes::start().await;
+    exchange(&n.there, "all", "fanout").await;
+    queue(&n.there, "jobs").await;
+    bind(&n.there, "all", "jobs").await;
+    n.follow().await;
+    n.meta.fail("get", kind::EXCHANGE, "slow", 1);
+    n.meta.takes.store(10, Ordering::Relaxed);
+    exchange(&n.there, "slow", "fanout").await;
+    let b = n.b.clone();
+    let hangs = tokio::spawn(async move { b.apply_change(kind::EXCHANGE, "/\u{1f}slow").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let began = Instant::now();
+    exchange(&n.here, "all", "fanout").await;
+    queue(&n.here, "jobs").await;
+    bind(&n.here, "all", "jobs").await;
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    assert!(hangs.await.unwrap().is_err());
+}
+
+/// Nobody knows whether the row is gone while the metadata doesn't answer: that's no yes.
+#[tokio::test(start_paused = true)]
+async fn a_deletion_the_metadata_does_not_answer_is_not_confirmed() {
+    let n = Nodes::start().await;
+    queue(&n.here, "jobs").await;
+    n.meta.fail("delete", kind::QUEUE, "jobs", 1);
+    n.meta.takes.store(60, Ordering::Relaxed);
+    let e = n.here.delete_queue("jobs", false, false, None).await.unwrap_err();
+    assert!(e.to_string().contains("may still be there"), "{e}");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(n.here.queue("jobs").is_some(), "it was, and is here again");
+}
