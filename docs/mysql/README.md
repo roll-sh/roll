@@ -596,6 +596,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
   `ALGORITHM = TEMPTABLE` and `NO_MERGE`; and in a subquery of an INSERT, UPDATE or DELETE. A condition on such a table alone still compares all digits.
 - INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself.
 - GROUP BY adds up and compares the shown digits where no index has the order of the groups.
+- ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
+  show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
 - `c IN (SELECT a / b …)` and EXISTS compare the shown digits; in an UPDATE, a `DELETE … LIMIT` and a `DELETE t FROM …` all of them.
 
 MySQL itself decides the last one by its plan: the same statement finds other rows on a small table than on a large one; ours always does

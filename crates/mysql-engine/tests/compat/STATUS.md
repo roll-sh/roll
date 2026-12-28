@@ -10,7 +10,7 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 38 | 356 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 38 | 331 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 17 | 33 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 16 | 84 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
@@ -23,7 +23,7 @@ In capitals: rows that are wrong.
 | 4 | 4 | 11 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 4 | 4 | 7 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 3 | 17 | 152 | column definitions: extra not_null | apps/hibernate: `select o1_0.customer_id,o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.order_id = o1` |
-| 3 | 11 | 95 | column definitions: extra binary, no num | apps/gorm: `SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROUP BY `age`` |
+| 3 | 12 | 97 | column definitions: extra binary, no num | apps/gorm: `SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROUP BY `age`` |
 | 3 | 5 | 8 | column definitions: length of var_string, no binary, no no_default_value, … | apps/sqlalchemy: `SHOW FULL TABLES FROM `sqlalchemy`` |
 | 3 | 5 | 6 | column definitions: extra binary, length of var_string | apps/django: `SELECT ROW_NUMBER() OVER (PARTITION BY `shopapp_item`.`cat_id` ORDER BY `shopapp_item`.`price`) AS `r`, LOWER(` |
 | 3 | 4 | 7 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
@@ -35,13 +35,13 @@ In capitals: rows that are wrong.
 | 2 | 5 | 5 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
 | 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
 | 2 | 4 | 5 | column definitions: extra binary, length of var_string, no no_default_value, … | apps/hibernate: `select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made,c1_0.name` |
-| 2 | 3 | 10 | answer: ORDER OF ROWS | apps/hibernate: `SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD` |
 | 2 | 3 | 5 | column definitions: extra binary, extra multiple_key, extra part_key | apps/hibernate: `select c1_0.name,count(o1_0.id),sum(o1_0.total) from customers c1_0 left join orders o1_0 on c1_0.id=o1_0.cust` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
 | 2 | 2 | 21 | column definitions: extra auto_increment, extra part_key, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 4 | column definitions: charset, extra binary, extra no_default_value, … | apps/hibernate: `SELECT TABLE_SCHEMA, NULL, TABLE_NAME, COLUMN_NAME, CASE WHEN UPPER(DATA_TYPE) = 'DECIMAL' THEN 3 WHEN UPPER(D` |
 | 2 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/hibernate: `select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_0.id rows ` |
+| 2 | 2 | 2 | answer: ORDER OF ROWS | apps/hibernate: `SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD` |
 | 1 | 16 | 494 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 14 | 57 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 13 | 27 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
@@ -103,19 +103,19 @@ In capitals: rows that are wrong.
 | 0 | 11 | 185 | answer: no warning 1292 | query/day_of_a_query: `SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id` |
 | 0 | 8 | 116 | 1292 22007 Incorrect date value: '…' | query/day_of_a_query: `UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.y)` |
 | 0 | 8 | 44 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
+| 0 | 6 | 19 | column definitions: extra binary, extra part_key, extra pri_key | query/calculated_digits: `SELECT s.id, SUM(s.x) OVER (ORDER BY s.id) FROM vt s ORDER BY s.id` |
 | 0 | 5 | 83 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 5 | 53 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
 | 0 | 5 | 26 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
-| 0 | 5 | 13 | column definitions: extra binary, extra part_key, extra pri_key | query/calculated_digits: `SELECT s.id, SUM(s.x) OVER (ORDER BY s.id) FROM vt s ORDER BY s.id` |
-| 0 | 4 | 47 | column definitions: extra binary, no no_default_value, no part_key, … | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
+| 0 | 4 | 49 | column definitions: extra binary, no no_default_value, no part_key, … | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
 | 0 | 3 | 89 | column definitions: extra binary, no no_default_value, table | query/calculated_digits: `SELECT /*+ NO_MERGE(s) */ s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 3 | 60 | 1292 22007 Truncated incorrect DOUBLE value: '' | session/changes_refused: `UPDATE t SET k=k WHERE y BETWEEN 90 AND ''` |
 | 0 | 3 | 33 | answer: no warning 1052 | query/calculated_digits: `SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT MIN(id) id, g, SUM(i) / 3 x FROM k WHER` |
 | 0 | 3 | 26 | answer: extra warning 1292 | query/orphans_loose: `DELETE FROM sessions WHERE user_ref NOT IN (SELECT id FROM users)` |
+| 0 | 3 | 22 | column definitions: extra binary, no no_default_value | query/calculated_digits: `SELECT s.id, SUM(s.x) OVER (ORDER BY s.id) FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 3 | 18 | column definitions: extra not_null, length of longlong | session/prepared_forms: `VALUES ROW(?, ?), ROW(?, 4)` |
 | 0 | 3 | 14 | 1292 22007 Incorrect time value: '…' | types/numbers_beside_dates: `UPDATE a JOIN k o ON a.i = o.h SET a.z = a.z` |
-| 0 | 3 | 11 | column definitions: extra binary, no no_default_value | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT MIN(id) id, MIN(g) g, i / 3 x FROM k GROUP BY i) s ORDER BY s.id` |
 | 0 | 3 | 10 | 1292 22007 Truncated incorrect time value: '…' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
 | 0 | 3 | 9 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
 | 0 | 3 | 7 | 1292 22007 Truncated incorrect INTEGER value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND y BETWEEN z AND 'x'` |
@@ -135,6 +135,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 3 | column definitions: no binary, table | query/calculated_digits_by_plan: `SELECT g, SUM(i / 3) FROM k GROUP BY g WITH ROLLUP LIMIT 2` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'CREATE TABLE ... IGNORE or REPLACE SELECT' | basic/writes: `CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a` |
 | 0 | 2 | 2 | 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
+| 0 | 2 | 2 | column definitions: extra binary, extra part_key, extra pri_key, … | query/calculated_digits: `SELECT s.id, SUM(s.x) OVER (ORDER BY s.id) FROM vm s ORDER BY s.id` |
 | 0 | 2 | 2 | column definitions: extra binary, length of var_string, no num | query/any_value: `SELECT a.n, ANY_VALUE(b.v) x, SUM(a.id) s FROM t a JOIN t b ON a.id = b.id GROUP BY a.n ORDER BY a.n` |
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
 | 0 | 2 | 2 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
@@ -200,7 +201,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: charset, length of blob, length of timestamp, … | ddl/routines: `SHOW FUNCTION STATUS WHERE Db = 'test' AND Name = 's'` |
 | 0 | 1 | 1 | column definitions: charset, length of date | ddl/routines: `CALL types()` |
 | 0 | 1 | 1 | column definitions: charset, length of datetime, length of json | ddl/programs_more: `CALL types(1.239, 'y', 'text', '2020-01-02 03:04:05.6789', 'abc', 5, '{"a": 1}')` |
-| 0 | 1 | 1 | column definitions: extra binary, extra part_key, extra pri_key, … | query/groups: `SELECT id, SUM(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), FIRST_VALUE(id) OVER (PARTITION` |
 | 0 | 1 | 1 | column definitions: extra binary, length of newdecimal | session/counts: `SELECT @@session.warning_count + 1 UNION SELECT 7` |
 | 0 | 1 | 1 | column definitions: extra binary, no multiple_key, no part_key, … | query/calculated_digits_by_plan: `SELECT g, SUM(x), MAX(x) * 3 FROM (SELECT g, i / 3 x FROM k) s GROUP BY g ORDER BY g LIMIT 2` |
 | 0 | 1 | 1 | column definitions: extra binary, no num, table | query/calculated_digits: `SELECT s.x, COUNT(*), MIN(s.x) * 3 FROM vm s GROUP BY s.x ORDER BY s.x` |
@@ -238,7 +238,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 23897 of 26703 answers right (1564 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 23937 of 26710 answers right (1586 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -439,9 +439,9 @@ Known, and left as they are (whoever finds them again needn't report them):
 | ddl/views_write | 129 | 130 | 5 |
 | meta/show | 35 | 41 | 24 |
 | query/any_value | 17 | 17 | 8 |
-| query/calculated_digits | 2876 | 3064 | 255 |
-| query/calculated_digits_by_plan | 1411 | 1494 | 109 |
-| query/calculated_digits_of_unions | 74 | 74 | 28 |
+| query/calculated_digits | 2889 | 3064 | 268 |
+| query/calculated_digits_by_plan | 1431 | 1494 | 114 |
+| query/calculated_digits_of_unions | 81 | 81 | 32 |
 | query/date_ranges_sent | 26 | 30 | 0 |
 | query/day_of_a_query | 35 | 91 | 0 |
 | query/distinct_windows | 10 | 10 | 7 |

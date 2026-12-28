@@ -10,6 +10,7 @@
 //! - the rows of a DISTINCT, of a UNION (whose column is a DECIMAL), of windows, and of INSERT … SELECT out of the table itself
 //!   ([`Query::goes_into_columns`]).
 //! - the groups of GROUP BY where no index has their order ([`in_order`]).
+//! - what rows are sorted by, and what window functions take: where these are written down (`exec`).
 //!
 //! For `a IN (SELECT …)` and EXISTS its plan decides: the same statement compares all digits where the tables are small and the
 //! shown ones where they are large or have an index. Here it is always as it is there with large ones ([`Subquery::shown`]).
