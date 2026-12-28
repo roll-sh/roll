@@ -60,12 +60,22 @@ pub(crate) fn not_allowed(what: &str, clause: Clause) -> Error {
 thread_local! {
     /// The domain of the CASE operand a WHEN comparison's CaseTestExpr stands for.
     static CASE_TEST_DOMAIN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The collation it has, its operand's.
+    static CASE_TEST_COLLATION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The collation of a WHEN comparison's CaseTestExpr, as that comparison is bound.
+pub(super) fn case_test_collation() -> Option<String> {
+    CASE_TEST_COLLATION.with_borrow(Clone::clone)
 }
 
 /// The flags not at rest (`scoped::unsettled_for_test`).
 pub(super) fn unsettled(out: &mut Vec<&'static str>) {
     if CASE_TEST_DOMAIN.get().is_some() {
         out.push("expr::CASE_TEST_DOMAIN");
+    }
+    if case_test_collation().is_some() {
+        out.push("expr::CASE_TEST_COLLATION");
     }
 }
 
@@ -4190,6 +4200,12 @@ impl Binder<'_, '_> {
                     // (The CaseTestExpr has the operand's type, a domain included.)
                     let dom = self.declared_domain(op);
                     let _g = crate::scoped::set(&CASE_TEST_DOMAIN, dom, "expr::CASE_TEST_DOMAIN");
+                    // (And its collation, as one that isn't written: `WHEN x COLLATE c` goes before it.)
+                    let coll = match self.collation_of(op) {
+                        Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if op.ty().collatable() => Some(c),
+                        _ => None,
+                    };
+                    let _c = crate::scoped::set_ref(&CASE_TEST_COLLATION, coll, "expr::CASE_TEST_COLLATION");
                     self.binop("=", test, v, w.location)?
                 }
                 None => {
