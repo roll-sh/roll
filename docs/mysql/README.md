@@ -594,7 +594,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
 - A derived table, a view and a WITH are a part of the query around them and have all digits. They have the shown ones with DISTINCT,
   GROUP BY, an aggregate, HAVING, LIMIT, UNION, a window function, no FROM, a subquery or `@v :=` in the select list, LATERAL,
   `ALGORITHM = TEMPTABLE` and `NO_MERGE`; and in a subquery of an INSERT, UPDATE or DELETE. A condition on such a table alone still compares all digits.
-- INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself.
+- INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself. (One row that is
+  found by a whole key, `WHERE id = 3`, has all of them there too.)
 - GROUP BY adds up and compares the shown digits where no index has the order of the groups. (Without an aggregate, a whole key of the only
   table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
