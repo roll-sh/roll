@@ -1458,8 +1458,9 @@ fn sql_result(
     if !f.returns_set {
         rows.truncate(1);
     }
+    // (A set of void has no rows, whatever the last statement gives: check_sql_fn_retval returns nothing.)
     if f.ret == DataType::Void {
-        return Ok(if f.returns_set { rows } else { vec![vec![Value::Null]] });
+        return Ok(if f.returns_set { Vec::new() } else { vec![vec![Value::Null]] });
     }
     let ret = result_row(f);
     if rows.is_empty() && !f.returns_set {
