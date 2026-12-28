@@ -199,6 +199,9 @@ fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
 }
 
 fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
+    if c.ty.kind == Kind::Double {
+        return extreme_number(c, a, env, want).map(Value::Real);
+    }
     if !c.ty.is_temporal() && (0..a.len()).any(|i| c.arg(i).has_date()) && let Some(date) = extreme_date(c, a, env, want)? {
         return Ok(date);
     }
@@ -208,6 +211,24 @@ fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value
         let v = give(c, a, i, env)?;
         if by.compare(&v, &best, env)? == Some(want) {
             best = v;
+        }
+    }
+    Ok(best)
+}
+
+/// Dates are compared as dates here too. Where one of them says no date LEAST is 0, as that one is.
+fn extreme_number(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<f64> {
+    if (0..a.len()).any(|i| c.arg(i).has_date()) {
+        return match extreme_date(c, a, env, want)? {
+            Some(date) => cast::to_f64(&date, &Type { dated: true, ..Type::varchar(0, Collation::UTF8MB4_BIN) }, env),
+            None => Ok(0.0),
+        };
+    }
+    let mut best = cast::to_f64(&a[0], c.arg(0), env)?;
+    for i in 1..a.len() {
+        let r = cast::to_f64(&a[i], c.arg(i), env)?;
+        if r.partial_cmp(&best) == Some(want) {
+            best = r;
         }
     }
     Ok(best)

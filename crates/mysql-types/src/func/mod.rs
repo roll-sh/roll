@@ -144,6 +144,13 @@ pub struct Call {
     pub kept: bool,
 }
 
+impl Call {
+    /// `LEAST(t, 5) + 0`: of a time and a number it is a text, but where a number is asked for the two are compared as numbers.
+    pub fn compares_numbers(&mut self) {
+        self.ty = Type::double();
+    }
+}
+
 impl fmt::Debug for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}{:?} -> {:?}", self.def.name, self.args, self.ty)

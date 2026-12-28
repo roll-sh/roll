@@ -15,6 +15,7 @@ fn may_be(e: &Expr, of: fn(&Type) -> bool) -> bool {
         ExprKind::Call { function, args } => match function.0.name() {
             "if" => args[1..].iter().any(|a| may_be(a, of)),
             "nullif" => may_be(&args[0], of),
+            name if is_extreme(name) => args.iter().any(|a| may_be(a, of)),
             _ => false,
         },
         ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
@@ -191,6 +192,10 @@ pub fn with_its_digits(e: &mut Expr) {
     }
 }
 
+fn is_extreme(name: &str) -> bool {
+    matches!(name, "least" | "greatest")
+}
+
 /// The first argument whose digits a function hands on, if it does.
 fn hands_on_from(name: &str) -> Option<usize> {
     match name {
@@ -249,7 +254,9 @@ impl Typing<'_> {
             _ => None,
         }).collect::<Option<Vec<_>>>();
         let (ty, nullable, strength) = (bound.ty.clone(), bound.nullable, bound.coercibility);
-        if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
+        // (`LEAST(TIME'10:00', 5)` is another value if it is counted with: see `as_number`.)
+        let undecided = is_extreme(bound.name()) && ty.is_string() && args.iter().any(|a| a.ty.kind == Kind::Time) && !args.iter().any(|a| a.ty.has_date());
+        if let (Some(values), Volatility::Immutable, false) = (constants, bound.volatility(), undecided) {
             let mut env = self.env.clone();
             env.warnings.clear();
             match bound.eval(&values, &mut env) {
@@ -285,6 +292,10 @@ impl Typing<'_> {
                 let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
                 Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
+            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
+                Arc::make_mut(&mut function.0).compares_numbers();
+                Ok(Expr { kind: ExprKind::Call { function, args }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
+            }
             // (Its first argument is evaluated for both, so only what costs nothing and is the same again.)
             ExprKind::Call { function, args } if function.0.name() == "nullif" && matches!(args[0].kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && is_enum(&args[0].ty) => {
                 let its = args[0].clone();
@@ -297,7 +308,7 @@ impl Typing<'_> {
 
     /// What chooses an ENUM, as its position: beside a number, or as a condition. Anything else as it is.
     pub fn as_position(self, e: Expr) -> Result<Expr> {
-        let chooses = |e: &Expr| matches!(e.kind, ExprKind::Case { .. } | ExprKind::Switch { .. }) || matches!(&e.kind, ExprKind::Call { function, .. } if function.0.name() == "if");
+        let chooses = |e: &Expr| matches!(e.kind, ExprKind::Case { .. } | ExprKind::Switch { .. }) || matches!(&e.kind, ExprKind::Call { function, .. } if function.0.name() == "if" || is_extreme(function.0.name()));
         if e.ty.is_string() && (may_be(&e, is_enum) || chooses(&e) && may_be(&e, Type::is_temporal)) { self.as_number(e) } else { Ok(e) }
     }
 
