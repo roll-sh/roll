@@ -967,6 +967,7 @@ mod tests {
         assert!(!wa2.may(150, 60, 0) && wa2.may(150, 50, 0));
         drop(wa2);
         assert!(!wa.may(250, 60, 0) && wa.may(250, 50, 0));
+        drop(wa);
         // What a database is using of what it keeps to spare doesn't go before they do, and is there once for all who wait.
         let (mut wa, mut again, mut wb) = (a.stays(), a.stays(), b.stays());
         assert!(wa.may(150, 50, 50));
