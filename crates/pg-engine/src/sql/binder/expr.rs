@@ -4553,6 +4553,11 @@ impl Binder<'_, '_> {
     ) -> Result<(Vec<Expr>, Vec<Expr>, Option<Box<Expr>>, DataType)> {
         let mut conds = Vec::new();
         let mut results = Vec::new();
+        // (The operand's own, assigned before the comparisons: transformCaseExpr. It counts as implicit in them.)
+        let test_coll = match operand {
+            Some(op) if op.ty().collatable() => Some(self.collation_of(op)?.implicit()),
+            _ => None,
+        };
         for w in &c.args {
             let Some(NodeEnum::CaseWhen(w)) = inner(w) else {
                 continue;
@@ -4565,7 +4570,10 @@ impl Binder<'_, '_> {
                     let dom = self.declared_domain(op);
                     let _g = crate::scoped::set(&CASE_TEST_DOMAIN, dom, "expr::CASE_TEST_DOMAIN");
                     let scope = if c.casecollid == super::pin::STORED { super::OpScope::Implied } else { super::OpScope::Path };
-                    self.in_ops(scope, |b| b.binop("=", test, v, w.location))?
+                    let outer = std::mem::replace(&mut self.case_test_coll, test_coll.clone());
+                    let eq = self.in_ops(scope, |b| b.binop("=", test, v, w.location));
+                    self.case_test_coll = outer;
+                    eq?
                 }
                 None => {
                     let e = self.bind_expr(w.expr.as_deref().unwrap())?;
