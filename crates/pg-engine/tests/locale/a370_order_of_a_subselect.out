@@ -1,0 +1,305 @@
+> CREATE DATABASE locale_oss LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_oss
+
+> create type mood as enum ('z', 'y', 'x', 'w', 'v')
+-- CREATE TYPE
+
+> create type cic as (a text collate "en-US-x-icu", n int)
+-- CREATE TYPE
+
+> create function w(int) returns text language sql immutable as $$ select (array['a','B','b','A','Z','_x','c','Ab'])[$1 % 8 + 1] || $1 $$
+-- CREATE FUNCTION
+
+> create table u (t text primary key, e text collate "en-US-x-icu", c text collate "C", b char(9), m mood, k cic, a text[], n int)
+-- CREATE TABLE
+
+> insert into u select w(g), w(g), w(g), w(g), (array['z','y','x','w','v'])[g % 5 + 1]::mood, row(w(g), 1)::cic, array[w(g)], g from generate_series(1, 4000) g
+-- INSERT 0 4000
+
+> create index on u (e)
+-- CREATE INDEX
+
+> create index on u (c)
+-- CREATE INDEX
+
+> create index on u (b)
+-- CREATE INDEX
+
+> create index on u (m, n)
+-- CREATE INDEX
+
+> create index on u (k)
+-- CREATE INDEX
+
+> create index on u (a)
+-- CREATE INDEX
+
+> vacuum analyze u
+-- VACUUM
+
+> select count(*) from (select t from u order by t limit 3000) x join (select t from u order by t limit 3000) y using (t)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select t from u order by t), b as materialized (select t from u order by t) select count(*) from a join b using (t)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select e from u order by e limit 3000) x join (select e from u order by e limit 3000) y using (e)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select e from u order by e), b as materialized (select e from u order by e) select count(*) from a join b using (e)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select c from u order by c limit 3000) x join (select c from u order by c limit 3000) y using (c)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select c from u order by c), b as materialized (select c from u order by c) select count(*) from a join b using (c)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select b from u order by b limit 3000) x join (select b from u order by b limit 3000) y using (b)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select b from u order by b), b as materialized (select b from u order by b) select count(*) from a join b using (b)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u order by m, n limit 3000) x join (select m, n from u order by m, n limit 3000) y using (m,n)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select m, n from u order by m, n), b as materialized (select m, n from u order by m, n) select count(*) from a join b using (m,n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select k from u order by k limit 3000) x join (select k from u order by k limit 3000) y using (k)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select k from u order by k), b as materialized (select k from u order by k) select count(*) from a join b using (k)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select a from u order by a limit 3000) x join (select a from u order by a limit 3000) y using (a)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select a from u order by a), b as materialized (select a from u order by a) select count(*) from a join b using (a)
+count:int8
+4000
+-- SELECT 1
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> set enable_hashagg = off
+-- SET
+
+> select count(*) from (select t from u order by t limit 3000) x join (select t from u order by t limit 3000) y using (t)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select t, count(*) z from u group by t order by t), b as materialized (select t, count(*) z from u group by t order by t) select count(*) from a full join b using (t)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select t from u order by t limit 3000) x where (t) in (select t from u order by t limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select e from u order by e limit 3000) x join (select e from u order by e limit 3000) y using (e)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select e, count(*) z from u group by e order by e), b as materialized (select e, count(*) z from u group by e order by e) select count(*) from a full join b using (e)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select e from u order by e limit 3000) x where (e) in (select e from u order by e limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select c from u order by c limit 3000) x join (select c from u order by c limit 3000) y using (c)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select c, count(*) z from u group by c order by c), b as materialized (select c, count(*) z from u group by c order by c) select count(*) from a full join b using (c)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select c from u order by c limit 3000) x where (c) in (select c from u order by c limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select b from u order by b limit 3000) x join (select b from u order by b limit 3000) y using (b)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select b, count(*) z from u group by b order by b), b as materialized (select b, count(*) z from u group by b order by b) select count(*) from a full join b using (b)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select b from u order by b limit 3000) x where (b) in (select b from u order by b limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select m, n from u order by m, n limit 3000) x join (select m, n from u order by m, n limit 3000) y using (m,n)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select m, n, count(*) z from u group by m, n order by m, n), b as materialized (select m, n, count(*) z from u group by m, n order by m, n) select count(*) from a full join b using (m,n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u order by m, n limit 3000) x where (m,n) in (select m, n from u order by m, n limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select k from u order by k limit 3000) x join (select k from u order by k limit 3000) y using (k)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select k, count(*) z from u group by k order by k), b as materialized (select k, count(*) z from u group by k order by k) select count(*) from a full join b using (k)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select k from u order by k limit 3000) x where (k) in (select k from u order by k limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select a from u order by a limit 3000) x join (select a from u order by a limit 3000) y using (a)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select a, count(*) z from u group by a order by a), b as materialized (select a, count(*) z from u group by a order by a) select count(*) from a full join b using (a)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select a from u order by a limit 3000) x where (a) in (select a from u order by a limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select t from u union select e from u where n < 900) x join (select t from u intersect select t from u where n > 30) y using (t)
+count:int8
+3970
+-- SELECT 1
+
+> select count(*) from (select m, n from u union select m, n from u where n < 900) x join (select m, n from u order by m, n limit 3000) y using (m, n)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select m, n, count(*) from u group by m, n) x join (select distinct m, n from u) y using (m, n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u offset 0) x join (select m, n from u union select m, n from u where n < 900) y using (m, n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u union select m, n from u where n < 900) x join (select m, n from u order by m, n limit 3000) y using (n)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select t, count(*) from u group by t offset 0) x join (select distinct t from u offset 0) y using (t)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select e t from u union select t from u) x join (select e t from u except select t from u where n < 40) y using (t)
+count:int8
+3961
+-- SELECT 1
+
+> create table w (g int, t text, e text, primary key (g, t))
+-- CREATE TABLE
+
+> insert into w select g / 4, w(g), w(g) from generate_series(1, 4000) g
+-- INSERT 0 4000
+
+> create index on w (t, g)
+-- CREATE INDEX
+
+> vacuum analyze w
+-- VACUUM
+
+> select count(*) from (select e, g from w where t = e order by t, g limit 3000) x join (select e, g from w where t = e order by t, g limit 3000) y using (e)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select g, t from w order by g, t limit 3000) x join (select g, t from w order by g, t limit 3000) y using (g, t)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select g, t from w order by g limit 3000) x join (select distinct g from w) y using (g)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select n from u where m = 'x' order by m, n limit 700) x join (select n from u where m = 'x' order by m, n limit 700) y using (n)
+count:int8
+700
+-- SELECT 1
+
+> with a as materialized (select lower(e) l from u group by lower(e) order by lower(e)), b as materialized (select lower(t) l from u group by lower(t) order by lower(t)) select count(*) from a join b using (l)
+count:int8
+4000
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> \c postgres
+
+> DROP DATABASE locale_oss
+-- DROP DATABASE
+

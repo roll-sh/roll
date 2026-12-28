@@ -854,22 +854,19 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let target = ctx.sort_target.take().or_else(|| super::window::level_sort_tuple(input));
             // (A grouping below runs in the form this Sort's plan has of it.)
             super::pghash::note_order_grouping(plan, input, ctx);
+            // (Keys sorted by value, a merge join's: the input may have the column in its collation's or its enum's order.)
+            let as_sorted = || keys.iter().filter(|k| k.using.is_none()).all(|k| by_value(input, &k.expr, ctx) != Some(false));
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
             // plan has no Sort, and its rows go up as the grouping makes them.)
             if super::pghash::sort_elided(plan, ctx) {
                 let node = open_need(input, need.map(<[bool]>::to_vec), ctx)?;
-                let in_order = node.output_order(ctx).is_some_and(|o| {
-                    keys.len() <= o.len()
-                        && keys.iter().zip(&o).all(|(k, &(c, desc, nf))| {
-                            k.using.is_none() && matches!(k.expr, Expr::Col(i, _) if i == c) && k.desc == desc && k.nulls_first == nf
-                        })
-                });
-                if in_order {
+                let as_sorted = as_sorted();
+                if as_sorted && comes_by(&node, keys, ctx) {
                     return Ok(node);
                 }
                 let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
                 return Ok(SortNode::boxed(SortNode {
-                    presorted: super::pghash::presorted_keys(plan, ctx).min(keys.len()),
+                    presorted: if as_sorted { super::pghash::presorted_keys(plan, ctx).min(keys.len()) } else { 0 },
                     key: Arc::as_ptr(plan) as usize,
                     input: Some(node),
                     keys: keys.clone(),
@@ -904,10 +901,11 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             }
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
             let mut presorted = super::pghash::presorted_keys(plan, ctx).min(keys.len());
-            let sorted = presorted > 0 && comes_sorted(input, ctx);
+            let plain = || keys[..presorted].iter().filter(|k| k.using.is_none()).map(|k| &k.expr);
+            let sorted = presorted > 0 && comes_sorted(input, ctx) && (plain().next().is_none() || comes_for_merge(input, plain(), ctx));
             let node = open_need(input, need.clone(), ctx)?;
             // (As `sorted_for`: all of it sorted, not each run of what isn't in runs.)
-            if presorted > 0 && !sorted && !comes_by(&node, &keys[..presorted], ctx) {
+            if presorted > 0 && !sorted && !(as_sorted() && comes_by(&node, &keys[..presorted], ctx)) {
                 presorted = 0;
             }
             SortNode::boxed(SortNode {
@@ -1082,10 +1080,10 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let lkeys = lk.iter().zip(&keys).map(|(e, k)| SortKey { expr: e.clone(), ..k.clone() }).collect();
                     // (An order only the planner's word gives isn't counted on: `sorted_for`,
                     // `merge_passed`, `in_merge_order`.)
-                    if comes_sorted(left, ctx) {
+                    if comes_for_merge(left, lk, ctx) {
                         super::widths::expect(left, "a merge join's outer side", lkeys, &lnorm, ctx);
                     }
-                    if comes_sorted(right, ctx) {
+                    if comes_for_merge(right, rk, ctx) {
                         super::widths::expect(right, "a merge join's inner side", keys, &rnorm, ctx);
                     }
                 }
@@ -9828,15 +9826,49 @@ fn whole_index_as_seq(p: &Arc<Plan>) -> Option<Arc<Plan>> {
 /// Whether `p`'s rows come sorted because a Sort or an index scan makes them, not because an
 /// estimate says so (a grouping, a set operation or a CTE run another way than planned).
 fn comes_sorted(p: &Plan, ctx: &ExecCtx) -> bool {
+    sorted_by(p, None, ctx)
+}
+
+/// `comes_sorted` for a merge join on `keys`, which compares them by the values' own order: not by an index or a Sort that has one
+/// in another, a made operator class's, a collation's that doesn't sort by bytes, an enum's. (The planner merges by the index's
+/// order, as PostgreSQL does; here the rows are sorted for it.)
+fn comes_for_merge<'k>(p: &Plan, keys: impl IntoIterator<Item = &'k Expr>, ctx: &ExecCtx) -> bool {
+    let cols: Vec<Option<usize>> = keys.into_iter().map(|e| if let Expr::Col(c, _) = e { Some(*c) } else { None }).collect();
+    sorted_by(p, Some(cols), ctx)
+}
+
+/// `merge`: a merge join's keys, `p`'s columns (None: one that isn't, or isn't found further down). Each has to be a key of the
+/// order that sorts by value (another may only be equal to it, `where t = e`), or every key of the order does.
+fn sorted_by(p: &Plan, merge: Option<Vec<Option<usize>>>, ctx: &ExecCtx) -> bool {
+    let fits = |order: &[(Option<usize>, bool)]| {
+        order.iter().all(|k| k.1) || merge.as_ref().is_none_or(|m| m.iter().all(|c| c.is_some() && order.contains(&(*c, true))))
+    };
+    let col = |e: &Expr| if let Expr::Col(c, _) = e { Some(*c) } else { None };
     match p {
-        Plan::Sort { .. } => true,
+        Plan::Sort { keys, .. } => fits(&keys.iter().map(|k| (col(&k.expr), k.using.is_none())).collect::<Vec<_>>()),
         // (`ordered` says a Sort was left out for it: the join search's own index scans have it
         // false, and come in their index's order as well.)
-        Plan::Scan(s) => matches!(s.access, crate::sql::plan::Access::Index { .. }),
-        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => comes_sorted(input, ctx),
+        Plan::Scan(s) => {
+            if !matches!(s.access, crate::sql::plan::Access::Index { .. }) {
+                return false;
+            }
+            let Some((ix, b)) = &s.index else { return merge.is_none() };
+            let key = |(i, c): (usize, &crate::catalog::IndexColumn)| {
+                let at = if let crate::catalog::IndexKey::Column(i) = c.key { Some(i) } else { None };
+                // (`order`: by a made operator class, all of the index's keys in it.)
+                let by_class = b.order.get(i).is_some_and(|k| k.using.is_some());
+                (at, !by_class && b.coll(i).is_none_or(|k| k.trims_only()))
+            };
+            fits(&ix.columns.iter().enumerate().map(key).collect::<Vec<_>>())
+        }
+        Plan::Project { input, exprs } => {
+            let below = merge.map(|m| m.into_iter().map(|c| c.and_then(|c| col(exprs.get(c)?))).collect());
+            sorted_by(input, below, ctx)
+        }
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => sorted_by(input, merge, ctx),
         Plan::SysScan { path, .. } => path.as_ref().is_some_and(|p| p.ordered),
-        Plan::Join { left, .. } => comes_sorted(left, ctx),
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().is_some_and(|c| comes_sorted(c.plan(), ctx)),
+        Plan::Join { left, nleft, .. } => sorted_by(left, merge.map(|m| m.into_iter().map(|c| c.filter(|c| c < nleft)).collect()), ctx),
+        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().is_some_and(|c| sorted_by(c.plan(), merge, ctx)),
         _ => false,
     }
 }
@@ -9846,10 +9878,42 @@ fn comes_sorted(p: &Plan, ctx: &ExecCtx) -> bool {
 /// was planned. (The rows of a merge join come in its outer side's order, which the nodes above
 /// count on.)
 fn sorted_for(node: BoxNode, plan: &Arc<Plan>, keys: Vec<SortKey>, ctx: &ExecCtx) -> BoxNode {
-    if comes_sorted(plan, ctx) || comes_by(&node, &keys, ctx) {
+    if comes_for_merge(plan, keys.iter().map(|k| &k.expr), ctx) || keys.iter().all(|k| by_value(plan, &k.expr, ctx) == Some(true)) && comes_by(&node, &keys, ctx) {
         return node;
     }
     sort_presorted_node(node, &keys, crate::sql::paths::analyzejoins::col_types(plan), None, 0, None)
+}
+
+/// Whether what sorts `plan`'s rows by its column `e`, a grouping or a set operation, has them in the values' own order: not
+/// by a collation that doesn't sort by bytes, nor an enum's. None: its collation isn't found.
+fn by_value(plan: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<bool> {
+    fn collation(p: &Plan, c: usize) -> Option<String> {
+        match p {
+            Plan::Scan(s) => s.table.columns.get(c).map(|x| x.collation.clone().unwrap_or_else(|| x.ty.default_collation().unwrap_or("default").into())),
+            Plan::Project { input, exprs } => match exprs.get(c)? {
+                Expr::Col(j, _) => collation(input, *j),
+                _ => None,
+            },
+            Plan::Sort { input, .. }
+            | Plan::Filter { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Barrier { input, .. }
+            | Plan::Context { input, .. } => collation(input, c),
+            Plan::Agg { input, groups, .. } => match groups.get(c)? {
+                Expr::Col(j, _) => collation(input, *j),
+                _ => None,
+            },
+            Plan::SetOp { left, right, .. } => collation(left, c).filter(|l| collation(right, c).as_ref() == Some(l)),
+            _ => None,
+        }
+    }
+    let Expr::Col(c, ty) = e else { return None };
+    let cat = ctx.catalog();
+    match ty.collatable() {
+        true => collation(plan, *c).map(|n| super::agg::string_order(&cat, Some(&n), ty).is_none()),
+        false => Some(crate::types::collation::for_type(&cat, ty).is_none()),
+    }
 }
 
 /// Whether `node` itself says its rows come by `keys`, each a column.
@@ -10142,7 +10206,7 @@ impl HashJoinNode {
         if self.merge_end.is_none() {
             let keys = self.merge_keys();
             let t = self.table.as_ref().unwrap();
-            let sorted = comes_sorted(&self.right_plan, ctx);
+            let sorted = comes_for_merge(&self.right_plan, &self.rkeys, ctx);
             let mut last: Option<Vec<Value>> = None;
             for j in (0..t.rows.len()).rev() {
                 let ik = normed(eval_all(&self.rkeys, &t.inner(j).to_row(), ctx)?, &self.rnorm);
