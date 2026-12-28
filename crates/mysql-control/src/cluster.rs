@@ -622,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn who_still_reads_an_answer_doesnt_rest() {
         let has = Arc::new(Mutex::new(Heard::Waiting));
-        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }));
+        let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false));
         let silent = Duration::from_millis(50);
         assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "it asked, and hasn't been answered");
         talk.says(false);
