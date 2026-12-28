@@ -1,0 +1,786 @@
+> CREATE TABLE xg_g (id int PRIMARY KEY, t text, y int)
+-- CREATE TABLE
+
+> CREATE TABLE xg_h (id int PRIMARY KEY, x int, s text)
+-- CREATE TABLE
+
+> CREATE TABLE xg_w (id int PRIMARY KEY, x int, s text)
+-- CREATE TABLE
+
+> CREATE TABLE xg_u (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO xg_g SELECT i, CASE WHEN i = 2 THEN 'q' ELSE i::text END, i FROM generate_series(1, 4) i
+-- INSERT 0 4
+
+> INSERT INTO xg_h SELECT i, i % 5, 's' || i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> INSERT INTO xg_w SELECT i, i % 5, 's' || i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> INSERT INTO xg_u SELECT i, i % 3 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> ANALYZE xg_g, xg_h, xg_w, xg_u
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE g.id > 2 AND b.s < a.s)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: (g.id > 2)
+                      ->  Nested Loop Semi Join
+                            Join Filter: (b.s < a.s)
+                            ->  Seq Scan on xg_h a
+                            ->  Materialize
+                                  ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE g.id > 2 AND b.s < a.s)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 19
+4 | 19
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2 AND g.y < 4)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: ((g.id > 2) AND (g.y < 4))
+                      ->  Hash Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Seq Scan on xg_h a
+                            ->  Hash
+                                  ->  HashAggregate
+                                        Group Key: b.x
+                                        ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2 AND g.y < 4)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 20
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE a.id > 3 AND EXISTS (SELECT 1 FROM xg_w b WHERE 10 / (b.id - 2) + a.id > 0 AND g.id > 9)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: (g.id > 9)
+                      ->  Nested Loop Semi Join
+                            Join Filter: (((10 / (b.id - 2)) + a.id) > 0)
+                            ->  Seq Scan on xg_h a
+                                  Filter: (id > 3)
+                            ->  Materialize
+                                  ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE a.id > 3 AND EXISTS (SELECT 1 FROM xg_w b WHERE 10 / (b.id - 2) + a.id > 0 AND g.id > 9)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE NOT EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Hash Anti Join
+                      Hash Cond: (a.x = b.x)
+                      Join Filter: (g.id > 2)
+                      ->  Seq Scan on xg_h a
+                      ->  Hash
+                            ->  Seq Scan on xg_w b
+                                  Filter: (id > 18)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE NOT EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 20
+2 | 20
+3 | 12
+4 | 12
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: (g.id > 2)
+                      ->  Hash Semi Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Hash Join
+                                  Hash Cond: (a.id = u.id)
+                                  ->  Seq Scan on xg_h a
+                                  ->  Hash
+                                        ->  Seq Scan on xg_u u
+                            ->  Hash
+                                  ->  Seq Scan on xg_w b
+                                        Filter: (id > 18)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 4
+4 | 4
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 1) AND EXISTS (SELECT 1 FROM xg_u u WHERE u.id = a.id AND g.id < 4)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 4
+3 | 4
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND EXISTS (SELECT 1 FROM xg_u u WHERE u.id = b.id - 15 AND g.id > 2))) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: (g.id > 2)
+                      ->  Hash Semi Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Seq Scan on xg_h a
+                            ->  Hash
+                                  ->  Hash Join
+                                        Hash Cond: (u.id = (b.id - 15))
+                                        ->  Seq Scan on xg_u u
+                                        ->  Hash
+                                              ->  Seq Scan on xg_w b
+                                                    Filter: (id > 18)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND EXISTS (SELECT 1 FROM xg_u u WHERE u.id = b.id - 15 AND g.id > 2))) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 8
+4 | 8
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM xg_u u WHERE u.id = a.id AND g.id > 2) AND g.y < 4)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: ((g.id > 2) AND (g.y < 4))
+                      ->  Hash Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Hash Join
+                                  Hash Cond: (a.id = u.id)
+                                  ->  Seq Scan on xg_h a
+                                  ->  Hash
+                                        ->  Seq Scan on xg_u u
+                            ->  Hash
+                                  ->  HashAggregate
+                                        Group Key: b.x
+                                        ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM xg_u u WHERE u.id = a.id AND g.id > 2) AND g.y < 4)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 12
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_u u LEFT JOIN (xg_h a JOIN xg_g k ON k.id = a.id) ON a.id = u.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Merge Right Join
+                      Merge Cond: (a.id = u.id)
+                      ->  Result
+                            One-Time Filter: (g.id > 2)
+                            ->  Merge Join
+                                  Merge Cond: (a.id = k.id)
+                                  ->  Nested Loop Semi Join
+                                        Join Filter: (a.x = b.x)
+                                        ->  Index Scan using xg_h_pkey on xg_h a
+                                        ->  Materialize
+                                              ->  Seq Scan on xg_w b
+                                  ->  Sort
+                                        Sort Key: k.id
+                                        ->  Seq Scan on xg_g k
+                      ->  Sort
+                            Sort Key: u.id
+                            ->  Seq Scan on xg_u u
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u LEFT JOIN (xg_h a JOIN xg_g k ON k.id = a.id) ON a.id = u.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 12
+3 | 12
+4 | 12
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u LEFT JOIN xg_h a ON a.id = u.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2) WHERE a.id IS NULL) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 12
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u LEFT JOIN (SELECT a.id FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2)) q ON q.id = u.id WHERE q.id IS NULL) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 12
+3 | 0
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b JOIN xg_u u ON u.id = b.id AND g.id > 2 WHERE b.x = a.x AND g.y < 4)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: ((g.id > 2) AND (g.y < 4))
+                      ->  Hash Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Seq Scan on xg_h a
+                            ->  Hash
+                                  ->  HashAggregate
+                                        Group Key: b.x
+                                        ->  Hash Join
+                                              Hash Cond: (b.id = u.id)
+                                              ->  Seq Scan on xg_w b
+                                              ->  Hash
+                                                    ->  Seq Scan on xg_u u
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b JOIN xg_u u ON u.id = b.id AND g.id > 2 WHERE b.x = a.x AND g.y < 4)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 20
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND (SELECT max(u.id) FROM xg_u u WHERE u.x < g.id) > 11)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 2
+          ->  Aggregate
+                InitPlan 1
+                  ->  Aggregate
+                        ->  Seq Scan on xg_u u
+                              Filter: (x < g.id)
+                ->  Result
+                      One-Time Filter: ((InitPlan 1).col1 > 11)
+                      ->  Hash Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Seq Scan on xg_h a
+                            ->  Hash
+                                  ->  HashAggregate
+                                        Group Key: b.x
+                                        ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND (SELECT max(u.id) FROM xg_u u WHERE u.x < g.id) > 11)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 20
+2 | 20
+3 | 20
+4 | 20
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 2) OR a.id = 1) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+3 | 20
+4 | 20
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE a.x IN (SELECT b.x FROM xg_w b WHERE g.id > 2 AND b.id > 18)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 8
+4 | 8
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE a.id > 3 AND g.id > 2)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: (g.id > 2)
+                      ->  Nested Loop Semi Join
+                            ->  Seq Scan on xg_h a
+                                  Filter: (id > 3)
+                            ->  Materialize
+                                  ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE a.id > 3 AND g.id > 2)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 17
+4 | 17
+-- SELECT 4
+
+> SELECT id FROM xg_g g WHERE EXISTS (SELECT 1 FROM xg_h a WHERE a.id = g.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.y > 2)) ORDER BY 1
+id:int4
+3
+4
+-- SELECT 2
+
+> PREPARE xg_q(int) AS SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND $1 > 2)
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXECUTE xg_q(1)
+count:int8
+0
+-- SELECT 1
+
+> EXECUTE xg_q(3)
+count:int8
+20
+-- SELECT 1
+
+> DEALLOCATE xg_q
+-- DEALLOCATE
+
+> RESET plan_cache_mode
+-- RESET
+
+> DELETE FROM xg_h a USING xg_g g WHERE g.id = 1 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND 1 = 0)
+-- DELETE 0
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: (g.id > 2)
+                      ->  Hash Semi Join
+                            Hash Cond: (a.x = b.x)
+                            ->  Hash Join
+                                  Hash Cond: (a.id = u.id)
+                                  ->  Seq Scan on xg_h a
+                                  ->  Hash
+                                        ->  Seq Scan on xg_u u
+                            ->  Hash
+                                  ->  Seq Scan on xg_w b
+                                        Filter: (id > 18)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 4
+4 | 4
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND g.y < 4 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND b.id > 18 AND g.id > 2) JOIN xg_w c ON c.id = a.id) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 4
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND NOT EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Hash Anti Join
+                      Hash Cond: (a.x = b.x)
+                      Join Filter: (g.id > 2)
+                      ->  Hash Join
+                            Hash Cond: (a.id = u.id)
+                            ->  Seq Scan on xg_h a
+                            ->  Hash
+                                  ->  Seq Scan on xg_u u
+                      ->  Hash
+                            ->  Seq Scan on xg_w b
+                                  Filter: (id > 18)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND NOT EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 12
+2 | 12
+3 | 8
+4 | 8
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2) AND a.x IN (SELECT c.x FROM xg_w c WHERE c.id < 4)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_w c LEFT JOIN (xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) ON c.id = a.id) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Hash Left Join
+                      Hash Cond: (c.id = a.id)
+                      ->  Seq Scan on xg_w c
+                      ->  Hash
+                            ->  Result
+                                  One-Time Filter: (g.id > 2)
+                                  ->  Hash Semi Join
+                                        Hash Cond: (a.x = b.x)
+                                        ->  Hash Join
+                                              Hash Cond: (a.id = u.id)
+                                              ->  Seq Scan on xg_h a
+                                              ->  Hash
+                                                    ->  Seq Scan on xg_u u
+                                        ->  Hash
+                                              ->  Seq Scan on xg_w b
+                                                    Filter: (id > 18)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_w c LEFT JOIN (xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18 AND g.id > 2)) ON c.id = a.id) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 20
+2 | 20
+3 | 20
+4 | 20
+-- SELECT 4
+
+> CREATE TABLE xg_e (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_e z WHERE z.id = u.x AND g.t::int > 0)) FROM xg_g g ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> DROP TABLE xg_e
+-- DROP TABLE
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE g.id > 9 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0) AND g.id > 9) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.id > 9) AND g.t::int > 0) FROM xg_g g ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE g.t::int > 0 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.id > 9)) FROM xg_g g ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0) AND g.id > 9) FROM xg_g g ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: g.id
+  ->  Seq Scan on xg_g g
+        SubPlan 1
+          ->  Aggregate
+                ->  Result
+                      One-Time Filter: ((g.id > 9) AND ((g.t)::integer > 0))
+                      ->  Hash Join
+                            Hash Cond: (u.x = b.x)
+                            ->  Seq Scan on xg_u u
+                            ->  Hash
+                                  ->  HashAggregate
+                                        Group Key: b.x
+                                        ->  Seq Scan on xg_w b
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE g.id > 9 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0) AND u.id > 1) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.id > 9) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.id > 9)) FROM xg_g g ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND g.id > 9 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.t::int > 0)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> DELETE FROM xg_u u USING xg_g g WHERE g.id > 9 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0)
+-- DELETE 0
+
+> PREPARE xg_q(int, text) AS SELECT count(*) FROM xg_u u WHERE $1 > 2 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND $2::int > 0)
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXECUTE xg_q(1, 'q')
+count:int8
+0
+-- SELECT 1
+
+> EXECUTE xg_q(3, 'q')
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> EXECUTE xg_q(3, '1')
+count:int8
+12
+-- SELECT 1
+
+> DEALLOCATE xg_q
+-- DEALLOCATE
+
+> RESET plan_cache_mode
+-- RESET
+
+> CREATE FUNCTION xg_f(i int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RAISE NOTICE ''asked %'', i; RETURN i > 9; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION xg_t(i int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RAISE NOTICE ''asked %'', i; RETURN true; END'
+-- CREATE FUNCTION
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND xg_f(g.id) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.t::int > 0)) FROM xg_g g ORDER BY 1
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function xg_f(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function xg_f(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function xg_f(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function xg_f(integer) line 1 at RAISE
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND (SELECT max(z.x) FROM xg_w z WHERE z.id = g.id) > 9 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.t::int > 0)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND xg_t(g.id) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id > 1)) FROM xg_g g ORDER BY 1
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+id:int4 | count:int8
+1 | 0
+2 | 12
+3 | 12
+4 | 12
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND xg_t(g.id) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND b.id > 18)) FROM xg_g g ORDER BY 1
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function xg_t(integer) line 1 at RAISE
+id:int4 | count:int8
+1 | 4
+2 | 4
+3 | 4
+4 | 4
+-- SELECT 4
+
+> DROP FUNCTION xg_f, xg_t
+-- DROP FUNCTION
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND g.t::int > 0) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_u u WHERE g.t::int > 0 AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a JOIN xg_u u ON u.id = a.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND g.id < 99) AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = a.x AND false) AND g.t::int > 0) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+-- SELECT 4
+
+> SELECT count(*) FROM xg_u u WHERE NOT EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)
+count:int8
+12
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT u.id FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false) OR u.id > 1
+QUERY PLAN:text
+Seq Scan on xg_u u
+  Filter: ((InitPlan 1).col1 OR (id > 1))
+  InitPlan 1
+    ->  Result
+          One-Time Filter: false
+-- EXPLAIN
+
+> SELECT count(*), count(h.id) FROM xg_u u LEFT JOIN xg_h h ON h.id = u.id AND EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)
+count:int8 | count:int8
+12 | 0
+-- SELECT 1
+
+> SELECT u.id, EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false) FROM xg_u u WHERE u.id < 3 ORDER BY 1
+id:int4 | exists:bool
+1 | f
+2 | f
+-- SELECT 2
+
+> DELETE FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)
+-- DELETE 0
+
+> CREATE ROLE xg_r
+-- CREATE ROLE
+
+> GRANT ALL ON xg_g, xg_h, xg_w, xg_u TO xg_r
+-- GRANT
+
+> ALTER TABLE xg_w ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY xg_p ON xg_w USING (x > 99)
+-- CREATE POLICY
+
+> REVOKE ALL ON xg_w FROM xg_r
+-- REVOKE
+
+> SET ROLE xg_r
+-- SET
+
+> SELECT count(*) FROM xg_u u WHERE EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)
+ERROR 42501: permission denied for table xg_w
+
+> SELECT count(*) FROM xg_u u WHERE NOT EXISTS (SELECT 1 FROM xg_w b WHERE b.x = u.x AND false)
+ERROR 42501: permission denied for table xg_w
+
+> RESET ROLE
+-- RESET
+
+> GRANT ALL ON xg_w TO xg_r
+-- GRANT
+
+> SET ROLE xg_r
+-- SET
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE g.t::int > 9 AND b.s < a.s)) FROM xg_g g ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE EXISTS (SELECT 1 FROM xg_w b WHERE 10 / (b.id - 2) + a.id > 0 AND g.t::int > 9)) FROM xg_g g ORDER BY 1
+ERROR 22P02: invalid input syntax for type integer: "q"
+
+> SELECT g.id, (SELECT count(*) FROM xg_h a WHERE NOT EXISTS (SELECT 1 FROM xg_w b WHERE g.t::int > 9 AND b.s < a.s)) FROM xg_g g ORDER BY 1
+id:int4 | count:int8
+1 | 20
+2 | 20
+3 | 20
+4 | 20
+-- SELECT 4
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE xg_g, xg_h, xg_w, xg_u
+-- DROP TABLE
+
+> DROP ROLE xg_r
+-- DROP ROLE
+

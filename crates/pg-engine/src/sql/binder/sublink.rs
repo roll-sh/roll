@@ -20,7 +20,8 @@ fn and_all(mut items: Vec<Expr>) -> Option<Expr> {
 }
 
 /// `pred` (the WHERE clause over `plan`'s rows) with its top-level EXISTS / NOT EXISTS / ANY
-/// conjuncts turned into semi / anti joins over `plan`, in order; the rest of the clause.
+/// conjuncts turned into semi / anti joins over `plan`, in order; the rest of the clause; and the
+/// conditions that gate it all (`exists_join`), which come before that.
 /// (`nested`: `pull_up_parts`.)
 pub(super) fn pull_up(
     cat: &Catalog,
@@ -29,7 +30,7 @@ pub(super) fn pull_up(
     pred: Expr,
     unplanned: &Unplanned,
     nested: bool,
-) -> (Plan, Option<Expr>) {
+) -> (Plan, Option<Expr>, Vec<Expr>) {
     let mut parts = Vec::new();
     conjuncts(pred, &mut parts);
     // (The FROM subqueries' and sub-selects' join trees as bound: a sub-select's WHERE as
@@ -45,6 +46,7 @@ pub(super) fn pull_up(
         .collect();
     // The clauses that stay restrictions of the FROM items go down to them first (the join
     // planner distributes them there), below the semi / anti joins.
+    let hands_out = std::cell::Cell::new(false);
     let pulls = |e: &Expr, plan: &Plan| -> bool {
         let (sub, anti) = match e {
             Expr::Subquery(s) => (s, false),
@@ -58,31 +60,84 @@ pub(super) fn pull_up(
             return false;
         }
         match sub.kind {
-            SubqueryKind::Exists => exists_join(cat, plan, sub, anti, bound).is_some(),
+            SubqueryKind::Exists => {
+                let mut gates = Vec::new();
+                let joined = exists_join(cat, plan, sub, anti, bound, &mut gates);
+                hands_out.set(hands_out.get() || joined.as_ref().is_some_and(|j| !gates.is_empty() || no_row(j)));
+                joined.is_some()
+            }
             SubqueryKind::Any if !anti => any_join(cat, plan, sub, unplanned).is_some(),
             _ => false,
         }
     };
     let (subs, stay): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|e| pulls(e, &plan));
     if subs.is_empty() {
-        return (plan, and_all(stay));
+        return (plan, and_all(stay), Vec::new());
     }
-    let mut plan = match and_all(stay) {
+    // (The joins stand over the FROM list and the clause's own conditions: of those over the queries around only, these are asked first.)
+    let (own, stay): (Vec<Expr>, Vec<Expr>) = stay.into_iter().partition(|e| hands_out.get() && gates_all(e));
+    // (An EXISTS that is never true leaves no row: nothing is asked. `nested`: the join's other conditions would be, it tells.)
+    let first = |p: &Plan, gates: Vec<Expr>| if !nested && no_row(p) { Vec::new() } else { own.iter().cloned().chain(gates).collect() };
+    let plan = match and_all(stay) {
         Some(f) if !has_sublink(&f) || matches!(plan, Plan::Scan(_)) => {
             super::optimize::add_filter(cat, plan, f)
         }
         Some(f) => {
             // (Kept above the joins.)
-            let (p, rest) = pull_up_parts(cat, plan, subs, unplanned, bound, nested);
-            let mut r: Vec<Expr> = rest.into_iter().collect();
-            r.push(f);
-            return (p, and_all(r));
+            let (p, mut rest, gates) = pull_up_parts(cat, plan, subs, unplanned, bound, nested);
+            rest.push(f);
+            let gates = first(&p, gates);
+            return (p, and_all(rest), gates);
         }
         None => plan,
     };
-    let (p, rest) = pull_up_parts(cat, plan, subs, unplanned, bound, nested);
-    plan = p;
-    (plan, rest)
+    let (p, rest, gates) = pull_up_parts(cat, plan, subs, unplanned, bound, nested);
+    let gates = first(&p, gates);
+    (p, and_all(rest), gates)
+}
+
+/// Whether joins `pull_up` made are known to have no row (a dummy rel).
+fn no_row(p: &Plan) -> bool {
+    match p {
+        Plan::Empty { .. } => true,
+        Plan::Join { kind: JoinKind::Semi, left, right, .. } => no_row(left) || no_row(right),
+        Plan::Join { kind: JoinKind::Anti, left, .. } | Plan::Filter { input: left, .. } => no_row(left),
+        _ => false,
+    }
+}
+
+/// Whether condition `e` is over the queries around only (a pseudoconstant): asked once, before any row is read.
+fn gates_all(e: &Expr) -> bool {
+    e.columns().is_empty() && super::optimize::pseudo_constant(e)
+}
+
+/// `p`, joins `pull_up` made, with the conditions `gates` in the topmost semi join's.
+pub(super) fn gated(p: Plan, gates: Vec<Expr>) -> Option<Plan> {
+    if gates.is_empty() {
+        return Some(p);
+    }
+    match p {
+        Plan::Join { kind: JoinKind::Semi, left, right, cond, hash, params, nleft, nright, meta } => {
+            let mut all = Vec::new();
+            cond.into_iter().for_each(|c| conjuncts(c, &mut all));
+            all.extend(gates);
+            Some(Plan::Join { kind: JoinKind::Semi, left, right, cond: and_all(all), hash, params, nleft, nright, meta })
+        }
+        Plan::Join { kind: JoinKind::Anti, left, right, cond, hash, params, nleft, nright, meta } => {
+            let left = Arc::new(gated(Arc::unwrap_or_clone(left), gates)?);
+            Some(Plan::Join { kind: JoinKind::Anti, left, right, cond, hash, params, nleft, nright, meta })
+        }
+        _ => None,
+    }
+}
+
+/// What is asked over the joins `pull_up` made: the conditions that gate them, then the rest of the clause.
+pub(super) fn above(gates: Vec<Expr>, rest: Option<Expr>) -> Option<Expr> {
+    let mut all = gates;
+    if let Some(r) = rest {
+        conjuncts(r, &mut all);
+    }
+    and_all(all)
 }
 
 /// The EXISTS / IN conjuncts of `pred`, an outer join's ON condition, turned into joins over its
@@ -90,14 +145,21 @@ pub(super) fn pull_up(
 pub(super) fn pull_up_only(cat: &Catalog, plan: Plan, pred: Expr) -> (Plan, Option<Expr>) {
     let mut parts = Vec::new();
     conjuncts(pred, &mut parts);
-    pull_up_parts(cat, plan, parts, &Unplanned::new(), &[], true)
+    let (plan, rest, gates) = pull_up_parts(cat, plan, parts, &Unplanned::new(), &[], true);
+    // (They gate the side the EXISTS joins, its join domain.)
+    let plan = match and_all(gates) {
+        Some(g) => super::optimize::add_filter(cat, plan, g),
+        None => plan,
+    };
+    (plan, and_all(rest))
 }
 
 /// IN / ANY sub-selects' plans as bound, before their levels were planned, by subquery id
 /// (`Binder::unplanned_subs`).
 pub(super) type Unplanned = std::collections::HashMap<usize, Arc<Plan>>;
 
-/// The sublinks `parts` turned into joins over `plan`, in order; the ones that weren't.
+/// The sublinks `parts` turned into joins over `plan`, in order; the ones that weren't; and the
+/// conditions of theirs that gate it all (`exists_join`).
 /// `nested`: `plan` is a side of a join above, whose columns come after its own. The joins stay
 /// semi joins then: one made an inner join has its right side's columns in its row, which
 /// everything after it in the row above would be read as. (The join search makes them inner
@@ -109,9 +171,9 @@ fn pull_up_parts(
     unplanned: &Unplanned,
     bound: &[crate::sql::paths::BoundTree],
     nested: bool,
-) -> (Plan, Option<Expr>) {
+) -> (Plan, Vec<Expr>, Vec<Expr>) {
     let mut plan = plan;
-    let mut rest = Vec::new();
+    let (mut rest, mut gates) = (Vec::new(), Vec::new());
     for p in parts {
         let (sub, anti) = match &p {
             Expr::Subquery(s) => (s, false),
@@ -130,7 +192,7 @@ fn pull_up_parts(
         let w = width(&plan);
         let joined = match sub.kind {
             _ if sub.joined == Joined::No => None,
-            SubqueryKind::Exists => exists_join(cat, &plan, sub, anti, bound),
+            SubqueryKind::Exists => exists_join(cat, &plan, sub, anti, bound, &mut gates),
             SubqueryKind::Any if !anti => any_join(cat, &plan, sub, unplanned),
             _ => None,
         }
@@ -150,7 +212,7 @@ fn pull_up_parts(
             None => rest.push(p),
         }
     }
-    (plan, and_all(rest))
+    (plan, rest, gates)
 }
 
 /// The table scan a subquery reads, when it is just that: no sampling, locking, LIMIT or
@@ -1040,13 +1102,16 @@ fn values_outer(p: &Plan) -> bool {
     ok && outer
 }
 
-/// convert_EXISTS_sublink_to_join.
+/// convert_EXISTS_sublink_to_join. A condition of an EXISTS that reads no row of the join's sides goes to
+/// `gates`: a semi join is no join domain of its own, so it is asked once, before any row is read
+/// (distribute_qual_to_rels). A NOT EXISTS's is the join's.
 fn exists_join(
     cat: &Catalog,
     plan: &Plan,
     sub: &Subquery,
     anti: bool,
     bound: &[crate::sql::paths::BoundTree],
+    gates: &mut Vec<Expr>,
 ) -> Option<Plan> {
     // simplify_EXISTS_query: the select list and a positive constant LIMIT don't matter.
     let mut p: &Plan = &sub.plan;
@@ -1146,9 +1211,12 @@ fn exists_join(
             plan: left.clone(),
             ..sub.clone()
         };
-        let inner = exists_join(cat, plan, &sub_r, *k == JoinKind::Anti, &[])?;
+        let mut both = Vec::new();
+        let inner = exists_join(cat, plan, &sub_r, *k == JoinKind::Anti, &[], &mut both)?;
         // (The outer rows' columns are where they were: the inner join keeps them first.)
-        return exists_join(cat, &inner, &sub_l, false, &[]);
+        let joined = exists_join(cat, &inner, &sub_l, false, &[], &mut both)?;
+        gates.extend(both);
+        return Some(joined);
     }
     // A subquery that returns nothing: EXISTS is false (the semi join a dummy rel),
     // NOT EXISTS true.
@@ -1231,7 +1299,7 @@ fn exists_join(
         .collect::<Option<_>>()?;
     // (pull_up_sublinks_qual_recurse goes on with the join's own conditions: an EXISTS among them about its left side alone, which
     // was no join inside the sub-select, joins that side now. Under an anti join only the right side is offered.)
-    let (mut left, mut cond) = (None, cond);
+    let (mut left, mut cond, mut asked) = (None, cond, Vec::new());
     if !anti && cond.len() > 1 {
         let mut rest = Vec::with_capacity(cond.len());
         for e in cond {
@@ -1246,7 +1314,7 @@ fn exists_join(
             let cols = e.columns();
             let joined = inner
                 .filter(|(s, _)| s.joined != Joined::No && !cols.is_empty() && cols.iter().all(|&c| c < nleft))
-                .and_then(|(s, anti)| exists_join(cat, left.as_ref().unwrap_or(plan), s, anti, &[]));
+                .and_then(|(s, anti)| exists_join(cat, left.as_ref().unwrap_or(plan), s, anti, &[], &mut asked));
             match joined {
                 Some(j) => left = Some(j),
                 None => rest.push(e),
@@ -1256,6 +1324,16 @@ fn exists_join(
     }
     if cond.is_empty() {
         return None;
+    }
+    if !anti {
+        let (gate, rest): (Vec<Expr>, Vec<Expr>) = cond.into_iter().partition(gates_all);
+        cond = rest;
+        // (A join with no condition left keeps them.)
+        if cond.is_empty() {
+            cond = gate;
+        } else {
+            asked.extend(gate);
+        }
     }
     let plan = left.as_ref().unwrap_or(plan);
     let nright = width(&rhs);
@@ -1295,6 +1373,7 @@ fn exists_join(
             rm.ec_written.clear();
         }
     }
+    gates.extend(asked);
     Some(j)
 }
 

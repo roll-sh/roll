@@ -2783,8 +2783,8 @@ impl Binder<'_, '_> {
         if !plain_target {
             return super::optimize::add_filter(&self.cat, plan, pred);
         }
-        let (p, rest) = super::sublink::pull_up(&self.cat, self.ctx, plan, pred, &self.unplanned_subs, false);
-        match rest {
+        let (p, rest, gates) = super::sublink::pull_up(&self.cat, self.ctx, plan, pred, &self.unplanned_subs, false);
+        match super::sublink::above(gates, rest) {
             Some(r) => super::optimize::add_filter(&self.cat, p, r),
             None => p,
         }

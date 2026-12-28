@@ -5386,6 +5386,7 @@ impl Binder<'_, '_> {
             self.sublink_nodes
                 .insert(id, (**s.subselect.as_ref().unwrap()).clone());
         }
+        let of_row = params.iter().any(|p| !p.columns().is_empty());
         // simplify_EXISTS_query: its select list and what orders or groups it don't matter.
         let (plan, params) = if kind == T::ExistsSublink && !self.deparse && super::fold::exists_query(s.subselect.as_deref()) {
             if self.level().st.as_written {
@@ -5406,6 +5407,18 @@ impl Binder<'_, '_> {
             }
             _ => Joined::No,
         };
+        // (A join no row meets: the condition is false, and what is asked beside it isn't asked. One that takes nothing of the row
+        // is no join, but an InitPlan with its place among the conditions.)
+        if kind == T::ExistsSublink
+            && joined != Joined::No
+            && of_row
+            && params.is_empty()
+            && !self.deparse
+            && !self.level().st.as_written
+            && matches!(&*plan, Plan::Project { input, .. } if matches!(**input, Plan::Empty { .. }))
+        {
+            return Ok(Expr::Const(Value::Bool(false), DataType::Bool));
+        }
         if let Some((op, l, oploc)) = row {
             return self.rowcompare_sublink(id, op, l, oploc, plan, cols, params);
         }
