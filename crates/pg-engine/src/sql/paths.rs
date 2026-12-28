@@ -858,9 +858,20 @@ fn key_operand(e: &Expr) -> &Expr {
     }
 }
 
+/// Without a cast of a column that computes nothing (match_index_to_operand leaves out a RelabelType above either side): an index
+/// on `((v::text))` of a varchar `v` is one on `v`'s value, which `v = 'x'` reads.
+fn unrelabeled(key: &Expr) -> &Expr {
+    use DataType as T;
+    match key {
+        Expr::Relabel(x, _) if matches!(**x, Expr::Col(..)) => x,
+        Expr::Cast(x, T::Text | T::Varchar(_), T::Text | T::Varchar(-1), _) if matches!(**x, Expr::Col(..)) => x,
+        key => key,
+    }
+}
+
 fn matches_key(e: &Expr, key: &Expr) -> bool {
     let e = key_operand(e);
-    match (e, key) {
+    match (e, unrelabeled(key)) {
         (Expr::Col(a, _), Expr::Col(b, _)) => a == b,
         _ => e.same_as(key),
     }
@@ -1928,7 +1939,7 @@ pub(crate) fn uncollated(e: &Expr) -> &Expr {
 }
 
 fn same_key(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
+    match (unrelabeled(a), unrelabeled(b)) {
         (Expr::Col(x, _), Expr::Col(y, _)) => x == y,
         _ => a.same_as(b),
     }

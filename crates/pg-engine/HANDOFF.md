@@ -50549,3 +50549,10 @@ the scan asks every condition of the rows again.
   class of expressions `XMember::coll`; `class_coll` reads both): a clause of another one is in no class (`other_collation`), is checked as written and isn't merged by the class's order.
 - A merge join sorts each side under its clause's collation (`order_under`, `expr_order`), an outer join's too. A column or expression merged under two collations is merged by the first; the other clause is a join filter (18.6 can plan both).
 - 18.6 itself gives wrong rows or "mergejoin input data is out of order" for a few of these; `~/.cache/a371/a371-40/colljoin.py` works the right rows out by itself.
+
+### Casts that are the same, constants that aren't equal (a371-41)
+
+- **Wrong rows**: `k::varchar(1)[]` and `k::varchar[]` were one expression to indexes, partition keys, GROUP BY, ON CONFLICT and CHECKs. `same_cast` compares the element's modifier now (`catalog_typmod`).
+- `b = box1 AND b = box2` was a contradiction though box's `=` compares areas (circle, path and lseg are alike): `const_conflict` leaves out types without a btree family.
+- `n IN ('1.1'::float4, ..)` of a numeric or an integer compared float4s; 18.6 resolves `=` for the left side's own type, which compares float8s.
+- `cast_keeps` knows the casts 18.6 simplifies away for numeric (same scale), time, interval, varbit and cidr to inet: partitions are pruned through them.
