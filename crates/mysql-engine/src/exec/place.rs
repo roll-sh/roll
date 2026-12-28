@@ -61,6 +61,33 @@ impl Drop for Kept {
     }
 }
 
+/// What a database's statements hold who wait for more where they are, keeping what they have.
+#[derive(Default)]
+pub struct Stuck(Mutex<usize>);
+
+/// One of them.
+pub struct Waits<'a>(&'a Stuck, usize);
+
+impl Stuck {
+    /// `place` may wait for `lacks` bytes more, of which `free` are there, if those who don't wait hold enough of what all
+    /// `statements` do. So they never all wait for each other: who would be the last is refused, and gives back what it has.
+    pub fn wait(&self, place: &Place, lacks: usize, free: usize, statements: &All) -> Option<Waits<'_>> {
+        let mut waiting = self.0.lock().unwrap();
+        let has = place.has();
+        if statements.load(Relaxed).saturating_sub(*waiting + has) + free < lacks {
+            return None;
+        }
+        *waiting += has;
+        Some(Waits(self, has))
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() -= self.1;
+    }
+}
+
 impl Place {
     /// A statement begins, or begins again.
     pub fn begin(&self, brief: bool, all: &All) {
@@ -112,10 +139,9 @@ impl Place {
         self.wanted().or(crowded).filter(|_| self.can_begin_again())
     }
 
-    /// It failed for want of what others have, in the middle of a statement that can't begin again, and would fit into
-    /// `most`: whoever can do the last thing once more waits a while and does.
-    pub fn waits_where_it_is(&self, most: usize) -> bool {
-        self.is_taken() && !self.can_begin_again() && self.wanted().is_some_and(|n| n < most)
+    /// It failed for want of what others have, in the middle of a statement that can't begin again: how much it lacks.
+    pub fn lacks(&self) -> Option<usize> {
+        self.wanted().filter(|_| self.is_taken() && !self.can_begin_again()).map(|n| n.saturating_sub(self.has()))
     }
 
     pub fn is_placed(&self) -> bool {
