@@ -5,33 +5,32 @@
 //! other way than as a `PlCall`, by which they ask themselves, so that one missed here is asked for as it runs. What the engine
 //! has code for, and any operator's function, is asked for whatever this finds (`Binder::note_refused`).
 
+use crate::catalog::Catalog;
 use crate::sql::expr::{DomainCoerce, Expr, SubqueryKind};
 use crate::sql::nodeexprs::{Held, each_expr};
 use crate::sql::plan::{MergeCmd, Plan, RlsCheck, TableRules};
+use crate::types::DataType;
 use std::collections::HashSet;
 
-/// The refused functions `plan` calls.
-pub(super) fn refused_in(plan: &Plan) -> HashSet<u32> {
-    let mut r = Reached::default();
-    r.plan(plan);
-    r.funcs
-}
-
-/// The refused functions `exprs` call.
-pub(super) fn refused_by(exprs: &[Expr]) -> HashSet<u32> {
-    let mut r = Reached::default();
+/// What `plan`, or `exprs` run by themselves, need of functions: the refused ones they call, and those that say which rows
+/// are equal where rows are grouped (`Catalog::grouping_function`).
+pub(super) fn needs(plan: Option<&Plan>, exprs: &[Expr], cat: &Catalog) -> (HashSet<u32>, Vec<u32>) {
+    let mut r = Reached { cat, funcs: HashSet::new(), grouping: Vec::new(), read: HashSet::new() };
+    plan.into_iter().for_each(|p| r.plan(p));
     exprs.iter().for_each(|e| r.expr(e));
-    r.funcs
+    (r.funcs, r.grouping)
 }
 
-#[derive(Default)]
-struct Reached {
+struct Reached<'a> {
+    cat: &'a Catalog,
     funcs: HashSet<u32>,
+    /// Asked for as such a node starts, whatever rows there are (ExecBuildGroupingEqual, ExecBuildParamSetEqual).
+    grouping: Vec<u32>,
     /// The WITH queries read so far.
     read: HashSet<usize>,
 }
 
-impl Reached {
+impl Reached<'_> {
     fn plan(&mut self, p: &Plan) {
         if crate::stack::check().is_err() {
             return;
@@ -40,6 +39,7 @@ impl Reached {
         // to have no rows.)
         let held = if matches!(p, Plan::Empty { .. }) { Held::Run } else { Held::All };
         each_expr(p, held, &mut |e| self.expr(e));
+        self.groups(p);
         match p {
             Plan::CteScan { id, .. } => {
                 self.read.insert(*id);
@@ -82,6 +82,45 @@ impl Reached {
         }
     }
 
+    /// The equality of what node `p` compares to know its rows' groups. (Not a constant key's: planning drops it.)
+    fn groups(&mut self, p: &Plan) {
+        match p {
+            Plan::Agg { groups, .. } | Plan::Distinct { on: Some(groups), .. } => groups.iter().for_each(|g| self.key(g)),
+            Plan::Distinct { input, on: None, .. } => match &**input {
+                Plan::Project { exprs, .. } => exprs.iter().for_each(|e| self.key(e)),
+                input => self.columns(input),
+            },
+            Plan::SetOp { left, right, .. } => [left, right].iter().for_each(|p| self.columns(p)),
+            Plan::Recursive { base, all: false, .. } => self.columns(base),
+            Plan::Window { calls, .. } => calls.iter().flat_map(|c| c.key_exprs()).for_each(|e| self.key(e)),
+            Plan::Join { meta, .. } => meta.memoize.iter().flat_map(|m| &m.keys).for_each(|e| self.key(e)),
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, e: &Expr) {
+        if !matches!(e, Expr::Const(..)) {
+            self.equality(&e.ty());
+        }
+    }
+
+    fn columns(&mut self, p: &Plan) {
+        match p {
+            Plan::SetOp { left, .. } | Plan::Recursive { base: left, .. } => self.columns(left),
+            Plan::Append { inputs, .. } => inputs.iter().for_each(|p| self.columns(p)),
+            Plan::With { body: input, .. } | Plan::Window { input, .. } => self.columns(input),
+            p => crate::sql::paths::analyzejoins::col_types(p).iter().for_each(|t| self.equality(t)),
+        }
+    }
+
+    fn equality(&mut self, ty: &DataType) {
+        if let Some(f) = self.cat.grouping_function(ty)
+            && !self.grouping.contains(&f)
+        {
+            self.grouping.push(f);
+        }
+    }
+
     fn rules(&mut self, r: &TableRules) {
         self.checks(&r.rls_checks);
         r.view_checks.iter().for_each(|(_, e)| self.expr(e));
@@ -99,10 +138,9 @@ impl Reached {
                     if let Some(c) = s.call.as_ref().filter(|c| c.refused.is_some()) {
                         self.funcs.insert(c.def.oid);
                     }
-                    // (An EXISTS has no use for its rows' values: simplify_EXISTS_query.)
-                    match (&*s.plan, s.kind) {
-                        (Plan::Project { input, .. }, SubqueryKind::Exists) => self.plan(input),
-                        (p, _) => self.plan(p),
+                    match s.kind {
+                        SubqueryKind::Exists => self.plan(any_row(&s.plan)),
+                        _ => self.plan(&s.plan),
                     }
                 }
                 _ => {}
@@ -114,6 +152,16 @@ impl Reached {
         self.funcs.extend(d.calls.iter().flat_map(|c| c.iter()));
         d.base.iter().for_each(|b| self.domain(b));
         d.fields.iter().for_each(|(_, f)| self.domain(f));
+    }
+}
+
+/// What an EXISTS asks of its query: neither the values of its rows nor how they are grouped or ordered
+/// (simplify_EXISTS_query).
+fn any_row(p: &Plan) -> &Plan {
+    match p {
+        Plan::Project { input, .. } | Plan::Distinct { input, .. } | Plan::Sort { input, .. } => any_row(input),
+        Plan::Agg { input, groups, sets: None, aggs } if aggs.is_empty() && !groups.is_empty() => any_row(input),
+        p => p,
     }
 }
 

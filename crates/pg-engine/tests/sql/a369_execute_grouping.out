@@ -1,0 +1,283 @@
+> create schema a369g_s
+-- CREATE SCHEMA
+
+> create extension citext schema a369g_s
+-- CREATE EXTENSION
+
+> create role a369g_u
+-- CREATE ROLE
+
+> grant usage on schema a369g_s to public
+-- GRANT
+
+> set search_path = a369g_s, public
+-- SET
+
+> create table g (i int, c citext, d citext, a citext[], n int)
+-- CREATE TABLE
+
+> insert into g select x, 'n' || x % 5, 'm' || x % 3, array['a' || x % 2]::citext[], x % 4 from generate_series(1, 40) x
+-- INSERT 0 40
+
+> create table u (c citext primary key, i int)
+-- CREATE TABLE
+
+> insert into u select 'k' || x, x from generate_series(1, 9) x
+-- INSERT 0 9
+
+> create type ct as (x citext, y int)
+-- CREATE TYPE
+
+> create table k (v ct)
+-- CREATE TABLE
+
+> insert into k values (row('a', 1)), (row('A', 1))
+-- INSERT 0 2
+
+> create domain dc as citext
+-- CREATE DOMAIN
+
+> create table dd (x dc)
+-- CREATE TABLE
+
+> insert into dd values ('a'), ('A')
+-- INSERT 0 2
+
+> analyze g, u, k, dd
+-- ANALYZE
+
+> create view w as select distinct c from g
+-- CREATE VIEW
+
+> create function f() returns bigint language sql security definer as 'select count(*) from (select distinct c from a369g_s.g) x'
+-- CREATE FUNCTION
+
+> grant select on g, u, k, dd, w to public
+-- GRANT
+
+> select c from g group by c order by 1
+c:user
+n0
+n1
+n2
+n3
+n4
+-- SELECT 5
+
+> select distinct x from dd
+x:user
+a
+-- SELECT 1
+
+> select count(*) from (select c from g union select d from g) q
+count:int8
+8
+-- SELECT 1
+
+> revoke execute on function citext_eq(citext, citext) from public
+-- REVOKE
+
+> set role a369g_u
+-- SET
+
+> select c from g group by c order by 1
+ERROR 42501: permission denied for function citext_eq
+
+> select c, count(*) from g group by c, i having i < 2
+ERROR 42501: permission denied for function citext_eq
+
+> select i, c from g group by i, c order by 1 limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select count(*) from g group by rollup (c)
+ERROR 42501: permission denied for function citext_eq
+
+> select 1 from g where false group by c
+ERROR 42501: permission denied for function citext_eq
+
+> select 1 from g group by c limit 0
+ERROR 42501: permission denied for function citext_eq
+
+> select x from dd group by x
+ERROR 42501: permission denied for function citext_eq
+
+> select c from u group by c limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select max(i) from g group by n order by 1 limit 1
+max:int4
+37
+-- SELECT 1
+
+> select a from g group by a order by a
+a:user
+{a0}
+{a1}
+-- SELECT 2
+
+> select v from k group by v
+v:user
+(a,1)
+-- SELECT 1
+
+> select distinct c::text from g order by 1 limit 1
+c:text
+n0
+-- SELECT 1
+
+> select distinct c from g order by 1
+ERROR 42501: permission denied for function citext_eq
+
+> select distinct i, c from u order by 1 limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select distinct on (c) c, i from g order by c, i
+ERROR 42501: permission denied for function citext_eq
+
+> select distinct on (n) n, c from g order by n, i limit 1
+n:int4 | c:user
+0 | n4
+-- SELECT 1
+
+> select distinct c from g where false
+ERROR 42501: permission denied for function citext_eq
+
+> select distinct 'a'::citext
+citext:user
+a
+-- SELECT 1
+
+> select distinct x from dd
+ERROR 42501: permission denied for function citext_eq
+
+> select count(distinct c) from g
+count:int8
+5
+-- SELECT 1
+
+> select array_agg(distinct c order by c) from g
+array_agg:user
+{n0,n1,n2,n3,n4}
+-- SELECT 1
+
+> select c from g union select d from g order by 1 limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select c from g except select d from g order by 1 limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select c from g intersect all select d from g
+ERROR 42501: permission denied for function citext_eq
+
+> select c from u union all select c from u where false order by 1 limit 1
+c:user
+k1
+-- SELECT 1
+
+> select i, c from g where i = 1 union select 1, 'n1' order by 1
+ERROR 42501: permission denied for function citext_eq
+
+> with recursive r(c) as (select 'a'::citext union select c from r) select * from r
+ERROR 42501: permission denied for function citext_eq
+
+> with recursive r(c, n) as (select 'a'::citext, 1 union all select c, n + 1 from r where n < 2) select * from r
+c:user | n:int4
+a | 1
+a | 2
+-- SELECT 2
+
+> select row_number() over (partition by c order by i) from g limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select rank() over (order by c) from g limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select sum(i) over (order by c rows unbounded preceding) from g limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select sum(i) over (partition by n) from g order by 1 limit 1
+sum:int8
+190
+-- SELECT 1
+
+> select first_value(c) over (order by i) from g limit 1
+first_value:user
+n1
+-- SELECT 1
+
+> select count(*) from (select distinct c from g) x
+ERROR 42501: permission denied for function citext_eq
+
+> select array(select distinct c from g)
+ERROR 42501: permission denied for function citext_eq
+
+> select count(*) from g where i in (select max(i) from g group by c)
+ERROR 42501: permission denied for function citext_eq
+
+> select exists (select c from g group by c)
+exists:bool
+t
+-- SELECT 1
+
+> select exists (select distinct c from g)
+exists:bool
+t
+-- SELECT 1
+
+> select * from w limit 1
+ERROR 42501: permission denied for function citext_eq
+
+> select f()
+f:int8
+5
+-- SELECT 1
+
+> prepare p as select distinct c from g
+-- PREPARE
+
+> execute p
+ERROR 42501: permission denied for function citext_eq
+
+> deallocate p
+-- DEALLOCATE
+
+> create temp table tt as select distinct c from g
+ERROR 42501: permission denied for function citext_eq
+
+> copy (select distinct c from g) to stdout
+ERROR 42501: permission denied for function citext_eq
+
+> do $$ declare n int; begin n := (select count(*) from (select distinct c from g) x); exception when others then raise notice '%', sqlerrm; end $$
+NOTICE 00000: permission denied for function citext_eq
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> reset role
+-- RESET
+
+> grant execute on function citext_eq(citext, citext) to a369g_u
+-- GRANT
+
+> set role a369g_u
+-- SET
+
+> select distinct c from g order by 1 limit 1
+c:user
+n0
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369g_s cascade
+-- DROP SCHEMA
+
+> drop role a369g_u
+-- DROP ROLE
+

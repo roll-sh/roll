@@ -736,6 +736,23 @@ impl Catalog {
             .any(|m| (m.object, m.family, m.left, m.right) == (op, class.family, class.intype, class.intype) && matches!(m.number, 1 | 5))
     }
 
+    /// The function of the `=` that values of `ty` are grouped by, when it is a user's or an extension's (get_sort_group_operators:
+    /// the default btree class's equality, else the hash class's). Built-in types' own aren't looked for, nor a range's, an
+    /// array's or a record's, which are PostgreSQL's whatever they are made of.
+    pub fn grouping_function(&self, ty: &crate::types::DataType) -> Option<u32> {
+        use crate::types::DataType as T;
+        if self.opclasses.is_empty() || !matches!(ty, T::Base(_) | T::Enum(..) | T::Row(_)) {
+            return None;
+        }
+        let oid = super::system::type_oid(self, ty);
+        [(403, 3), (405, 1)].iter().find_map(|&(am, equal)| {
+            let c = self.opclasses.values().find(|c| c.method == am && c.default && c.intype == oid)?;
+            let m = self.opmembers.values().find(|m| m.family == c.family && !m.func && m.number == equal && m.left == oid && m.right == oid)?;
+            let f = self.operators.get(&m.object)?.func;
+            self.functions.contains_key(&f).then_some(f)
+        })
+    }
+
     /// GetDefaultOpClass: the default operator class of access method `am` for a key of
     /// type `ty` (0 if none): a made one for the type, else Postgres's.
     pub fn default_opclass(&self, am: u32, ty: &crate::types::DataType) -> u32 {
