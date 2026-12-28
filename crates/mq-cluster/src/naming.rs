@@ -37,12 +37,22 @@ fn served(logs: &[(String, Option<LastUse>)]) -> usize {
 }
 
 impl Cluster {
+    /// What a queue's row has said. A node that takes over many queues asks for one after the other, and
+    /// the time counts for the one whose turn it is. If that one gets no answer, the next ones don't
+    /// wait for theirs.
+    async fn ask(&self, row: &str) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+        let mut silent = self.asking.lock().await;
+        anyhow::ensure!(silent.is_none_or(|t| t.elapsed() >= ASKED), "the metadata didn't answer just now");
+        let answer = tokio::time::timeout(ASKED, self.meta.history(kind::QUEUE, row)).await;
+        *silent = answer.is_err().then(tokio::time::Instant::now);
+        answer?
+    }
+
     /// Find out which log the queue has, before any is opened (that would look like a use of it).
     pub(crate) async fn find_log(&self, start: &mut QueueStart) -> anyhow::Result<()> {
         let logs = self.broker_logs();
         let row = meta::key(&[&start.meta.vhost, &start.meta.name]);
-        let asked = tokio::time::timeout(ASKED, self.meta.history(kind::QUEUE, &row)).await;
-        let mut generations = match asked.map_err(anyhow::Error::from).flatten() {
+        let mut generations = match self.ask(&row).await {
             Ok(h) => meta::generations(&h),
             // A failover needn't wait for the metadata if the log this node knows is in use.
             Err(e) if logs.last_use(&start.log_key).await?.is_some() => {

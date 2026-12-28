@@ -167,6 +167,8 @@ pub struct Cluster {
     connecting: tokio::sync::Mutex<()>,
     conns: Mutex<Vec<Weak<ServerConn>>>,
     next_sub: AtomicU64,
+    /// Queues ask in turn which log they have; when one last got no answer.
+    pub(crate) asking: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     stopped: AtomicBool,
     version: AtomicU64,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -191,6 +193,7 @@ impl Cluster {
             connecting: tokio::sync::Mutex::new(()),
             conns: Mutex::new(Vec::new()),
             next_sub: AtomicU64::new(1),
+            asking: Default::default(),
             stopped: AtomicBool::new(false),
             version: AtomicU64::new(version.max(0) as u64),
             tasks: Mutex::new(Vec::new()),
