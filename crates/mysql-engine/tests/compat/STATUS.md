@@ -16,7 +16,7 @@ In capitals: rows that are wrong.
 | 5 | 11 | 28 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 12 | 38 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 13 | 39 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -96,31 +96,37 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 3 | 17 | answer: affected rows, id or info | query/lists_and_loops: `DELETE c, p FROM c JOIN p ON p.id = c.p` |
+| 0 | 3 | 18 | answer: affected rows, id or info | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 3 | 7 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
+| 0 | 3 | 6 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 3 | 6 | column definitions: extra binary, extra part_key, extra pri_key | query/enum_in_expressions: `SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id` |
 | 0 | 3 | 3 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
+| 0 | 2 | 20 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
+| 0 | 2 | 15 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
+| 0 | 2 | 10 | 1292 22007 Incorrect datetime value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> v` |
+| 0 | 2 | 8 | 1292 22007 Incorrect date value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> y` |
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
-| 0 | 2 | 5 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
 | 0 | 2 | 3 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
-| 0 | 2 | 3 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'CREATE TABLE ... IGNORE or REPLACE SELECT' | basic/writes: `CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a` |
 | 0 | 2 | 2 | 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
 | 0 | 2 | 2 | column definitions: extra binary, length of var_string, no num | query/any_value: `SELECT a.n, ANY_VALUE(b.v) x, SUM(a.id) s FROM t a JOIN t b ON a.id = b.id GROUP BY a.n ORDER BY a.n` |
 | 0 | 2 | 2 | column definitions: extra not_null, length of longlong | session/prepared_forms: `VALUES ROW(?, ?), ROW(?, 4)` |
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
-| 0 | 1 | 8 | 1292 22007 Incorrect datetime value: '…' | session/changes_refused: `UPDATE t SET k=k WHERE d <> v` |
+| 0 | 1 | 15 | 1292 22007 Truncated incorrect DOUBLE value: '' | session/changes_refused: `UPDATE t SET k=k WHERE y BETWEEN 90 AND ''` |
 | 0 | 1 | 7 | 1292 22007 Truncated incorrect time value: '…' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
 | 0 | 1 | 6 | 1412 HY000 Table definition has changed, please retry transaction | txn/snapshots: `SELECT COUNT(*), MAX(v) FROM u` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
 | 0 | 1 | 4 | column definitions: length of var_string, no num | query/any_value: `SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n` |
-| 0 | 1 | 3 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 1 | 3 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
+| 0 | 1 | 2 | 1292 22007 Incorrect date value: '' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE d BETWEEN 5 AND ''` |
+| 0 | 1 | 2 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
+| 0 | 1 | 2 | 1292 22007 Incorrect time value: ' ' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9` |
 | 0 | 1 | 2 | 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed | ddl/partitions_by: `CREATE TABLE p (d DATE) PARTITION BY HASH (DATEDIFF(d, CURDATE())) PARTITIONS 2` |
 | 0 | 1 | 2 | 1564 HY000 This partition function is not allowed | ddl/partitions_by: `CREATE TABLE p (i INT) PARTITION BY HASH (i + CONNECTION_ID()) PARTITIONS 2` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
-| 0 | 1 | 2 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
 | 0 | 1 | 2 | answer: no warning 1585 | ddl/routines: `CREATE FUNCTION none() RETURNS INT BEGIN IF 0 THEN RETURN 1; END IF; END` |
 | 0 | 1 | 2 | column definitions: charset, extra blob, length of json, … | types/json: `SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1` |
 | 0 | 1 | 2 | column definitions: charset, length of var_string | session/client_collations: `SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION('a'), COLLATION(CONCAT(1, 'a'))` |
@@ -136,8 +142,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'an enabled event: this database sleeps while nobody uses it, and nothing would wake it for the event'…' | ddl/programs: `CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM l` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'spatial types' | basic/defaults: `CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL, g CHAR, h` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
-| 0 | 1 | 1 | 1292 22007 Incorrect datetime value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE t IN (20240101, 'x')` |
-| 0 | 1 | 1 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
+| 0 | 1 | 1 | 1292 22007 Truncated incorrect INTEGER value: '…' | types/year_beside: `UPDATE t SET k = k WHERE y NOT BETWEEN da AND @d` |
 | 0 | 1 | 1 | 1292 22007 Truncated incorrect time value: '' | session/changes_refused: `UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')` |
 | 0 | 1 | 1 | 1539 HY000 Unknown event '…' | ddl/programs: `DROP EVENT e` |
 | 0 | 1 | 1 | 3143 42000 Invalid JSON path expression. The error is around character position 0. | types/json: `SELECT JSON_EXTRACT('{"a":1}', 'a')` |
@@ -162,7 +167,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of long, length of longlong, … | meta/show: `SELECT * FROM information_schema.statistics WHERE table_schema = 'test' ORDER BY index_name, seq_in_index` |
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of var_string, type null is var_string | ddl/programs: `SELECT * FROM information_schema.triggers WHERE trigger_schema = 'test' ORDER BY trigger_name` |
 | 0 | 1 | 1 | column definitions: extra not_null, length of longlong, length of var_string, … | query/rollup: `SELECT y, c, p, SUM(n), GROUPING(y), GROUPING(c), GROUPING(p), GROUPING(y, c, p) FROM s GROUP BY y, c, p WITH ` |
-| 0 | 1 | 1 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key, length of var_string | query/enum_in_expressions: `SELECT id, LAG(e) OVER (ORDER BY id) r FROM t ORDER BY r, id` |
 | 0 | 1 | 1 | column definitions: length of double, length of newdecimal | types/compare: `SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0` |
 | 0 | 1 | 1 | column definitions: length of double, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
@@ -185,7 +189,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5430 of 5598 answers right (297 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5945 of 6168 answers right (311 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -194,7 +198,7 @@ What applications meet first comes first (`before_on.txt`).
 | still wrong | of | what | asked by |
 | ---: | ---: | --- | --- |
 | 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so | types/json |
-| 2 | 22 | the number 0 as a parameter beside a DATE or DATETIME (d > ?, d BETWEEN ? AND ?): nothing is found (two others there are known, random.txt) | session/parameters_dates |
+| 1 | 23 | a hexadecimal or bit literal beside a whole-number column (id = 0x32) is read as its text: wrong rows, also in UPDATE and DELETE | types/hex_beside |
 
 ### What the applications' wrong answers are
 
@@ -368,14 +372,14 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/enum_in_expressions | 24 | 24 | 7 |
 | query/groups | 24 | 25 | 12 |
 | query/joins | 35 | 35 | 1 |
-| query/lists_and_loops | 321 | 353 | 0 |
+| query/lists_and_loops | 322 | 353 | 0 |
 | query/order | 32 | 32 | 2 |
 | query/rollup | 13 | 14 | 7 |
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
 | query/with_changes | 23 | 23 | 1 |
 | session/calc_found_rows | 74 | 74 | 1 |
-| session/changes_refused | 264 | 295 | 0 |
+| session/changes_refused | 589 | 645 | 0 |
 | session/client_collations | 41 | 42 | 7 |
 | session/counts | 88 | 88 | 5 |
 | session/global_lock | 34 | 34 | 0 |
@@ -404,7 +408,9 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/compare | 20 | 25 | 3 |
 | types/dates | 114 | 114 | 0 |
 | types/functions | 19 | 22 | 3 |
+| types/hex_beside | 22 | 23 | 0 |
 | types/json | 21 | 29 | 13 |
 | types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
 | types/strict | 47 | 49 | 0 |
+| types/year_beside | 167 | 197 | 14 |

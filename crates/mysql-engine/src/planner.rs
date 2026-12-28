@@ -1233,8 +1233,9 @@ impl Ask<'_> {
             let values = self.conditions.iter().filter_map(|c| asks(c).map(|v| if all(&c) { v[..1].to_vec() } else { v })).min_by_key(Vec::len)?;
             let rows = self.read_rows();
             let n = values.len() as f64;
-            // How often an element is there isn't known. (Nobody counts them.)
-            let each = if i.is_unique() { 1.0 } else { (rows * 0.1f64.powi(prefix.len() as i32 + 1)).max(1.0) };
+            // How often an element is there isn't known, as nobody counts them. Arrays are of ids and tags, each in few rows; and
+            // where one is in most of them, going by the index takes little longer than reading all.
+            let each = if i.is_unique() { 1.0 } else { (rows * 0.01 * 0.1f64.powi(prefix.len() as i32)).max(1.0) };
             let found = (each * n).min(rows);
             let range = |v: Value| {
                 let mut key = prefix.clone();

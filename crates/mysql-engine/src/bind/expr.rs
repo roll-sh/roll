@@ -182,11 +182,16 @@ impl Binder<'_> {
                     // Among numbers a text that is none is an error only when a row gets to it.
                     let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
                     let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
+                    // With a number among them, a text that is no date or time is an error of the row that gets to it.
+                    let later = a.ty.is_temporal() && bound.iter().any(|e| e.ty.is_numeric());
                     for (e, written) in bound.iter_mut().zip(list) {
-                        self.literals((expr, &mut a), (written, e), at)?;
+                        match self.literals((expr, &mut a), (written, e), at) {
+                            Err(Fail::Error(x)) if later && x.code == 1292 && self.types.env.writing => e.kind = ExprKind::Refused(x.message.to_string().into()),
+                            said => said?,
+                        }
                     }
                     // (With a text among them they are numbers.)
-                    if bound.iter().all(|e| e.ty.is_numeric()) {
+                    if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) {
                         self.numbers_fit((expr, &a), &list.iter().zip(&bound).collect::<Vec<_>>())?;
                     }
                     self.types.in_list(a, bound)?
@@ -452,11 +457,13 @@ impl Binder<'_> {
         }
         let text = Type::varchar(0, self.types.env.collation);
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
+        self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
             None => (None, whens.iter().map(|(a, _)| self.truth(a)).collect::<Bound<Vec<_>>>()?),
             Some(o) => {
+                self.sits = self.judged(Sits::Among);
                 let mut all = self.operands(&std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect::<Vec<_>>(), text, By::First)?;
                 (Some(all.remove(0)), all)
             }
