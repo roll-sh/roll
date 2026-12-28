@@ -31,8 +31,12 @@ fn by_operators(a: &[Value], c: &FnCtx) -> Result<Value> {
     let op = |name: &str, x: &Value, y: &Value| -> Result<bool> {
         let res = resolve_binop(name, &l, &r)?;
         let fmt = c.exec.fmt();
-        let x = crate::types::cast::cast_value(x.clone(), &l, &res.arg_types[0], fmt, false)?;
-        let y = crate::types::cast::cast_value(y.clone(), &r, &res.arg_types[1], fmt, false)?;
+        // (A named composite is a record as it is.)
+        let cast = |v: &Value, from: &DataType, to: &DataType| match to {
+            DataType::Record => Ok(v.clone()),
+            _ => crate::types::cast::cast_value(v.clone(), from, to, fmt, false),
+        };
+        let (x, y) = (cast(x, &l, &res.arg_types[0])?, cast(y, &r, &res.arg_types[1])?);
         let args = [
             Expr::Const(Value::Null, res.arg_types[0].clone()),
             Expr::Const(Value::Null, res.arg_types[1].clone()),
@@ -526,15 +530,17 @@ pub fn register(r: &mut Registry) {
     for (name, l, r2) in ops {
         r.func(name, vec![l, r2], Int4, by_operators);
     }
-    // The larger / smaller of two arrays (max / min's transition functions).
-    r.func("array_larger", vec![AnyArray, AnyArray], AnyArray, |a, c| {
-        let gt = by_operators(a, c)? == Value::Int4(1);
-        Ok(a[usize::from(!gt)].clone())
-    });
-    r.func("array_smaller", vec![AnyArray, AnyArray], AnyArray, |a, c| {
-        let lt = by_operators(a, c)? == Value::Int4(-1);
-        Ok(a[usize::from(!lt)].clone())
-    });
+    // The larger / smaller of two arrays or composites (max / min's transition functions).
+    for (larger, smaller, t) in [("array_larger", "array_smaller", AnyArray), ("record_larger", "record_smaller", Record)] {
+        r.func(larger, vec![t.clone(), t.clone()], t.clone(), |a, c| {
+            let gt = by_operators(a, c)? == Value::Int4(1);
+            Ok(a[usize::from(!gt)].clone())
+        });
+        r.func(smaller, vec![t.clone(), t.clone()], t, |a, c| {
+            let lt = by_operators(a, c)? == Value::Int4(-1);
+            Ok(a[usize::from(!lt)].clone())
+        });
+    }
     r.func("bttextcmp", vec![Text, Text], Int4, text_cmp);
     r.func("bttext_pattern_cmp", vec![Text, Text], Int4, memcmp_style);
     r.func("btnametextcmp", vec![Name, Text], Int4, text_cmp);

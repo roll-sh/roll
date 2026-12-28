@@ -1,0 +1,211 @@
+> CREATE DATABASE locale_af LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_af
+
+> create collation ci (provider=icu, locale='und-u-ks-level2', deterministic=false)
+-- CREATE COLLATION
+
+> create type cc as (a text collate "en-US-x-icu", b int)
+-- CREATE TYPE
+
+> create table w(i int, a text[] collate "en-US-x-icu", b text[] collate "en-US-x-icu", c text collate "en-US-x-icu", v varchar(3)[] collate "en-US-x-icu", p char(3)[] collate "en-US-x-icu", x text[] collate "C")
+-- CREATE TABLE
+
+> insert into w values (1,'{B}','{a}','B','{B}','{B}','{B}'),(2,'{ä}','{b}','ä','{ä}','{ä}','{ä}'),(3,'{a,B}','{a,a}','a','{a}','{a}','{a}')
+-- INSERT 0 3
+
+> select i, btarraycmp(a,b), array_larger(a,b), array_smaller(a,b), array_lt(a,b), array_le(a,b), array_gt(a,b), array_ge(a,b), array_eq(a,b), array_ne(a,b) from w order by i
+i:int4 | btarraycmp:int4 | array_larger:text[] | array_smaller:text[] | array_lt:bool | array_le:bool | array_gt:bool | array_ge:bool | array_eq:bool | array_ne:bool
+1 | 1 | {B} | {a} | f | f | t | t | f | t
+2 | -1 | {b} | {ä} | t | t | f | f | f | t
+3 | 1 | {a,B} | {a,a} | f | f | t | t | f | t
+-- SELECT 3
+
+> select i, array_larger(v,b::varchar[]), btarraycmp(p,b::char(3)[]), array_larger(x,'{a}'), btarraycmp(x,'{a}') from w order by i
+i:int4 | array_larger:varchar[] | btarraycmp:int4 | array_larger:text[] | btarraycmp:int4
+1 | {B} | 1 | {a} | -1
+2 | {b} | -1 | {ä} | 1
+3 | {a,a} | -1 | {a} | 0
+-- SELECT 3
+
+> select array_eq(array['B' collate ci],array['b']), array_ne(array['B' collate ci],array['b']), array_le(array['B' collate ci],array['b']), btarraycmp(array['B' collate ci],array['b']), array_larger(array['B' collate ci],array['a'])
+array_eq:bool | array_ne:bool | array_le:bool | btarraycmp:int4 | array_larger:text[]
+t | f | t | 0 | {B}
+-- SELECT 1
+
+> select i, width_bucket(c,b), width_bucket(c,'{a,b,c}'::text[]), width_bucket(c collate "C",'{a,b,c}'::text[]), width_bucket(c collate ci,'{a,b,c}'::text[]) from w order by i
+i:int4 | width_bucket:int4 | width_bucket:int4 | width_bucket:int4 | width_bucket:int4
+1 | 1 | 2 | 0 | 2
+2 | 0 | 1 | 3 | 1
+3 | 2 | 1 | 1 | 1
+-- SELECT 3
+
+> select width_bucket('B'::varchar collate ci,'{a,b,c}'::varchar[]), width_bucket('ä' collate "en-US-x-icu",'{a,b,c}'), width_bucket(row('B',1)::cc,array[row('a',1)::cc,row('b',1)::cc])
+width_bucket:int4 | width_bucket:int4 | width_bucket:int4
+2 | 1 | 2
+-- SELECT 1
+
+> select record_eq(row('B',1)::cc,row('b',1)::cc), record_lt(row('B',1)::cc,row('a',1)::cc), record_gt(row('B',1)::cc,row('a',1)::cc), array_lt(array[row('B',1)::cc],array[row('a',1)::cc]), array_gt(array[row('B',1)::cc],array[row('a',1)::cc])
+record_eq:bool | record_lt:bool | record_gt:bool | array_lt:bool | array_gt:bool
+f | f | t | f | t
+-- SELECT 1
+
+> select btrecordcmp(row('B',1)::cc,row('a',1)::cc), record_larger(row('B',1)::cc,row('a',1)::cc)::text, record_smaller(row('B',1)::cc,row('a',1)::cc)::text, pg_typeof(record_larger(row(1),row(2)))
+btrecordcmp:int4 | record_larger:text | record_smaller:text | pg_typeof:regtype
+1 | (B,1) | (a,1) | record
+-- SELECT 1
+
+> create view wv as select width_bucket(c collate ci,array['a','b','c']) w, array_eq(a,b) e from w
+-- CREATE VIEW
+
+> select pg_get_viewdef('wv'::regclass)
+pg_get_viewdef:text
+ SELECT width_bucket((c COLLATE ci), ARRAY['a'::text, 'b'::text, 'c'::text]) AS w,
+    array_eq(a, b) AS e
+   FROM w;
+-- SELECT 1
+
+> select * from wv order by w, e
+w:int4 | e:bool
+1 | f
+1 | f
+2 | f
+-- SELECT 3
+
+> select array_eq(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_ne(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_lt(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_ge(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select btarraycmp(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_larger(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_smaller(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select width_bucket(c,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_sort(a||x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_position(a,x[1]) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_positions(a,x[1]) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_remove(a,x[1]) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select array_replace(a,x[1],'q') from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select a && x from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select a @> x from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select a <@ x from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select arraycontains(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select arraycontained(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select arrayoverlap(a,x) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select string_to_array(c,x[1]) from w order by i
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select hash_array(a||x) from w order by i
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select hash_array_extended(a||x,1) from w order by i
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select hashtext(c||x[1]) from w order by i
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select hashtextextended(c||x[1],1) from w order by i
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> select a[2:1] = x, a = x[2:1], a[2:1] <> x from w order by i
+?column?:bool | ?column?:bool | ?column?:bool
+f | f | t
+f | f | t
+f | f | t
+-- SELECT 3
+
+> select array_eq(a[2:1],x), array_ne(a,x||x[1]||x[1]), btarraycmp(a[2:1],x), array_larger(a,x[2:1]) from w order by i
+array_eq:bool | array_ne:bool | btarraycmp:int4 | array_larger:text[]
+f | t | -1 | {B}
+f | t | -1 | {ä}
+f | t | -1 | {a,B}
+-- SELECT 3
+
+> select a[2:1] && x, a @> x[2:1], a <@ x[2:1] from w order by i
+?column?:bool | ?column?:bool | ?column?:bool
+f | t | f
+f | t | f
+f | t | f
+-- SELECT 3
+
+> select width_bucket(c,x[2:1]), array_position(a[2:1],x[1]), array_remove(a[2:1],x[1]), array_position(a||x,null) from w order by i
+width_bucket:int4 | array_position:int4 | array_remove:text[] | array_position:int4
+0 | NULL | {} | NULL
+0 | NULL | {} | NULL
+0 | NULL | {} | NULL
+-- SELECT 3
+
+> select array_sort(a[1:1]||x[2:1]), array_sort((a||x)[1:1]), string_to_array('' collate "en-US-x-icu",x[1]), array_append(a,x[1]), cardinality(a||x) from w order by i
+array_sort:text[] | array_sort:text[] | string_to_array:text[] | array_append:text[] | cardinality:int4
+{B} | {B} | {} | {B,B} | 2
+{ä} | {ä} | {} | {ä,ä} | 2
+{a} | {a} | {} | {a,B,a} | 3
+-- SELECT 3
+
+> \c postgres
+
+> DROP DATABASE locale_af
+-- DROP DATABASE
+
