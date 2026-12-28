@@ -153,7 +153,7 @@ fn parse(text: &str) -> Result<Box<ast::Query>> {
 }
 
 /// What a view's query fails with when what it stands on isn't there any more.
-const GONE: [u16; 5] = [1049, 1054, 1146, 1305, 1356];
+const GONE: [u16; 6] = [1049, 1054, 1146, 1305, 1356, 1630];
 
 fn invalid(v: &View) -> String {
     format!("View '{}.{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", v.schema, v.name)
@@ -258,10 +258,7 @@ impl Session {
     pub(crate) async fn view_columns(&mut self, v: &View) -> Result<Vec<Output>> {
         let env = self.env();
         let q = parse(&v.query)?;
-        let grown = self.grown.mark();
-        let bound = self.bind_view(&env, &[], &q, Naming::Free).await;
-        self.grown.back(grown);
-        let mut columns = bound?.0;
+        let mut columns = self.bind_view(&env, &[], &q, Naming::Free).await?.0;
         for (c, n) in columns.iter_mut().zip(&v.columns) {
             c.name = n.clone();
         }

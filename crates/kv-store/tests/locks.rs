@@ -15,6 +15,10 @@ use tokio::sync::mpsc;
 /// Scenarios whose outcome differs, and why.
 const DIFFERENT: &[(&str, &str)] = &[
     ("replace takes the row exclusively", "InnoDB deletes and inserts the unique index's entry, and locks its next neighbour for it; less is locked here"),
+    ("read committed through an index: a row that was waited for and doesn't match", "InnoDB keeps a row that it had to wait for; here it's let go of like any other"),
+    ("read committed through an index: the entry of a skipped row", "InnoDB keeps the entry; here it's let go of, as nothing of it was given"),
+    ("read committed through an index: the entry of a skipped row is in the way of its deletion", "the same: who has the row waits for the one that skipped it, there"),
+    ("backwards: the row below the range", "InnoDB locks it, unless it looks for equal keys and finds none; here only the gap is (tests/db.rs, `backwards_nothing_below_the_range_is_locked`)"),
 ];
 /// Scenarios in which InnoDB lets either of two equals win.
 const EITHER: &[&str] = &["three inserts of one key, the first rolls back: a deadlock of the two shared locks"];
@@ -259,7 +263,7 @@ async fn statement(tx: &Tx, w: &[&str], in_transaction: bool) -> Result<Vec<Row>
             }
             unpack(&found.value)
         } else {
-            let Some(v) = tx.get_locked(&pk, &row_key(&id_of(&found.key, &found.value)), mode, on_locked).await? else { continue };
+            let Some(v) = cursor.lock_row(&pk, &row_key(&id_of(&found.key, &found.value))).await? else { continue };
             unpack(&v)
         };
         if !matches(&row) {

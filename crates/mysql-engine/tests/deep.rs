@@ -9,6 +9,10 @@ mod support;
 
 use support::Server;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// What people write at the most, and has to work.
 const USUAL: usize = 30;
 
@@ -231,4 +235,43 @@ async fn definitions_of_definitions() {
     assert_eq!(c.run("CREATE VIEW c1 AS SELECT 1 AS a; CREATE VIEW c2 AS SELECT a FROM c1; ALTER VIEW c1 AS SELECT a FROM c2").await.lines().last().unwrap(), "1146 Table 'test.c1' doesn't exist");
     let generated = vec![(format!("CREATE TABLE gg ({}); INSERT INTO gg (c0) VALUES (1); SELECT c319 FROM gg; UPDATE gg SET c0 = 2", generated.join(", ")), false)];
     all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("views that name the one before twice".into(), doubled), ("usual lengths in what is kept".into(), usual), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
+}
+
+/// A line of text whose work doubled with each level would keep a worker busy for ever. (`doubling.rs` goes through
+/// every way to nest, and says which grow.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_doubles_with_each_level() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
+    let mut texts: Vec<String> = [
+        ("(", " BETWEEN 0 AND 1)"), ("((1, ", ") IN ((1, 1), (id, 2)))"), ("((1, 2) IN ((", ", 2), (3, 4)))"), ("(SELECT (1, 2) IN ((3, 4), (", ", 2)))"), ("(SELECT ", " GROUP BY 1)"), ("(SELECT ", " AS a ORDER BY a)"), ("(SELECT ", " AS a FROM t GROUP BY a HAVING a + 1 > 0 LIMIT 1)"),
+        ("(SELECT ", " AS a HAVING a > 0 ORDER BY a)"),
+    ].iter().map(|(open, close)| format!("SELECT LENGTH({}) FROM t", around(open, "1", close, 60))).collect();
+    // (A condition on `z` would make inner joins of them.)
+    texts.push(format!("SELECT 1 FROM t z {} LIMIT 1", (0..60).map(|i| format!("NATURAL RIGHT JOIN t b{i}")).collect::<Vec<_>>().join(" ")));
+    let ctes: Vec<String> = (0..60).map(|i| format!("c{} AS (SELECT x.a FROM c{i} x JOIN c{i} y ON x.a = y.a)", i + 1)).collect();
+    for explain in ["", "EXPLAIN ", "EXPLAIN FORMAT=TREE "] {
+        texts.push(format!("{explain}WITH c0 AS (SELECT 1 AS a), {} SELECT * FROM c60", ctes.join(", ")));
+    }
+    // (With `ROLL_STACK` each step is on a stack of its own, and takes fifty times as long.)
+    let most = std::time::Duration::from_secs(if std::env::var_os("ROLL_STACK").is_some() { 300 } else { 20 });
+    for sql in texts {
+        let began = std::time::Instant::now();
+        let killer = c.0.killer();
+        let (over, hears) = std::sync::mpsc::channel::<()>();
+        // From a thread of its own: the workers may be at work.
+        let late = std::thread::spawn(move || if hears.recv_timeout(most).is_err() {
+            killer.kill_query();
+            if hears.recv_timeout(most).is_err() {
+                eprintln!("a statement goes on for ever, though it was killed");
+                std::process::exit(101);
+            }
+        });
+        let said = c.run(&sql).await;
+        over.send(()).ok();
+        late.join().unwrap();
+        println!("{:.1?} {}", began.elapsed(), sql.chars().take(60).collect::<String>());
+        assert!(!said.starts_with("1317"), "{sql}");
+    }
 }

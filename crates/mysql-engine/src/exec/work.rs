@@ -27,13 +27,16 @@ pub struct WorkOptions {
     pub statement_memory: usize,
     /// The most a statement gets for what can't go to disk.
     pub statement_most: usize,
+    /// The longest a statement may work at being bound and planned, whatever it is: `max_execution_time` is for SELECT
+    /// alone, and is nothing by default.
+    pub binding: Duration,
     pub statement_disk: u64,
 }
 
 impl WorkOptions {
     pub fn new(dir: impl Into<PathBuf>) -> WorkOptions {
         let disk = Share { node: 64 << 30, owner: 24 << 30, database: 24 << 30 };
-        WorkOptions { dir: dir.into(), disk, statement_memory: 32 << 20, statement_most: 256 << 20, statement_disk: 16 << 30 }
+        WorkOptions { dir: dir.into(), disk, statement_memory: 32 << 20, statement_most: 256 << 20, binding: Duration::from_secs(300), statement_disk: 16 << 30 }
     }
 }
 
@@ -52,6 +55,10 @@ impl Work {
     pub fn new(options: WorkOptions) -> io::Result<Arc<Work>> {
         tempfile::tempfile_in(&options.dir).map_err(|e| io::Error::new(e.kind(), format!("roll mysql's statements need a directory for their temporary files: {}: {e}", options.dir.display())))?;
         Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::of_node() }))
+    }
+
+    pub fn options(&self) -> &WorkOptions {
+        &self.options
     }
 
     /// The node's, of long calls.
@@ -266,6 +273,7 @@ impl Evaluation {
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
     fn give_way(&self) -> Result<()> {
+        self.killer.listen()?;
         if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
             self.killer.place().long();
             tokio::task::block_in_place(|| {
@@ -286,6 +294,10 @@ impl Host for Evaluation {
 
     fn give(&self, bytes: usize) {
         self.budget.give(bytes);
+    }
+
+    fn taken(&self) -> usize {
+        self.budget.memory.load(Relaxed)
     }
 
     fn tick(&self) -> Result<()> {

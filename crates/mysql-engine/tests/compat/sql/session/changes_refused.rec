@@ -1,0 +1,1290 @@
+>>> 33e44fbb s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, d DATE, ti TIME, s SET('x','1','b'), y YEAR, v VARCHAR(9)
+  ok 0
+>>> 975fbef0 s1 INSERT INTO t VALUES (1,1,'2024-01-01','00:00:01','x',2001,'1',1,1,0),(2,5,'2024-02-29','10:00:00','
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 89e920c6 s1 CREATE TABLE e LIKE t
+  ok 0
+>>> 3b91806b s1 UPDATE t SET k=k WHERE n BETWEEN 90 AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> fa6d30c1 s1 UPDATE t SET k=k WHERE n BETWEEN 'x' AND 90
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d3683b12 s1 UPDATE e SET k=k WHERE n BETWEEN 90 AND 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d7d6902e s1 UPDATE t SET k=k WHERE 1=0 AND n BETWEEN 90 AND 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8951190b s1 UPDATE t SET k=k WHERE id=9 AND n BETWEEN 90 AND 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 23bb166a s1 UPDATE t SET k=k WHERE de BETWEEN 90 AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0f327511 s1 UPDATE t SET k=k WHERE db BETWEEN 90 AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 1fd7fdba s1 UPDATE t SET k=k WHERE s BETWEEN 90 AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6d328fe3 s1 UPDATE t SET k=k WHERE v BETWEEN 90 AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 55cb17ca s1 UPDATE e SET k=k WHERE v BETWEEN 90 AND 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e7dc49f8 s1 UPDATE t SET k=k WHERE y BETWEEN 90 AND 'x'
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 99d9c80e s1 UPDATE t SET k=k WHERE y BETWEEN 90 AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> f2045475 s1 UPDATE e SET k=k WHERE d <> 1
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 2d9ee8e8 s1 UPDATE e SET k=k WHERE d = 1
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 9485a152 s1 UPDATE t SET k=k WHERE d IN (1, '2024-01-01')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e4cf7254 s1 UPDATE t SET k=k WHERE d IN (1, 2)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 86f7a188 s1 UPDATE t SET k=k WHERE d IN (1)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> ebe6813d s1 UPDATE t SET k=k WHERE d NOT IN (1, DATE'2024-01-01')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af65c82b s1 UPDATE t SET k=k WHERE d <> 0
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 06752568 s1 UPDATE t SET k=k WHERE d < 20240230
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d50ae8fc s1 UPDATE t SET k=k WHERE d <> 20240230
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c302bfc9 s1 UPDATE t SET k=k WHERE d+0 <> 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4868e740 s1 UPDATE t SET k=k WHERE d <> 1+1
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 0b4566b5 s1 UPDATE t SET k=k WHERE d <> n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6161e6b8 s1 UPDATE t SET k=k WHERE d <> y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a574e32e s1 UPDATE t SET k=k WHERE ti <> n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a794f35c s1 UPDATE t SET k=k WHERE ti IN (90, '10:00:00')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 52f3202f s1 UPDATE t SET k=k WHERE ti IN (90)
+  error 1292 22007 Incorrect time value: '90' for column 'ti' at row 1
+>>> c15a278b s1 UPDATE t SET k=k WHERE ti IN (v, '10:00:00')
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> f2998670 s1 UPDATE t SET k=k WHERE ti IN (v, v)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 5c497787 s1 UPDATE t SET k=k WHERE ti BETWEEN v AND v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4f217fc8 s1 UPDATE t SET k=k WHERE ti BETWEEN '1' AND v
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 9bbb324b s1 UPDATE t SET k=k WHERE ti = v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dfd44686 s1 UPDATE t SET k=k WHERE ti <> v
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 83199b4d s1 UPDATE t SET k=k WHERE d <> v
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 8076004a s1 UPDATE t SET k=k WHERE d <> CONCAT(v)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 9c563e07 s1 UPDATE t SET k=k WHERE CAST(v AS DATE) <> d
+  error 1292 22007 Incorrect datetime value: '1'
+>>> 42210966 s1 UPDATE t SET k=k WHERE d <> (SELECT 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 6faae522 s1 UPDATE t SET k=k WHERE d <> ANY (SELECT v FROM (SELECT v FROM t) q)
+  error 1292 22007 Incorrect date value: '1' for column '<left expr>' at row 1
+>>> 37451399 s1 UPDATE t SET k=k WHERE d IN (SELECT v FROM (SELECT v FROM t) q)
+  error 1292 22007 Incorrect datetime value: '1'
+>>> c4c16882 s1 UPDATE t SET k=k WHERE CASE d WHEN v THEN 1 END
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 6d7037e7 s1 UPDATE t SET k=k WHERE NULLIF(d, v) IS NULL
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 4fd41b4a s1 UPDATE t SET k=k WHERE GREATEST(d, v) > 1
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> e72062b3 s1 SET @x='x', @n=90
+  ok 0
+>>> e3f06489 s1 UPDATE t SET k=k WHERE d <> @x
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 90c7354f s1 UPDATE t SET k=k WHERE d <> @n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2946b51c s1 UPDATE t SET k=k WHERE ti <> @x
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6e5d4afb s1 UPDATE t SET k=k WHERE n <> @x
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e1bc7423 s1 UPDATE t SET k=k WHERE (d, n) = ('x', 1)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7f389666 s1 UPDATE t SET k=k WHERE (d, n) IN (('x', 1), ('2024-01-01', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 34ad179d s1 UPDATE t SET k=k WHERE d IS NOT NULL ORDER BY d = 'x' LIMIT 1
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> eb23ceb3 s1 UPDATE t SET k = d <> 'x'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> fe65415d s1 UPDATE t SET k = d <> v
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> bd3f1da8 s1 UPDATE t SET k = d <> 90
+  error 1292 22007 Incorrect date value: '90' for column 'd' at row 1
+>>> a97d1976 s1 UPDATE t SET k=k WHERE IF(d <> v, 1, 0)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 4e67284c s1 ALTER TABLE t ADD b BIT(8), ADD KEY (d), ADD KEY (ti), ADD KEY (y)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1ef9a701 s1 UPDATE t SET b = id
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7cf5c27d s1 UPDATE t SET k = k WHERE d = ?
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> ec4b33a4 s1 UPDATE t SET k = k WHERE d <> ?
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> e886a37e s1 UPDATE t SET k = k WHERE d > ?
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> f17ed36a s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> c5b5fd6b s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 73828ed6 s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 7964be6c s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> d32d7125 s1 UPDATE t SET k = k WHERE d = ?
+  error 1292 22007 Incorrect datetime value: ''
+>>> 0f1c8f92 s1 UPDATE t SET k = k WHERE d <> ?
+  error 1292 22007 Incorrect datetime value: ''
+>>> ae25d9d0 s1 UPDATE t SET k = k WHERE d > ?
+  error 1292 22007 Incorrect datetime value: ''
+>>> 8e822474 s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  error 1292 22007 Incorrect datetime value: ''
+>>> 4d4ddedf s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  error 1292 22007 Incorrect datetime value: ''
+>>> 41f6f7e8 s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  error 1292 22007 Incorrect datetime value: ''
+>>> b97615da s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> 787e185a s1 UPDATE t SET k = k WHERE d = ?
+  error 1292 22007 Incorrect datetime value: '1'
+>>> f55a68ff s1 UPDATE t SET k = k WHERE d <> ?
+  error 1292 22007 Incorrect datetime value: '1'
+>>> b6c0c209 s1 UPDATE t SET k = k WHERE d > ?
+  error 1292 22007 Incorrect datetime value: '1'
+>>> 079ab5e5 s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  error 1292 22007 Incorrect datetime value: '1'
+>>> ab390a78 s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  error 1292 22007 Incorrect datetime value: '1'
+>>> f0fc2831 s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  error 1292 22007 Incorrect datetime value: '1'
+>>> 38b2a697 s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> 84c337d6 s1 UPDATE t SET k = k WHERE d = ?
+  error 1292 22007 Incorrect datetime value: '90'
+>>> a3013b95 s1 UPDATE t SET k = k WHERE d <> ?
+  error 1292 22007 Incorrect datetime value: '90'
+>>> 74292793 s1 UPDATE t SET k = k WHERE d > ?
+  error 1292 22007 Incorrect datetime value: '90'
+>>> 0439e4e7 s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  error 1292 22007 Incorrect datetime value: '90'
+>>> 5c347850 s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  error 1292 22007 Incorrect datetime value: '90'
+>>> aa1fcedb s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  error 1292 22007 Incorrect datetime value: '90'
+>>> 51ddcd0d s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> 16bbc9da s1 UPDATE t SET k = k WHERE d = ?
+  error 1292 22007 Incorrect datetime value: '2.5'
+>>> 4e7deda3 s1 UPDATE t SET k = k WHERE d <> ?
+  error 1292 22007 Incorrect datetime value: '2.5'
+>>> 27d1366d s1 UPDATE t SET k = k WHERE d > ?
+  error 1292 22007 Incorrect datetime value: '2.5'
+>>> bfd47b99 s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  error 1292 22007 Incorrect datetime value: '2.5'
+>>> b9e34368 s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  error 1292 22007 Incorrect datetime value: '2.5'
+>>> 6075b365 s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  error 1292 22007 Incorrect datetime value: '2.5'
+>>> bf1c836b s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> aa96c840 s1 UPDATE t SET k = k WHERE d = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c5711227 s1 UPDATE t SET k = k WHERE d <> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 009541cd s1 UPDATE t SET k = k WHERE d > ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 989bf729 s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 85dce4ea s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> e884e6e5 s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 91089f4f s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> c5a3126e s1 UPDATE t SET k = k WHERE d = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fe98bec9 s1 UPDATE t SET k = k WHERE d <> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 281f4f4b s1 UPDATE t SET k = k WHERE d > ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e054e7f7 s1 UPDATE t SET k = k WHERE NOT d <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0b160844 s1 UPDATE t SET k = k WHERE d NOT IN (?, '2024-01-01')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3b7be7c3 s1 UPDATE t SET k = k WHERE d NOT BETWEEN ? AND '2024-01-01'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 26e11f91 s1 DELETE FROM t WHERE d <> ? AND id > 100
+  ok 0
+>>> e7c78076 s1 UPDATE t SET k = k WHERE ti = ?
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 11dfddc9 s1 UPDATE t SET k = k WHERE ti <> ?
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 45434cb5 s1 UPDATE t SET k = k WHERE ti > ?
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> b7f4d64b s1 UPDATE t SET k = k WHERE NOT ti <=> ?
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 39132c61 s1 UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 1
+>>> 419d75de s1 UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00'
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 6bed9391 s1 DELETE FROM t WHERE ti <> ? AND id > 100
+  ok 0
+>>> d6a02e88 s1 UPDATE t SET k = k WHERE ti = ?
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 8359fc39 s1 UPDATE t SET k = k WHERE ti <> ?
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 79b4fe5d s1 UPDATE t SET k = k WHERE ti > ?
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 34b3e2bf s1 UPDATE t SET k = k WHERE NOT ti <=> ?
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 7db11471 s1 UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b4b195b0 s1 UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00'
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 0d652a61 s1 DELETE FROM t WHERE ti <> ? AND id > 100
+  ok 0
+>>> bec9cefb s1 UPDATE t SET k = k WHERE ti = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+>>> f21b68ea s1 UPDATE t SET k = k WHERE ti <> ?
+  error 1292 22007 Truncated incorrect time value: '90'
+>>> 31d77e1e s1 UPDATE t SET k = k WHERE ti > ?
+  error 1292 22007 Truncated incorrect time value: '90'
+>>> 50400d30 s1 UPDATE t SET k = k WHERE NOT ti <=> ?
+  error 1292 22007 Truncated incorrect time value: '90'
+>>> a98115b2 s1 UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 1
+>>> f9787873 s1 UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00'
+  error 1292 22007 Truncated incorrect time value: '90'
+>>> 9becd8e2 s1 DELETE FROM t WHERE ti <> ? AND id > 100
+  ok 0
+>>> 4da52963 s1 UPDATE t SET k = k WHERE ti = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+>>> b21c5dea s1 UPDATE t SET k = k WHERE ti <> ?
+  error 1292 22007 Truncated incorrect time value: '20240102'
+>>> 40670106 s1 UPDATE t SET k = k WHERE ti > ?
+  error 1292 22007 Truncated incorrect time value: '20240102'
+>>> 13870224 s1 UPDATE t SET k = k WHERE NOT ti <=> ?
+  error 1292 22007 Truncated incorrect time value: '20240102'
+>>> 84b1c242 s1 UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 1
+>>> afb1172b s1 UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00'
+  error 1292 22007 Truncated incorrect time value: '20240102'
+>>> 52edc1b2 s1 DELETE FROM t WHERE ti <> ? AND id > 100
+  ok 0
+>>> 35f1bcdb s1 UPDATE t SET k = k WHERE ti = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+>>> 3dac0c12 s1 UPDATE t SET k = k WHERE ti <> ?
+  error 1292 22007 Truncated incorrect time value: '2024-01-02'
+>>> 4930bf2e s1 UPDATE t SET k = k WHERE ti > ?
+  error 1292 22007 Truncated incorrect time value: '2024-01-02'
+>>> 64385ac4 s1 UPDATE t SET k = k WHERE NOT ti <=> ?
+  error 1292 22007 Truncated incorrect time value: '2024-01-02'
+>>> bf2e832a s1 UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 2
+>>> 8becf683 s1 UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00'
+  error 1292 22007 Truncated incorrect time value: '2024-01-02'
+>>> a55e559a s1 DELETE FROM t WHERE ti <> ? AND id > 100
+  error 1292 22007 Truncated incorrect time value: '2024-01-02'
+>>> f35d0950 s1 UPDATE t SET k = k WHERE ti = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f9b8b9fb s1 UPDATE t SET k = k WHERE ti <> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 14adf997 s1 UPDATE t SET k = k WHERE ti > ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d8383339 s1 UPDATE t SET k = k WHERE NOT ti <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e5d9ad03 s1 UPDATE t SET k = k WHERE ti NOT IN (?, '10:00:00')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 1
+>>> 6c4b5408 s1 UPDATE t SET k = k WHERE ti NOT BETWEEN ? AND '10:00:00'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cde2e4f3 s1 DELETE FROM t WHERE ti <> ? AND id > 100
+  ok 0
+>>> 1c8bccdc s1 UPDATE t SET k = k WHERE y = ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 7d24146f s1 UPDATE t SET k = k WHERE y <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2a6cd477 s1 UPDATE t SET k = k WHERE y > ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 46a28dcf s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> fb94daea s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 38722ab3 s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 978ed8f1 s1 DELETE FROM t WHERE y <> ? AND id > 100
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 5415398a s1 UPDATE t SET k = k WHERE y = ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> c10c073b s1 UPDATE t SET k = k WHERE y <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> f73b4103 s1 UPDATE t SET k = k WHERE y > ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> ae1f069b s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 95d6aef4 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 009cf5e7 s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 019e05c1 s1 DELETE FROM t WHERE y <> ? AND id > 100
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 6aed4aa5 s1 UPDATE t SET k = k WHERE y = ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 2037eb9a s1 UPDATE t SET k = k WHERE y <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 3eda2e42 s1 UPDATE t SET k = k WHERE y > ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 66f0ec7a s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> b82199f3 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 34430fee s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 99a7136c s1 DELETE FROM t WHERE y <> ? AND id > 100
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> dc094886 s1 UPDATE t SET k = k WHERE y = ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> e6ecaea7 s1 UPDATE t SET k = k WHERE y <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> da3f4a4f s1 UPDATE t SET k = k WHERE y > ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> c8d4b307 s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 0b4025d0 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 445313fb s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> 9d6b17fd s1 DELETE FROM t WHERE y <> ? AND id > 100
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> cef23047 s1 UPDATE t SET k = k WHERE y = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cd6cf2ac s1 UPDATE t SET k = k WHERE y <> ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 45dca944 s1 UPDATE t SET k = k WHERE y > ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e243120c s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d2949165 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 32e1b5f0 s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d53984de s1 DELETE FROM t WHERE y <> ? AND id > 100
+  ok 0
+>>> d2397e55 s1 UPDATE t SET k = k WHERE y = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5e3485b6 s1 UPDATE t SET k = k WHERE y <> ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 674fa1ae s1 UPDATE t SET k = k WHERE y > ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2675ca96 s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2c1934f3 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f1ce482a s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9b8dfa38 s1 DELETE FROM t WHERE y <> ? AND id > 100
+  ok 0
+>>> c0ab2061 s1 UPDATE t SET k = k WHERE y = ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fb377534 s1 UPDATE t SET k = k WHERE y <> ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 914b843c s1 UPDATE t SET k = k WHERE y > ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 386dce94 s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e1f2d7c7 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d5ce960 s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f7d74d96 s1 DELETE FROM t WHERE y <> ? AND id > 100
+  ok 0
+>>> fb2247f3 s1 UPDATE t SET k = k WHERE y = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6115c080 s1 UPDATE t SET k = k WHERE y <> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> dae9ebc8 s1 UPDATE t SET k = k WHERE y > ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 33e60f60 s1 UPDATE t SET k = k WHERE NOT y <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 235d81b1 s1 UPDATE t SET k = k WHERE y NOT IN (?, 2024)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9c5e2324 s1 UPDATE t SET k = k WHERE y NOT BETWEEN ? AND 2024
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 46b8a1f2 s1 DELETE FROM t WHERE y <> ? AND id > 100
+  ok 0
+>>> 7bb2fc57 s1 UPDATE t SET k = k WHERE b = ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2a090c56 s1 UPDATE t SET k = k WHERE b <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 39799cbc s1 UPDATE t SET k = k WHERE b > ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 036f2a9c s1 UPDATE t SET k = k WHERE NOT b <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 1fb40fec s1 UPDATE t SET k = k WHERE b NOT IN (?, 1)
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> fe190a4b s1 UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> eff9f85a s1 DELETE FROM t WHERE b <> ? AND id > 100
+  ok 0
+>>> fa907a63 s1 UPDATE t SET k = k WHERE b = ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 78baf468 s1 UPDATE t SET k = k WHERE b <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 1c70ba6a s1 UPDATE t SET k = k WHERE b > ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> f24c574a s1 UPDATE t SET k = k WHERE NOT b <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> a7226e5a s1 UPDATE t SET k = k WHERE b NOT IN (?, 1)
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> fa6f5ebf s1 UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> fab21f24 s1 DELETE FROM t WHERE b <> ? AND id > 100
+  ok 0
+>>> 75882d22 s1 UPDATE t SET k = k WHERE b = ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 01a69e8f s1 UPDATE t SET k = k WHERE b <> ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 0506f785 s1 UPDATE t SET k = k WHERE b > ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> 896041e5 s1 UPDATE t SET k = k WHERE NOT b <=> ?
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> aef8b1d5 s1 UPDATE t SET k = k WHERE b NOT IN (?, 1)
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> b64aa346 s1 UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1
+  error 1292 22007 Truncated incorrect INTEGER value: '2.5'
+>>> ffec3503 s1 DELETE FROM t WHERE b <> ? AND id > 100
+  ok 0
+>>> 075c4938 s1 UPDATE t SET k = k WHERE b = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c2f10c5d s1 UPDATE t SET k = k WHERE b <> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1ab6ba3b s1 UPDATE t SET k = k WHERE b > ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e39d019b s1 UPDATE t SET k = k WHERE NOT b <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 19f30a2b s1 UPDATE t SET k = k WHERE b NOT IN (?, 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6c935f44 s1 UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 016e3ba9 s1 DELETE FROM t WHERE b <> ? AND id > 100
+  ok 0
+>>> bbc05d62 s1 UPDATE t SET k = k WHERE b = ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 086e8f13 s1 UPDATE t SET k = k WHERE b <> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e32226a1 s1 UPDATE t SET k = k WHERE b > ?
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2bd9b681 s1 UPDATE t SET k = k WHERE NOT b <=> ?
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0308a311 s1 UPDATE t SET k = k WHERE b NOT IN (?, 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d89669fe s1 UPDATE t SET k = k WHERE b NOT BETWEEN ? AND 1
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 54d7079f s1 DELETE FROM t WHERE b <> ? AND id > 100
+  ok 0
+>>> 6e204249 s1 CREATE TABLE c (id INT PRIMARY KEY, n INT, v VARCHAR(9), k INT, KEY (n))
+  ok 0
+>>> fc43e11e s1 INSERT INTO c VALUES (1, 1, '', 0), (2, 2, '0', 0), (3, 3, 'Bob', 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ea95ef66 s1 CREATE TABLE ce LIKE c
+  ok 0
+>>> dc113e8e s1 UPDATE c SET k = k WHERE n IN ('2x', '2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 806c1289 s1 UPDATE c SET k = k WHERE n IN (?, ?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 2e9ac76e s1 UPDATE c SET k = k WHERE n IN ('2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> c284b66c s1 UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 101a32e2 s1 UPDATE c SET k = k WHERE n IN (1, '2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e337f1b0 s1 UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> ed2a4cbf s1 UPDATE c SET k = k WHERE n IN ('2x', '2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 6ab0a649 s1 UPDATE c SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> a153a11f s1 UPDATE c SET k = k WHERE n IN ('2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 37ce68a0 s1 UPDATE c SET k = k WHERE n IN (?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 41f65e8b s1 UPDATE c SET k = k WHERE n NOT IN ('2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 63aa02c5 s1 UPDATE c SET k = k WHERE n NOT IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 6e8ac518 s1 UPDATE c SET k = k WHERE v IN ('', 0, 0.5) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> fb55bc45 s1 UPDATE c SET k = k WHERE v IN (?, ?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> d7182dc2 s1 UPDATE c SET k = k WHERE v IN (0, 0.5) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> b5d23010 s1 UPDATE c SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> c1a0116f s1 UPDATE c SET k = k WHERE v IN ('x', 0) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> e94d9ff9 s1 UPDATE c SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> 5de946fa s1 UPDATE c SET k = k WHERE v NOT IN ('', 0) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> d1fa98d8 s1 UPDATE c SET k = k WHERE v NOT IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: 'Bob'
+>>> 0331665a s1 UPDATE c SET k = k WHERE id = 9 AND n IN ('2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9f835460 s1 UPDATE c SET k = k WHERE id = 9 AND n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 10323537 s1 UPDATE c SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d3587809 s1 UPDATE c SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f72ebd75 s1 UPDATE ce SET k = k WHERE n IN ('2x', '2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 566fe46c s1 UPDATE ce SET k = k WHERE n IN (?, ?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> e51cb621 s1 UPDATE ce SET k = k WHERE n IN ('2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 94fac73f s1 UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> adc33a01 s1 UPDATE ce SET k = k WHERE n IN (1, '2x') ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7719b75f s1 UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> 0fa87e8a s1 UPDATE ce SET k = k WHERE n IN ('2x', '2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 177c2e7c s1 UPDATE ce SET k = k WHERE n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> ba9ccd76 s1 UPDATE ce SET k = k WHERE n IN ('2x') ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 0c9d2e23 s1 UPDATE ce SET k = k WHERE n IN (?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> ac33add0 s1 UPDATE ce SET k = k WHERE n NOT IN ('2x', 1) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 7c850f6a s1 UPDATE ce SET k = k WHERE n NOT IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> e5ccf619 s1 UPDATE ce SET k = k WHERE v IN ('', 0, 0.5) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 78f8edae s1 UPDATE ce SET k = k WHERE v IN (?, ?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3469ef33 s1 UPDATE ce SET k = k WHERE v IN (0, 0.5) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c7489d61 s1 UPDATE ce SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ea92809a s1 UPDATE ce SET k = k WHERE v IN ('x', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cf6e229c s1 UPDATE ce SET k = k WHERE v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39abe391 s1 UPDATE ce SET k = k WHERE v NOT IN ('', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79c21e57 s1 UPDATE ce SET k = k WHERE v NOT IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f2ecc313 s1 UPDATE ce SET k = k WHERE id = 9 AND n IN ('2x', 1) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 431f03fd s1 UPDATE ce SET k = k WHERE id = 9 AND n IN (?, ?) ORDER BY id DESC
+  error 1292 22007 Truncated incorrect INTEGER value: '2x'
+>>> cec0af02 s1 UPDATE ce SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c058a8d0 s1 UPDATE ce SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39c2a2fe s1 DELETE FROM t WHERE k NOT BETWEEN ? AND ? AND d BETWEEN ? AND ? ORDER BY id
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> ccf42454 s1 CREATE TABLE m (id INT PRIMARY KEY, n INT, u BIGINT UNSIGNED, de DECIMAL(6,2), db DOUBLE, y YEAR, d 
+  ok 0
+>>> 93be7d29 s1 INSERT INTO m VALUES (1, 0, 0, 0, 0, 0, '2024-01-01', '00:00:00', '', 0), (2, 5, 5, 5, 5, 2024, '202
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a6b8cb7e s1 CREATE TABLE me LIKE m
+  ok 0
+>>> 59e48b07 s1 UPDATE m SET k = k WHERE n BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4b7903c9 s1 UPDATE m SET k = k WHERE n BETWEEN 0 AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3a4eaf68 s1 UPDATE m SET k = k WHERE n BETWEEN '' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d00216c3 s1 UPDATE m SET k = k WHERE n NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fa05b128 s1 UPDATE m SET k = k WHERE n BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d923a46 s1 UPDATE m SET k = k WHERE n BETWEEN ' ' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 90b5e3e3 s1 UPDATE m SET k = k WHERE n = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c132ca67 s1 UPDATE m SET k = k WHERE n IN ('', 5)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 03958147 s1 UPDATE m SET k = k WHERE n IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 29f4b1f8 s1 UPDATE m SET k = k WHERE n NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c4dd593c s1 UPDATE m SET k = k WHERE n > ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 524a69a6 s1 UPDATE m SET k = k WHERE u BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7525db86 s1 UPDATE m SET k = k WHERE u BETWEEN 0 AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 84869823 s1 UPDATE m SET k = k WHERE u BETWEEN '' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6cf2d064 s1 UPDATE m SET k = k WHERE u NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1d66a907 s1 UPDATE m SET k = k WHERE u BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3017c753 s1 UPDATE m SET k = k WHERE u BETWEEN ' ' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8ee7e3dc s1 UPDATE m SET k = k WHERE u = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9dd6fe1c s1 UPDATE m SET k = k WHERE u IN ('', 5)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a69b88d8 s1 UPDATE m SET k = k WHERE u IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fb139543 s1 UPDATE m SET k = k WHERE u NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1843fe03 s1 UPDATE m SET k = k WHERE u > ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ae2ba716 s1 UPDATE m SET k = k WHERE de BETWEEN '' AND ''
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> a23933b6 s1 UPDATE m SET k = k WHERE de BETWEEN 0 AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5da18a53 s1 UPDATE m SET k = k WHERE de BETWEEN '' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f5ea2b34 s1 UPDATE m SET k = k WHERE de NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 996b89b7 s1 UPDATE m SET k = k WHERE de BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85ecdaa3 s1 UPDATE m SET k = k WHERE de BETWEEN ' ' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5604e94c s1 UPDATE m SET k = k WHERE de = ''
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 5931518c s1 UPDATE m SET k = k WHERE de IN ('', 5)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d8b4c0a8 s1 UPDATE m SET k = k WHERE de IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 29c627b3 s1 UPDATE m SET k = k WHERE de NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 30262433 s1 UPDATE m SET k = k WHERE de > ''
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 4f5d3d7b s1 UPDATE m SET k = k WHERE db BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e7686475 s1 UPDATE m SET k = k WHERE db BETWEEN 0 AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 51d60004 s1 UPDATE m SET k = k WHERE db BETWEEN '' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e7d4a947 s1 UPDATE m SET k = k WHERE db NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e25383bc s1 UPDATE m SET k = k WHERE db BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 930c756a s1 UPDATE m SET k = k WHERE db BETWEEN ' ' AND 9
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c92e24e7 s1 UPDATE m SET k = k WHERE db = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2691bc9b s1 UPDATE m SET k = k WHERE db IN ('', 5)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 99211063 s1 UPDATE m SET k = k WHERE db IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3fd4e83c s1 UPDATE m SET k = k WHERE db NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3446ff50 s1 UPDATE m SET k = k WHERE db > ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 14b502ea s1 UPDATE m SET k = k WHERE y BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 44c8f872 s1 UPDATE m SET k = k WHERE y BETWEEN 0 AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 4f81d5df s1 UPDATE m SET k = k WHERE y BETWEEN '' AND 9
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> cf9c38c8 s1 UPDATE m SET k = k WHERE y NOT BETWEEN '' AND 9
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> ff3c775b s1 UPDATE m SET k = k WHERE y BETWEEN 5 AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 5f8be5f7 s1 UPDATE m SET k = k WHERE y BETWEEN ' ' AND 9
+  error 1292 22007 Truncated incorrect INTEGER value: ' '
+>>> 6b68d820 s1 UPDATE m SET k = k WHERE y = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 984a54b0 s1 UPDATE m SET k = k WHERE y IN ('', 5)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 541759a4 s1 UPDATE m SET k = k WHERE y IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ed0f69a7 s1 UPDATE m SET k = k WHERE y NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 29835437 s1 UPDATE m SET k = k WHERE y > ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9f5469ff s1 UPDATE m SET k = k WHERE v BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 209d3a71 s1 UPDATE m SET k = k WHERE v BETWEEN 0 AND ''
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 81cec880 s1 UPDATE m SET k = k WHERE v BETWEEN '' AND 9
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4a943e5b s1 UPDATE m SET k = k WHERE v NOT BETWEEN '' AND 9
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 783b1f70 s1 UPDATE m SET k = k WHERE v BETWEEN 5 AND ''
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2d8590ae s1 UPDATE m SET k = k WHERE v BETWEEN ' ' AND 9
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 85676b7b s1 UPDATE m SET k = k WHERE v = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6810a07f s1 UPDATE m SET k = k WHERE v IN ('', 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7b50b4cf s1 UPDATE m SET k = k WHERE v IN (NULL, 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 635bb740 s1 UPDATE m SET k = k WHERE v NOT IN (NULL, 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> df894b54 s1 UPDATE m SET k = k WHERE v > ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6e00962a s1 UPDATE m SET k = k WHERE ti BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 12039932 s1 UPDATE m SET k = k WHERE ti BETWEEN 0 AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 6e60fd9f s1 UPDATE m SET k = k WHERE ti BETWEEN '' AND 9
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 8f5b3d08 s1 UPDATE m SET k = k WHERE ti NOT BETWEEN '' AND 9
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 226f111b s1 UPDATE m SET k = k WHERE ti BETWEEN 5 AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> bd2aeb37 s1 UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9
+  error 1292 22007 Truncated incorrect INTEGER value: ' '
+>>> b24d5ee0 s1 UPDATE m SET k = k WHERE ti = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e7059370 s1 UPDATE m SET k = k WHERE ti IN ('', 5)
+  error 1292 22007 Truncated incorrect time value: ''
+>>> becdde64 s1 UPDATE m SET k = k WHERE ti IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e8ddbe7 s1 UPDATE m SET k = k WHERE ti NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7067daf7 s1 UPDATE m SET k = k WHERE ti > ''
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3b8added s1 UPDATE m SET k = k WHERE d BETWEEN '' AND ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 5b09082b s1 UPDATE m SET k = k WHERE d BETWEEN 0 AND ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 663378aa s1 UPDATE m SET k = k WHERE d BETWEEN '' AND 9
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 87d838e5 s1 UPDATE m SET k = k WHERE d NOT BETWEEN '' AND 9
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 275ac582 s1 UPDATE m SET k = k WHERE d BETWEEN 5 AND ''
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> 101ba65c s1 UPDATE m SET k = k WHERE d BETWEEN ' ' AND 9
+  error 1292 22007 Incorrect date value: ' ' for column 'd' at row 1
+>>> 379dbb0d s1 UPDATE m SET k = k WHERE d = ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 7df207bd s1 UPDATE m SET k = k WHERE d IN ('', 5)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> c6f78b95 s1 UPDATE m SET k = k WHERE d IN (NULL, 2)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 55898146 s1 UPDATE m SET k = k WHERE d NOT IN (NULL, 2)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 8b8cac52 s1 UPDATE m SET k = k WHERE d > ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 98eff5c0 s1 UPDATE me SET k = k WHERE n BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cd3ac57c s1 UPDATE me SET k = k WHERE n BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6b0a7141 s1 UPDATE me SET k = k WHERE n BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e748de82 s1 UPDATE me SET k = k WHERE n NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1af88c35 s1 UPDATE me SET k = k WHERE n BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bcf8e895 s1 UPDATE me SET k = k WHERE n BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 202763fa s1 UPDATE me SET k = k WHERE n = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> db75e36e s1 UPDATE me SET k = k WHERE n IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 11a0a602 s1 UPDATE me SET k = k WHERE n IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ca0d6dd s1 UPDATE me SET k = k WHERE n NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7d9bfb55 s1 UPDATE me SET k = k WHERE n > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dbfa1e95 s1 UPDATE me SET k = k WHERE u BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d33b2aa3 s1 UPDATE me SET k = k WHERE u BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d6b04032 s1 UPDATE me SET k = k WHERE u BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7243840d s1 UPDATE me SET k = k WHERE u NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b98400fa s1 UPDATE me SET k = k WHERE u BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bd9a0bd4 s1 UPDATE me SET k = k WHERE u BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 60972cb5 s1 UPDATE me SET k = k WHERE u = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d4dc0ee5 s1 UPDATE me SET k = k WHERE u IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3a99ee2d s1 UPDATE me SET k = k WHERE u IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8008b83e s1 UPDATE me SET k = k WHERE u NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9a801bda s1 UPDATE me SET k = k WHERE u > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 82771f0b s1 UPDATE me SET k = k WHERE de BETWEEN '' AND ''
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 03741f85 s1 UPDATE me SET k = k WHERE de BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 69553694 s1 UPDATE me SET k = k WHERE de BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9d1e15f7 s1 UPDATE me SET k = k WHERE de NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b451b28c s1 UPDATE me SET k = k WHERE de BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 99fca99a s1 UPDATE me SET k = k WHERE de BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dbb08577 s1 UPDATE me SET k = k WHERE de = ''
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 992f36eb s1 UPDATE me SET k = k WHERE de IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 92942313 s1 UPDATE me SET k = k WHERE de IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0e13908c s1 UPDATE me SET k = k WHERE de NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1d960960 s1 UPDATE me SET k = k WHERE de > ''
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 93536ae6 s1 UPDATE me SET k = k WHERE db BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 35dae746 s1 UPDATE me SET k = k WHERE db BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4c4f59e3 s1 UPDATE me SET k = k WHERE db BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 988c88a4 s1 UPDATE me SET k = k WHERE db NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3f7ad5c7 s1 UPDATE me SET k = k WHERE db BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6ccd5693 s1 UPDATE me SET k = k WHERE db BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4f42439c s1 UPDATE me SET k = k WHERE db = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 45211cdc s1 UPDATE me SET k = k WHERE db IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3aabed98 s1 UPDATE me SET k = k WHERE db IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 70e8f483 s1 UPDATE me SET k = k WHERE db NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d89e5dc3 s1 UPDATE me SET k = k WHERE db > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8a697d59 s1 UPDATE me SET k = k WHERE y BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f32d369f s1 UPDATE me SET k = k WHERE y BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 83664dde s1 UPDATE me SET k = k WHERE y BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4275ac41 s1 UPDATE me SET k = k WHERE y NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6b56bf7e s1 UPDATE me SET k = k WHERE y BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0caef68 s1 UPDATE me SET k = k WHERE y BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 959b6769 s1 UPDATE me SET k = k WHERE y = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c55f3eb9 s1 UPDATE me SET k = k WHERE y IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a0812d89 s1 UPDATE me SET k = k WHERE y IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79fe3102 s1 UPDATE me SET k = k WHERE y NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c3375dce s1 UPDATE me SET k = k WHERE y > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 49a60848 s1 UPDATE me SET k = k WHERE v BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ddf852b4 s1 UPDATE me SET k = k WHERE v BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4aa894c9 s1 UPDATE me SET k = k WHERE v BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0aca116a s1 UPDATE me SET k = k WHERE v NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b81136ed s1 UPDATE me SET k = k WHERE v BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 294b042d s1 UPDATE me SET k = k WHERE v BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 09426e42 s1 UPDATE me SET k = k WHERE v = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7e75fcb6 s1 UPDATE me SET k = k WHERE v IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7372567a s1 UPDATE me SET k = k WHERE v IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4f66ac55 s1 UPDATE me SET k = k WHERE v NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 509784fd s1 UPDATE me SET k = k WHERE v > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e86eb507 s1 UPDATE me SET k = k WHERE ti BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e44871c9 s1 UPDATE me SET k = k WHERE ti BETWEEN 0 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d31e1d68 s1 UPDATE me SET k = k WHERE ti BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e9da64c3 s1 UPDATE me SET k = k WHERE ti NOT BETWEEN '' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 92d51f28 s1 UPDATE me SET k = k WHERE ti BETWEEN 5 AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1c1c6446 s1 UPDATE me SET k = k WHERE ti BETWEEN ' ' AND 9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b5beb1e3 s1 UPDATE me SET k = k WHERE ti = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ab852867 s1 UPDATE me SET k = k WHERE ti IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1c2a0f47 s1 UPDATE me SET k = k WHERE ti IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c2c41ff8 s1 UPDATE me SET k = k WHERE ti NOT IN (NULL, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e9e6273c s1 UPDATE me SET k = k WHERE ti > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e393258e s1 UPDATE me SET k = k WHERE d BETWEEN '' AND ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 36ff16de s1 UPDATE me SET k = k WHERE d BETWEEN 0 AND ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 086e316b s1 UPDATE me SET k = k WHERE d BETWEEN '' AND 9
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 6843becc s1 UPDATE me SET k = k WHERE d NOT BETWEEN '' AND 9
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> d92f017f s1 UPDATE me SET k = k WHERE d BETWEEN 5 AND ''
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> 191715eb s1 UPDATE me SET k = k WHERE d BETWEEN ' ' AND 9
+  error 1292 22007 Incorrect date value: ' ' for column 'd' at row 1
+>>> 8f0b54c4 s1 UPDATE me SET k = k WHERE d = ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> f74f2664 s1 UPDATE me SET k = k WHERE d IN ('', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 957d8cb0 s1 UPDATE me SET k = k WHERE d IN (NULL, 2)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 58198a9b s1 UPDATE me SET k = k WHERE d NOT IN (NULL, 2)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> fdd1c5eb s1 UPDATE me SET k = k WHERE d > ''
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> e9949a46 s1 UPDATE m SET k = k WHERE d IN ('x', 2)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 887c49a7 s1 UPDATE m SET k = k WHERE d NOT IN ('x', 2)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> f40b77be s1 UPDATE m SET k = k WHERE d IN (2, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 9f1d0174 s1 UPDATE m SET k = k WHERE d IN ('x', '2024-01-01')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b34d6073 s1 UPDATE m SET k = k WHERE ti = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f106a4ed s1 UPDATE m SET k = k WHERE ti <> ''
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 67852db0 s1 UPDATE m SET k = k WHERE ti <=> ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6f67d964 s1 UPDATE m SET k = k WHERE ti > ''
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 45d98dce s1 UPDATE m SET k = k WHERE ti IN ('', '10:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0fcda67e s1 UPDATE m SET k = k WHERE ti NOT IN (0, '2024-01-01')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 77c729db s1 UPDATE m SET k = k WHERE ti IN ('2024-01-01', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 889273d4 s1 UPDATE m SET k = k WHERE ti IN ('x', '10:00:00')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> f465dc68 s1 UPDATE m SET k = k WHERE u BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> fbfaa4cd s1 UPDATE m SET k = k WHERE n NOT IN (0, '2024-01-01')
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 8ba7da0c s1 UPDATE m SET k = k WHERE db IN ('x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 54e1427a s1 UPDATE m SET k = k WHERE id = 9 AND d IN ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b7a518bd s1 UPDATE m SET k = k WHERE id = 0x32
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 01c6bf02 s1 UPDATE m SET k = k WHERE id = 0x32 OR id = x'31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5aa675ba s1 UPDATE m SET k = k WHERE id IN (0x31, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e40eff6e s1 UPDATE m SET k = k WHERE n >= 0b110010
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb61cf19 s1 UPDATE me SET k = k WHERE d IN ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 22187494 s1 UPDATE me SET k = k WHERE d NOT IN ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b6944395 s1 UPDATE me SET k = k WHERE d IN (2, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a4971e35 s1 UPDATE me SET k = k WHERE d IN ('x', '2024-01-01')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> b4beb050 s1 UPDATE me SET k = k WHERE ti = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0c171d8 s1 UPDATE me SET k = k WHERE ti <> ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3e3f677b s1 UPDATE me SET k = k WHERE ti <=> ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eae628cf s1 UPDATE me SET k = k WHERE ti > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6c52e5ef s1 UPDATE me SET k = k WHERE ti IN ('', '10:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5689d2cd s1 UPDATE me SET k = k WHERE ti NOT IN (0, '2024-01-01')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 11c5f62c s1 UPDATE me SET k = k WHERE ti IN ('2024-01-01', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7acbd6d7 s1 UPDATE me SET k = k WHERE ti IN ('x', '10:00:00')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 218b49d7 s1 UPDATE me SET k = k WHERE u BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> fe6d3e34 s1 UPDATE me SET k = k WHERE n NOT IN (0, '2024-01-01')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f434c011 s1 UPDATE me SET k = k WHERE db IN ('x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> eee183f7 s1 UPDATE me SET k = k WHERE id = 9 AND d IN ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1f08c766 s1 UPDATE me SET k = k WHERE id = 0x32
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65deb09d s1 UPDATE me SET k = k WHERE id = 0x32 OR id = x'31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2a2a9411 s1 UPDATE me SET k = k WHERE id IN (0x31, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 46ece895 s1 UPDATE me SET k = k WHERE n >= 0b110010
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d4ddb2a2 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> be2ef362 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 820a7815 s1 UPDATE m SET k = k WHERE IFNULL(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7691e9a5 s1 UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e85fed0e s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a0e0e1de s1 UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 327ca501 s1 UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0d734f49 s1 UPDATE m SET k = k WHERE NULLIF(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 3f5955ea s1 UPDATE m SET k = k WHERE GREATEST(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 430a6f95 s1 UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> f3492606 s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(n, ?) = n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 394d8bde s1 UPDATE m SET k = k WHERE id = 9 AND CASE n WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> efceda48 s1 UPDATE m SET n = COALESCE(n, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f8eb67a7 s1 UPDATE m SET n = IF(1, n, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0922c13e s1 UPDATE m SET k = k WHERE COALESCE(y, ?) = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6a102fa1 s1 UPDATE m SET k = k WHERE COALESCE(y, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c39ae701 s1 UPDATE m SET k = k WHERE IFNULL(y, ?) = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 94d858d1 s1 UPDATE m SET k = k WHERE IF(id > 0, y, ?) = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7667093c s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN y ELSE ? END = y
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bd33a023 s1 UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> a0b88c42 s1 UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0ef8dc95 s1 UPDATE m SET k = k WHERE NULLIF(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2f1148a6 s1 UPDATE m SET k = k WHERE GREATEST(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> ab9b0712 s1 UPDATE m SET k = k WHERE LEAST(y, ?) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 9dc041b2 s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(y, ?) = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d3d7d6f5 s1 UPDATE m SET k = k WHERE id = 9 AND CASE y WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 62115a66 s1 UPDATE m SET y = COALESCE(y, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 14844c63 s1 UPDATE m SET y = IF(1, y, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 75ff47de s1 UPDATE m SET k = k WHERE COALESCE(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1cd6a0bc s1 UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4673e421 s1 UPDATE m SET k = k WHERE IFNULL(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b476bc71 s1 UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 152c023a s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3b51bf10 s1 UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 363e943f s1 UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> a3a9f935 s1 UPDATE m SET k = k WHERE NULLIF(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> f1ac7b46 s1 UPDATE m SET k = k WHERE GREATEST(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 41596ceb s1 UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> b5d84cb2 s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(d, ?) = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d1603650 s1 UPDATE m SET k = k WHERE id = 9 AND CASE d WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4cda1960 s1 UPDATE m SET d = COALESCE(d, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 78055603 s1 UPDATE m SET d = IF(1, d, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fc534c2a s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 34168a1b s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f46dcd81 s1 UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> adb4fe91 s1 UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 904ddc22 s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 70206df3 s1 UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> bce4e72e s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> cd2dc525 s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 980e4532 s1 UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 43927fb8 s1 UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> a465ec1e s1 UPDATE m SET k = k WHERE id = 9 AND COALESCE(ti, ?) = ti
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8125a0c5 s1 UPDATE m SET k = k WHERE id = 9 AND CASE ti WHEN ? THEN 1 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0d156e0 s1 UPDATE m SET ti = COALESCE(ti, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> aca35463 s1 UPDATE m SET ti = IF(1, ti, ?)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9ae50bb4 s1 UPDATE m SET k = k WHERE COALESCE(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 532ccfe6 s1 UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 20c5c16d s1 UPDATE m SET k = k WHERE IFNULL(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 74280a7d s1 UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7577ef20 s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 33d31aca s1 UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> debb4c37 s1 UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5d03eb71 s1 UPDATE m SET k = k WHERE NULLIF(d, ?) = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9e5aebfc s1 UPDATE m SET k = k WHERE GREATEST(d, ?) = d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0891ceb3 s1 UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6a0604c3 s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ca8deb6c s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 364c75be s1 UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ebaf1d8e s1 UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 84d2ac5b s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b747c704 s1 UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9c77d6af s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2571b50a s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a87ff52b s1 UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 281c6cf5 s1 UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ad1dbf01 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5c082d41 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1127f436 s1 UPDATE m SET k = k WHERE IFNULL(n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b5e34c06 s1 UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e8b91f85 s1 UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 081d2bd5 s1 UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 82fc17da s1 UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 61d62352 s1 UPDATE m SET k = k WHERE NULLIF(n, ?) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 817ca279 s1 UPDATE m SET k = k WHERE GREATEST(n, ?) = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af1e3fb6 s1 UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c634bf5b s1 INSERT INTO m (id, k) VALUES (3, 0)
+  ok 1
+>>> d5ddb435 s1 UPDATE m SET k = k WHERE COALESCE(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 4eee3c6d s1 UPDATE m SET k = k WHERE IFNULL(n, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 621b5732 s1 UPDATE m SET k = k WHERE IF(id < 3, n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 22f833cb s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN n ELSE ? END = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> c0481e02 s1 UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 317ca36e s1 UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 4059577d s1 UPDATE m SET k = k WHERE GREATEST(n, ?) = n
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 73a6240d s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(n, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5015d706 s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(n, ?) = n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 91448cbb s1 UPDATE m SET n = COALESCE(n, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f0cedbdb s1 UPDATE m SET n = COALESCE(n, ?)
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0a22c2d1 s1 UPDATE m SET k = k WHERE COALESCE(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 7cee12b6 s1 UPDATE m SET k = k WHERE IFNULL(y, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> e9087a4e s1 UPDATE m SET k = k WHERE IF(id < 3, y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 71210d39 s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN y ELSE ? END = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2cf2cbf1 s1 UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 END
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> a1b88dd5 s1 UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 30114a39 s1 UPDATE m SET k = k WHERE GREATEST(y, ?) = y
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> c95006d6 s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(y, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fa8cf2b2 s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(y, ?) = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 433423e9 s1 UPDATE m SET y = COALESCE(y, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 63115bf9 s1 UPDATE m SET y = COALESCE(y, ?)
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 76ff4971 s1 UPDATE m SET k = k WHERE COALESCE(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 05cfd50b s1 UPDATE m SET k = k WHERE IFNULL(d, ?) IS NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 0d9316ee s1 UPDATE m SET k = k WHERE IF(id < 3, d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> ee1659db s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN d ELSE ? END = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 271a0384 s1 UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 END
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 353e92ac s1 UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> f2ac7cd9 s1 UPDATE m SET k = k WHERE GREATEST(d, ?) = d
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> d90facab s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(d, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 12a4fdb2 s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(d, ?) = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b53c3273 s1 UPDATE m SET d = COALESCE(d, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4dda1af3 s1 UPDATE m SET d = COALESCE(d, ?)
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> fd534dbd s1 UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> cb3fa2d2 s1 UPDATE m SET k = k WHERE IFNULL(ti, ?) IS NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 1c4a14ba s1 UPDATE m SET k = k WHERE IF(id < 3, ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 0852ae7f s1 UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN ti ELSE ? END = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 1669cb21 s1 UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 END
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> bde4e8c1 s1 UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 990e46c5 s1 UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> f13bd072 s1 UPDATE m SET k = k WHERE id = 9 AND NULLIF(ti, ?) IS NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a2b4851e s1 UPDATE m SET k = k WHERE id = 9 AND GREATEST(ti, ?) = ti
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4ec11af3 s1 UPDATE m SET ti = COALESCE(ti, ?) WHERE id < 3
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b1d15873 s1 UPDATE m SET ti = COALESCE(ti, ?)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> d144a7ba s1 DROP TABLE t, e, c, ce, m, me
+  ok 0

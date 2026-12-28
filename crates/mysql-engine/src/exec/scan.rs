@@ -236,7 +236,6 @@ impl ScanCursor {
 
     /// Rows one at a time: none is locked that nobody asks for.
     async fn locked(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
-        let lock = self.lock.expect("a locking scan");
         let mut out = Vec::new();
         let mut bytes = 0;
         while out.len() < BATCH.min(self.enough) && bytes < super::BATCH_BYTES {
@@ -253,11 +252,9 @@ impl ScanCursor {
             } else {
                 // The entry is locked, and then its row, whatever the index has.
                 let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
-                let found = cx.tx.get_locked(&self.rows.indexes[0].span, &key, mode(lock), on_locked(lock));
-                match cx.killer.guard(std::pin::pin!(found)).await?.map_err(from_store)? {
-                    Some(stored) => self.fill(&stored, &mut row, cx)?,
-                    None => continue,
-                }
+                let found = cx.killer.guard(std::pin::pin!(c.lock_row(&self.rows.indexes[0].span, &key))).await?;
+                let Some(stored) = found.map_err(from_store)? else { continue };
+                self.fill(&stored, &mut row, cx)?;
                 row_key = key.into();
             }
             if let Some(slot) = self.scan.key_slot {

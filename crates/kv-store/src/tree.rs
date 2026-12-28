@@ -345,10 +345,10 @@ impl Tree {
     }
 
     /// Rows and bytes from `from` to `to`, by the indexes.
-    pub async fn estimate(&self, from: &Bytes, to: &Bytes) -> Result<(u64, u64)> {
+    pub async fn estimate(&self, from: &Bytes, to: &Bytes, most: usize) -> Result<(u64, u64)> {
         let (mut rows, mut bytes) = (0, 0);
         for m in std::iter::once(&self.mem).chain(self.frozen.iter().map(|f| &f.mem)) {
-            let (r, b) = m.estimate(from, to);
+            let (r, b) = m.estimate(from, to, most);
             rows += r;
             bytes += b;
         }

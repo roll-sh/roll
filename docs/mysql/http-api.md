@@ -153,8 +153,9 @@ interface Usage {                    // as roll sqlite's
   rows_written: number;
   commits: number;                   // transactions that wrote
   wakes: number;                     // times it was opened from object storage
+  work_ms: number;                   // working time. **Not counted yet: always 0**, here and in `by_day`. (roll sqlite's is.)
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
-  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
+  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
   // What the account that pays for it has of roll mysql, and may have. null: nothing limits it. Its data as it is now, without history.
   account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
@@ -251,6 +252,8 @@ What limits a connection:
 - A client that falls silent in the middle of a packet is let go after `net_read_timeout`: 30 seconds unless set.
   One that goes on sending, however slowly, has two minutes (`net_read_timeout` if that is more), and a second more
   for every 16 KB.
+- When a client closes its connection, or only its sending half, the statement it runs usually ends within a second and is
+  rolled back.
 - A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer
   may take a few minutes, or `net_write_timeout` if that is less. A client that is there and reads slowly has all of

@@ -7,12 +7,14 @@ use super::machines::Task;
 use super::{SIZES, store};
 use crate::api::Body;
 use crate::github::bindings;
+use crate::model::Owner;
 use crate::{Caller, Code, Error, Result};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,7 +23,8 @@ type S = State<Arc<Code>>;
 pub fn routes(code: &Arc<Code>) -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/owners/{owner}/ci/actions", get(show).put(set))
-        .route("/v1/code/repos/{owner}/{repo}/ci/actions", get(of_repo).post(move_repo))
+        .route("/v1/code/owners/{owner}/ci/actions/repos", get(repos))
+        .route("/v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}", post(move_repo))
         .route("/v1/code/ci/actions/machines/{machine}/task", post(task))
         .route("/v1/code/ci/actions/machines/{machine}/done", post(done))
         .merge(super::cache::routes(code))
@@ -124,7 +127,7 @@ async fn set(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b):
     view(&code, &o.id).await.map(Json)
 }
 
-fn by(caller: &Caller) -> String {
+pub(super) fn by(caller: &Caller) -> String {
     caller.identity().unwrap_or_else(|| "someone".into())
 }
 
@@ -143,17 +146,31 @@ pub(super) fn turn_on(code: &Code, owner_id: &str, b: &bindings::Binding, caller
     Ok(())
 }
 
-/// `GET /v1/code/repos/{owner}/{repo}/ci/actions`: which of its GitHub Actions jobs can run on roll, and
-/// what's still needed for it.
-async fn of_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
-    let r = code.writable(&caller, &owner, &repo)?;
-    code.actions_of_repo(&r, &caller).await.map(Json)
+#[derive(Deserialize)]
+struct Find {
+    q: Option<String>,
 }
 
-/// `POST /v1/code/repos/{owner}/{repo}/ci/actions`: the pull request that moves them, and the switch.
-async fn move_repo(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
-    let r = code.writable(&caller, &owner, &repo)?;
-    code.move_actions(&r, &caller).await.map(Json)
+/// The owner, for someone who may bring its GitHub repositories to roll: never an agent's token.
+fn mover(code: &Code, caller: &Caller, owner: &str) -> Result<Owner> {
+    let o = bindings::readable(code, caller, owner)?;
+    if !bindings::may_import(caller, &o.id) {
+        return Err(Error::Forbidden(format!("not allowed to change how {}'s repositories run their jobs", o.name)));
+    }
+    Ok(o)
+}
+
+/// `GET /v1/code/owners/{owner}/ci/actions/repos?q=`: which GitHub Actions jobs of its repositories on GitHub
+/// can run on roll, and what's still needed for it.
+async fn repos(State(code): S, caller: Caller, Path(owner): Path<String>, Query(find): Query<Find>) -> Result<Json<Value>> {
+    let o = mover(&code, &caller, &owner)?;
+    code.actions_repos(&o, &caller, find.q.as_deref()).await.map(Json)
+}
+
+/// `POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}`: the pull request that moves one's, and the switch.
+async fn move_repo(State(code): S, caller: Caller, Path((owner, account, repo)): Path<(String, String, String)>) -> Result<Json<Value>> {
+    let o = mover(&code, &caller, &owner)?;
+    code.move_actions(&o, &caller, &account, &repo).await.map(Json)
 }
 
 // ── a machine's own calls ──

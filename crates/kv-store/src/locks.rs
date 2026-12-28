@@ -74,8 +74,7 @@ impl Ask {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// `new`: the transaction held nothing there before. Only then may it let go again: InnoDB
-    /// keeps a lock that made a weaker one stronger.
+    /// `new`: the transaction held nothing there before.
     Granted { new: bool },
     Deadlock,
     /// The database is gone.
@@ -98,7 +97,8 @@ pub enum Answer {
 
 #[derive(Default)]
 struct Row {
-    holders: SmallVec<[(TxId, LockMode); 1]>,
+    /// And how many of its reads asked for it and haven't let go ([`Locks::unlock`]).
+    holders: SmallVec<[(TxId, LockMode, u32); 1]>,
     writer: Option<TxId>,
     queue: VecDeque<u64>,
 }
@@ -430,6 +430,9 @@ impl Locks {
                 if *write || (gap.is_none() && own < Some(*mode)) {
                     self.hold(tx, key, *mode, *write);
                 }
+                if let Some(h) = self.rows.get_mut(key).and_then(|r| r.holders.iter_mut().find(|h| h.0 == tx)) {
+                    h.2 = h.2.saturating_add(1);
+                }
                 own.is_none()
             }
         }
@@ -446,7 +449,7 @@ impl Locks {
             o.changes += 1;
         }
         let Some(h) = row.holders.iter_mut().find(|h| h.0 == tx) else {
-            row.holders.push((tx, mode));
+            row.holders.push((tx, mode, u32::from(write)));
             o.rows.push(key.clone());
             self.held += row_bytes(key);
             return true;
@@ -501,9 +504,13 @@ impl Locks {
         self.rows.get(key).is_some_and(|r| r.holders.iter().any(|h| h.0 != tx))
     }
 
-    /// Let go of a row that was newly locked, unless it was changed since.
+    /// A read that was given this row's lock doesn't want it. It goes, unless another read does: an earlier one, or a
+    /// subquery of the condition that the row didn't fit. Nor does it go if the row was changed.
     pub fn unlock(&mut self, tx: TxId, key: &Bytes) {
-        if self.rows.get(key).is_some_and(|r| r.writer != Some(tx)) {
+        let Some(r) = self.rows.get_mut(key) else { return };
+        let Some(h) = r.holders.iter_mut().find(|h| h.0 == tx) else { return };
+        h.2 = h.2.saturating_sub(1);
+        if h.2 == 0 && r.writer != Some(tx) {
             self.let_go(tx, key);
         }
     }

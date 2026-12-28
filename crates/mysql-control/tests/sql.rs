@@ -8,6 +8,10 @@ use common::Shared;
 use mysql_async::prelude::Queryable;
 use serde_json::{Value, json};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 fn code(e: mysql_async::Error) -> u16 {
     match e {
         mysql_async::Error::Server(e) => e.code,

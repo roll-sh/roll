@@ -1,0 +1,96 @@
+-- How many rows there are without the LIMIT, wherever a statement may ask for it.
+CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, KEY (g));
+INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50), (6, 3, NULL);
+-- unasked
+PREPARE s FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id > ? ORDER BY id LIMIT ?';
+SET @a = 1, @l = 2;
+-- unasked
+EXECUTE s USING @a, @l;
+SELECT FOUND_ROWS();
+SET @a = 4;
+-- unasked
+EXECUTE s USING @a, @l;
+SELECT FOUND_ROWS();
+SET @a = 9;
+-- unasked
+EXECUTE s USING @a, @l;
+SELECT FOUND_ROWS();
+SET @a = 0, @l = 0;
+-- unasked
+EXECUTE s USING @a, @l;
+SELECT FOUND_ROWS();
+-- What the statement warns of, when it is prepared and when it runs.
+PREPARE s FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id > ? ORDER BY id LIMIT ?';
+SET @l = 1;
+EXECUTE s USING @a, @l;
+SELECT FOUND_ROWS();
+-- unasked
+PREPARE o FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT ?, ?';
+SET @o = 4, @l = 5;
+-- unasked
+EXECUTE o USING @o, @l;
+SELECT FOUND_ROWS();
+SET @o = 40;
+-- unasked
+EXECUTE o USING @o, @l;
+SELECT FOUND_ROWS();
+-- unasked
+PREPARE w FROM 'SELECT SQL_CALC_FOUND_ROWS DISTINCT g FROM t ORDER BY g LIMIT 1';
+-- unasked
+EXECUTE w;
+SELECT FOUND_ROWS();
+-- unasked
+PREPARE w FROM 'SELECT SQL_CALC_FOUND_ROWS g, COUNT(*) FROM t GROUP BY g HAVING COUNT(*) > 1 ORDER BY g LIMIT 1';
+-- unasked
+EXECUTE w;
+SELECT FOUND_ROWS();
+-- unasked
+PREPARE w FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id';
+-- unasked
+EXECUTE w;
+SELECT FOUND_ROWS();
+SET sql_select_limit = 2;
+-- unasked
+EXECUTE w;
+SELECT FOUND_ROWS();
+SET sql_select_limit = DEFAULT;
+-- One without the option after one with it.
+-- unasked
+PREPARE p FROM 'SELECT id FROM t ORDER BY id LIMIT 3';
+-- unasked
+EXECUTE p;
+SELECT FOUND_ROWS();
+-- Not prepared, elsewhere than at the beginning.
+SELECT * FROM (SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2) x ORDER BY id;
+SELECT FOUND_ROWS();
+SELECT id FROM t WHERE id IN (SELECT SQL_CALC_FOUND_ROWS g FROM t) ORDER BY id;
+SELECT FOUND_ROWS();
+SELECT (SELECT SQL_CALC_FOUND_ROWS MAX(id) FROM t) AS m;
+SELECT SQL_CALC_FOUND_ROWS 'a' AS a FROM t WHERE id < 3 UNION ALL SELECT 'a' FROM t LIMIT 2;
+SELECT FOUND_ROWS();
+SELECT id FROM t WHERE id < 3 UNION ALL SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2;
+(SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2);
+SELECT FOUND_ROWS();
+WITH c AS (SELECT id FROM t) SELECT SQL_CALC_FOUND_ROWS id + 0 AS a FROM c ORDER BY a LIMIT 2;
+SELECT FOUND_ROWS();
+WITH c AS (SELECT SQL_CALC_FOUND_ROWS id FROM t) SELECT id FROM c ORDER BY id LIMIT 2;
+SELECT FOUND_ROWS();
+SELECT SQL_CALC_FOUND_ROWS id INTO @x FROM t ORDER BY id LIMIT 1;
+SELECT FOUND_ROWS(), @x;
+SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1 FOR UPDATE;
+SELECT FOUND_ROWS();
+SET @y = (SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1);
+SELECT FOUND_ROWS(), @y;
+UPDATE t SET n = 1 WHERE id = (SELECT SQL_CALC_FOUND_ROWS id FROM t x ORDER BY id LIMIT 1);
+SELECT FOUND_ROWS();
+DELETE FROM t WHERE id IN (SELECT SQL_CALC_FOUND_ROWS id FROM t x);
+TABLE t ORDER BY id LIMIT 1;
+SELECT FOUND_ROWS();
+-- What is old in a text is said when it is prepared, and what a value warns of when it runs.
+PREPARE s FROM 'SELECT FOUND_ROWS()';
+EXECUTE s;
+PREPARE s FROM '  /* a note */ SELECT BINARY ''a'' AS b';
+PREPARE s FROM 'SELECT @z := 1';
+EXECUTE s;
+PREPARE s FROM 'SELECT 1 + ''1x'' AS b';
+EXECUTE s;

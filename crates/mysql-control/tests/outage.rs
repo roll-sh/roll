@@ -13,6 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const SECRET: &str = "mysql outage test secret";
 
 async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Arc<Node>, Arc<Cluster>) {
@@ -24,7 +28,7 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Arc<
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
-    handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+    handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
     let internal = mysql_control::api::router(node.mysql.clone())
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
         .merge(router(Signer::new(SECRET).unwrap(), handlers))

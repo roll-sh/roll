@@ -31,6 +31,10 @@ use tenant_control::Engine as _;
 use tokio::runtime::Runtime;
 use tokio::time::{sleep, timeout};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const SECRET: &str = "mysql nodes test secret";
 const MS: Duration = Duration::from_millis(1);
 /// What statements and transactions get when their database moves: as on a real node, more than is
@@ -70,7 +74,7 @@ impl World {
             let options = StoreOptions { memtable_bytes: 32 << 10, ..Default::default() };
             let node = w.shared.node_on(&node_name, Some(cluster.clone()), objects, options, GRACE).await;
             let handlers = Handlers::default();
-            handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+            handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
             let internal = mysql_control::api::router(node.mysql.clone())
                 .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
                 .merge(router(Signer::new(SECRET).unwrap(), handlers));
@@ -161,12 +165,29 @@ fn code(e: &Error) -> Option<u16> {
 
 // -- one thing at a time
 
+/// Run what a test begins with, until all of it is done: the machine may stand still, and object storage refuse
+/// something. (So it must be fit to run twice.)
+async fn set_up(m: &Machine, url: &str, all: &[&str]) {
+    let began = Instant::now();
+    loop {
+        let r = async {
+            let mut c = m.node.connect(url).await?;
+            for sql in all {
+                c.query_drop(*sql).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let Err(e) = r.await else { return };
+        assert!(began.elapsed() < MS * 40_000, "{e}");
+        sleep(MS * 50).await;
+    }
+}
+
 async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
     let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
     let all = vec![w.start("node-a").await, w.start("node-b").await];
     let (id, url) = all[0].create("d").await;
-    let mut c = all[0].node.connect(&url).await.unwrap();
-    c.query_drop("CREATE TABLE t (a INT PRIMARY KEY)").await.unwrap();
+    set_up(&all[0], &url, &["CREATE TABLE IF NOT EXISTS t (a INT PRIMARY KEY)"]).await;
     (w, all, id, url)
 }
 
@@ -339,6 +360,8 @@ async fn a_sleeping_database_needs_no_lease() {
 
 const KEYS: u32 = 6;
 const EACH: i64 = 100;
+/// Commits of each database that a storm waits for.
+const ENOUGH: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -629,16 +652,9 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
     for (n, m) in all.iter().enumerate() {
         let (id, url) = m.create(&format!("d{n}")).await;
         let db = Arc::new(Database { id, url, ids: AtomicU64::new(1), txns: Mutex::default(), reads: Mutex::default(), slow: Mutex::default() });
-        let mut c = Client { brief: false, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let rows: Vec<String> = (0..KEYS).map(|k| format!("({k}, 0, {EACH})")).collect();
-        for sql in ["CREATE TABLE IF NOT EXISTS acc (k INT PRIMARY KEY, v BIGINT NOT NULL, m BIGINT NOT NULL)".into(), "CREATE TABLE IF NOT EXISTS done (id BIGINT PRIMARY KEY)".into(), format!("REPLACE INTO acc VALUES {}", rows.join(", "))] {
-            // (Object storage may refuse something: that's told, and tried again.)
-            let mut tries = 0;
-            while let Err(e) = c.query_drop(&sql).await {
-                tries += 1;
-                assert!(tries < 5, "{sql}: {e}");
-            }
-        }
+        let rows = format!("REPLACE INTO acc VALUES {}", rows.join(", "));
+        set_up(m, &db.url, &["CREATE TABLE IF NOT EXISTS acc (k INT PRIMARY KEY, v BIGINT NOT NULL, m BIGINT NOT NULL)", "CREATE TABLE IF NOT EXISTS done (id BIGINT PRIMARY KEY)", &rows]).await;
         dbs.push(db);
     }
     let over = Arc::new(AtomicBool::new(false));
@@ -647,7 +663,9 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
     let mut happened = Vec::new();
     let (kinds, mut first) = (first, first.to_vec());
-    while began.elapsed() < length || !first.is_empty() {
+    // On a machine that stands still, until enough was stored for this to mean something.
+    let enough = || dbs.iter().all(|db| db.txns.lock().unwrap().iter().filter(|t| matches!(t.end, End::Stored(_))).count() >= ENOUGH);
+    while began.elapsed() < length || !first.is_empty() || (!enough() && began.elapsed() < length + MS * 60_000) {
         sleep(MS * rng.gen_range(300..1200)).await;
         let what = if first.is_empty() { kinds[rng.gen_range(0..kinds.len())] } else { first.remove(rng.gen_range(0..first.len())) };
         let at = rng.gen_range(0..all.len());
@@ -721,7 +739,7 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
         for (at, long, what) in db.slow.lock().unwrap().iter() {
             eprintln!("  at {:.1} s, {:.1} s: {what}", at.duration_since(began).as_secs_f64(), long.as_secs_f64());
         }
-        few |= stored < 5;
+        few |= stored < ENOUGH;
         wrong.extend(check(&txns, &reads, &done, &last).into_iter().map(|e| format!("{}: {e}", db.id)));
     }
     eprintln!("seed {seed}: nodes {did:?}; {} things wrong", wrong.len());
@@ -853,31 +871,49 @@ async fn a_client_of_a_node_that_stands_still_is_told() {
 /// free soon. (No connection breaks, so nothing but the list of members tells the owner.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn who_came_by_a_node_that_stands_still_leaves_no_locks() {
-    let (_w, all, id, url) = pair("mysql_stale_locks").await;
-    let at = owner(&all, &id).await;
-    let (owner, entry) = (&all[at], &all[1 - at]);
-    let (mut old, mut asleep) = (entry.node.connect(&url).await.unwrap(), entry.node.connect(&url).await.unwrap());
-    old.query_drop("BEGIN").await.unwrap();
-    old.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
-    asleep.query_drop("DO 1").await.unwrap();
+    for n in 0..5 {
+        let (_w, all, id, url) = pair(&format!("mysql_stale_locks_{n}")).await;
+        let at = owner(&all, &id).await;
+        let (owner, entry) = (&all[at], &all[1 - at]);
+        let stay = owner.cluster.tenure(&lease(&id));
+        let r = locks_of_a_node_that_stands_still(owner, entry, &url).await;
+        if stay.is_some() && owner.cluster.tenure(&lease(&id)) == stay {
+            return r.unwrap();
+        }
+        // The machine stood still, and the owner lost the database itself: that says nothing about the other node.
+        eprintln!("STALE: try {n}: the owner's own lease ran out, and {r:?}");
+    }
+    panic!("the owner never keeps its database for as long as this takes");
+}
+
+async fn locks_of_a_node_that_stands_still(owner: &Machine, entry: &Machine, url: &str) -> Result<(), String> {
+    let said = |e: Error| e.to_string();
+    let (mut old, mut asleep) = (entry.node.connect(url).await.map_err(said)?, entry.node.connect(url).await.map_err(said)?);
+    old.query_drop("BEGIN").await.map_err(said)?;
+    old.query_drop("INSERT INTO t VALUES (1)").await.map_err(said)?;
+    asleep.query_drop("DO 1").await.map_err(said)?;
     // One that came straight to the owner stays.
-    let mut stays = owner.node.connect(&url).await.unwrap();
-    stays.query_drop("SET @x = 7").await.unwrap();
+    let mut stays = owner.node.connect(url).await.map_err(said)?;
+    stays.query_drop("SET @x = 7").await.map_err(said)?;
     let listed = "SELECT COUNT(*) FROM performance_schema.processlist";
-    assert_eq!(stays.query_first::<i64, _>(listed).await.unwrap(), Some(3));
+    let before = stays.query_first::<i64, _>(listed).await.map_err(said)?;
     entry.cluster.fault_freeze(true);
     let r = entry.runtime.as_ref().unwrap();
     for _ in 0..2 {
         r.spawn(async { std::thread::sleep(MS * 20_000) });
     }
-    let mut new = owner.node.connect(&url).await.unwrap();
+    let mut new = owner.node.connect(url).await.map_err(said)?;
     let began = Instant::now();
-    new.query_drop("INSERT INTO t VALUES (1)").await.expect("its own lock from before is in its way");
-    eprintln!("STALE: the row was free after {:?}", began.elapsed());
-    assert!(began.elapsed() < MS * 12_000);
-    assert_eq!(rows(&mut new).await, [1]);
+    new.query_drop("INSERT INTO t VALUES (1)").await.map_err(|e| format!("its own lock from before is in its way: {e}"))?;
+    let took = began.elapsed();
+    eprintln!("STALE: the row was free after {took:?}");
+    let there: Vec<i64> = new.query("SELECT a FROM t ORDER BY a").await.map_err(said)?;
     // Nor do those that held nothing take up places.
-    assert_eq!(stays.query_first::<(i64, i64), _>(format!("SELECT @x, ({listed})")).await.unwrap(), Some((7, 2)));
+    let after = stays.query_first::<(i64, i64), _>(format!("SELECT @x, ({listed})")).await.map_err(said)?;
+    match (before, took < MS * 12_000, &there[..], after) {
+        (Some(3), true, [1], Some((7, 2))) => Ok(()),
+        all => Err(format!("connections before, whether it was soon, rows, @x and connections after: {all:?}")),
+    }
 }
 
 /// A client that takes long over the rows it has, and said so (`net_write_timeout`; Connector/J sets 600

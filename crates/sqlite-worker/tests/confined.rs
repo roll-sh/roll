@@ -300,7 +300,9 @@ async fn a_client_that_leaves_during_its_commit() {
     // (A transaction this small has layers of its own, which its commit writes first.)
     let log = tenant_log::Log::start("test", bucket.objects(), common::bucket::quick()).await.unwrap();
     let store = sqlite_store::Store::start(log, sqlite_store::StoreConfig { spill_bytes: 16 << 10, ..Default::default() }).unwrap();
-    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await, |_| {}).unwrap();
+    let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sum = written.clone();
+    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await, move |u| _ = sum.fetch_add(u.rows_written, std::sync::atomic::Ordering::Relaxed)).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
     let mut leaves = db.connect().await.unwrap();
@@ -313,6 +315,8 @@ async fn a_client_that_leaves_during_its_commit() {
     run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "2");
     assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
+    // (Who leaves then doesn't write for nothing.)
+    assert_eq!(written.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 /// What object storage hasn't taken is never said to be stored, and is gone when the node is.

@@ -35,7 +35,7 @@ export function Grip({ className }: { className: string }) {
 /** A section's heading: a click folds it, a drag moves the whole section, and `children` (its "+") stand at the end. */
 export function SectionHead({ title, open, onToggle, mark, children }: { title: string; open: boolean; onToggle: () => void; mark?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="group/head relative flex items-center gap-1 pb-0.5">
+    <div data-head className="group/head relative flex items-center gap-1 pb-0.5">
       <Grip className="inset-y-0 group-hover/head:opacity-100" />
       <button
         type="button"

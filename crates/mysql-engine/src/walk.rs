@@ -4,7 +4,7 @@ use futures::future::BoxFuture;
 use std::pin::Pin;
 use std::panic::Location;
 use std::task::{Context, Poll};
-use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
+use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, Select, SelectItem, TableRef, TableRefKind, WindowSpec};
 
 /// Calls `f` with at least `least` bytes of stack before it, on a new one of `more` if there are fewer. `least` is
 /// twice what the longest way takes from here to the next that asks, unoptimised. Debug builds hold it to that with
@@ -78,6 +78,7 @@ mod watched {
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
 #[track_caller]
 pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
+    crate::bounds::step();
     // More than any of our frames takes, unoptimised, with what it calls before it comes here again.
     stack(384 << 10, 4 << 20, f)
 }
@@ -227,6 +228,8 @@ pub trait Names {
     fn variable(&mut self) {}
     /// Any expression, before those under it.
     fn expression(&mut self, _: &mut Expr) {}
+    /// A SELECT, before all that is in it.
+    fn select(&mut self, _: &Select) {}
 }
 
 pub fn names(q: &mut Query, f: &mut impl Names) {
@@ -244,6 +247,7 @@ pub fn names(q: &mut Query, f: &mut impl Names) {
 fn body(b: &mut QueryBody, f: &mut impl Names) {
     match b {
         QueryBody::Select(s) => {
+            f.select(s);
             s.from.iter_mut().for_each(|t| table(t, f));
             f.items(&mut s.items);
             for i in &mut s.items {

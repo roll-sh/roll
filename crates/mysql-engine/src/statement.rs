@@ -374,7 +374,8 @@ impl Session {
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
-        let (looks, mut looked) = (Arc::<crate::planner::Looks>::default(), false);
+        let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
+        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
         let mut assigns = false;
         loop {
             for ranges in looks.wanted() {
@@ -401,6 +402,7 @@ impl Session {
                     reader: &reader,
                     database: self.database.as_deref(),
                     text: (&self.text.0, self.text.1),
+                    said: self.said || self.programs.locals().is_some(),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     executes: self.executes,
@@ -418,7 +420,9 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
-                match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                // (Whatever becomes of the text: see `bounds`.)
+                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
+                match bound {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
@@ -430,10 +434,13 @@ impl Session {
                         vec![]
                     }
                     Ok(out) => {
+                        if self.executes == PREPARE {
+                            self.described = std::mem::take(&mut b.described);
+                        }
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
                         drop(b);
-                        self.transaction.holds |= locks;
+                        self.transaction.holds |= locks && self.executes != PREPARE;
                         if !own && !functions.is_empty() {
                             self.may_call(functions.keys()).await?;
                         }
@@ -446,6 +453,7 @@ impl Session {
                         return Ok(out);
                     }
                     Err(Fail::Error(e)) => return Err(e),
+                    Err(Fail::Open(_)) => return Err(crate::bind::unbound(self.executes)),
                     Err(Fail::Missing(names)) => names,
                 }
             };
@@ -510,7 +518,9 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
-        let (mut rows, columns) = self.small_query_as(&q, params, Relations::new(), usize::MAX, self.programs.nested.as_ref().is_none_or(|n| n.locks)).await?;
+        let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
+        // (A program's step may be where this is asked, and a function's call in it the next one.)
+        let (mut rows, columns) = deep(self.small_query_as(&q, params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
@@ -526,9 +536,15 @@ impl Session {
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
     pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+        let _bound = self.grown.until_dropped();
         let mut env = self.env();
-        // The query says what is wrong with one that can't be bound.
-        let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
+        let e = match self.bind(&env, params, Mode::Use, What::Alone(e)).await {
+            Ok(Meant::Alone(Some(e))) => e,
+            // It would only take as long once more.
+            Err(e) if matches!(e.code, 1041 | 1053 | 1317 | 1927 | 3024) => return Err(e),
+            // The query says what is wrong with one that can't be bound.
+            _ => return Ok(None),
+        };
         let waits = |e: &crate::plan::Expr| matches!(e.kind, ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..));
         if e.any(&mut { waits }) {
             return Ok(None);
@@ -591,6 +607,7 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
+        let _bound = self.grown.until_dropped();
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
@@ -605,10 +622,15 @@ impl Session {
         cx.inner = inner.as_deref_mut();
         // Rows it locked stay so: the transaction isn't to be forgotten.
         self.transaction.holds |= cx.lock_reads && !self.transaction.names.is_empty();
-        let rows = cx.first(&plan, enough).await;
+        let rows = match plan.counts {
+            None => cx.first(&plan, enough).await.map(|r| (r.0, None)),
+            Some((skip, limit)) => cx.counted(&plan, skip, limit.min(enough as u64)).await.map(|(rows, all)| (rows, Some(all))),
+        };
         let rows = undone(tx, start, rows);
         self.outside(inner);
-        Ok((rows?.0, plan.columns))
+        let (rows, all) = rows?;
+        self.found_rows = all.unwrap_or(self.found_rows);
+        Ok((rows, plan.columns))
     }
 
     /// `SELECT … INTO`: how many rows there were, one or none.
@@ -616,22 +638,30 @@ impl Session {
         let ast::SelectInto::Vars(vars) = into else { return Err(Error::unsupported("SELECT ... INTO OUTFILE and DUMPFILE")) };
         // (What rows are looked for by isn't stored.)
         self.storing = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty()) && vars.iter().any(|v| matches!(v, ast::IntoVar::Local(_)));
+        let before = self.found_rows;
         let found = self.small_query(q, params, Relations::new(), 2).await;
         self.storing = false;
         let (mut rows, columns) = found?;
         if columns.len() != vars.len() {
             return Err(Error::new(1222, "The used SELECT statements have a different number of columns"));
         }
-        if rows.len() > 1 {
-            return Err(Error::new(1172, "Result consisted of more than one row"));
+        let many = rows.len() > 1;
+        rows.truncate(1);
+        if many {
+            self.found_rows = before;
+        } else if !crate::bind::counts(&q.body) {
+            self.found_rows = rows.len() as u64;
         }
-        self.found_rows = rows.len() as u64;
         let Some(row) = rows.pop() else {
             self.warnings.warn(1329, conditions::NO_DATA);
             return Ok(0);
         };
         for ((var, v), o) in vars.iter().zip(row).zip(columns) {
             self.give(var, v, o.ty)?;
+        }
+        // The first is there all the same, and FOUND_ROWS() is what it was.
+        if many {
+            return Err(Error::new(1172, "Result consisted of more than one row"));
         }
         Ok(1)
     }
@@ -763,23 +793,10 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
-        // SQL_CALC_FOUND_ROWS: all rows are made, and those of the LIMIT are sent.
-        let mut whole = None;
-        let mut window = Window { skip: 0, limit: u64::MAX, count_all: false };
-        if let ast::QueryBody::Select(s) = &q.body && s.options.calc_found_rows {
-            let mut all = q.clone();
-            if let ast::QueryBody::Select(s) = &mut all.body {
-                s.options.calc_found_rows = false;
-            }
-            if let Some(l) = all.limit.take() {
-                window.skip = l.offset.as_ref().map_or(Ok(0), |e| constant(e, params, self.executes))?;
-                window.limit = constant(&l.count, params, self.executes)?;
-            }
-            window.count_all = true;
-            self.warnings.warn(1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
-            whole = Some(all);
-        }
-        let plan = self.bind(env, params, Mode::Use, What::Query(whole.as_ref().unwrap_or(q))).await?.query();
+        let _bound = self.grown.until_dropped();
+        let plan = self.bind(env, params, Mode::Use, What::Query(q)).await?.query();
+        let (skip, limit) = plan.counts.unwrap_or((0, u64::MAX));
+        let mut window = Window { skip, limit, count_all: plan.counts.is_some() };
         self.open_transaction()?;
         // It is for a SELECT that has no LIMIT of its own.
         if q.limit.is_none() {
@@ -806,9 +823,24 @@ impl Session {
 
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
+        self.described.clear();
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
-        owning(parsed.height, self.described(parsed)).await
+        let _planned = self.grown.planned(tree.plan());
+        // PREPARE has a text of its own around this.
+        let around = std::mem::take(&mut self.text);
+        let mut copy = Kept::of(&self.engine, &self.killer);
+        if matches!(parsed.statement.kind, S::Query(_)) {
+            let own = parsed.statement.span.of(text);
+            if let Err(e) = self.count_text(&mut copy, own.len()).await {
+                self.text = around;
+                return Err(e);
+            }
+            self.text = (Bytes::copy_from_slice(own), parsed.statement.span.start);
+        }
+        let out = owning(parsed.height, self.described(parsed)).await;
+        self.text = around;
+        out
     }
 
     async fn described(&mut self, parsed: mysql_parser::Parsed) -> Result<(u32, Vec<Column>)> {
@@ -821,6 +853,26 @@ impl Session {
         self.renew_rights().await?;
         self.rights.allow(&parsed.statement.kind, self.database.as_deref())?;
         let mut columns = vec![];
+        // What a change's parameters are. What is wrong with it is said when it runs.
+        let change = match &parsed.statement.kind {
+            S::Insert(i) => Some(What::Insert(i)),
+            S::Update(u) => Some(What::Update(u)),
+            S::Delete(d) => Some(What::Delete(d)),
+            _ => None,
+        };
+        if let Some(what) = change.filter(|_| parsed.params > 0) {
+            let env = self.env();
+            let (grown, warned) = (self.grown.mark(), self.warnings.clone());
+            let around = std::mem::replace(&mut self.executes, PREPARE);
+            let bound = self.bind(&env, &[], Mode::Use, what).await.map(drop);
+            self.executes = around;
+            self.grown.back(grown);
+            self.warnings = warned;
+            self.statement_ended(&Ok(())).await?;
+            if bound.is_err() {
+                self.described.clear();
+            }
+        }
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
             let grown = self.grown.mark();
@@ -904,6 +956,8 @@ impl Session {
             S::Delete(d) => !d.ignore,
             _ => true,
         };
+        // (A long INSERT and a file come in many pieces.)
+        let _bound = self.grown.until_dropped();
         let meant = self.bind(env, params, Mode::Write, what).await?;
         let tables = match &meant {
             Meant::Insert(i) => vec![i.table.clone()],
@@ -1015,16 +1069,22 @@ impl Session {
 
     /// Whether an INSERT and its rows are right, for the error.
     pub(crate) async fn bind_insert(&mut self, env: &Env, params: &Params, i: &ast::Insert) -> Result<()> {
+        let _bound = self.grown.until_dropped();
         self.bind(env, params, Mode::Write, What::Insert(i)).await.map(drop)
     }
 
     /// A query's plan.
     pub(crate) async fn bind_query(&mut self, env: &Env, params: &Params, q: &ast::Query) -> Result<Query> {
-        Ok(self.bind(env, params, Mode::Use, What::Query(q)).await?.query())
+        let q = self.bind(env, params, Mode::Use, What::Query(q)).await?.query();
+        if q.counts.is_some() {
+            return Err(Error::unsupported("SQL_CALC_FOUND_ROWS here"));
+        }
+        Ok(q)
     }
 
     /// A view's columns, and what its names are.
     pub(crate) async fn bind_view(&mut self, env: &Env, params: &Params, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
+        let _bound = self.grown.until_dropped();
         match self.bind(env, params, Mode::Use, What::View(q, naming)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
             _ => unreachable!("a view was bound"),
@@ -1033,6 +1093,7 @@ impl Session {
 
     /// Whether rows can be changed through a view.
     pub(crate) async fn bind_updatable(&mut self, env: &Env, v: &crate::catalog::View) -> Result<bool> {
+        let _bound = self.grown.until_dropped();
         match self.bind(env, &[], Mode::Use, What::Updatable(v)).await? {
             Meant::Updatable(is) => Ok(is),
             _ => unreachable!("a view was bound"),
@@ -1308,15 +1369,6 @@ struct Window {
     limit: u64,
     /// The others are counted too.
     count_all: bool,
-}
-
-/// A LIMIT's number.
-fn constant(e: &ast::Expr, params: &Params, by: &str) -> Result<u64> {
-    match &e.kind {
-        ast::ExprKind::Literal(ast::Literal::Int(n)) => Ok(*n),
-        ast::ExprKind::Param(p) => crate::bind::limit_of(&params.get(*p as usize).ok_or_else(|| crate::bind::unbound(by))?.0, by),
-        _ => Err(Error::new(1210, "Incorrect arguments to LIMIT")),
-    }
 }
 
 /// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.

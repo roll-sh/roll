@@ -123,7 +123,7 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
     let mut pause = Duration::from_millis(2);
     loop {
         std::thread::sleep(pause);
-        killer.check()?;
+        killer.listen()?;
         match one() {
             Ok(()) => return Ok(()),
             Err(at) => pause = at.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(1), Duration::from_millis(10)),
@@ -151,7 +151,7 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
         let began = Instant::now();
         while began.elapsed() < most {
             std::thread::sleep(Duration::from_millis(5));
-            killer.check()?;
+            killer.listen()?;
             if got() {
                 return Ok(true);
             }

@@ -1,0 +1,408 @@
+>>> ca14f7b4 s1 CREATE TABLE t (id INT PRIMARY KEY, ti TIME, k INT)
+  ok 0
+>>> 8a2c9a76 s1 INSERT INTO t VALUES (1,'10:00:00',0),(2,'11:00:00',0),(3,NULL,0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 89e920c6 s1 CREATE TABLE e LIKE t
+  ok 0
+>>> 2000ed25 s1 CREATE TABLE n LIKE t
+  ok 0
+>>> 38796ed6 s1 INSERT INTO n VALUES (1,NULL,0)
+  ok 1
+>>> 0d8d95a1 s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) <> 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f839b2ca s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) = 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4fea4285 s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) < 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 27e19c7a s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) <=> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 733a0865 s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> df1c2dbb s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) NOT BETWEEN 'x' AND '20:00:00'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7248a1fa s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) NOT BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 089e4038 s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) NOT IN ('x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 565e48b0 s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ea713bed s1 UPDATE t SET k = k WHERE IF(RAND() < 2, ti, ti) NOT IN ('10:00:00', 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1dd50155 s1 UPDATE t SET k = k WHERE (IF(RAND() < 2, ti, ti), 1) <> ('x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 74ce9047 s1 UPDATE t SET k = k WHERE (IF(RAND() < 2, ti, ti), 1) = ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a466367c s1 UPDATE t SET k = k WHERE (IF(RAND() < 2, ti, ti), 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a852801c s1 UPDATE t SET k = k WHERE (IF(RAND() < 2, ti, ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 00a94f08 s1 UPDATE t SET k = k WHERE (IF(RAND() < 2, ti, ti), 1) IN (('10:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> c5bd6ff4 s1 UPDATE t SET k = k WHERE (IF(RAND() < 2, ti, ti), 1) NOT IN (('20:00:00', 2), ('x', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> de78d463 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) <> 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 01691304 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) = 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e62ca1af s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) < 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cea880e0 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) <=> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ffada0c7 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5b93f27d s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN 'x' AND '20:00:00'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 41d2f844 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f75dac22 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT IN ('x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 66c1e57e s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 59a088cf s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT IN ('10:00:00', 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b286ba3b s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) <> ('x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4d967c09 s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) = ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 729f7342 s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a6be7cea s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> a3da1f2a s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) IN (('10:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 2445646a s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 2), ('x', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 84ac215b s1 UPDATE t SET k = k WHERE (SELECT ti) <> 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 4bb2cc3c s1 UPDATE t SET k = k WHERE (SELECT ti) = 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 39cb9347 s1 UPDATE t SET k = k WHERE (SELECT ti) < 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> a98446f8 s1 UPDATE t SET k = k WHERE (SELECT ti) <=> 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 5fafd3bf s1 UPDATE t SET k = k WHERE (SELECT ti) NOT BETWEEN '20:00:00' AND 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 3abde335 s1 UPDATE t SET k = k WHERE (SELECT ti) NOT BETWEEN 'x' AND '20:00:00'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 509505cc s1 UPDATE t SET k = k WHERE (SELECT ti) NOT BETWEEN 'x' AND NULL
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> e09e811a s1 UPDATE t SET k = k WHERE (SELECT ti) NOT IN ('x')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> f30b1286 s1 UPDATE t SET k = k WHERE (SELECT ti) NOT IN ('20:00:00', 'x')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 94aed537 s1 UPDATE t SET k = k WHERE (SELECT ti) NOT IN ('10:00:00', 'x')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 0674d3f7 s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) <> ('x', 1)
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> cdb62cd5 s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) = ('x', 2)
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> f3523aae s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 95c90f1e s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 48c919d6 s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) IN (('10:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> e3662ebe s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 2), ('x', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> dfa1a111 s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') <> 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d3db377a s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') = 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d0c799f5 s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') < 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 159fad2a s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') <=> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d2a75835 s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bfe51a8b s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') NOT BETWEEN 'x' AND '20:00:00'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 809bacaa s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') NOT BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cfd8a148 s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') NOT IN ('x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0bc52900 s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 81625d3d s1 UPDATE t SET k = k WHERE ADDTIME(ti, '0:0:0') NOT IN ('10:00:00', 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 215c125d s1 UPDATE t SET k = k WHERE (ADDTIME(ti, '0:0:0'), 1) <> ('x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 51e684ef s1 UPDATE t SET k = k WHERE (ADDTIME(ti, '0:0:0'), 1) = ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ba420ba4 s1 UPDATE t SET k = k WHERE (ADDTIME(ti, '0:0:0'), 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f6595ef4 s1 UPDATE t SET k = k WHERE (ADDTIME(ti, '0:0:0'), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 84df1c00 s1 UPDATE t SET k = k WHERE (ADDTIME(ti, '0:0:0'), 1) IN (('10:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 2e8414cc s1 UPDATE t SET k = k WHERE (ADDTIME(ti, '0:0:0'), 1) NOT IN (('20:00:00', 2), ('x', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 4e714d5d s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) <> 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a279bde6 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) = 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 98ca5e01 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) < 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 695d9d76 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) <=> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e09edce9 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fa8c3f6f s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) NOT BETWEEN 'x' AND '20:00:00'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e6cf7cfe s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) NOT BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5d1a5304 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) NOT IN ('x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 99ddced4 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 317708b1 s1 UPDATE t SET k = k WHERE CAST(ti AS TIME) NOT IN ('10:00:00', 'x')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4deaa52d s1 UPDATE t SET k = k WHERE (CAST(ti AS TIME), 1) <> ('x', 1)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c93b59bf s1 UPDATE t SET k = k WHERE (CAST(ti AS TIME), 1) = ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 900cd154 s1 UPDATE t SET k = k WHERE (CAST(ti AS TIME), 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 84a322e4 s1 UPDATE t SET k = k WHERE (CAST(ti AS TIME), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 285d02d0 s1 UPDATE t SET k = k WHERE (CAST(ti AS TIME), 1) IN (('10:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> ff28343c s1 UPDATE t SET k = k WHERE (CAST(ti AS TIME), 1) NOT IN (('20:00:00', 2), ('x', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> ed081f1f s1 UPDATE t SET k = k WHERE TIME '10:00:00' <> 'x'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> afe5a270 s1 UPDATE t SET k = k WHERE TIME '10:00:00' = 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5333eb4b s1 UPDATE t SET k = k WHERE TIME '10:00:00' < 'x'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 34cec2fc s1 UPDATE t SET k = k WHERE TIME '10:00:00' <=> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b5c0b31b s1 UPDATE t SET k = k WHERE TIME '10:00:00' NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 3cd5e351 s1 UPDATE t SET k = k WHERE TIME '10:00:00' NOT BETWEEN 'x' AND '20:00:00'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b58ac628 s1 UPDATE t SET k = k WHERE TIME '10:00:00' NOT BETWEEN 'x' AND NULL
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 98b366be s1 UPDATE t SET k = k WHERE TIME '10:00:00' NOT IN ('x')
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 6423c332 s1 UPDATE t SET k = k WHERE TIME '10:00:00' NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 6de5e2b3 s1 UPDATE t SET k = k WHERE TIME '10:00:00' NOT IN ('10:00:00', 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 40d6e2f3 s1 UPDATE t SET k = k WHERE (TIME '10:00:00', 1) <> ('x', 1)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 99907641 s1 UPDATE t SET k = k WHERE (TIME '10:00:00', 1) = ('x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 645db4da s1 UPDATE t SET k = k WHERE (TIME '10:00:00', 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e6f587f2 s1 UPDATE t SET k = k WHERE (TIME '10:00:00', 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 878efcf2 s1 UPDATE t SET k = k WHERE (TIME '10:00:00', 1) IN (('10:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 4d299f32 s1 UPDATE t SET k = k WHERE (TIME '10:00:00', 1) NOT IN (('20:00:00', 2), ('x', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> fdfb3b40 s1 UPDATE e SET k = k WHERE COALESCE(ti, ti) <> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b66bec9d s1 UPDATE n SET k = k WHERE COALESCE(ti, ti) <> 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bd893954 s1 UPDATE e SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 51a50fa9 s1 UPDATE n SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN '20:00:00' AND 'x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 216d3b8d s1 UPDATE e SET k = k WHERE COALESCE(ti, ti) NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9f7d8894 s1 UPDATE n SET k = k WHERE COALESCE(ti, ti) NOT IN ('20:00:00', 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f840308c s1 UPDATE e SET k = k WHERE (COALESCE(ti, ti), 1) <> ('x', 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 12299c35 s1 UPDATE n SET k = k WHERE (COALESCE(ti, ti), 1) <> ('x', 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb57948b s1 UPDATE e SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 842386bc s1 UPDATE n SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 99413c3a s1 UPDATE e SET k = k WHERE (SELECT ti) <> 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> a69a6299 s1 UPDATE n SET k = k WHERE (SELECT ti) <> 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> a15ce006 s1 UPDATE e SET k = k WHERE (SELECT ti) NOT BETWEEN '20:00:00' AND 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 376b781d s1 UPDATE n SET k = k WHERE (SELECT ti) NOT BETWEEN '20:00:00' AND 'x'
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 0aa8ee73 s1 UPDATE e SET k = k WHERE (SELECT ti) NOT IN ('20:00:00', 'x')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 50d37cf8 s1 UPDATE n SET k = k WHERE (SELECT ti) NOT IN ('20:00:00', 'x')
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> ccc0acd2 s1 UPDATE e SET k = k WHERE ((SELECT ti), 1) <> ('x', 1)
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> dead53c5 s1 UPDATE n SET k = k WHERE ((SELECT ti), 1) <> ('x', 1)
+  error 1292 22007 Incorrect time value: 'x' for column 'ti' at row 1
+>>> 3a49b759 s1 UPDATE e SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e6f62aec s1 UPDATE n SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 1), ('x', 1))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> d256638c s1 SET @a = '20:00:00', @x = 'x', @v = ''
+  ok 0
+>>> 3156b3be s1 PREPARE s FROM 'UPDATE t SET k = k WHERE COALESCE(ti, ti) <> ?'
+  ok 0 Statement prepared
+>>> 740d27da s1 EXECUTE s USING @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 50d51b33 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> d5f30119 s1 EXECUTE s USING @a, @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> e93e8ae0 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT IN (?, ?)'
+  ok 0 Statement prepared
+>>> d4f2ff86 s1 EXECUTE s USING @a, @x
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 981a191c s1 PREPARE s FROM 'UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN ((?, 1), (?, 1))'
+  ok 0 Statement prepared
+>>> d3f2fdf3 s1 EXECUTE s USING @a, @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 9377709a s1 PREPARE s FROM 'UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) <> (?, 1)'
+  ok 0 Statement prepared
+>>> 750d296d s1 EXECUTE s USING @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 991a1aaf s1 PREPARE s FROM 'UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN ((?, 1), (?, 1))'
+  ok 0 Statement prepared
+>>> 5c8acd57 s1 EXECUTE s USING @a, @v
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 34797b1c s1 PREPARE s FROM 'UPDATE t SET k = k WHERE (SELECT ti) <> ?'
+  ok 0 Statement prepared
+>>> 720d24b4 s1 EXECUTE s USING @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 09b3499d s1 PREPARE s FROM 'UPDATE t SET k = k WHERE (SELECT ti) NOT BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> d2f2fc60 s1 EXECUTE s USING @a, @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> f8f043d6 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE (SELECT ti) NOT IN (?, ?)'
+  ok 0 Statement prepared
+>>> d9f30765 s1 EXECUTE s USING @a, @x
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6c24aa62 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN ((?, 1), (?, 1))'
+  ok 0 Statement prepared
+>>> d8f305d2 s1 EXECUTE s USING @a, @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 36e015f4 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE ((SELECT ti), 1) <> (?, 1)'
+  ok 0 Statement prepared
+>>> 730d2647 s1 EXECUTE s USING @x
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 6d24abf5 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN ((?, 1), (?, 1))'
+  ok 0 Statement prepared
+>>> 5b8acbc4 s1 EXECUTE s USING @a, @v
+  error 1292 22007 Truncated incorrect time value: ''
+>>> be36a401 s1 UPDATE t SET k = k WHERE (ti, 1) NOT IN (('20:00:00', 1), ('', 1))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 922e33ba s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 1), ('', 1))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 311d39c6 s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 1), ('', 1))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 63a35b1c s1 UPDATE t SET k = k WHERE ti NOT BETWEEN '20:00:00' AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 1f0763d3 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN '20:00:00' AND ''
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b817af4b s1 UPDATE t SET k = k WHERE (SELECT ti) NOT BETWEEN '20:00:00' AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 9ad09460 s1 UPDATE t SET k = k WHERE (ti, 1) NOT IN (('20:00:00', 1), ('10:00:00abc', 1))
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 35e3f96d s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 1), ('10:00:00abc', 1))
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 55aedad1 s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 1), ('10:00:00abc', 1))
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 638d771a s1 UPDATE t SET k = k WHERE ti NOT BETWEEN '20:00:00' AND '25:61:00'
+  error 1292 22007 Incorrect time value: '25:61:00' for column 'ti' at row 1
+>>> 39687955 s1 UPDATE t SET k = k WHERE COALESCE(ti, ti) NOT BETWEEN '20:00:00' AND '25:61:00'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0c84c92d s1 UPDATE t SET k = k WHERE (SELECT ti) NOT BETWEEN '20:00:00' AND '25:61:00'
+  error 1292 22007 Incorrect time value: '25:61:00' for column 'ti' at row 1
+>>> a5af187c s1 UPDATE t SET k = k WHERE (ti, 1) NOT IN (('20:00:00', 1), (id, 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 088e087b s1 UPDATE t SET k = k WHERE (COALESCE(ti, ti), 1) NOT IN (('20:00:00', 1), (id, 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f6ef697f s1 UPDATE t SET k = k WHERE ((SELECT ti), 1) NOT IN (('20:00:00', 1), (id, 1))
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> def1feec s1 UPDATE t SET k = k WHERE ti BETWEEN '09:00:00' AND ''
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 84b53c90 s1 UPDATE t SET k = k WHERE ti NOT BETWEEN '' AND '20:00:00'
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> de4f9fef s1 UPDATE t SET k = k WHERE ti BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4c6b9d68 s1 UPDATE t SET k = k WHERE ti BETWEEN '' AND NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d6c965b6 s1 UPDATE t SET k = k WHERE ti BETWEEN '' AND k
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d0101cc0 s1 UPDATE t SET k = k WHERE ti BETWEEN ti AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 860db83d s1 UPDATE t SET k = k WHERE ti BETWEEN '' AND TIME '10:00:00'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9fd75607 s1 UPDATE t SET k = k WHERE ti BETWEEN ' ' AND '20:00:00'
+  error 1292 22007 Truncated incorrect INTEGER value: ' '
+>>> d328ad53 s1 UPDATE t SET k = k WHERE COALESCE(ti) BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e0cb998f s1 UPDATE t SET k = k WHERE id = 9 AND ti BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 25f30e44 s1 UPDATE t SET k = k WHERE ti > ''
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1c729a70 s1 UPDATE t SET k = k WHERE ti IN ('', '20:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3c5cdcb1 s1 UPDATE e SET k = k WHERE ti BETWEEN '09:00:00' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4819f121 s1 UPDATE e SET k = k WHERE ti NOT BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 783afde2 s1 UPDATE e SET k = k WHERE ti BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> de852b81 s1 UPDATE e SET k = k WHERE ti BETWEEN '' AND NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b38c077d s1 UPDATE e SET k = k WHERE ti BETWEEN '' AND k
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e2d2542d s1 UPDATE e SET k = k WHERE ti BETWEEN ti AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c2f5faaa s1 UPDATE e SET k = k WHERE ti BETWEEN '' AND TIME '10:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0540f4bc s1 UPDATE e SET k = k WHERE ti BETWEEN ' ' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e922519a s1 UPDATE e SET k = k WHERE COALESCE(ti) BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3ffc2e90 s1 UPDATE e SET k = k WHERE id = 9 AND ti BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 83f84acf s1 UPDATE e SET k = k WHERE ti > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7d403f19 s1 UPDATE e SET k = k WHERE ti IN ('', '20:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a2debb7e s1 UPDATE n SET k = k WHERE ti BETWEEN '09:00:00' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2e353ce6 s1 UPDATE n SET k = k WHERE ti NOT BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fdd2c451 s1 UPDATE n SET k = k WHERE ti BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 92338f6e s1 UPDATE n SET k = k WHERE ti BETWEEN '' AND NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1a052050 s1 UPDATE n SET k = k WHERE ti BETWEEN '' AND k
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f3198b4a s1 UPDATE n SET k = k WHERE ti BETWEEN ti AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 205b10db s1 UPDATE n SET k = k WHERE ti BETWEEN '' AND TIME '10:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eb232191 s1 UPDATE n SET k = k WHERE ti BETWEEN ' ' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f0048fa9 s1 UPDATE n SET k = k WHERE COALESCE(ti) BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3508aa25 s1 UPDATE n SET k = k WHERE id = 9 AND ti BETWEEN '' AND '20:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9785bb46 s1 UPDATE n SET k = k WHERE ti > ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5c87faa s1 UPDATE n SET k = k WHERE ti IN ('', '20:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 098b1035 s1 PREPARE s FROM 'UPDATE t SET k = k WHERE ti BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 85584af7 s1 EXECUTE s USING @v, @a
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 5e8ad07d s1 EXECUTE s USING @a, @v
+  error 1292 22007 Truncated incorrect time value: ''
+>>> a2ec7346 s1 SELECT id FROM t WHERE ti BETWEEN '' AND '20:00:00'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect INTEGER value: ''
+  warning 1292 Truncated incorrect INTEGER value: ''

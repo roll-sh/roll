@@ -8,13 +8,27 @@ use mysql_types::temporal::{datetime_of_number, parse_datetime, parse_time};
 use mysql_types::{Charset, Coercibility, Collation, DateTime, Env, Error, Kind, Result, Type, Value, cast, compare};
 use std::sync::Arc;
 
-/// It is a number, or may choose one.
-fn may_be_number(e: &Expr) -> bool {
-    e.ty.is_numeric() || match &e.kind {
-        ExprKind::Call { function, args } => function.0.name() == "if" && args[1..].iter().any(may_be_number),
-        ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(may_be_number),
+/// It is of such a type, or may choose something that is.
+fn may_be(e: &Expr, of: fn(&Type) -> bool) -> bool {
+    of(&e.ty) || match &e.kind {
+        ExprKind::Call { function, args } => match function.0.name() {
+            "if" => args[1..].iter().any(|a| may_be(a, of)),
+            "nullif" => may_be(&args[0], of),
+            _ => false,
+        },
+        ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
+        ExprKind::Switch { whens, otherwise, .. } => whens.iter().map(|w| &w.2).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
         _ => false,
     }
+}
+
+/// An ENUM is its position where a number is asked for, and a SET its bits.
+fn is_enum(ty: &Type) -> bool {
+    matches!(ty.kind, Kind::Enum | Kind::Set)
+}
+
+fn may_be_number(e: &Expr) -> bool {
+    may_be(e, |ty| ty.is_numeric() || is_enum(ty))
 }
 
 /// Types expressions as a statement's settings say.
@@ -155,6 +169,10 @@ impl Typing<'_> {
         if matches!(name, "+" | "-" | "*" | "/" | "%" | "div" | "neg" | "round" | "abs" | "truncate") {
             args = args.into_iter().map(|a| self.as_number(a)).collect::<Result<_>>()?;
         }
+        if name == "if" {
+            let c = args.remove(0);
+            args.insert(0, self.as_position(c)?);
+        }
         let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
@@ -170,6 +188,8 @@ impl Typing<'_> {
                 _ => {}
             }
         }
+        // (Two that were collected have room for four, and a long sum is made of such pairs.)
+        args.shrink_to_fit();
         Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
     }
 
@@ -190,8 +210,24 @@ impl Typing<'_> {
                 let whens = whens.into_iter().map(|(w, r)| Ok((w, one(r)?))).collect::<Result<_>>()?;
                 self.case(None, whens, otherwise.map(|e| one(*e)).transpose()?)
             }
+            ExprKind::Switch { operand, whens, otherwise } if whens.iter().map(|w| &w.2).chain(otherwise.as_deref()).any(may_be_number) => {
+                let whens = whens.into_iter().map(|(w, by, r)| Ok((w, by, one(r)?))).collect::<Result<_>>()?;
+                let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
+                Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
+            }
+            // (Its first argument is evaluated for both, so only what costs nothing and is the same again.)
+            ExprKind::Call { function, args } if function.0.name() == "nullif" && matches!(args[0].kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && is_enum(&args[0].ty) => {
+                let its = args[0].clone();
+                let is_null = truth(ExprKind::IsNull(Box::new(Expr { kind: ExprKind::Call { function, args }, ..e })), false);
+                self.case(None, vec![(is_null, constant(Value::Null, Type::new(Kind::Null)))], Some(one(its)?))
+            }
             kind => Ok(Expr { kind, ..e }),
         }
+    }
+
+    /// What chooses an ENUM, as its position: beside a number, or as a condition. Anything else as it is.
+    pub fn as_position(self, e: Expr) -> Result<Expr> {
+        if e.ty.is_string() && may_be(&e, is_enum) { self.as_number(e) } else { Ok(e) }
     }
 
     /// Whether a name is a built-in's, as a call may have it.
@@ -255,20 +291,85 @@ impl Typing<'_> {
         // Up to a day that isn't there is up to the one after it, without that.
         let (from, to) = (self.after(&low, &x), self.after(&high, &x));
         let below_it = to.is_some();
-        let (low, high) = (from.unwrap_or(low), to.unwrap_or(high));
+        let (mut low, mut high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
-        let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        let [mut above, mut below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        // Whether a change is refused mustn't hang on which bound a row fails first: the one that is no number is asked first.
+        let text = |e: &Expr| e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set);
+        let is_const = |e: &Expr| matches!(e.kind, ExprKind::Const(_));
+        let mut last_first = false;
+        if self.env.writing && self.env.mode.strict {
+            if x.ty.kind == Kind::Time && [&low, &high].iter().any(|e| text(e) && !is_const(e)) && [&low, &high].iter().any(|e| is_const(e)) {
+                (above.by, below.by) = (As::Real, As::Real);
+            }
+            let no_number = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1);
+            // An empty one is 0 beside numbers. Where the other bound makes numbers of a text, a time or a year it isn't, once
+            // a row gets there; and beside a DECIMAL two texts are looked at before any row.
+            let empty = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && b.trim_ascii().is_empty());
+            if x.ty.kind == Kind::Decimal && [&low, &high].iter().all(|e| text(e) && is_const(e)) && [&low, &high].iter().any(|e| empty(e)) {
+                return Err(Error::new(1292, "Truncated incorrect DECIMAL value: ''"));
+            }
+            // (Blanks are as empty there.)
+            if x.ty.is_numeric() && x.ty.kind != Kind::Year {
+                for e in [&mut low, &mut high] {
+                    if empty(e) {
+                        e.kind = ExprKind::Const(Value::bytes(vec![]));
+                    }
+                }
+            }
+            if (text(&x) || matches!(x.ty.kind, Kind::Year | Kind::Time)) && [&low, &high].iter().any(|e| e.ty.is_numeric()) {
+                for e in [&mut low, &mut high] {
+                    if empty(e) {
+                        e.kind = ExprKind::Refused("Truncated incorrect DOUBLE value: ''".into());
+                    }
+                }
+            }
+            // Beside a column of times an empty bound is one only where the other is empty too.
+            if x.ty.kind == Kind::Time && matches!(x.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && empty(&low) != empty(&high) {
+                let known = |e: &Expr| matches!(&e.kind, ExprKind::Const(v) if !v.is_null());
+                if known(&low) && known(&high) {
+                    let e = if empty(&low) { &mut low } else { &mut high };
+                    e.kind = ExprKind::Refused("Truncated incorrect INTEGER value: ''".into());
+                }
+            }
+            last_first = matches!(high.kind, ExprKind::Refused(_)) || no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
+            if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e) && !empty(e)) {
+                let bad = [&low, &high].into_iter().find(|e| no_number(e) && !empty(e)).map(|e| match &e.kind {
+                    ExprKind::Const(v) => String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned(),
+                    _ => String::new(),
+                });
+                return Err(Error::new(1292, format!("Truncated incorrect INTEGER value: '{}'", bad.unwrap_or_default())));
+            }
+        }
+        let upto = if below_it { Compare::Lt } else { Compare::Le };
+        if !x.is_light() && !crate::bounds::doubles() {
+            let nullable = x.nullable || low.nullable || high.nullable;
+            let mut both = vec![(Compare::Ge, low, By(above)), (upto, high, By(below))];
+            if last_first {
+                both.reverse();
+            }
+            return Ok(truth(ExprKind::Holds(Box::new(x), both), nullable));
+        }
         let one = |op, x: Expr, e: Expr, by| {
             let nullable = x.nullable || e.nullable;
             truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
         let nullable = x.nullable || low.nullable || high.nullable;
-        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)]), nullable))
+        let mut both = vec![one(Compare::Ge, x.clone(), low, above), one(upto, x, high, below)];
+        if last_first {
+            both.reverse();
+        }
+        Ok(truth(ExprKind::And(both), nullable))
     }
 
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
     /// an index of the column can be asked for it.
     pub fn compare(self, mut op: Compare, mut a: Expr, mut b: Expr) -> Result<Expr> {
+        if b.ty.is_numeric() {
+            a = self.as_position(a)?;
+        } else if a.ty.is_numeric() {
+            b = self.as_position(b)?;
+        }
         use Compare::{Ge, Gt, Le, Lt};
         if let (Lt | Le | Gt | Ge, Some(next)) = (op, self.after(&b, &a)) {
             (op, b) = (if matches!(op, Lt | Le) { Lt } else { Ge }, next);
@@ -301,6 +402,10 @@ impl Typing<'_> {
             env.writing = false;
             cast::to_datetime_checked(v, &e.ty, kind, true, &mut env).err()
         } else if kind == Kind::Time {
+            // (An empty one is taken there, whatever it's compared by.)
+            if matches!(v, Value::Bytes(b) if b.is_empty()) {
+                return Ok(());
+            }
             env.writing = false;
             cast::to_time(v, &e.ty, &mut env)?;
             None
@@ -328,6 +433,43 @@ impl Typing<'_> {
         }
     }
 
+    /// Among several rows a text beside a TIME has to say one, in a change, once a row gets there. (An empty one doesn't.)
+    pub fn time_fits(self, e: &mut Expr, beside: &Expr) {
+        let ExprKind::Const(v @ Value::Bytes(b)) = &e.kind else { return };
+        if beside.ty.kind != Kind::Time || !e.ty.is_string() || !self.env.writing || !self.env.mode.strict {
+            return;
+        }
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        if b.is_empty() || !matches!(cast::to_time(v, &e.ty, &mut env), Ok(Some(_))) || env.warnings.count > 0 {
+            let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
+            e.kind = ExprKind::Refused(format!("Truncated incorrect time value: '{text}'").into());
+        }
+    }
+
+    /// A number that is written beside a column of dates or times has to say one, in a change: 1292 on an empty table too.
+    pub fn number_fits(self, e: &Expr, beside: &Expr, column: Option<&str>) -> Result<()> {
+        let ExprKind::Const(v @ (Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_))) = &e.kind else { return Ok(()) };
+        let (Some(column), true) = (column, self.env.writing && self.env.mode.strict) else { return Ok(()) };
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let (what, made) = match beside.ty.kind {
+            Kind::Date => ("date", cast::to_datetime(v, &e.ty, &mut env)?.is_some()),
+            Kind::DateTime | Kind::Timestamp => ("datetime", cast::to_datetime(v, &e.ty, &mut env)?.is_some()),
+            Kind::Time => ("time", cast::to_time(v, &e.ty, &mut env)?.is_some()),
+            _ => return Ok(()),
+        };
+        // (0 is the zero date.)
+        let zero = cast::to_f64(v, &e.ty, &mut env.clone())? == 0.0;
+        if zero || made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
+        Err(Error::new(1292, format!("Incorrect {what} value: '{text}' for column '{column}' at row 1")))
+    }
+
     /// The date a number says, if it says one.
     fn date_of(self, e: &Expr) -> Option<mysql_types::DateTime> {
         let ExprKind::Const(v) = &e.kind else { return None };
@@ -350,6 +492,57 @@ impl Typing<'_> {
         if let Some(d) = self.date_of(e).and_then(|d| d.round(fsp, self.env.mode.time_truncate_fractional)) {
             *e = if day { constant(Value::DateTime(d.date_part()), Type::new(Kind::Date)) } else { constant(Value::DateTime(d), Type::temporal(Kind::DateTime, fsp)) };
         }
+    }
+
+    /// A double that is written beside a column of large numbers is compared as what it is exactly: 9007199254740992e0 is
+    /// one BIGINT and not also the next. So is one in a variable. (In a list beside a BIGINT, and for a variable beside a
+    /// column that has no index, the server finds the next too: that isn't copied.)
+    pub fn as_counted(self, e: &mut Expr, beside: &Expr, sent: bool) {
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..));
+        let large = matches!(beside.ty.kind, Kind::Decimal | Kind::BigInt);
+        if let (ExprKind::Const(v @ Value::Real(_)), true) = (&e.kind, column && large)
+            && let Some((v, ty)) = self.exactly(v, &e.ty, &beside.ty, sent)
+        {
+            *e = constant(v, ty);
+        }
+    }
+
+    /// A double, a date or a time as the integer or the decimal it is, beside one of `like`; `None` when it is none.
+    ///
+    /// A double that was `sent` to be compared with one column is what its shortest text says, as the server has it:
+    /// 1234567890123456768 is …800 then, also beside a BIGINT. One that is written there is its own value, and so is one in
+    /// a list or a range, where the server finds that row and its neighbours.
+    pub fn exactly(self, v: &Value, ty: &Type, like: &Type, sent: bool) -> Option<(Value, Type)> {
+        let d = match v {
+            // (One that is smaller than any decimal isn't 0.)
+            Value::Real(r) => mysql_types::Decimal::from_f64(*r).filter(|d| !d.is_zero() || *r == 0.0)?,
+            Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
+                let mut env = self.env.clone();
+                env.writing = false;
+                cast::to_decimal(v, ty, &mut env).ok()?
+            }
+            _ => return None,
+        };
+        let whole = |unsigned| Type { length: 21, ..Type::int(Kind::BigInt, unsigned) };
+        let its = match v {
+            Value::Real(r) if !sent => (r.fract() == 0.0 && r.abs() < 1e38).then_some(*r as i128),
+            _ => d.truncate(0).ok().filter(|t| *t == d).and_then(|t| t.to_i128()),
+        };
+        if like.is_integer() && let Some(n) = its {
+            return match (i64::try_from(n), u64::try_from(n)) {
+                (_, Ok(n)) if like.unsigned => Some((Value::UInt(n), whole(true))),
+                (Ok(n), _) => Some((Value::Int(n), whole(false))),
+                (_, Ok(n)) => Some((Value::UInt(n), whole(true))),
+                // No integer of a column is the same, though one may be the same double.
+                _ => Some((Value::Decimal(mysql_types::Decimal::from_i128(n, 0)), Type::decimal(65, 0))),
+            };
+        }
+        // (No integer: as a double it is beside the same ones.)
+        if like.is_integer() && matches!(v, Value::Real(_)) {
+            return None;
+        }
+        let kept = d.round(30).ok().filter(|k| *k == d && k.fits(65, 30))?;
+        Some((Value::Decimal(kept), Type::decimal(65, 30)))
     }
 
     /// Of several constants one that is no date makes numbers of all of them. Whether they are dates.
@@ -394,6 +587,11 @@ impl Typing<'_> {
         }
     }
 
+    /// An integer like 20240230: a day that its month hasn't got.
+    pub fn is_after_a_day(self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Const(Value::Int(n)) if !self.env.mode.allow_invalid_dates && u64::try_from(*n).ok().and_then(datetime_of_number).is_some_and(|d| !d.has_zero_part() && !d.is_real()))
+    }
+
     /// A number like 20240230 says a day that its month hasn't got. Beside a column of days it lies between two days
     /// there are: this is the later one.
     fn after(self, e: &Expr, beside: &Expr) -> Option<Expr> {
@@ -414,6 +612,16 @@ impl Typing<'_> {
     /// A constant beside a column of years is a year, `1` as 2001, if it can be. (A year that was computed,
     /// `MAX(y)`, isn't written with zeros in front, and is a number.)
     fn year(self, e: &mut Expr, beside: &Expr) {
+        // (A year is one already; and a number that was sent is itself, 1 and not 2001.)
+        if e.ty.kind == Kind::Year {
+            return;
+        }
+        // A strict change takes no date for a year: read as the number it isn't, the text ends it.
+        if self.env.writing && self.env.mode.strict
+            && matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1 && !b.is_empty())
+        {
+            return;
+        }
         if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year, true) = (&e.kind, &beside.kind, beside.ty.kind, beside.ty.zerofill)
             && let Some(y) = cast::year_beside(v, &e.ty, self.env) {
                 *e = constant(Value::UInt(y), Type::new(Kind::Year));
@@ -430,7 +638,8 @@ impl Typing<'_> {
     fn fit(self, mut e: Expr, beside: &Expr) -> Expr {
         self.year(&mut e, beside);
         let (ExprKind::Const(Value::Bytes(text)), ExprKind::Slot(_)) = (&e.kind, &beside.kind) else { return e };
-        if !e.ty.is_string() || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
+        // (0x32 is 50, though its one byte is a "2".)
+        if !e.ty.is_string() || e.ty.literal_bits || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
             return e;
         }
         let ty = &beside.ty;
@@ -447,19 +656,41 @@ impl Typing<'_> {
         e
     }
 
+    /// One among rows that doesn't fit ends a change, whichever column or row would have decided before it.
+    pub fn refused<'e>(mut all: impl Iterator<Item = &'e Expr>) -> Option<Expr> {
+        all.find(|e| matches!(e.kind, ExprKind::Refused(_))).map(|e| truth(e.kind.clone(), false))
+    }
+
     /// `(a, b) op (c, d)`; `listed` when it is one row of an IN's list.
     pub fn compare_rows(self, op: Compare, mut pairs: Vec<(Expr, Expr)>, listed: bool) -> Result<Expr> {
         if !listed {
             pairs.iter_mut().for_each(|(a, b)| self.years(a, b));
         }
+        if let Some(e) = Self::refused(pairs.iter().flat_map(|(a, b)| [a, b])) {
+            return Ok(e);
+        }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
-        let pairs = pairs.into_iter()
+        let mut pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        pairs.shrink_to_fit();
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
+    /// `(a, b) IN ((c, d), …)`.
+    pub fn in_rows(self, left: Vec<Expr>, rows: Vec<Vec<(Option<Expr>, Expr)>>) -> Result<Expr> {
+        let nullable = left.iter().any(|e| e.nullable) || rows.iter().flatten().any(|(_, e)| e.nullable);
+        let pair = |a: &Expr, (own, right): (Option<Expr>, Expr)| {
+            let by = self.by(own.as_ref().unwrap_or(a), &right, Compare::Eq.sql())?;
+            Ok(crate::plan::RowPair { left: own, right, by })
+        };
+        let rows = rows.into_iter().map(|r| left.iter().zip(r).map(|(a, b)| pair(a, b)).collect()).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::InRows(left, rows), nullable))
+    }
+
     pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
+        // One that doesn't fit ends a change whatever else is in the list: it's looked at first.
+        list.sort_by_key(|e| !matches!(e.kind, ExprKind::Refused(_)));
         // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
         let known = |e: &&Expr| !matches!(e.kind, ExprKind::Const(Value::Null));
         let all = |f: fn(&Expr) -> bool| list.iter().filter(known).all(f);
@@ -471,6 +702,9 @@ impl Typing<'_> {
         }
         // (Among texts and dates a number isn't one, whatever it says.)
         let numbers = list.iter().all(|e| e.ty.is_numeric());
+        // Beside a text a date is one only among dates, and else the text it is. (The server finds nearly every row when
+        // both a date and a text are written in the list, but not when they are sent: as it is then.)
+        let days = list.iter().filter(known).all(|e| e.ty.is_temporal());
         let dates = list.len() == 1 || numbers && self.all_as_stored(list.iter_mut().collect(), &a);
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         let c = self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
@@ -478,11 +712,18 @@ impl Typing<'_> {
         let list: Vec<_> = list.into_iter().map(|b| {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
-            let by = self.by_one_of(&a, &b, c, dates, several);
+            let mut by = self.by_one_of(&a, &b, c, dates, several);
+            if a.ty.is_string() && b.ty.is_temporal() && !days {
+                by.0.by = As::Str(c);
+            }
+            // Beside a time every text of a list is one. (Alone it's compared as a text.)
+            if several && a.ty.kind == Kind::Time && b.ty.is_string() && !matches!(b.kind, ExprKind::Const(_)) {
+                by.0.by = As::Time;
+            }
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
-        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+        Ok(truth(ExprKind::In(Box::new(a), Arc::new(list), values), nullable))
     }
 
     /// The constants of a long list, when they are all compared alike.
@@ -551,12 +792,13 @@ impl Typing<'_> {
                 });
                 texts.push((its, e));
             }
-            types.push(&e.ty);
+            // (A column of a UNION is still an ENUM.)
+            types.push(if what == "UNION" { e.ty.clone() } else { e.ty.as_text() });
         }
         if let Some((c, _)) = collation && texts.iter().any(|(_, e)| lost(e, c)) {
             return Err(clash(&texts.iter().map(|t| t.0).collect::<Vec<_>>(), what));
         }
-        compare::unify(types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
+        compare::unify(&types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
     }
 
     pub fn cast(self, e: Expr, ty: Type) -> Result<Expr> {
@@ -570,8 +812,11 @@ impl Typing<'_> {
         if let ExprKind::Const(v) = &e.kind && !matches!(e.ty.kind, Kind::Time | Kind::Timestamp) {
             let mut env = self.env.clone();
             env.warnings.clear();
+            // (The text of a document that is too long is NULL, with a warning, when it's evaluated.)
+            let most = env.max_allowed_packet;
+            let short = |made: &Value| !matches!((v, made), (Value::Json(_), Value::Bytes(b)) if b.len() > most);
             match cast::cast(v, &e.ty, &ty, &mut env) {
-                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
+                Ok(v) if env.warnings.count == 0 && short(&v) => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
                 Err(e) if e.is_interrupt() => return Err(e),
                 _ => {}
             }
@@ -601,8 +846,8 @@ impl Typing<'_> {
         if !matches!(e.ty.kind, Kind::Enum | Kind::Set) {
             return Ok(e);
         }
-        let ty = Type::varchar(e.ty.length, e.ty.collation);
-        self.cast(e, ty)
+        let (ty, strength) = (e.ty.as_text(), e.strength);
+        Ok(Expr { strength, ..self.cast(e, ty)? })
     }
 
     fn as_text(self, e: &Expr) -> Type {

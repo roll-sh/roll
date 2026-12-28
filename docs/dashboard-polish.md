@@ -4320,3 +4320,15 @@ A repository has no Search tab: `/`, `t`, ⌘K on its public pages and the heade
 page (`components/repo/search-box.tsx`). It finds files by name and lines of code as they're typed, and leads
 to the same words in commits, pull requests and issues. `/search` is where "Every match in the code" goes, with
 upper and lower case, patterns and folders to narrow by.
+
+## A public page over the dashboard
+
+A profile, an organisation, a repository or a package has one address for everyone. A visitor sees it under
+the public header. Someone signed in sees the same page as a sheet over the dashboard (`components/sheet/`):
+it slides up from the page they were on, and "Back", Esc or the browser's own back slides it down to that
+page. Beside it the sidebar is slim and opens over the page while the pointer or the keyboard is in it; the
+button in it and ⌘B keep it open, and the browser remembers that. Everywhere else in the dashboard the sidebar
+is whole.
+
+Visitors never load the sidebar: `components/sheet/frame.ts` fetches it only for a browser with a session,
+before the page is drawn, so nothing jumps.

@@ -9,7 +9,7 @@ use crate::statement::{int_column, text_column};
 use crate::walk::deeper;
 use mysql_parser::ast::{self, ExplainFormat, ExplainWhat, StatementKind};
 use mysql_types::{Error, Result, Row, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -27,17 +27,17 @@ impl Session {
         let (plan, kind) = plan?;
         match e.format {
             Some(ExplainFormat::Tree) => {
-                let mut text = String::new();
+                let mut text = (String::new(), HashSet::new());
                 if let Some(q) = &plan {
-                    tree(&q.root, 0, &mut text);
+                    crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || tree(&q.root, 0, &mut text))?;
                 }
-                self.table(&[text_column("EXPLAIN", 1024)], vec![vec![Value::str(&text)]], more, sink).await
+                self.table(&[text_column("EXPLAIN", 1024)], vec![vec![Value::str(&text.0)]], more, sink).await
             }
             Some(ExplainFormat::Json) => Err(Error::unsupported("EXPLAIN FORMAT=JSON")),
             Some(ExplainFormat::Traditional) | None => {
                 let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null, shown: Default::default() };
                 match &plan {
-                    Some(q) => t.query(q, kind),
+                    Some(q) => crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || t.query(q, kind))?,
                     // An INSERT of values reads nothing.
                     None => t.push(1, kind, Value::Null, "ALL", vec![Value::Null; 4], None, String::new()),
                 }
@@ -85,7 +85,7 @@ struct Lines {
     partitions: Value,
     /// A subquery that is a join by now is in the plan at both places: it is read at the first, and shown there. (Where
     /// they are in memory; the plan stays.)
-    shown: HashSet<usize>,
+    shown: HashMap<usize, u64>,
 }
 
 impl Lines {
@@ -105,7 +105,7 @@ impl Lines {
         self.next_id += 1;
         let kind = if kind == "SIMPLE" && !q.subqueries.is_empty() { "PRIMARY" } else { kind };
         self.node(&q.root, id, kind, vec![]);
-        for s in q.subqueries.iter().filter(|s| !self.shown.contains(&(Arc::as_ptr(&s.query) as usize))).collect::<Vec<_>>() {
+        for s in q.subqueries.iter().filter(|s| !self.shown.contains_key(&(Arc::as_ptr(&s.query) as usize))).collect::<Vec<_>>() {
             self.query(&s.query, if s.once { "SUBQUERY" } else { "DEPENDENT SUBQUERY" });
         }
     }
@@ -122,10 +122,14 @@ impl Lines {
             Op::Scan(s) => self.scan(s, n, id, kind, notes),
             Op::Rows { .. } | Op::JsonTable { .. } | Op::Working { .. } => self.push(id, kind, Value::Null, "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; ")),
             Op::Derived { query, .. } => {
-                let of = self.next_id;
+                // A common table that was named before has its lines already.
+                let (known, next) = (self.shown.get(&(Arc::as_ptr(query) as usize)).copied(), self.next_id);
+                let of = known.unwrap_or(next);
                 self.push(id, kind, Value::str(&format!("<derived{of}>")), "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; "));
-                self.shown.insert(Arc::as_ptr(query) as usize);
-                self.query(query, "DERIVED");
+                if known.is_none() {
+                    self.shown.insert(Arc::as_ptr(query) as usize, of);
+                    self.query(query, "DERIVED");
+                }
             }
             Op::Filter { input, .. } => {
                 notes.insert(0, "Using where");
@@ -230,11 +234,15 @@ impl Lines {
 }
 
 /// `-> Filter: …  (cost=1.5 rows=3)`, a line for each step.
-fn tree(n: &Node, depth: usize, out: &mut String) {
+/// Its text, and the common tables that are in it already (where they are in memory; the plan stays).
+type Drawn = (String, HashSet<usize>);
+
+fn tree(n: &Node, depth: usize, out: &mut Drawn) {
     deeper(|| tree_here(n, depth, out))
 }
 
-fn tree_here(n: &Node, depth: usize, out: &mut String) {
+fn tree_here(n: &Node, depth: usize, out: &mut Drawn) {
+    let again = matches!(&n.op, Op::Derived { query, .. } if !out.1.insert(Arc::as_ptr(query) as usize));
     let what = match &n.op {
         Op::One => "Rows fetched before execution".to_string(),
         Op::Nothing => "Zero rows (Impossible WHERE)".into(),
@@ -252,6 +260,7 @@ fn tree_here(n: &Node, depth: usize, out: &mut String) {
         Op::Rows { .. } => "Rows made for the statement".into(),
         Op::JsonTable { .. } => "Materialize table function".into(),
         Op::Working { .. } => "Scan new records of the recursive table".into(),
+        Op::Derived { .. } if again => "Materialize, as above".into(),
         Op::Derived { .. } => "Materialize".into(),
         Op::Filter { .. } => "Filter".into(),
         Op::NestedLoop { kind, .. } => format!("Nested loop {} join", join(*kind)),
@@ -265,8 +274,9 @@ fn tree_here(n: &Node, depth: usize, out: &mut String) {
         Op::Set { rest, .. } => if rest.is_empty() { "Subquery" } else { "Union materialize" }.into(),
         Op::Recursive { .. } => "Materialize recursive CTE".into(),
     };
-    let _ = writeln!(out, "{}-> {what}  (cost={:.3} rows={})", "    ".repeat(depth), n.cost, n.rows.max(1.0).round());
+    let _ = writeln!(out.0, "{}-> {what}  (cost={:.3} rows={})", "    ".repeat(depth), n.cost, n.rows.max(1.0).round());
     match &n.op {
+        Op::Derived { .. } if again => {}
         Op::Derived { query, .. } => tree(&query.root, depth + 1, out),
         Op::Filter { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. } | Op::Project { input, .. }
         | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => tree(input, depth + 1, out),
