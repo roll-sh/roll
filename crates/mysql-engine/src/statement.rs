@@ -743,25 +743,28 @@ impl Session {
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
-        self.undone_all(out).await?;
+        if let Err(why) = out {
+            self.undone_all(why).await?;
+        }
         self.place_for(wanted, tries).await
     }
 
     /// The same for a statement whose text is at hand: whoever has that goes on ([`crate::session::Anew`]), when nothing is
     /// there of the statement any more, its tree neither. `why` is for nobody then; an error of undoing is one.
     async fn back_to_text(&mut self, why: Error, wanted: usize, tries: u32) -> Error {
-        let out: Result<()> = Err(why);
-        if let Err(e) = self.undone_all(&out).await {
+        if let Err(e) = self.undone_all(&why).await {
+            self.leaves_place();
             return e;
         }
         (self.anew.wanted, self.anew.tries) = (Some(wanted), tries);
-        out.unwrap_err()
+        why
     }
 
-    async fn undone_all<T>(&mut self, out: &Result<T>) -> Result<()> {
+    /// Nothing of the statement is there any more, but for its tree.
+    async fn undone_all(&mut self, why: &Error) -> Result<()> {
         // What SET TRANSACTION said of the next transaction holds for this one until it is through.
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
-        self.statement_ended(out).await?;
+        self.statement_ended(&Err::<(), _>(why.clone())).await?;
         self.warnings = self.fresh_warnings();
         self.killer.place().end();
         if let (Some(next), None) = (next, &self.transaction.tx) {

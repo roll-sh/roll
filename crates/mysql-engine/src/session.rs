@@ -483,7 +483,7 @@ impl Session {
         let mut first = true;
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         let around = (self.executes, self.said);
-        let ran = loop {
+        loop {
             let parsed = self.parsed(text.len(), &mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
             if std::mem::take(&mut first) && by != "EXECUTE" {
                 self.as_written(&mut params, &mut converted).await?;
@@ -502,8 +502,7 @@ impl Session {
                 Ok(false) => break ran,
                 Err(e) => break Err(e),
             }
-        };
-        ran
+        }
     }
 
     /// A text the protocol brought is like one that is written in the statement: in the connection's character set, and
