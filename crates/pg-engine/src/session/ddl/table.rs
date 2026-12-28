@@ -7745,8 +7745,13 @@ impl Ddl<'_, '_> {
         if t.is_foreign() {
             return Ok(());
         }
-        let valid = |name: &str| t.constraints.iter().any(|c| c.validated && c.name == name && matches!(c.kind, ConstraintKind::Check { .. }));
-        let checks: Vec<_> = rules.checks.iter().filter(|(name, e)| valid(name) && e.columns().iter().any(|c| columns.contains(c))).collect();
+        // (By the text: a function's body put in its place may not read the column.)
+        let on_them = |name: &str| {
+            t.constraints.iter().any(|c| {
+                c.validated && c.name == name && matches!(&c.kind, ConstraintKind::Check { expr, .. } if columns.iter().any(|&i| view_mentions(expr, &t.columns[i].name)))
+            })
+        };
+        let checks: Vec<_> = rules.checks.iter().filter(|(name, _)| on_them(name)).collect();
         let domains: Vec<_> = columns.iter().filter_map(|&i| rules.domain_checks[i].as_ref().map(|d| (i, d))).collect();
         if checks.is_empty() && domains.is_empty() {
             return Ok(());
@@ -11110,13 +11115,14 @@ fn alter_pass(cmd: &pb::AlterTableCmd) -> u8 {
         A::AtAlterColumnType => 1,
         A::AtAddColumn => 2,
         A::AtSetExpression => 3,
-        A::AtSetNotNull | A::AtSetIdentity => 7,
-        A::AtAddIndex | A::AtAddIndexConstraint => 8,
+        A::AtSetNotNull => 7,
+        A::AtAddIndexConstraint => 8,
+        A::AtAddIndex => 9,
         A::AtColumnDefault | A::AtCookedColumnDefault | A::AtAddIdentity => 10,
         A::AtAddConstraint => match cmd.def.as_deref().and_then(inner) {
             Some(NodeEnum::Constraint(c)) => match C::try_from(c.contype) {
                 Ok(C::ConstrNotnull) => 7,
-                Ok(C::ConstrPrimary | C::ConstrUnique | C::ConstrExclusion) => 8,
+                Ok(C::ConstrPrimary | C::ConstrUnique | C::ConstrExclusion) => 9 - u8::from(!c.indexname.is_empty()),
                 _ => 10,
             },
             _ => 10,
