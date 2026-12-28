@@ -1807,6 +1807,40 @@ fn run_routine(
     }])
 }
 
+/// Whether a value whose type isn't known is one of `ty` as a column holds it, with its modifier. Where several
+/// types have the same kind of value (text, an enum, cidr), it is one that `ty`'s input would have made.
+fn fits_type(v: &Value, ty: &DataType, fmt: &crate::types::text::FormatCtx) -> bool {
+    use crate::types::{cast, text};
+    use DataType as T;
+    let same = |a: &Value, b: &Value| {
+        std::mem::discriminant(a) == std::mem::discriminant(b) && text::format_value(a, ty, fmt) == text::format_value(b, ty, fmt)
+    };
+    match (v, ty) {
+        (Value::Null, _) => return true,
+        // (An array of a type that isn't fixed says it is of text.)
+        (Value::Array(a), T::Array(e)) => {
+            return (a.elem == T::Text || a.elem.without_typmod() == e.without_typmod()) && a.items.iter().all(|x| fits_type(x, e, fmt));
+        }
+        (Value::Array(_), _) | (_, T::Array(_)) => return false,
+        (Value::Range(r), T::Range(t)) => return r.lower.iter().chain(&r.upper).all(|x| fits_type(x, &t.subtype, fmt)),
+        (Value::Multirange(m), T::Multirange(t)) => {
+            return m.iter().all(|r| r.lower.iter().chain(&r.upper).all(|x| fits_type(x, &t.subtype, fmt)));
+        }
+        (Value::Range(_) | Value::Multirange(_), _) | (_, T::Range(_) | T::Multirange(_)) => return false,
+        (Value::Geo(_), _) => return cast::value_type(v) == *ty,
+        (Value::Record(r), T::Row(t)) => {
+            return r.len() == t.fields.len() && r.iter().zip(t.fields.iter()).all(|(x, (_, t))| fits_type(x, t, fmt));
+        }
+        (Value::Record(_), _) | (_, T::Row(_)) => return false,
+        _ => {}
+    }
+    let base = ty.without_typmod();
+    let natural = cast::value_type(v);
+    let known = natural.without_typmod() == base && !matches!(v, Value::Ext(..));
+    let read = |v: &Value| text::parse_value(&text::format_value(v, ty, fmt), &base, fmt).is_ok_and(|p| same(v, &p));
+    (known || read(v)) && (ty.typmod() < 0 || cast::cast_value(v.clone(), &base, ty, fmt, false).is_ok_and(|c| same(v, &c)))
+}
+
 /// `exec_cast_value`: an assignment cast, or else output as text and input as the type.
 fn exec_cast_value(v: Value, from: &DataType, to: &DataType, ctx: &ExecCtx) -> Result<Value> {
     use crate::types::cast::{CastContext, cast_context, cast_value};
@@ -2020,6 +2054,7 @@ fn run_trigger(
         None | Some(Value::Null) => Ok(None),
         Some(Value::Record(r)) => {
             let n = live.len();
+            let columns = it.ret_width.unwrap_or(r.len());
             // convert_tuples_by_position: the table's types, column by column. A row of others would be stored as it is.
             if let (DataType::Row(want), Some(DataType::Row(got))) = (&row_ty, &ret_ty)
                 && let Some(detail) = row_mismatch(ctx, want, got)
@@ -2030,19 +2065,36 @@ fn run_trigger(
                 )
                 .detail(detail));
             }
-            // (A record that doesn't say which of its fields are of a domain, as in `run_routine`.)
-            if matches!(&ret_ty, Some(DataType::Row(got)) if got.oid == 0 && got.domains.is_none()) {
-                it.check_fields(&row_ty, &Value::Record(r.clone()))?;
-            }
-            if r.len() != n {
+            if columns != n {
                 return Err(Error::new(
                     code::DATATYPE_MISMATCH,
                     "returned row structure does not match the structure of the triggering table",
                 )
                 .detail(format!(
                     "Number of returned columns ({}) does not match expected column count ({n}).",
-                    r.len()
+                    columns
                 )));
+            }
+            // A record that isn't of a named type: `record` says nothing of its fields, and one that does may not
+            // say which are of a domain. So its values must be such as the columns have.
+            if !matches!(&ret_ty, Some(DataType::Row(got)) if got.oid != 0)
+                && let DataType::Row(want) = &row_ty
+            {
+                for (i, (v, (name, ty))) in r.iter().zip(want.fields.iter()).enumerate() {
+                    if !fits_type(v, ty, ctx.fmt()) {
+                        return Err(Error::new(
+                            code::DATATYPE_MISMATCH,
+                            "returned row structure does not match the structure of the triggering table",
+                        )
+                        .detail(format!(
+                            "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
+                            crate::types::cast::value_type(v).display(),
+                            ty.display(),
+                            i + 1
+                        )));
+                    }
+                }
+                it.check_fields(&row_ty, &Value::Record(r.clone()))?;
             }
             if n == width {
                 return Ok(Some(r.to_vec()));
@@ -2283,6 +2335,17 @@ struct Interp<'c, 'a> {
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
+    /// The row of NULLs a composite variable without a default starts as, by slot. A value that is this very
+    /// row was never set, by whatever variables it went: in a trigger it counts as the NULL it is in Postgres.
+    unset: HashMap<usize, Arc<Vec<Value>>>,
+    /// Whether a trigger assigned NULL to its NEW and its OLD.
+    emptied: [bool; 2],
+    /// How many columns the row had that a trigger assigned to its NEW and its OLD, where the table has another
+    /// number: such a row can't be returned.
+    misshapen: [Option<usize>; 2],
+    /// The columns of the row `eval_as` last converted to a composite type.
+    width: Option<usize>,
+    ret_width: Option<usize>,
     /// Errors being handled (innermost last), for RAISE; and GET STACKED DIAGNOSTICS.
     errors: Vec<Error>,
     savepoints: usize,
@@ -2441,6 +2504,11 @@ impl<'c, 'a> Interp<'c, 'a> {
             strict_multi,
             ret_val: None,
             ret_ty: None,
+            unset: HashMap::new(),
+            emptied: [false; 2],
+            misshapen: [None; 2],
+            width: None,
+            ret_width: None,
             errors: Vec::new(),
             savepoints: 0,
             atomic: true,
@@ -3218,6 +3286,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
         let mut v = rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
         let from = if assignment { through_text.as_ref() } else { target.map(|_| &cols[0].ty) };
+        self.width = match &v {
+            Value::Record(r) => Some(r.len()),
+            _ => None,
+        };
         if let Some(from) = from {
             // (A constant's conversion, its output and its input function immutable, is done as the
             // assignment is planned.)
@@ -3325,7 +3397,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                         self.cast(v, &from, &ty)?
                     }
                     Some(e) => self.eval(e, Some(&ty))?.0,
-                    None => empty_value(&ty),
+                    None => match empty_value(&ty) {
+                        Value::Record(r) => {
+                            let first = self.unset.entry(self.vars.len()).or_insert_with(|| r.clone());
+                            if first.len() != r.len() {
+                                *first = r;
+                            }
+                            Value::Record(first.clone())
+                        }
+                        v => v,
+                    },
                 };
                 // (A composite variable without a DEFAULT starts out NULL as a whole: its
                 // fields' domains have nothing to check yet.)
@@ -3395,6 +3476,10 @@ impl<'c, 'a> Interp<'c, 'a> {
     // ── assignment ──
 
     fn place(&mut self, t: &Target) -> Result<Place> {
+        let unassigned = |name: &str| {
+            Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("record \"{name}\" is not assigned yet"))
+                .detail("The tuple structure of a not-yet-assigned record is indeterminate.")
+        };
         let unknown = || {
             Error::new(
                 code::SYNTAX_ERROR,
@@ -3434,7 +3519,15 @@ impl<'c, 'a> Interp<'c, 'a> {
         let (field, mut ty) = match field {
             None if var.dynamic => (None, DataType::Record),
             None => (None, var.ty.clone()),
+            // (In a trigger, a record that was assigned a NULL has no fields to set. NEW and OLD, the first two
+            // variables, have them where there is no such row, until they are assigned one.)
             Some(f) => match &var.ty {
+                DataType::Row(_)
+                    if self.ret == DataType::Trigger
+                        && if slot < 2 { self.emptied[slot] } else { var.dynamic && (var.value.is_null() || self.never_set(&var.value)) } =>
+                {
+                    return Err(unassigned(&var.name));
+                }
                 DataType::Row(fields) => match fields.iter().position(|(n, _)| *n == f) {
                     Some(i) => (Some(i), fields[i].1.clone()),
                     None => {
@@ -3445,11 +3538,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                 },
                 DataType::Record => {
-                    return Err(Error::new(
-                        code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        format!("record \"{}\" is not assigned yet", var.name),
-                    )
-                    .detail("The tuple structure of a not-yet-assigned record is indeterminate."));
+                    return Err(unassigned(&var.name));
                 }
                 _ => return Err(unknown()),
             },
@@ -3511,6 +3600,10 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     fn store(&mut self, p: &Place, v: Value, vty: &DataType) -> Result<()> {
         let ctx = &self.cx();
+        if p.slot < 2 && p.field.is_none() {
+            self.emptied[p.slot] = v.is_null() || self.never_set(&v);
+            self.misshapen[p.slot] = None;
+        }
         let var = &mut self.vars[p.slot];
         if p.field.is_none() && p.subscripts.is_empty() && p.key.is_none() {
             if var.not_null && v.is_null() {
@@ -3592,9 +3685,16 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 
     /// Cast a value at run time (assignment rules).
+    fn never_set(&self, v: &Value) -> bool {
+        matches!(v, Value::Record(r) if self.unset.values().any(|u| Arc::ptr_eq(u, r)))
+    }
+
     fn cast(&self, v: Value, from: &DataType, to: &DataType) -> Result<Value> {
         if v.is_null() || from == to || *to == DataType::Record {
             return Ok(v);
+        }
+        if self.ret == DataType::Trigger && self.never_set(&v) {
+            return Ok(Value::Null);
         }
         if let (DataType::Row(fields), Value::Record(items)) = (to, &v) {
             let from_fields: Vec<DataType> = match from {
@@ -3610,6 +3710,16 @@ impl<'c, 'a> Interp<'c, 'a> {
             return Ok(Value::Record(Arc::new(out)));
         }
         exec_cast_value(v, from, to, &self.cx())
+    }
+
+    /// A row of `width` columns was assigned to `p`: NEW and OLD are records, which take its shape in Postgres.
+    fn reshaped(&mut self, p: &Place, width: Option<usize>) {
+        if p.slot < 2
+            && p.field.is_none()
+            && let DataType::Row(rt) = &p.ty
+        {
+            self.misshapen[p.slot] = width.filter(|n| *n != rt.fields.len());
+        }
     }
 
     /// Assign a result row to INTO / FOR targets.
@@ -3640,6 +3750,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     p.ty.clone()
                 };
                 self.store(&p, v, &vty)?;
+                self.reshaped(&p, Some(cols.len()));
                 return Ok(());
             }
         }
@@ -3810,7 +3921,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                 if ty == DataType::Record && !v.is_null() && !matches!(vty, DataType::Row(_) | DataType::Record) {
                     return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "input of anonymous composite types is not implemented"));
                 }
+                let width = self.width;
                 self.store(&p, v, &vty)?;
+                self.reshaped(&p, width);
             }
             StmtKind::If { branches, else_ } => {
                 for (c, body) in branches {
@@ -4142,7 +4255,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                     } else if self.ret == DataType::Trigger || matches!(target, Some(DataType::Row(_))) {
                         // A composite as it is: its row type is checked as the function
                         // exits (exec_stmt_return, then convert_tuples_by_position).
-                        let (v, ty) = self.eval(e, None)?;
+                        let (mut v, ty) = self.eval(e, None)?;
+                        if self.ret == DataType::Trigger {
+                            if self.never_set(&v) {
+                                v = Value::Null;
+                            }
+                            self.ret_width = (0..2).find_map(|i| match (&self.vars[i].value, &v) {
+                                (Value::Record(a), Value::Record(b)) if Arc::ptr_eq(a, b) => self.misshapen[i],
+                                _ => None,
+                            });
+                        }
                         if !v.is_null() && !matches!(ty, DataType::Row(_) | DataType::Record) {
                             return Err(Error::new(
                                 code::DATATYPE_MISMATCH,
