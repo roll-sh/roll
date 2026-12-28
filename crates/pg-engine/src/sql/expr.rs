@@ -1297,13 +1297,17 @@ fn same_type(t: &DataType, u: &DataType) -> bool {
 }
 
 /// What a cast to `t` does, `explicit` or not: its length coercion's modifier too, and for a
-/// string type whether what doesn't fit is cut or refused (varchar(varchar, int, bool)'s last).
+/// string type whether what doesn't fit is cut or refused (varchar(varchar, int, bool)'s last). A
+/// cast to an array does it to each element.
 fn same_cast((t, k): (&DataType, bool), (u, l): (&DataType, bool)) -> bool {
-    same_type(t, u) && t.typmod() == u.typmod() && (cuts(t, k) == cuts(u, l))
+    same_type(t, u) && t.catalog_typmod() == u.catalog_typmod() && (cuts(t, k) == cuts(u, l))
 }
 
 fn cuts(t: &DataType, explicit: bool) -> bool {
-    explicit && t.typmod() >= 0 && matches!(t, DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Bit(_) | DataType::Varbit(_))
+    match t {
+        DataType::Array(e) => cuts(e, explicit),
+        t => explicit && t.typmod() >= 0 && matches!(t, DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Bit(_) | DataType::Varbit(_)),
+    }
 }
 
 /// The function: of the engine's own without an oid, by its name.
@@ -1314,7 +1318,7 @@ fn same_fn(f: &FuncDef, g: &FuncDef) -> bool {
 /// The function called the same way for the same result type (funcresulttype, funcvariadic;
 /// JSON_VALUE's RETURNING with its modifier).
 fn same_call(f: &FuncDef, t: &DataType, g: &FuncDef, u: &DataType) -> bool {
-    same_fn(f, g) && f.spread == g.spread && same_type(t, u) && (f.oid != 0 || t.typmod() == u.typmod())
+    same_fn(f, g) && f.spread == g.spread && same_type(t, u) && (f.oid != 0 || t.catalog_typmod() == u.catalog_typmod())
 }
 
 /// Equal values, of one variant and written alike (datumIsEqual: -0.0 isn't 0.0, 1.0 isn't 1.00).
@@ -1369,7 +1373,7 @@ impl fmt::Debug for Expr {
         impl fmt::Display for To<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{}", Ty(self.0))?;
-                match self.0.typmod() {
+                match self.0.catalog_typmod() {
                     m if m >= 0 => write!(f, "({m}{})", if cuts(self.0, self.1) { "!" } else { "" }),
                     _ => Ok(()),
                 }
@@ -1395,7 +1399,7 @@ impl fmt::Debug for Expr {
             Expr::Param(i, _) => write!(f, "${}", i + 1),
             Expr::Call(d, args, t) => {
                 write!(f, "{}{}({args:?}):{}", Fun(d), if d.spread { " VARIADIC" } else { "" }, Ty(t))?;
-                match t.typmod() {
+                match t.catalog_typmod() {
                     m if d.oid == 0 && m >= 0 => write!(f, "({m})"),
                     _ => Ok(()),
                 }
