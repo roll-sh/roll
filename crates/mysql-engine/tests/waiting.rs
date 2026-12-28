@@ -1,0 +1,194 @@
+//! Statements that each fit into their database's memory and don't fit together: every one is answered, in the order they
+//! come, and one that can never fit is refused at once.
+
+use async_trait::async_trait;
+use budget::{Budget, Hold, Share, Who};
+use kv_store::{Store, StoreOptions};
+use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Param, Room, Session, Sink, Work, WorkOptions};
+use mysql_types::{Collation, Result, Type, Value};
+use pg_storage::{Objects, StorageConfig};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tenant_log::{Log, LogConfig};
+use tokio::sync::Barrier;
+
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
+/// What a database may have on a node of 8 GB.
+const SHARE: usize = 96 << 20;
+
+struct Of(Arc<Budget>);
+
+impl Room for Of {
+    fn hold(&self) -> Hold {
+        self.0.nothing(&self.who())
+    }
+    fn who(&self) -> Who {
+        Who::new("a", "a")
+    }
+}
+
+/// The text of every value, a tab between two and a line for a row.
+#[derive(Default)]
+struct Text(String);
+
+#[async_trait]
+impl Sink for Text {
+    async fn columns(&mut self, _: &[Column]) -> Result<()> {
+        Ok(())
+    }
+    async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
+        for r in rows {
+            self.0 += &r.iter().map(|v| match v {
+                Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Int(n) => n.to_string(),
+                Value::UInt(n) => n.to_string(),
+                v => format!("{v:?}"),
+            }).collect::<Vec<_>>().join("\t");
+            self.0.push('\n');
+        }
+        Ok(())
+    }
+    async fn done(&mut self, _: &Done) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Node {
+    engine: Arc<Engine>,
+    room: Arc<Of>,
+    _dir: tempfile::TempDir,
+}
+
+impl Node {
+    async fn start() -> Node {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        let work = Work::new(WorkOptions { statement_most: SHARE, ..WorkOptions::new(spill.clone()) }).unwrap();
+        let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
+        let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
+        let store = Store::new(log, StoreOptions { spill_dir: Some(spill), ..StoreOptions::default() }).unwrap();
+        store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
+        let room = Arc::new(Of(Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: SHARE })));
+        let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
+        let n = Node { engine, room, _dir: dir };
+        let made = "CREATE DATABASE test; CREATE TABLE test.t (id INT PRIMARY KEY, n INT); INSERT INTO test.t VALUES (1, 1), (2, 2); CREATE TABLE test.u (id INT PRIMARY KEY, n INT)";
+        assert_eq!(run(&mut n.session(None).await, made).await, "");
+        n
+    }
+
+    async fn session(&self, database: Option<&str>) -> Session {
+        let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
+        let login = Login { user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
+        self.engine.connect(login).await.unwrap()
+    }
+
+    /// `n` connections say `sql(i)` at the same moment. What they were answered, and how long the last one took.
+    async fn at_once(&self, n: usize, sql: impl Fn(usize) -> String) -> (Vec<String>, Duration) {
+        let all = Arc::new(Barrier::new(n + 1));
+        let mut running = Vec::new();
+        for i in 0..n {
+            let (mut s, sql, all) = (self.session(Some("test")).await, sql(i), all.clone());
+            running.push(tokio::spawn(async move {
+                all.wait().await;
+                run(&mut s, &sql).await
+            }));
+        }
+        let began = Instant::now();
+        all.wait().await;
+        let said = futures::future::join_all(running).await.into_iter().map(|s| s.unwrap()).collect();
+        (said, began.elapsed())
+    }
+}
+
+async fn run(s: &mut Session, sql: &str) -> String {
+    let mut sink = Text::default();
+    match s.execute(sql.as_bytes(), &mut sink).await {
+        Ok(()) => sink.0,
+        Err(e) => sink.0 + &format!("{} {}", e.code, e.message),
+    }
+}
+
+fn list(n: usize) -> String {
+    (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_fits_alone_is_answered_however_many_come_at_once() {
+    let n = Node::start().await;
+    // As many as fit by twos, by fives, and only alone: 475 bytes for a number.
+    for (connections, numbers) in [(8, 40_000), (5, 60_000), (5, 100_000), (5, 180_000), (50, 40_000)] {
+        let list = list(numbers);
+        let (said, took) = n.at_once(connections, |_| format!("SELECT COUNT(*) FROM t WHERE n IN ({list})")).await;
+        println!("{connections} at once with {numbers} numbers: {took:.1?}");
+        assert_eq!(said, vec!["2\n"; connections], "{connections} at once with {numbers} numbers, {took:?}");
+    }
+    // It changes rows, and is one of several statements in a text: those before it were answered, and aren't again.
+    let numbers = list(60_000);
+    let (said, _) = n.at_once(6, |i| format!("SELECT {i}; INSERT INTO u SELECT id + {}, n FROM t WHERE n IN ({numbers}); SELECT ROW_COUNT(); SELECT COUNT(*) FROM t WHERE n IN ({numbers}); SELECT 'end'", i * 10)).await;
+    assert_eq!(said, (0..6).map(|i| format!("{i}\n2\n2\nend\n")).collect::<Vec<_>>());
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u").await, "12\n");
+    // In a transaction with locks it waits for less long, and what it had locked stays.
+    let (said, _) = n.at_once(4, |i| format!("BEGIN; UPDATE u SET n = 7 WHERE id = {}; SELECT COUNT(*) FROM t WHERE n IN ({numbers}); COMMIT", i * 10 + 1)).await;
+    assert_eq!(said, vec!["2\n"; 4]);
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "4\n");
+    // Nothing of it is still counted.
+    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_begins_again_is_one_statement() {
+    let n = Node::start().await;
+    let numbers = list(100_000);
+    // Prepared over the protocol, with a text as its parameter: that is converted once.
+    let mut running = Vec::new();
+    let all = Arc::new(Barrier::new(5));
+    for i in 0..5 {
+        let (mut s, all) = (n.session(Some("test")).await, all.clone());
+        run(&mut s, "SET NAMES latin1").await;
+        let p = s.prepare(format!("SELECT COUNT(*), ? FROM t WHERE n IN ({numbers})").as_bytes()).await.unwrap();
+        running.push(tokio::spawn(async move {
+            let before = run(&mut s, "SHOW SESSION STATUS LIKE 'Com_select'").await;
+            all.wait().await;
+            let mut sink = Text::default();
+            let text = Param { value: Value::bytes(b"\xe9".to_vec()), ty: Type::varchar(1, Collation::DEFAULT) };
+            let out = s.execute_prepared(p.id, vec![text], &mut sink).await;
+            let after = run(&mut s, "SHOW SESSION STATUS LIKE 'Com_select'").await;
+            let count = |s: &str| s.trim().rsplit('\t').next().unwrap().parse::<u64>().unwrap();
+            (i, out.map(|()| sink.0), count(&after) - count(&before))
+        }));
+    }
+    for r in running {
+        let (i, said, selects) = r.await.unwrap();
+        assert!(said.as_ref().is_ok_and(|s| s.starts_with("2\t")), "{i}: {said:?}");
+        assert_eq!(selects, 1, "{i}");
+    }
+    // What the statement before warned of is still what it was.
+    let (said, _) = n.at_once(4, |_| format!("SELECT 1 / 0; SELECT @@warning_count, COUNT(*) FROM t WHERE n IN ({numbers})")).await;
+    assert_eq!(said, vec!["Null\n1\t2\n"; 4]);
+    // One that has a limit begins again with it, and the next statement of the same connection has none of it left over.
+    let (said, _) = n.at_once(5, |_| format!("SET max_execution_time = 60000; SELECT COUNT(*) FROM t WHERE n IN ({numbers}); SET max_execution_time = 0; SELECT SLEEP(0.01)")).await;
+    assert_eq!(said, vec!["2\n0\n"; 5]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_never_fits_is_refused_at_once() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let sql = format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(400_000));
+    let began = Instant::now();
+    let said = run(&mut s, &sql).await;
+    assert!(said.starts_with("1041") && began.elapsed() < Duration::from_secs(5), "{said} after {:?}", began.elapsed());
+    // Beside others that fit: they aren't kept waiting for it, nor it for long.
+    let small = list(40_000);
+    let (said, took) = n.at_once(9, |i| if i == 4 { sql.clone() } else { format!("SELECT COUNT(*) FROM t WHERE n IN ({small})") }).await;
+    println!("one that never fits among eight that do: {took:.1?}");
+    for (i, said) in said.iter().enumerate() {
+        assert!(if i == 4 { said.starts_with("1041") } else { said == "2\n" }, "{i}: {said}");
+    }
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
