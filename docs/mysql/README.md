@@ -477,6 +477,19 @@ in use for 2 ms stays empty until its thread has done whatever else was ready, s
 that compute, not for those that want to. What no place covers is reading what clients send and sending them answers:
 that grows with their connections, of which an owner has a bounded number.
 
+What a point read of one customer takes beside another's connections, with two processors for the node and two for the
+clients (`--example shares`, GitHub's arm64 runner, kernel 7.0, 28 December 2026; medians of three rounds of 8 s):
+
+| Beside | Half under, before | 99% under, before | Half under | 99% under |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 statements without an end | 2.2 s | 2.2 s | 0.4 ms | 5.6 ms |
+| 1,000 connections with statements of about 16 ms | 1.7 s | 1.9 s | 1.3 ms | 5.8 ms |
+| 1,000 connections with point reads | 9 ms | 71 ms | 0.7 ms | 2.0 ms |
+
+A new connection to the node that asks whether it is well had its answer in 3.5 to 6.4 ms (99%), and in 0.1 to 4 s before.
+The customer with the 1,000 point reads gets 12% fewer of them done while somebody else is there. Alone, a customer gets as
+much done as before, within 1% on the quietest machine and within its noise on the others.
+
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
 
