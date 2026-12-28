@@ -360,10 +360,14 @@ enum Claim<'a> {
 /// registered with its snapshot; "serializable commit <pid>": one's commit visible, SSI not
 /// told yet; "index models <table>": a modelled table's rows read for the models of
 /// indexes it lacks, `sizing::ensure`; "claim <database>", "opened <database>", "publish <database>",
-/// "published <database>", "prepared shared <database>": an opening about to be claimed (under `open`), done but not
+/// "published <database>", "prepared shared <database>", "reopen prepared": an opening about to be claimed (under `open`), done but not
 /// told, about to be told (under `SharedLocks`' lock), told, and its prepared transactions' locks on shared objects about to be held
 /// in the others (under `TwoPhase`'s list)), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+
+/// The database whose openings fail by a failed sync, for tests, and how many did.
+#[cfg(test)]
+pub(crate) static FAIL_OPENINGS: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
 
 /// Whether `HOLD` names a point: all that is read where none does.
 static HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -981,6 +985,10 @@ impl Engine {
         {
             let mut open = self.open.lock();
             loop {
+                // (`shutdown` says so, then takes what is open: nothing opens after that.)
+                if self.is_stopping() {
+                    return Err(Error::new(code::CANNOT_CONNECT_NOW, "the database system is shutting down").fatal());
+                }
                 if let Some(db) = open.dbs.get(&entry.oid) {
                     if !db.store.fenced() {
                         return Ok(Claim::Open(db.clone()));
@@ -1046,13 +1054,14 @@ impl Engine {
         hold_at(|| format!("opened {}", entry.name));
         self.shared_objects.opened(&db, || {
             hold_at(|| format!("publish {}", entry.name));
+            db.published.store(true, Ordering::Release);
             self.open.lock().dbs.insert(entry.oid, db.clone());
         });
         hold_at(|| format!("published {}", entry.name));
         if self.twophase.in_database(entry.oid) > 0 {
             self.twophase.hold_shared(&db, &self.shared_objects);
-            self.twophase.settled(entry.oid);
         }
+        self.twophase.settled(entry.oid);
         Ok(db)
     }
 
@@ -1357,6 +1366,12 @@ impl Engine {
                 let _ = self.save(&r);
             }
         }
+        #[cfg(test)]
+        if FAIL_OPENINGS.lock().0 == entry.name {
+            FAIL_OPENINGS.lock().1 += 1;
+            db.store.fence();
+            return Err(Error::crash_shutdown());
+        }
         self.unlogged_reset.lock().remove(&entry.oid);
         // (The change stream's floors hold back for the prepared ones' ids, running now.)
         self.repl.opened(&db);
@@ -1408,19 +1423,73 @@ impl Engine {
         let db = Database::open(&entry.name, entry.oid, store, &entry.owner)?;
         // Fence runs under storage locks. Do not take the backend table
         // there, and don't signal a later incarnation of the same database.
-        let instance = db.instance;
+        let (instance, oid) = (db.instance, entry.oid);
         let backends = self.backends.clone();
+        let weak = self.me.clone();
+        let published = db.published.clone();
         let _ = db.store.on_fence.set(Box::new(move || {
-            let backends = backends.clone();
+            let (backends, weak, published) = (backends.clone(), weak.clone(), published.clone());
             if let Err(e) = std::thread::Builder::new().name("roll-fence".into()).spawn(move || {
                 for b in backends.lock().values().filter(|b| b.instance == Some(instance)) {
                     Self::terminate(b);
+                }
+                // One that is sending to a client that doesn't read stays, and with it the database closed to
+                // everybody. (SIGQUIT ends it in PostgreSQL. They have a moment to say why they go.)
+                let left = || backends.lock().values().any(|b| b.instance == Some(instance));
+                for _ in 0..50 {
+                    if !left() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                for (s, _) in backends.lock().values().filter(|b| b.instance == Some(instance)).filter_map(|b| b.socket.as_ref()) {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+                // (An opening that fails so, before it is published, is somebody's who tries again: `reopen_prepared`'s after
+                // the failure before, or a login's.)
+                if published.load(Ordering::Acquire) {
+                    Self::reopen_prepared(&weak, oid);
                 }
             }) {
                 warn!(error = %e, "could not signal sessions after a storage failure");
             }
         }));
         Ok(db)
+    }
+
+    /// Database `oid`, closed by a failed sync, is opened again if transactions are prepared in it, or may be: as at the
+    /// server's start, they are there without anybody's login. Sessions of the other databases wait for what they hold, and
+    /// for one nobody knows is prepared they couldn't find out what for. (Tried until its sessions are gone, and less and
+    /// less often while it doesn't open for another reason: a login tries too.)
+    fn reopen_prepared(weak: &Weak<Engine>, oid: u32) {
+        hold_at(|| "reopen prepared".into());
+        let mut pause = Duration::from_millis(5);
+        while let Some(engine) = weak.upgrade() {
+            if engine.is_stopping() || engine.twophase.in_database(oid) == 0 || engine.twophase.why_shut(oid).is_some() {
+                return;
+            }
+            match engine.entry_of(oid).and_then(|entry| engine.open_db(&entry)) {
+                Ok(db) if !db.store.fenced() => return,
+                Ok(_) => {}
+                Err(e) if e.code == code::CRASH_SHUTDOWN => pause = Duration::from_millis(5),
+                Err(e) => {
+                    warn!(database = oid, error = %e, "not open again after a failed sync");
+                    pause = (pause * 4).min(Duration::from_secs(10));
+                }
+            }
+            drop(engine);
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// Whether transactions of database `oid` are prepared is known, or isn't after 5 s (`reopen_prepared`).
+    fn wait_settled(&self, oid: u32) {
+        for _ in 0..250 {
+            if !self.twophase.unsettled(oid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Database `oid` for an autovacuum worker: its name and the open database (opened if
@@ -3706,6 +3775,12 @@ impl Engine {
         self.open.lock().dbs.len()
     }
 
+    /// Whether database `name` is open to others: published, and its store not stopped.
+    #[cfg(test)]
+    pub(crate) fn open_to_others(&self, name: &str) -> bool {
+        self.open.lock().dbs.values().any(|db| db.name == name && !db.store.fenced())
+    }
+
     /// The rewrites its open databases' stores put in place and gave up (`Store::rewrite_counts`):
     /// this engine's, not the process's (`storage::rewrite::INSTALLED`, `DROPPED`).
     #[doc(hidden)]
@@ -4317,6 +4392,7 @@ impl Cluster for Engine {
                 "cannot drop the currently open database",
             ));
         }
+        self.wait_settled(entry.oid);
         // (Its prepared transactions can't be read: they go with it. There is nobody there, and no other way.)
         let shut = self.twophase.why_shut(entry.oid).is_some();
         let prepared = self.twophase.in_database(entry.oid);
