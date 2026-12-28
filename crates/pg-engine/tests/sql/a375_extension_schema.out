@@ -1,0 +1,255 @@
+> set client_min_messages = warning
+-- SET
+
+> create schema a375es_a
+-- CREATE SCHEMA
+
+> create schema a375es_b
+-- CREATE SCHEMA
+
+> create extension hstore schema a375es_a
+-- CREATE EXTENSION
+
+> create table a375es_u (h a375es_a.hstore default 'x=>1'::a375es_a.hstore, g text generated always as (a375es_a.fetchval(h, 'x')) stored, check (a375es_a.exist(h, 'x')))
+-- CREATE TABLE
+
+> insert into a375es_u default values
+-- INSERT 0 1
+
+> create index on a375es_u using gin (h)
+-- CREATE INDEX
+
+> create view a375es_v as select h operator(a375es_a.->) 'x' as x, a375es_a.akeys(h) as k from a375es_u
+-- CREATE VIEW
+
+> create function a375es_f(a375es_a.hstore) returns text language sql begin atomic select a375es_a.fetchval($1, 'x'); end
+-- CREATE FUNCTION
+
+> create domain a375es_d as a375es_a.hstore
+-- CREATE DOMAIN
+
+> create table a375es_a.t (i serial primary key, h a375es_a.hstore)
+-- CREATE TABLE
+
+> create type a375es_a.en as enum ('x')
+-- CREATE TYPE
+
+> create collation a375es_a.cl from "C"
+-- CREATE COLLATION
+
+> create aggregate a375es_a.ag(int) (sfunc = int4pl, stype = int)
+-- CREATE AGGREGATE
+
+> create text search dictionary a375es_a.td (template = simple)
+-- CREATE TEXT SEARCH DICTIONARY
+
+> create cast (a375es_a.en as int) with inout
+-- CREATE CAST
+
+> alter extension hstore add table a375es_a.t
+-- ALTER EXTENSION
+
+> alter extension hstore add type a375es_a.en
+-- ALTER EXTENSION
+
+> alter extension hstore add collation a375es_a.cl
+-- ALTER EXTENSION
+
+> alter extension hstore add aggregate a375es_a.ag(int)
+-- ALTER EXTENSION
+
+> alter extension hstore add text search dictionary a375es_a.td
+-- ALTER EXTENSION
+
+> alter extension hstore add cast (a375es_a.en as int)
+-- ALTER EXTENSION
+
+> alter extension hstore set schema a375es_b
+-- ALTER EXTENSION
+
+> select extnamespace::regnamespace from pg_extension where extname = 'hstore'
+extnamespace:4089
+a375es_b
+-- SELECT 1
+
+> select (select count(*) from pg_proc where pronamespace = n.oid) > 50 as procs, (select count(*) from pg_operator where oprnamespace = n.oid) > 10 as operators,
+>   (select string_agg(typname, ' ' order by typname collate "C") from pg_type where typnamespace = n.oid) as types,
+>   (select string_agg(relname, ' ' order by relname collate "C") from pg_class where relnamespace = n.oid) as relations,
+>   (select string_agg(opcname, ' ' order by opcname collate "C") from pg_opclass where opcnamespace = n.oid) as opclasses,
+>   (select count(*) from pg_collation where collnamespace = n.oid) as collations, (select count(*) from pg_ts_dict where dictnamespace = n.oid) as dictionaries
+> from pg_namespace n where nspname like 'a375es%' order by nspname
+procs:bool | operators:bool | types:text | relations:text | opclasses:text | collations:int8 | dictionaries:int8
+f | f | NULL | NULL | NULL | 0 | 0
+t | t | _en _ghstore _hstore _t en ghstore hstore t | t t_i_seq t_pkey | btree_hstore_ops gin_hstore_ops gist_hstore_ops hash_hstore_ops | 1 | 1
+-- SELECT 2
+
+> insert into a375es_u (h) values ('x=>2'), (default)
+-- INSERT 0 2
+
+> insert into a375es_u (h) values ('y=>2')
+ERROR 23514: new row for relation "a375es_u" violates check constraint "a375es_u_h_check"
+DETAIL: Failing row contains ("y"=>"2", null).
+OBJECTS: schema=public table=a375es_u constraint=a375es_u_h_check
+
+> select * from a375es_u order by g
+h:user | g:text
+"x"=>"1" | 1
+"x"=>"1" | 1
+"x"=>"2" | 2
+-- SELECT 3
+
+> select * from a375es_v order by x
+x:text | k:text[]
+1 | {x}
+1 | {x}
+2 | {x}
+-- SELECT 3
+
+> select a375es_f('x=>7'), 'z=>1'::a375es_d
+a375es_f:text | a375es_d:user
+7 | "z"=>"1"
+-- SELECT 1
+
+> select pg_get_viewdef('a375es_v'::regclass)
+pg_get_viewdef:text
+ SELECT (h OPERATOR(a375es_b.->) 'x'::text) AS x,
+    a375es_b.akeys(h) AS k
+   FROM a375es_u;
+-- SELECT 1
+
+> select pg_get_functiondef('a375es_f'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.a375es_f(a375es_b.hstore)
+ RETURNS text
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT a375es_b.fetchval($1, 'x'::text) AS fetchval;
+END
+
+-- SELECT 1
+
+> select a375es_a.akeys('x=>1')
+ERROR 42883: function a375es_a.akeys(unknown) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create type a375es_a.hstore as enum ('mine')
+-- CREATE TYPE
+
+> alter extension hstore set schema a375es_a
+ERROR 42710: type "hstore" already exists in schema "a375es_a"
+
+> drop type a375es_a.hstore
+-- DROP TYPE
+
+> create function a375es_a.akeys(a375es_b.hstore) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> alter extension hstore set schema a375es_a
+ERROR 42723: function akeys(a375es_b.hstore) already exists in schema "a375es_a"
+
+> drop function a375es_a.akeys
+-- DROP FUNCTION
+
+> create table public.a375es_elsewhere (i int)
+-- CREATE TABLE
+
+> alter extension hstore add table public.a375es_elsewhere
+-- ALTER EXTENSION
+
+> alter extension hstore set schema a375es_a
+ERROR 0A000: extension "hstore" does not support SET SCHEMA
+DETAIL: table a375es_elsewhere is not in the extension's schema "a375es_b"
+
+> alter extension hstore drop table public.a375es_elsewhere
+-- ALTER EXTENSION
+
+> select distinct n.nspname from pg_depend d join pg_proc p on p.oid = d.objid and d.classid = 'pg_proc'::regclass join pg_namespace n on n.oid = pronamespace
+>   where refclassid = 'pg_extension'::regclass and refobjid = (select oid from pg_extension where extname = 'hstore')
+nspname:name
+a375es_b
+-- SELECT 1
+
+> alter extension hstore set schema a375es_b
+-- ALTER EXTENSION
+
+> alter extension nosuch set schema a375es_a
+ERROR 42704: extension "nosuch" does not exist
+
+> alter extension hstore set schema nosuch
+ERROR 3F000: schema "nosuch" does not exist
+
+> alter extension hstore set schema pg_temp
+ERROR 0A000: cannot move objects into or out of temporary schemas
+
+> alter extension plpgsql set schema a375es_a
+ERROR 0A000: extension "plpgsql" does not support SET SCHEMA
+
+> alter extension hstore add schema a375es_a
+-- ALTER EXTENSION
+
+> alter extension hstore set schema a375es_a
+ERROR 55000: cannot move extension "hstore" into schema "a375es_a" because the extension contains the schema
+
+> alter extension hstore drop schema a375es_a
+-- ALTER EXTENSION
+
+> create role a375es_other
+-- CREATE ROLE
+
+> grant all on schema a375es_a, a375es_b to a375es_other
+-- GRANT
+
+> set role a375es_other
+-- SET
+
+> alter extension hstore set schema a375es_a
+ERROR 42501: must be owner of extension hstore
+
+> reset role
+-- RESET
+
+> create table a375es_b.lone (i int)
+-- CREATE TABLE
+
+> alter extension hstore add type a375es_b.lone
+-- ALTER EXTENSION
+
+> begin
+-- BEGIN
+
+> alter extension hstore set schema a375es_a
+-- ALTER EXTENSION
+
+> select relnamespace::regnamespace from pg_class where relname = 'lone'
+relnamespace:4089
+a375es_b
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select a375es_b.akeys('x=>1')
+akeys:text[]
+{x}
+-- SELECT 1
+
+> alter extension hstore drop type a375es_b.lone
+-- ALTER EXTENSION
+
+> drop extension hstore cascade
+-- DROP EXTENSION
+
+> select count(*) from pg_type where typnamespace in ('a375es_a'::regnamespace, 'a375es_b'::regnamespace) and typname like '%hstore'
+count:int8
+0
+-- SELECT 1
+
+> drop table a375es_u, public.a375es_elsewhere
+-- DROP TABLE
+
+> drop schema a375es_a, a375es_b cascade
+-- DROP SCHEMA
+
+> drop role a375es_other
+-- DROP ROLE
+

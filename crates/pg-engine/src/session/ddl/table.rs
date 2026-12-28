@@ -9026,6 +9026,7 @@ impl Ddl<'_, '_> {
                 self.set_schema_opc(kind == O::ObjectOpfamily, s)
             }
             O::ObjectConversion => self.set_schema_conversion(s),
+            O::ObjectExtension => self.extension_set_schema(s),
             _ => Err(crate::error::unsupported("this ALTER ... SET SCHEMA")),
         }
     }
