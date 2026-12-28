@@ -645,7 +645,7 @@ impl Client {
                 sleep(MS * self.rng.gen_range(0..200)).await;
                 let again: Vec<(u32, u64, i64)> = self.soon("a read", c.query("SELECT k, v, m FROM acc")).await?;
                 assert_eq!(first.rows, again, "a transaction's snapshot changed");
-                if !locks {
+                if !locks || std::env::var_os("AT_ONCE").is_some() {
                     self.db.reads.lock().unwrap().push(first);
                     return self.soon("COMMIT", c.query_drop("COMMIT")).await;
                 }
@@ -792,7 +792,7 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
 /// `readers`: those that stay connected only read.
 async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> Vec<String> {
     let flaky = if seed.is_multiple_of(2) { 0.0 } else { 0.003 };
-    let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
+    let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: std::env::var("SLOW").map_or(0.02, |s| s.parse().unwrap()), refused: flaky, unanswered: flaky, ..Default::default() });
     let mut rng = StdRng::seed_from_u64(seed);
     let mut all = Vec::new();
     for n in 0..3 {
