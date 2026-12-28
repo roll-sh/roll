@@ -274,3 +274,22 @@ async fn one_that_never_fits_is_refused_at_once() {
     }
     assert!(took < Duration::from_secs(20), "{took:?}");
 }
+
+/// One that needs nearly all of the memory comes while somebody has a little of it, and is refused when it has most: it asks
+/// for what it needs, and not for all there was then. The other one's session keeps some bytes when it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_needs_nearly_all_isnt_left_waiting_for_nobody() {
+    let n = Node::start().await;
+    let (small, large) = (list(30_000), list(185_000));
+    let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
+    let holds = tokio::spawn(async move { run(&mut a, &format!("SELECT COUNT(*) FROM t WHERE n IN ({small}) AND SLEEP(1) = 0")).await });
+    while n.room.0.held() < 10 << 20 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let began = Instant::now();
+    let said = run(&mut b, &format!("SELECT COUNT(*) FROM t WHERE n IN ({large})")).await;
+    println!("one that needs nearly all, after another: {:.1?}", began.elapsed());
+    assert_eq!(said, "2\n", "after {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+    assert_eq!(holds.await.unwrap(), "2\n");
+}

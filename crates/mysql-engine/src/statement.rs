@@ -828,7 +828,9 @@ impl Session {
         // Not all of it, unless it must be: somebody else has room beside it.
         let fair = all.min(most / 4 * 3);
         let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
-        let n = if n > wanted { n } else { all };
+        // Nor then: whoever waits behind it keeps their text, and a session that is over some bytes. All there was a moment ago
+        // may never be there again.
+        let n = if n > wanted { n } else { wanted + ((all - wanted) / 2).min(LEAST) };
         let until = tokio::time::Instant::now() + place.patience();
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
