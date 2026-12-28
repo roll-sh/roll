@@ -2314,8 +2314,14 @@ impl Engine {
                                 };
                             })?;
                         }
+                        let constraint = cat.index(*oid).and_then(|ix| cat.table(ix.table)?.constraints.iter().find(|c| c.kind.index() == Some(*oid)));
+                        let what = constraint.map_or_else(|| "the index".to_string(), |c| format!("constraint {}", crate::catalog::quote_ident(&c.name)));
+                        // (Rows that conflict are the owner's to delete: nothing is wrong with a function or a search_path.)
+                        let mend = format!("The table holds rows that conflict under {what} as it compares now, written by a build that took them for different: delete the ones the detail names, all but one, then REINDEX it");
                         let why = match (built, enforces) {
-                            (true, _) => "it holds rows its rebuilt keys find equal: no query reads it, but new duplicates are refused. Remove the ones the detail names, then REINDEX it".to_string(),
+                            (true, _) => format!("no query reads it, but new duplicates are refused. {mend}"),
+                            (_, true) if duplicates => format!("until it is built again, new rows it would have to check are refused. {mend}, or drop it"),
+                            _ if duplicates => mend,
                             (_, true) => format!("until it is built again, new rows it would have to check are refused. Mend what the error says ({FIND_NAMES}), then REINDEX it, or drop it"),
                             _ => format!("mend what the error says ({FIND_NAMES}), then REINDEX it"),
                         };
