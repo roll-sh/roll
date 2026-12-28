@@ -50605,15 +50605,15 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   none, as 18.6. Golden `a369_operator_functions`.
 - A function registered in `sql/func` that 18.6's pg_proc doesn't have is found as pg_catalog's, before an extension's of the same name: don't add any. (`gen_random_bytes` is one, and stays until stored
   defaults that name it have somewhere to go: taken out, each use of one is an internal error.)
-- A function registered in `sql/func` that 18.6's pg_proc doesn't have is found as pg_catalog's, before an extension's of the same name: don't add any (`gen_random_bytes` was one).
-- DDL that names a function asks for it by `Ddl::require_execute`, a built-in one too (CREATE OPERATOR, AGGREGATE, CONVERSION, a range's `subtype_diff`, estimators). CREATE CAST asks for
-  none, as 18.6. Golden `a369_operator_functions`.
 - Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
-  (`bind_call` binds without planning), and a prepared statement somebody else ran first
-  doesn't keep a function's value for who may not run it.
+  (`bind_call` binds without planning).
+- **Not as 18.6, on purpose, don't align it**: a plan that a role made who may run a function gives another role of the session, who may not, nothing of it: not the
+  constant it was folded to, nor its body in place of the call. 18.6 answers there, because the call is gone from the plan it keeps; where the function would run again it
+  refuses as ours does. A right isn't relaxed without a proof that nothing crosses with it, and there is none. (Decided 2026-12-28;
+  kept_plans::a_kept_plan_gives_nothing_of_a_function_its_runner_may_not_call.)
 - Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
   row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
-  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator isn't asked for; a SQL function that returns a composite of
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator isn't asked for; a refused aggregate as a window function is called an aggregate in the error (18.6: a function); a statement refused as a PL/pgSQL FOR loop opens it has no CONTEXT line of its own; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
 - Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.35, a built-in CHECK 30.81 / 30.88, a user's functions in CHECK, DEFAULT and
   index 80.41 / 82.71, a domain whose check calls one 69.61 / 71.69. `Catalog::may_execute` answers from the function's own grants where it can; the role's memberships are the dear part.
