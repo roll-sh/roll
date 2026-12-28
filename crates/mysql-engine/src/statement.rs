@@ -387,6 +387,7 @@ impl Session {
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
         let mut assigns = false;
+        let began = std::time::Instant::now();
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -396,6 +397,7 @@ impl Session {
             if self.text.0.len() > LONG_WORK {
                 crate::exec::turns::hand_on();
             }
+            let mut no_room = None;
             let missing = {
                 let vars = &self.vars;
                 let accounts = &self.accounts.settings;
@@ -431,8 +433,8 @@ impl Session {
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 // (Whatever becomes of the text: see `bounds`.)
-                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
-                match bound {
+                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)));
+                match bound.unwrap_or_else(|e| Err(Fail::Error(e))) {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
@@ -462,11 +464,27 @@ impl Session {
                         }
                         return Ok(out);
                     }
+                    Err(Fail::Error(e)) if e.code == 1041 => {
+                        no_room = Some(e);
+                        vec![]
+                    }
                     Err(Fail::Error(e)) => return Err(e),
                     Err(Fail::Open(_)) => return Err(crate::bind::unbound(self.executes)),
                     Err(Fail::Missing(names)) => names,
                 }
             };
+            // In what a trigger does, say: the statement that fired it can't begin again. It waits as long as for a row, and
+            // is bound once more: that shows nowhere.
+            if let Some(e) = no_room {
+                let place = self.killer.place();
+                let most = self.engine.room.as_ref().map_or(0, |r| r.hold().of_database().0);
+                if !place.waits_where_it_is(most) || began.elapsed() > place.patience() / 3 {
+                    return Err(e);
+                }
+                self.grown.again(grown);
+                self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(20)))).await?;
+                continue;
+            }
             for n in missing {
                 if crate::catalog::programs::is_function(&n.name) {
                     let found = self.load_routine(&n.name, ProgramKind::Function).await?;

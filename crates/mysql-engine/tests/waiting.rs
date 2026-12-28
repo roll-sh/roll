@@ -175,6 +175,36 @@ async fn one_that_begins_again_is_one_statement() {
     assert_eq!(said, vec!["2\n0\n"; 5]);
 }
 
+/// A statement that fires triggers can't begin again: what its triggers do waits for room where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_trigger_does_waits_for_room() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let list = list(40_000);
+    for sql in [
+        "CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(),
+        format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({list})"),
+        format!("CREATE TRIGGER fires_u BEFORE UPDATE ON fires FOR EACH ROW SET NEW.s = (SELECT COUNT(*) FROM t WHERE n IN ({list}))"),
+    ] {
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    for (sql, answer) in [("INSERT INTO fires (id, n) VALUES (1, 7); SELECT s FROM fires", "1\n"), ("UPDATE fires SET n = 8; SELECT s FROM fires", "2\n")] {
+        // Somebody has most of the memory, for a second and a half.
+        let (mut other, long) = (n.session(Some("test")).await, format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", self::list(180_000)));
+        let holds = tokio::spawn(async move { run(&mut other, &long).await });
+        while n.room.0.held() < SHARE / 4 * 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!holds.is_finished());
+        let began = Instant::now();
+        assert_eq!(run(&mut s, sql).await, answer, "{sql} after {:?}", began.elapsed());
+        println!("{:.1?}: {sql}", began.elapsed());
+        assert_eq!(holds.await.unwrap(), "1\n");
+    }
+    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_that_never_fits_is_refused_at_once() {
     let n = Node::start().await;

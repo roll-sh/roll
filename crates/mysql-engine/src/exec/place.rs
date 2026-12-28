@@ -112,6 +112,12 @@ impl Place {
         self.wanted().or(crowded).filter(|_| self.can_begin_again())
     }
 
+    /// It failed for want of what others have, in the middle of a statement that can't begin again, and would fit into
+    /// `most`: whoever can do the last thing once more waits a while and does.
+    pub fn waits_where_it_is(&self, most: usize) -> bool {
+        self.is_taken() && !self.can_begin_again() && self.wanted().is_some_and(|n| n < most)
+    }
+
     pub fn is_placed(&self) -> bool {
         self.turn.lock().unwrap().is_some()
     }
