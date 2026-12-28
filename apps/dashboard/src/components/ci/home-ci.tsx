@@ -1,6 +1,4 @@
-import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ArrowRight, Plus } from "lucide-react";
-import { useCallback, useRef } from "react";
 import { Link } from "@/components/link";
 import { formatUsd } from "@/lib/billing-api";
 import { CI_RAN, minutesSaid, type CiRan } from "@/lib/ci-ran";
@@ -13,11 +11,9 @@ import { cardHref } from "../resource/address";
 import { Face } from "../resource/face";
 import { Meter } from "../ui";
 import { Later, Part, Section } from "../workspace/home-parts";
-import { MakeDialog } from "../workspace/make-dialog";
 import { CiDays, daysOf } from "./ci-days";
-import { CiSetup } from "./ci-setup";
 
-/** Where Home opens the setup. */
+/** Where Home opens the setup (home-ci-setup.tsx). */
 const SETUP = "/dashboard?ci";
 const ROOM = 5;
 
@@ -109,24 +105,5 @@ function Unused({ on }: { on?: string }) {
         {on ? "Add a repository" : "Set up CI"} <ArrowRight className="size-3.5" strokeWidth={1.5} />
       </Link>
     </Section>
-  );
-}
-
-/** The setup over Home, for as long as the address asks for it. */
-export function HomeCiSetup({ owners }: { owners: readonly string[] }) {
-  const open = useLocation({ select: (l) => "ci" in (l.search as object) });
-  const navigate = useNavigate();
-  const close = useCallback(() => {
-    const rest = new URLSearchParams(window.location.search);
-    rest.delete("ci");
-    void navigate({ href: window.location.pathname + (rest.size ? `?${rest}` : ""), replace: true });
-  }, [navigate]);
-  // As it closes the address says nothing of it any more.
-  const shown = useRef(owners);
-  if (open) shown.current = owners;
-  return (
-    <MakeDialog open={open} label="CI" onClose={close}>
-      <CiSetup owners={shown.current} returnTo={SETUP} onClose={close} />
-    </MakeDialog>
   );
 }

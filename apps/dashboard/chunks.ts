@@ -256,7 +256,7 @@ export function styleOrder(): Plugin {
 }
 
 /** What Home opens by itself right after its first view: its panels, the sidebar's bots and what waits for somebody. */
-const HOME_OPENS = ["components/workspace/home-numbers.tsx", "components/workspace/home-panels.tsx", "components/workspace/recently-deleted.tsx", "components/bots/teammate-host.tsx", "lib/bots-api.ts", "lib/code-api.ts"];
+const HOME_OPENS = ["components/workspace/home-numbers.tsx", "components/workspace/home-panels.tsx", "components/workspace/recently-deleted.tsx", "components/ci/home-ci.tsx", "components/bots/teammate-host.tsx", "lib/bots-api.ts", "lib/code-api.ts"];
 
 /** Says which files hold those, for scripts/weight.mjs: the manifest names a shared file only after itself. */
 export function homeFiles(): Plugin {

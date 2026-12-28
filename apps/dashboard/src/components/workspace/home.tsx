@@ -42,7 +42,7 @@ const MonthPanel = onDemand(() => import("./home-panels").then((m) => m.MonthPan
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
 const SecretsToFix = onDemand(() => import("./secrets-to-fix").then((m) => m.SecretsToFix));
 const HomeCi = onDemand(() => import("../ci/home-ci").then((m) => m.HomeCi));
-const HomeCiSetup = onDemand(() => import("../ci/home-ci").then((m) => m.HomeCiSetup));
+const HomeCiSetup = onDemand(() => import("../ci/home-ci-setup").then((m) => m.HomeCiSetup));
 const RecentlyDeleted = onDemand(() => import("./recently-deleted").then((m) => m.RecentlyDeleted));
 
 /** A request in one line. Its words come once something waits, not with every Home. */
