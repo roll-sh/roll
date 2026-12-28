@@ -115,7 +115,7 @@ export function MoveActions({ repo, state, onChange }: { repo: string; state: Re
                 Approve on GitHub <ExternalLink className="size-3.5" strokeWidth={1.5} />
               </a>
             )}
-            <p className="min-w-0 flex-1 text-[12.5px] text-muted first-letter:uppercase">{state.needs_because}.</p>
+            <p className="min-w-0 flex-1 text-[12.5px] text-muted">Not yet: {state.needs_because}.</p>
           </>
         ) : (
           <>
