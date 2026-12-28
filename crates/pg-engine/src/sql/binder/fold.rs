@@ -108,6 +108,9 @@ impl Cx<'_, '_> {
         e.walk(&mut |x| match x {
             Expr::Const(..) | Expr::Cast(..) | Expr::Not(_) | Expr::BoolTest(..) | Expr::IsNull(..)
             | Expr::And(_) | Expr::Or(_) | Expr::Coalesce(..) => {}
+            // (The others eval_const_expressions evaluates over constants: ece_all_arguments_const.)
+            Expr::MinMax(..) | Expr::NullIf(..) | Expr::IsDistinct(..) | Expr::InList(..) | Expr::ArrayOp { .. }
+            | Expr::Array(..) | Expr::Row(..) | Expr::Subscript(..) | Expr::Field(..) => {}
             Expr::Call(d, ..) if !d.is_srf() => {}
             Expr::CaseTest(_) if operand.is_some() => {}
             _ => plain = false,
