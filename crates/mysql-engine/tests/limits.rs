@@ -181,6 +181,12 @@ async fn what_is_bound_for_each_row(n: &Node) {
         let (said, mb, _) = cost(&mut s, sql).await;
         assert!(said.replace("Decimal(", "").replace(")", "") == answer && mb < 32, "{sql}: {mb} MB, {said}");
     }
+    // What a step computes is bound where it stands in the program: no copy of it is made. (The plan is counted, and is most.)
+    let own = (0..100_000).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    assert_eq!(run(&mut s, &format!("CREATE FUNCTION computes(x INT) RETURNS INT NO SQL RETURN (x IN ({own})) + SLEEP(0)")).await, "");
+    run(&mut s, "SELECT computes(1)").await;
+    let (said, mb, _) = cost(&mut s, "SELECT computes(1)").await;
+    assert!(said == "1\n" && mb < 72, "{mb} MB, {said}");
     // Each holds a constant of 20 MB for the one that it calls.
     run(&mut s, "CREATE FUNCTION holds0(x INT) RETURNS INT DETERMINISTIC RETURN x").await;
     for i in 1..=12 {

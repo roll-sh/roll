@@ -6,6 +6,7 @@ use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::exec;
+use crate::exec::place::Waits;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, LONG, LONG_WORK, UserVars, parse_shared};
@@ -354,6 +355,23 @@ impl Session {
         // Nor does it wait with the smaller place that it had.
         self.killer.place().end();
         self.larger_place(wanted, tries).await.map(|()| true)
+    }
+
+    /// What a statement that can't begin again binds found no room (`e`), and gave back what it had: it waits where it is, no
+    /// longer than for a row, until there is as much room as it lacked and it is its turn.
+    pub(crate) async fn waits_where_it_is(&self, waits: &mut Waits<'_>, since: Instant, e: Error) -> Result<()> {
+        let place = self.killer.place();
+        loop {
+            let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
+            let left = room.hold().left();
+            if since.elapsed() > place.patience() / 3 || !waits.may(place, lacks, left, &self.engine.held) {
+                return Err(e);
+            }
+            if waits.is_its_turn(place, lacks, left) {
+                return Ok(());
+            }
+            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+        }
     }
 
     /// The statement that ran, whose tree is gone, is to begin again from its text: there is room for all of it now.
