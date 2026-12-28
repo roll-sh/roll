@@ -24447,7 +24447,10 @@ pub(crate) fn distinct_keys_fixed(input: &Plan) -> bool {
             Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 => {
                 let is_col = |e: &Expr| matches!(strip_relabel(e), Expr::Col(i, _) if *i == c);
                 let is_const = |e: &Expr| matches!(strip_relabel(e), Expr::Const(..));
-                (is_col(&args[0]) && is_const(&args[1])) || (is_col(&args[1]) && is_const(&args[0]))
+                // (Under another collation than the column's own it is another class, make_canonical_pathkey: the DISTINCT keeps its key.)
+                let own = || scan.table.columns.get(c).and_then(|x| x.collation.clone().or_else(|| x.ty.default_collation().map(str::to_string)));
+                let same = |k: &crate::types::collation::Collation| k.oid == crate::types::collation::DEFAULT_OID || own().as_deref() == Some(k.name.as_str());
+                ((is_col(&args[0]) && is_const(&args[1])) || (is_col(&args[1]) && is_const(&args[0]))) && d.coll.as_ref().is_none_or(|k| same(k))
             }
             _ => false,
         })
