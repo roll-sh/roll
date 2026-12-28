@@ -4400,7 +4400,8 @@ fn unfiltered(mut p: &Plan) -> &Plan {
 
 /// subquery_is_pushdown_safe and check_output_expressions at a leaf query of a UNION ALL that is an append relation: it is asked by
 /// itself, and what it can't take is filtered above it.
-fn setop_arm_takes(arm: &Plan, cols: &[usize]) -> bool {
+fn setop_arm_takes(cat: &crate::catalog::Catalog, arm: &Plan, q: &Expr) -> bool {
+    let cols = q.columns();
     use crate::sql::binder::optimize;
     let level: &Plan = match arm {
         Plan::Project { input, .. } => match unfiltered(input) {
@@ -4417,7 +4418,8 @@ fn setop_arm_takes(arm: &Plan, cols: &[usize]) -> bool {
         || crate::sql::binder::grouping_sets_subquery(level)
         || unsafe_in(&optimize::unsafe_outputs(level))
         || optimize::distinct_on_unsafe(level).is_some_and(|v| unsafe_in(&v))
-        || optimize::window_unsafe(level).is_some_and(|v| unsafe_in(&v)))
+        || optimize::window_unsafe(level).is_some_and(|v| unsafe_in(&v))
+        || optimize::merged_apart(cat, level, q))
 }
 
 /// A type whose equal values are the same value (no scale, padding, signed zero or
@@ -6598,23 +6600,8 @@ impl Planner<'_, '_> {
             });
             ok
         };
-        // qual_is_pushdown_safe: an operator of another btree family than the grouping's
-        // equality (record_image_ops, text_pattern_ops) can tell apart rows a grouping set
-        // operation merged.
-        let foreign_op = |q: &Expr| {
-            let mut foreign = false;
-            q.walk(&mut |x| {
-                if let Expr::Call(d, args, _) = x
-                    && args.len() == 2
-                {
-                    foreign |= matches!(
-                        d.name,
-                        "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=" | "~<~" | "~<=~" | "~>=~" | "~>~"
-                    );
-                }
-            });
-            foreign
-        };
+        // qual_is_pushdown_safe: a clause that can tell apart rows a grouping set operation merged.
+        use crate::sql::binder::optimize;
         fn grouping_setop(p: &Plan) -> bool {
             match p {
                 Plan::SetOp {
@@ -6651,7 +6638,7 @@ impl Planner<'_, '_> {
         conjuncts(pred.clone(), &mut parts);
         let (down, up): (Vec<Expr>, Vec<Expr>) = parts
             .into_iter()
-            .partition(|q| plain(q) && !(grouped && foreign_op(q)) && (simple || setop_takes(input, &q.columns())));
+            .partition(|q| plain(q) && !(grouped && optimize::merged_tells_apart(&self.cat, input, q)) && (simple || setop_takes(input, &q.columns())));
         if down.is_empty() {
             return false;
         }
@@ -6698,11 +6685,6 @@ impl Planner<'_, '_> {
                 // among its arms. Equal rows a qual tells apart (1.0 and 1.00) would be dropped
                 // from the right arm alone, and the left's come out.)
                 if *kind == SetOpKind::Except {
-                    return None;
-                }
-                // (Rows a nondeterministic collation groups as equal: a qual under the
-                // grouping could tell them apart.)
-                if !(*kind == SetOpKind::Union && *all) && nondet.iter().any(Option::is_some) {
                     return None;
                 }
                 // (A UNION ALL inside the dropping one keeps dropping.)
@@ -6775,7 +6757,7 @@ impl Planner<'_, '_> {
                 if own {
                     let mut parts = Vec::new();
                     conjuncts(pred.clone(), &mut parts);
-                    let (down, up): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|q| setop_arm_takes(arm, &q.columns()));
+                    let (down, up): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|q| setop_arm_takes(&self.cat, arm, q));
                     if !up.is_empty() {
                         let input = match down.is_empty() {
                             true => p.clone(),
