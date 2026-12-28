@@ -343,6 +343,7 @@ impl TwoPhase {
     pub fn hold_shared(&self, db: &Database, locks: &Arc<super::sharedlocks::SharedLocks>) {
         for g in self.list.lock().iter_mut().filter(|g| g.info.db == db.oid) {
             if let Some(t) = &mut g.txn {
+                crate::engine::hold_at(|| format!("prepared shared {}", db.name));
                 t.shared_holds = locks.recovered(db, db.locks.held_by(t.id).into_iter());
             }
         }
@@ -1802,6 +1803,80 @@ mod tests {
             drop(s);
             e.shutdown();
         }
+    }
+
+    /// A data directory with database `meet`, whose prepared transaction `one` can't be read and `whole` can, and the empty
+    /// databases `more`.
+    fn one_unreadable(more: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut own = connect(&e, 1);
+        for d in ["meet"].iter().chain(more) {
+            own.query(&format!("CREATE DATABASE {d}")).unwrap();
+            drop(e.connect(3, d, "postgres", "t").unwrap());
+        }
+        let mut s = e.connect(2, "meet", "postgres", "t").unwrap();
+        s.query("CREATE TABLE t (i int)").unwrap();
+        let store = s.state.db.store.clone();
+        for g in ["one", "whole"] {
+            s.query(&format!("BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION '{g}'")).unwrap();
+            if g == "one" {
+                let b = store.get(&record_key(g), store.visible_ts()).unwrap().unwrap();
+                store.commit(vec![(record_key(g), Some(b.slice(..b.len() - 9)))], |_| Ok(())).unwrap();
+            }
+        }
+        drop((s, own, store));
+        e.shutdown();
+        dir
+    }
+
+    /// Three databases open at once, each stopped where it holds one lock and wants the next one's: they all go on.
+    /// (`claim_open` under `open`; `hold_shared` under the list; `SharedLocks::opened` under its own.)
+    /// (The databases' names are this test's alone: holds go by them, for all tests of the process. `hold_for_test` is one for
+    /// all of them too: a second unit test with holds would undo these. It belongs in a file of its own under tests/, with this.)
+    #[test]
+    fn openings_that_meet_all_go_on() {
+        use crate::engine::{held_for_test, hold_for_test};
+        let dir = one_unreadable(&["meet_x", "meet_y"]);
+        let e = open(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel::<(&str, String)>();
+        let login = |pid: i32, db: &'static str| {
+            let (tx, e) = (tx.clone(), e.clone());
+            std::thread::spawn(move || tx.send((db, e.connect(pid, db, "postgres", "t").map_or_else(|x| x.message.clone(), |_| "in".into()))).ok());
+        };
+        // (Those let go look every 2 ms.)
+        let held = |points: &str, n: usize| {
+            hold_for_test(Some(points));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while held_for_test() < n && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(held_for_test() >= n, "{points}: {} of {n}", held_for_test());
+        };
+        hold_for_test(Some("opened meet_x"));
+        login(5, "meet_x");
+        held("opened meet_x", 1);
+        hold_for_test(Some("opened meet_x|prepared shared meet"));
+        {
+            let (tx, e) = (tx.clone(), e.clone());
+            std::thread::spawn(move || tx.send(("rollback", code_of(&mut connect(&e, 1), "ROLLBACK PREPARED 'one'").to_string())).ok());
+        }
+        held("opened meet_x|prepared shared meet", 2);
+        held("prepared shared meet|publish meet_x", 2);
+        hold_for_test(Some("prepared shared meet|publish meet_x|claim meet_y"));
+        login(6, "meet_y");
+        held("prepared shared meet|publish meet_x|claim meet_y", 3);
+        hold_for_test(None);
+        let mut said: Vec<_> = (0..3).map_while(|_| rx.recv_timeout(std::time::Duration::from_secs(20)).ok()).collect();
+        said.sort();
+        // (A hang can't be ended: not even by the engine's own shutdown.)
+        if said.len() < 3 {
+            eprintln!("openings that meet hang: only {said:?} went on");
+            std::process::exit(3);
+        }
+        assert_eq!(said, [("meet_x", "in".into()), ("meet_y", "in".into()), ("rollback", String::new())]);
+        e.shutdown();
     }
 
     /// One whose subtransactions' ids can't be read could be anybody's: the server doesn't start.

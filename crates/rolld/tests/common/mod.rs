@@ -128,3 +128,59 @@ impl Addrs {
         self.0.get("sealed").and_then(|v| v.as_bool()).unwrap_or(false)
     }
 }
+
+/// Takes away what roll apps made in Docker for the rolld of `home`, when dropped: a rolld killed in
+/// the middle of a build leaves its builder and its networks, and those hold the range of addresses
+/// the next rolld wants. Make it before the rolld, so that it's dropped after it. Without Docker it
+/// does nothing.
+pub struct AppsLeftovers {
+    label: String,
+}
+
+impl AppsLeftovers {
+    pub fn of(home: &Path) -> AppsLeftovers {
+        AppsLeftovers { label: format!("label=sh.roll.apps.home={}", home.join("apps").display()) }
+    }
+
+    /// What `docker <list>` names of this home's, removed with `docker <remove>`; the names.
+    fn remove(&self, list: &[&str], filter: &str, remove: &[&str]) -> Vec<String> {
+        let Ok(out) = Command::new("docker").args(list).args(["--filter", filter]).output() else { return Vec::new() };
+        let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+        if !names.is_empty() {
+            let _ = Command::new("docker").args(remove).args(&names).output();
+        }
+        names
+    }
+}
+
+impl Drop for AppsLeftovers {
+    fn drop(&mut self) {
+        // buildx labels nothing it makes: its container is found by its builder's name, which is
+        // the network's. And a `docker` the killed rolld had started can still make something, so
+        // it's over only when twice in a row nothing was there.
+        let mut builders = std::collections::BTreeSet::new();
+        let (end, mut clean) = (Instant::now() + Duration::from_secs(30), 0);
+        while clean < 2 && Instant::now() < end {
+            let mut found = self.remove(&["ps", "-aq"], &self.label, &["rm", "-fv"]);
+            if let Ok(out) = Command::new("docker").args(["network", "ls", "--format", "{{.Name}}", "--filter", &self.label]).output() {
+                builders.extend(String::from_utf8_lossy(&out.stdout).split_whitespace().filter(|n| n.contains("buildkit-")).map(String::from));
+            }
+            for b in &builders {
+                let container = format!("buildx_buildkit_{b}0");
+                let there = self.remove(&["ps", "-a", "--format", "{{.Names}}"], &format!("name=^{container}$"), &["rm", "-fv"]);
+                if !there.is_empty() {
+                    let _ = Command::new("docker").args(["buildx", "rm", "-f", b]).output();
+                }
+                found.extend(there);
+                found.extend(self.remove(&["volume", "ls", "-q"], &format!("name=^{container}_state$"), &["volume", "rm"]));
+            }
+            found.extend(self.remove(&["network", "ls", "-q"], &self.label, &["network", "rm"]));
+            found.extend(self.remove(&["volume", "ls", "-q"], &self.label, &["volume", "rm"]));
+            found.extend(self.remove(&["images", "-q"], &self.label, &["rmi", "-f"]));
+            clean = if found.is_empty() { clean + 1 } else { 0 };
+            if clean < 2 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}

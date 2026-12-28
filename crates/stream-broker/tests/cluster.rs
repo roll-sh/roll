@@ -532,7 +532,8 @@ async fn a_transactions_offsets_are_there_after_a_takeover(kind: Kind) {
 
 /// Two nodes both believe they own the stream (a lease moved under a frozen owner): the one that
 /// claimed it last is the only one that can acknowledge anything. The other's write fails and
-/// is never visible; the stream carries on with an owner that claims it properly.
+/// is never visible; the stream carries on with an owner that claims it properly. That can be done
+/// before the write arrives: then the new owner takes it, and it's there to read.
 async fn a_stream_claimed_elsewhere_has_one_writer(kind: Kind) {
     let Some(f) = Fleet::new(kind, "fence") else { return };
     let nodes = f.nodes(&["a", "b"]).await;
@@ -543,15 +544,24 @@ async fn a_stream_claimed_elsewhere_has_one_writer(kind: Kind) {
     }
     // The other node claims the stream, as a new owner would.
     let (b, sid) = (other.broker.clone(), id.clone());
-    tokio::task::spawn_blocking(move || b.store.claim(&sid, "b")).await.unwrap().unwrap();
-    let r = http_produce(&owner.http, "ledger", "lost").await;
-    assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.text().await);
-    // The stream gets an owner again (whose claim fences the other node's), and the write that
-    // failed never appears.
-    eventually("an owner again", T, || nodes.iter().any(|n| serving(n, &id))).await;
+    let stolen = tokio::task::spawn_blocking(move || b.store.claim(&sid, "b")).await.unwrap().unwrap();
+    let r = http_produce(&owner.http, "ledger", "late").await;
+    let taken = r.status().is_success();
+    assert!(taken || r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE, "{} {:?}", r.status(), r.text().await);
+    // The stream gets an owner again, whose claim fences the other node's. Only that one can have
+    // taken the write; one that failed never appears.
+    let newer = |n: &TestNode| n.broker.stream(&id).is_some_and(|s| matches!(s.tenure.serving(), fleet::Serving::Yes { generation, .. } if generation > stolen));
+    if taken {
+        assert!(nodes.iter().any(newer), "a write was acknowledged with no owner since the claim of generation {stolen}");
+    }
+    eventually("an owner again", T, || nodes.iter().any(newer)).await;
     assert!(http_produce(&other.http, "ledger", "10").await.status().is_success());
     let values = http_read(&other.http, "ledger").await;
-    assert_eq!(values, (0..=10).map(|i| i.to_string()).collect::<Vec<_>>());
+    let mut want: Vec<_> = (0..=10).map(|i| i.to_string()).collect();
+    if taken {
+        want.insert(10, "late".into());
+    }
+    assert_eq!(values, want);
 }
 
 // ── DynamoDB Local ──

@@ -31,11 +31,11 @@ use std::time::Duration;
 const HOUR_MS: i64 = 3_600_000;
 
 /// How long before its end a temporary machine's owner is told: a day, or an hour when it lives
-/// less than two; never for one that's made for an hour or two (a one-time run's), which would
-/// tell them about every one.
+/// less than two; never for one that goes when it's idle or is made for an hour or two (a one-time
+/// run's), which would tell them about every one.
 pub(crate) fn warn_ms(l: MachineLifetime) -> Option<i64> {
     match l {
-        MachineLifetime::IdleHours(..=2) => None,
+        MachineLifetime::IdleMinutes(_) | MachineLifetime::IdleHours(..=2) => None,
         MachineLifetime::IdleHours(48..) => Some(24 * HOUR_MS),
         _ => Some(HOUR_MS),
     }
@@ -100,6 +100,7 @@ fn blocked(c: &Conn<'_>, m: &MachineRow) -> code_sql::Result<Option<String>> {
 /// A lifetime in words: "24 hours after it was last used", "on 2026-12-24 at 18:00 UTC".
 pub(crate) fn lifetime_words(l: MachineLifetime) -> String {
     match l {
+        MachineLifetime::IdleMinutes(m) => format!("after {m} idle minutes"),
         MachineLifetime::IdleHours(1) => "an hour after it was last used".into(),
         MachineLifetime::IdleHours(h) => format!("{h} hours after it was last used"),
         MachineLifetime::At(at) => {
@@ -182,6 +183,10 @@ impl Code {
         };
         for m in machines {
             let now = code_sql::now_ms();
+            // One that goes when it's idle: not while it's up, whenever it was last used.
+            if m.temporary.as_ref().is_some_and(|t| matches!(t.lifetime, MachineLifetime::IdleMinutes(_)) && t.expired_at.is_none()) && self.sandbox_up(&m.id) {
+                continue;
+            }
             // Past its end with nothing going on: first, is there work on it that's nowhere else?
             // What's in its way now holds for this look, even if it ends before the claim.
             let mut waits = None;
@@ -297,6 +302,7 @@ mod tests {
 
     #[test]
     fn a_long_lifetime_is_told_a_day_ahead_and_a_one_time_one_never() {
+        assert_eq!(warn_ms(MachineLifetime::IdleMinutes(30)), None);
         let ahead = |h| warn_ms(MachineLifetime::IdleHours(h)).map(|ms| ms / HOUR_MS);
         assert_eq!((ahead(1), ahead(24), ahead(168)), (None, Some(1), Some(24)));
         assert_eq!(warn_ms(MachineLifetime::At(1)), Some(HOUR_MS));

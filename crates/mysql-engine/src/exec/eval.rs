@@ -205,7 +205,7 @@ impl Scope<'_> {
                     return Ok(truth(if !found && v.null { None } else { Some(found) }));
                 }
                 let mut null = false;
-                for (b, by) in list {
+                for (b, by) in list.iter() {
                     let y = self.eval(b, row)?;
                     match self.compare(Compare::Eq, &x, &y, by)? {
                         Some(true) => return Ok(truth(Some(true))),
@@ -321,6 +321,7 @@ impl Scope<'_> {
                     }
                 }
             }
+            ExprKind::Refused(message) => return Err(Error::new(1292, message.to_string()).into()),
             ExprKind::JsonValue(doc, pick) => {
                 let v = self.eval(doc, row)?;
                 pick.of_value(&v, &doc.ty, self.env)?

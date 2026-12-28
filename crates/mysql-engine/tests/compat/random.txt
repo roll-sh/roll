@@ -1,28 +1,13 @@
-2026-12-27, engine of c3b23be290: 10,160 statements over random schemas (seeds from 151000 and 152000 as customers write them, 153600, 153700
-and 153800 anything the grammar allows), 1,385 of them writes. 4,225 queries answered rows, 682,375 in all. MySQL has its binary log on.
-20 differ (0.2%); 40 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
-After every write all tables are compared, and each index of ours with its table: no index disagreed.
+2026-12-28, engine of 909cf48a7c (seeds from 191000, 192000 and 193000) and of fe6ca3e438 (199000, 200000, 201000): 16,527 statements over random
+schemas, customers' and anything the grammar allows, 2,368 of them writes. 39 differ (0.2%); 47 more aren't counted, as MySQL answers them
+differently itself. After every write all tables are compared, and each index of ours with its table: no index disagreed.
+None of the 39 is a wrong row of ours. They are, one by one or as a kind, below or in docs/mysql: which rows a SELECT ... FOR UPDATE locks,
+which collation error is said, how many decimals are shown, and errors of a constant that is no number or date.
 
-  1  WRONG: a UNION told 'ABC' and 'abc' apart: an ENUM beside a text function of NULL is binary here (query/enum_in_expressions)
-  4  which rows a SELECT ... ORDER BY ... LIMIT ... FOR UPDATE locks: some more or fewer; the rows it answers are right
-  8  collations in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
-  5  how many decimals IF and CASE show
-  2  known: a constant that is no number in a statement that changes rows (1292), a DELETE of two tables with a cascade
-
-One run of this round broke off, as its client couldn't read an answer: a statement that is stopped (max_execution_time) while its client takes
-the rows slowly gets a part of them twice. 24 of 198 such answers were broken, of MySQL's none of 156. It was made up for by the last three seeds.
-
-Words in the languages' collations (random/words.rs), the same engine: 5,188 statements over 103 collations, 621 of them writes; 3,830
-answered rows, 66,531 in all. None differs; 2 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
-
-Through Node's mysql2 and its execute(), which sends us numbers as DOUBLE (as we describe each parameter as a text), bigints as texts: rounded bounds of nine number types, 24,768 questions,
-ours the same with and without an index in every one; 329 differ from MySQL's (numbers past 2^53, the largest unsigned one, a YEAR beside a small
-parameter, 1e300 beside a FLOAT). NULL and texts as parameters beside columns of four collations, 1,512: right but for the label of a NULL
-and what `ENUM` above does. The rows that a job queue locks, 357 questions: the rows answered are the same in all, 23 lock more, 21 fewer.
-
-The scripts prepared, their literals as parameters (ROLL_COMPAT=params), engine of e748baf584: 2,606 statements each with numbers as texts and as
-integers; 113 and 110 differ, 57 more as they do unprepared. Half of them are warnings and errors of a constant in a list that is no number (1292);
-what is wrong otherwise is in before_on.txt.
+Each query prepared, its literals as parameters (ROLL_RANDOM_PARAMS), 909cf48a7c: 5,066 statements, 838 of them writes, 11 differ. One of
+three runs was cut off by its time and isn't counted. Found: the number 0 beside a DATE or DATETIME.
+Words in the languages' collations, 909cf48a7c: 7,174 statements over 103 collations, 830 of them writes; one differs, a FIND_IN_SET as below.
+The scripts with their literals as parameters (ROLL_COMPAT=params), 909cf48a7c: 2,940 statements; 22 differ with numbers as texts, 19 as integers.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -69,3 +54,13 @@ Known, and left as they are (whoever finds them again needn't report them):
     time of day ('2023-12-31 23:59:59.6'); here it stays nothing. Written into the text both find them.
   - SELECT COALESCE(e, NULL) r ... UNION SELECT NULL ORDER BY r of an ENUM or SET (IF and CASE beside NULL too): MySQL sorts by the member's
     position there, though it sorts the same expression as a text without the UNION. Here it's a text in both.
+  - t BETWEEN 20240101 AND '2024-02-29 12:00:00.1226' of a DATETIME(3), a number and a text: MySQL rounds the end to the column's decimals and
+    finds .123 too. With two texts it doesn't, and here never.
+  - i = ? with the text '2.5' beside an INT: MySQL makes it 3 and finds 3. Here nothing is 2.5.
+  - DATETIME(3) = NULLIF(itself, ...) is false there for a value with decimals, true here.
+  - LIMIT ?, ROWS ? PRECEDING and NTILE(?) take a DOUBLE here (older versions of Node's driver send one); 1210 there.
+  - CREATE TABLE ... SELECT ? with a text makes a VARCHAR here, a TEXT there. CREATE TABLE ... REPLACE SELECT says 1235 here.
+  - 1e-320 beside a whole number counts as 0 here, and 2^64 as a DOUBLE as the largest BIGINT UNSIGNED. A BIGINT beside 9007199254740993e0 is
+    compared exactly here, as DOUBLEs there.
+  - INSERT IGNORE of several rows, a trigger sets a NOT NULL column of one to NULL: MySQL stops there without a word, leaves the rows after it out
+    too and says that none was stored. Here 0 is stored with a warning, as IGNORE does it without a trigger. UPDATE IGNORE likewise.

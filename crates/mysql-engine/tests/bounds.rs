@@ -34,6 +34,8 @@ static ALLOCATOR: thread_heap::Counting<Peak> = thread_heap::Counting(Peak);
 const MOST: usize = 32 << 20;
 const PAST: isize = 64 << 20;
 const TIME: Duration = Duration::from_millis(1_000);
+/// The longest one may be bound when nobody ends it.
+const BINDING: Duration = Duration::from_secs(3);
 
 fn around(open: &str, middle: &str, close: &str) -> String {
     format!("{}{middle}{}", open.repeat(40), close.repeat(40))
@@ -42,7 +44,7 @@ fn around(open: &str, middle: &str, close: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn whatever_doubles_ends_within_its_limits() {
     assert!(thread_heap::counts());
-    let s = Arc::new(Server::with(|o| o.statement_most = MOST).await);
+    let s = Arc::new(Server::with(|o| (o.statement_most, o.binding) = (MOST, BINDING)).await);
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
     let right = (0..40).map(|i| format!("NATURAL RIGHT JOIN t b{i}")).collect::<Vec<_>>().join(" ");
@@ -98,6 +100,16 @@ async fn whatever_doubles_ends_within_its_limits() {
         assert!(held < MOST as isize + PAST, "{} MB: {sql}", held >> 20);
         assert!(took < TIME + Duration::from_secs(5), "{took:?}: {sql}");
         *ended.entry(code).or_default() += 1;
+    }
+    // With no limit of the session's, and nobody who kills it: PREPARE, EXPLAIN and what changes rows have none anyway.
+    c.run("SET max_execution_time = 0").await;
+    let rows = around("((", "id", ", 1) IN ((1, 1), (0, 1)))");
+    for sql in [format!("PREPARE s FROM 'SELECT {rows} FROM t'"), format!("EXPLAIN SELECT {rows} FROM t"), format!("SELECT {rows} FROM t"), format!("UPDATE t SET n = {rows}"), format!("DO (SELECT {rows} FROM t LIMIT 1)"), format!("CREATE VIEW v AS SELECT {rows} AS a FROM t"), format!("PREPARE s FROM 'SELECT 1 FROM t z {right} LIMIT 1'"), format!("EXPLAIN SELECT 1 FROM t z {right} LIMIT 1")] {
+        let began = Instant::now();
+        let said = c.run(&sql).await;
+        println!("{:>8.1?} {}  {}", began.elapsed(), said.chars().take(90).collect::<String>(), sql.chars().take(40).collect::<String>());
+        assert!(said.starts_with("3024"), "{sql}: {said}");
+        assert!(began.elapsed() < BINDING + Duration::from_secs(5), "{:?}: {sql}", began.elapsed());
     }
     over.store(true, Relaxed);
     println!("{ended:?}; another waited {:.1?} at most", waits.await.unwrap());

@@ -4,6 +4,7 @@
 //! they create recorded as the extension's members (pg_depend deptype 'e').
 
 use super::Ddl;
+use super::rights::{Checked, Done, Droppable};
 use crate::catalog::depend::*;
 use crate::catalog::{Catalog, ExtensionInfo, FIRST_USER_OID, PG_CATALOG_OID, quote_ident};
 use crate::error::{Error, Frame, Result, code};
@@ -97,6 +98,15 @@ pub(crate) fn owning_extension(cat: &Catalog, obj: (u32, u32)) -> Option<u32> {
         .iter()
         .find(|(_, i)| i.members.contains(&obj))
         .map(|(o, _)| *o)
+}
+
+/// The system catalog or view `rv` names: "table" or "view".
+fn system_relation(cat: &Catalog, rv: &pb::RangeVar) -> Option<&'static str> {
+    use crate::catalog::static_rows::{oid_at, rows, text_at};
+    let ns = if rv.schemaname.is_empty() { PG_CATALOG_OID } else { cat.schema_unchecked(&rv.schemaname)?.oid };
+    let class = rows(crate::catalog::system::SysTable::PgClass);
+    let r = class.iter().find(|r| oid_at(r, 2) == ns && text_at(r, 1) == rv.relname)?;
+    Some(if matches!(r.get(17), Some(crate::types::Value::Char(b'v'))) { "view" } else { "table" })
 }
 
 /// The text of `defname`'s argument (`defGetString`).
@@ -488,7 +498,12 @@ impl Ddl<'_, '_> {
                     "transaction control statements are not allowed within an extension script",
                 ));
             }
-            let before = member_candidates(&self.ctx.catalog());
+            let state = || {
+                let txn = self.ctx.txn.borrow();
+                (txn.catalog(), txn.catalog_base())
+            };
+            let (before, taken_in) = state();
+            let before = member_candidates(&before);
             let sess = self.ctx.sess;
             sess.framed(Frame::Text(format!("extension script file \"{file}\", near line {line}")), |_| {
                 sess.framed(
@@ -500,12 +515,21 @@ impl Ddl<'_, '_> {
                     |_| self.run_script_statement(node, sql),
                 )
             })?;
-            // What the statement created is the extension's.
-            let from = self.ctx.catalog();
+            // What the statement created is the extension's: what wasn't there before it and isn't
+            // committed. (The transaction's catalog takes in what other sessions commit at every
+            // statement and lock, `Txn::follow`: their new objects are in `after` too. They became
+            // members, and DROP EXTENSION dropped other sessions' tables. What was taken in is in
+            // the base, what this transaction made is not.)
+            let (from, base) = state();
             let mut cat = (*from).clone();
             let after = member_candidates(&cat);
+            let version = |c: &Option<Arc<Catalog>>| c.as_ref().map(|c| c.version);
+            let theirs = match &base {
+                Some(b) if version(&base) != version(&taken_in) => member_candidates(b),
+                _ => BTreeSet::new(),
+            };
             let info = cat.extension_info.entry(ext_oid).or_default();
-            for m in after.difference(&before) {
+            for m in after.difference(&before).filter(|m| !theirs.contains(m)) {
                 if !info.members.contains(m) {
                     info.members.push(*m);
                 }
@@ -611,22 +635,40 @@ impl Ddl<'_, '_> {
         Ok("ALTER EXTENSION".into())
     }
 
-    /// ALTER EXTENSION ... ADD / DROP object (`ExecAlterExtensionContentsStmt`).
-    pub(super) fn alter_extension_contents(&mut self, s: &pb::AlterExtensionContentsStmt) -> Result<String> {
-        let Some((ext_oid, ext_name, _, _)) = self.cat.extensions.iter().find(|e| e.1 == s.extname).cloned()
-        else {
-            return Err(Error::new(code::UNDEFINED_OBJECT, format!("extension \"{}\" does not exist", s.extname)));
-        };
-        let owner = self.cat.extension_info.get(&ext_oid).map_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID, |i| i.owner);
-        self.require_owner(owner, "extension", &s.extname)?;
-        let kind = pb::ObjectType::try_from(s.objtype).unwrap_or(pb::ObjectType::Undefined);
-        let (class, oid) = self.object_address(kind, s.object.as_deref())?;
-        if class == EXTENSION {
-            return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "cannot add an extension as a member of an extension"));
+    /// ALTER EXTENSION ... ADD / DROP object (`ExecAlterExtensionContentsStmt`): of the extension's owner,
+    /// and the object's (else who may CREATE in the database could make another's table a member, and
+    /// drop it with the extension).
+    pub(super) fn alter_extension_contents(&mut self, s: &pb::AlterExtensionContentsStmt) -> Result<Done> {
+        use pb::ObjectType as O;
+        let kind = O::try_from(s.objtype).unwrap_or(O::Undefined);
+        if matches!(
+            kind,
+            O::ObjectDatabase | O::ObjectExtension | O::ObjectIndex | O::ObjectPublication | O::ObjectRole | O::ObjectStatisticExt
+                | O::ObjectSubscription | O::ObjectTablespace
+        ) {
+            return Err(Error::new(code::INVALID_OBJECT_DEFINITION, "cannot add an object of this type to an extension"));
+        }
+        let ext_name = s.extname.clone();
+        let gone = || Error::new(code::UNDEFINED_OBJECT, format!("extension \"{ext_name}\" does not exist"));
+        let ext_oid = self.extension_oid(&ext_name).ok_or_else(gone)?;
+        self.require_owner(self.extension_owner(ext_oid), "extension", &ext_name)?;
+        let unsupported = |what: &str| crate::error::unsupported(format!("ALTER EXTENSION ADD / DROP of {what}"));
+        if ext_oid == PLPGSQL_EXT {
+            return Err(unsupported("an object of plpgsql's"));
+        }
+        let (class, oid, may) = self.member_address(kind, s.object.as_deref())?;
+        // (Its lock may have been waited for.)
+        if self.extension_oid(&ext_name) != Some(ext_oid) {
+            return Err(gone());
         }
         let cat = Arc::new(self.cat.clone());
         let desc = describe(&cat, self.search_path(), (class, oid, 0)).unwrap_or_default();
         let current = owning_extension(&self.cat, (class, oid));
+        // (A base type's array type goes with it, `ExecAlterExtensionContentsRecurse`.)
+        let mut objects = vec![(class, oid)];
+        if class == TYPE && let Some(b) = self.cat.base_types.get(&oid).filter(|b| b.ty.array_oid != 0) {
+            objects.push((TYPE, b.ty.array_oid));
+        }
         if s.action > 0 {
             if let Some(cur) = current {
                 let cur_name = self.cat.extensions.iter().find(|e| e.0 == cur).map(|e| e.1.clone()).unwrap_or_default();
@@ -641,7 +683,13 @@ impl Ddl<'_, '_> {
                     format!("cannot add schema \"{}\" to extension \"{ext_name}\" because the schema contains the extension", self.cat.schema_name(oid)),
                 ));
             }
-            self.cat.extension_info.entry(ext_oid).or_default().members.push((class, oid));
+            // (`prune_members` would take it out again, without a word.)
+            if !member_candidates(&self.cat).contains(&(class, oid)) {
+                return Err(unsupported("a built-in object, a table's row type or an array type"));
+            }
+            let members = &mut self.cat.extension_info.entry(ext_oid).or_default().members;
+            objects.retain(|o| !members.contains(o));
+            members.extend(objects);
         } else {
             if current != Some(ext_oid) {
                 return Err(Error::new(
@@ -650,93 +698,109 @@ impl Ddl<'_, '_> {
                 ));
             }
             if let Some(info) = self.cat.extension_info.get_mut(&ext_oid) {
-                info.members.retain(|m| *m != (class, oid));
+                info.members.retain(|m| !objects.contains(m));
             }
         }
         self.save()?;
-        Ok("ALTER EXTENSION".into())
+        Ok(may.done("ALTER EXTENSION"))
     }
 
-    /// The object ALTER EXTENSION ADD / DROP names (`get_object_address`): (class, oid).
-    fn object_address(&mut self, kind: pb::ObjectType, obj: Option<&pb::Node>) -> Result<(u32, u32)> {
+    /// The object ALTER EXTENSION ADD / DROP names (`get_object_address`), and that the role owns it
+    /// (`check_object_ownership`): (class, oid, the right).
+    fn member_address(&mut self, kind: pb::ObjectType, obj: Option<&pb::Node>) -> Result<(u32, u32, Checked)> {
         use pb::ObjectType as O;
-        let list = || match obj.and_then(inner) {
+        let unsupported = || crate::error::unsupported("ALTER EXTENSION ADD / DROP of this kind of object");
+        let node = obj.ok_or_else(unsupported)?;
+        let list = match inner(node) {
             Some(NodeEnum::List(l)) => names(&l.items),
             Some(NodeEnum::String(s)) => vec![s.sval.clone()],
             _ => Vec::new(),
         };
-        let unsupported = || crate::error::unsupported("ALTER EXTENSION ADD / DROP of this kind of object");
+        let shown = list.join(".");
+        let name = list.last().map_or("", String::as_str);
+        let droppable = |d: Droppable| (d.address().0, d.address().1, d.checked());
         Ok(match kind {
             O::ObjectTable | O::ObjectView | O::ObjectMatview | O::ObjectSequence | O::ObjectForeignTable => {
-                let parts = list();
-                let name = parts.last().cloned().unwrap_or_default();
-                let schema = (parts.len() > 1).then(|| parts[parts.len() - 2].clone());
-                let r = self
-                    .cat
-                    .lookup(schema.as_deref(), &name, self.search_path())?
-                    .ok_or_else(|| crate::catalog::no_such_relation(schema.as_deref(), &name))?;
-                (REL, r.oid())
+                let rv = Self::name_rv(&list);
+                let Some(r) = self.open_rel_locked(&rv, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)? else {
+                    if let Some(what) = system_relation(&self.cat, &rv) {
+                        self.require_owner(crate::catalog::BOOTSTRAP_SUPERUSER_OID, what, name)?;
+                        return Err(crate::error::unsupported("ALTER EXTENSION ADD / DROP of a system catalog"));
+                    }
+                    return Err(crate::catalog::no_such_relation(Self::rv_schema(&rv), &rv.relname));
+                };
+                super::table::relation_is(&r, kind, name)?;
+                (REL, r.oid(), self.object_right(kind, r.oid(), &shown)?)
             }
             O::ObjectSchema => {
-                let n = list().pop().unwrap_or_default();
-                (NAMESPACE, self.schema_named(&n)?)
+                let oid = self.cat.schema_unchecked(name).map(|s| s.oid).ok_or_else(|| {
+                    Error::new(code::UNDEFINED_SCHEMA, format!("schema \"{name}\" does not exist"))
+                })?;
+                (NAMESPACE, oid, self.object_right(kind, oid, &shown)?)
             }
             O::ObjectType | O::ObjectDomain => {
-                let Some(NodeEnum::TypeName(tn)) = obj.and_then(inner) else {
+                let Some(NodeEnum::TypeName(tn)) = inner(node) else {
                     return Err(unsupported());
                 };
-                (TYPE, self.type_oid(&tn.names)?)
-            }
-            O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
-                let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
-                    return Err(unsupported());
+                // (A shell type, by its name only; or any type there is, a built-in one too.)
+                let named = |d: &Self, tn: &pb::TypeName| match d.type_oid(&tn.names) {
+                    Ok(o) if tn.array_bounds.is_empty() => Ok(o),
+                    r => d.type_name_oid(tn).map_err(|e| r.err().unwrap_or(e).without_position()),
                 };
-                match self.find_routine(owa, kind)? {
-                    Some(f) => (PROC, f.oid),
-                    None => return Err(self.no_routine(owa, kind)),
+                let oid = named(self, tn)?;
+                if kind == O::ObjectDomain && !self.cat.domains.contains_key(&oid) {
+                    return Err(crate::catalog::wrong_kind(&names(&tn.names).join("."), "domain"));
                 }
+                // (An array type is its element type's owner's, and that one is named.)
+                let mut element = tn.clone();
+                element.array_bounds.clear();
+                let element = named(self, &element)?;
+                (TYPE, oid, self.object_right(kind, element, &shown)?)
             }
-            O::ObjectOperator => {
-                let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
+            O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate | O::ObjectOperator => {
+                let Some(NodeEnum::ObjectWithArgs(owa)) = inner(node) else {
                     return Err(unsupported());
                 };
-                match self.operator_object(owa, false)? {
-                    Some(o) => (OPERATOR, o.oid),
-                    None => return Err(unsupported()),
-                }
+                let (class, oid) = if kind == O::ObjectOperator {
+                    (OPERATOR, self.operator_object(owa, false)?.ok_or_else(unsupported)?.oid)
+                } else {
+                    (PROC, self.routine_address(owa, kind)?)
+                };
+                (class, oid, self.object_right(kind, oid, &names(&owa.objname).join("."))?)
             }
             O::ObjectOpclass | O::ObjectOpfamily => {
-                let (am, parts) = self.opc_object(&list())?;
+                let (am, parts) = self.opc_object(&list)?;
                 if kind == O::ObjectOpfamily {
-                    (OPFAMILY, self.opfamily_named(&am, &parts)?.oid)
+                    let f = self.opfamily_named(&am, &parts)?;
+                    (OPFAMILY, f.oid, self.require_owner(f.owner, "operator family", &shown)?)
                 } else {
-                    (OPCLASS, self.opclass_named(&am, &parts)?.oid)
+                    let c = self.opclass_named(&am, &parts)?;
+                    (OPCLASS, c.oid, self.require_owner(c.owner, "operator class", &shown)?)
                 }
             }
-            O::ObjectCast => match obj {
-                Some(n) => (CAST, self.cast_to_drop(n, false)?.ok_or_else(unsupported)?.address().1),
-                None => return Err(unsupported()),
-            },
-            O::ObjectAccessMethod | O::ObjectLanguage | O::ObjectConversion | O::ObjectTransform => match obj {
-                Some(n) => {
-                    let (c, o, _) = self.misc_to_drop(kind, n, false)?.ok_or_else(unsupported)?.address();
-                    (c, o)
-                }
-                None => return Err(unsupported()),
-            },
+            O::ObjectConversion => {
+                // (Its schema's owner may drop it, not this.)
+                let c = self.conversion_named(&list)?;
+                (CONVERSION, c.oid, self.require_owner(c.owner, "conversion", &shown)?)
+            }
+            O::ObjectCollation => {
+                let c = self.collation_object(&list, false)?.ok_or_else(unsupported)?;
+                (COLLATION, c.oid, self.object_right(kind, c.oid, &shown)?)
+            }
             O::ObjectTsconfiguration | O::ObjectTsdictionary | O::ObjectTsparser | O::ObjectTstemplate => {
                 let k = super::tsearch::ts_kind(kind).ok_or_else(unsupported)?;
-                let oid = self.ts_object(k, &list(), false)?.ok_or_else(unsupported)?;
-                (ts_class(k), oid)
+                let oid = self.ts_object(k, &list, false)?.ok_or_else(unsupported)?;
+                (ts_class(k), oid, self.ts_require_owner(k, oid, &shown)?)
             }
-            O::ObjectExtension => {
-                let n = list().pop().unwrap_or_default();
-                (
-                    EXTENSION,
-                    self.extension_oid(&n)
-                        .ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("extension \"{n}\" does not exist")))?,
-                )
+            // (Without a schema: who may drop one may do this.)
+            O::ObjectCast => droppable(self.cast_to_drop(node, false)?.ok_or_else(unsupported)?),
+            O::ObjectAccessMethod | O::ObjectLanguage | O::ObjectTransform => {
+                droppable(self.misc_to_drop(kind, node, false)?.ok_or_else(unsupported)?)
             }
+            O::ObjectFdw | O::ObjectForeignServer => {
+                droppable(self.fdw_to_drop(kind == O::ObjectForeignServer, name, false)?.ok_or_else(unsupported)?)
+            }
+            O::ObjectEventTrigger => droppable(self.event_trigger_to_drop(name, false)?.ok_or_else(unsupported)?),
             _ => return Err(unsupported()),
         })
     }

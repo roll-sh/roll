@@ -24,7 +24,7 @@ pub(crate) use query::{counts, unbound};
 
 /// What [`Settings::executes`] is while a statement is only described: its parameters have no values yet.
 pub(crate) const PREPARE: &str = "PREPARE";
-pub use grown::Grown;
+pub use grown::{Grown, Planned};
 
 use crate::access::account::Known;
 use crate::access::named::canonical;
@@ -349,6 +349,11 @@ impl<'a> Binder<'a> {
         if !self.settings.said && !self.settings.text.0.is_empty() {
             self.notes.insert(at.start, (code, message.into()));
         }
+    }
+
+    /// Of a value that was sent: said each time it is, whatever was said of the text when it was prepared.
+    fn note_sent(&mut self, at: ast::Span, code: u16, message: String) {
+        self.notes.insert(at.start, (code, message.into()));
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {

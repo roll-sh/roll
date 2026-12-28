@@ -111,3 +111,45 @@ async fn a_close_names_what_its_last_commits_wrote_ahead() {
     }
     assert!(wrong.is_empty(), "acknowledged rows are lost: (a busy neighbour, history, rows) {wrong:?}");
 }
+
+/// A table with large values is dropped while a merge reads it, and a state without it is stored before the merge is
+/// over. What the merge makes still has its rows, hidden, and would name the object of their values again: one that is
+/// deleted by then, if it was a deleted database's.
+#[tokio::test(start_paused = true)]
+async fn a_merge_names_nothing_again_that_a_drop_let_go_of() {
+    let bucket = Bucket::new(1, Faults::default());
+    let options = StoreOptions { large_value: 500, inline_bytes: 100, ..Default::default() };
+    let (_, store) = common::node(&bucket, options).await;
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    let load = async |table: u8, rows: std::ops::Range<u32>, size: usize| {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for n in rows {
+            tx.load([&[table][..], &n.to_be_bytes()].concat().into(), Some(value(n).slice(..size))).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    };
+    load(2, 0..20, 1000).await;
+    db.flush().await.unwrap();
+    for n in 0..3 {
+        load(1, n * 100..n * 100 + 100, 400).await;
+        if n == 2 {
+            // The merge that the fourth of them begins takes seconds.
+            db.flush().await.unwrap();
+            bucket.faults.lock().speed = 20_000;
+        } else {
+            db.flush().await.unwrap();
+        }
+    }
+    sleep(MS * 200).await;
+    let tx = db.begin(TxOptions::default()).unwrap();
+    tx.drop_range(&Span::prefix(vec![2])).unwrap();
+    tx.commit().await.unwrap();
+    bucket.faults.lock().speed = 0;
+    db.flush().await.unwrap();
+    sleep(MS * 60_000).await;
+    // (`DbInner::agrees` has seen every state. A merge that broke off left its four runs.)
+    load(1, 300..301, 10).await;
+    db.flush().await.unwrap();
+    db.close().await.unwrap();
+}

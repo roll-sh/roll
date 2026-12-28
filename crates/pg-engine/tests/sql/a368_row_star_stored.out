@@ -1,0 +1,315 @@
+> CREATE TABLE xs_a (id int, x int, gone int, s text)
+-- CREATE TABLE
+
+> ALTER TABLE xs_a DROP COLUMN gone
+-- ALTER TABLE
+
+> INSERT INTO xs_a VALUES (1, 1, 'a'), (2, 2, 'b')
+-- INSERT 0 2
+
+> CREATE TYPE xs_ct AS (u int, "W w" text)
+-- CREATE TYPE
+
+> CREATE TABLE xs_b (id int, c xs_ct)
+-- CREATE TABLE
+
+> CREATE FUNCTION xs_rr(int) RETURNS xs_a LANGUAGE sql STABLE AS 'SELECT * FROM xs_a WHERE id = $1'
+-- CREATE FUNCTION
+
+> CREATE VIEW xs_v1 AS SELECT (xs_rr(2)).*
+-- CREATE VIEW
+
+> CREATE VIEW xs_v2 AS SELECT 1 k, (xs_rr(2)).*
+-- CREATE VIEW
+
+> CREATE VIEW xs_v3 AS SELECT (xs_a).* FROM xs_a
+-- CREATE VIEW
+
+> CREATE VIEW xs_v4 AS SELECT (z).*, z.id AS i2 FROM xs_a z
+-- CREATE VIEW
+
+> CREATE VIEW xs_v5 AS SELECT (xs_b.c).*, (xs_b.c).u + 1 AS n FROM xs_b
+-- CREATE VIEW
+
+> CREATE VIEW xs_v6 AS SELECT (c).* FROM xs_b
+-- CREATE VIEW
+
+> CREATE VIEW xs_v7 (p, q) AS SELECT (c).* FROM xs_b
+-- CREATE VIEW
+
+> CREATE VIEW xs_v8 AS SELECT (ROW(1, 'x')::xs_ct).*
+-- CREATE VIEW
+
+> CREATE VIEW xs_v9 AS SELECT (SELECT xs_b.c FROM xs_b LIMIT 1).*
+-- CREATE VIEW
+
+> CREATE VIEW xs_v10 AS SELECT (q.r).* FROM (SELECT xs_a r FROM xs_a) q
+-- CREATE VIEW
+
+> CREATE VIEW xs_v11 AS SELECT (l.r).* FROM xs_a LEFT JOIN LATERAL (SELECT ROW(xs_a.id, 'z')::xs_ct r) l ON true
+-- CREATE VIEW
+
+> CREATE VIEW xs_v12 AS SELECT (c).* FROM xs_b UNION ALL SELECT 1, 'x'
+-- CREATE VIEW
+
+> CREATE VIEW xs_v13 AS SELECT DISTINCT (c).* FROM xs_b ORDER BY 1
+-- CREATE VIEW
+
+> CREATE VIEW xs_v14 AS SELECT (c).*, count(*) FROM xs_b GROUP BY (c).u, (c)."W w"
+-- CREATE VIEW
+
+> SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^xs_v[0-9]+$' ORDER BY oid
+relname:name | pg_get_viewdef:text
+xs_v1 |  SELECT (xs_rr(2)).id AS id,
+    (xs_rr(2)).x AS x,
+    (xs_rr(2)).s AS s;
+xs_v2 |  SELECT 1 AS k,
+    (xs_rr(2)).id AS id,
+    (xs_rr(2)).x AS x,
+    (xs_rr(2)).s AS s;
+xs_v3 |  SELECT id,
+    x,
+    s
+   FROM xs_a;
+xs_v4 |  SELECT id,
+    x,
+    s,
+    id AS i2
+   FROM xs_a z;
+xs_v5 |  SELECT (c).u AS u,
+    (c)."W w" AS "W w",
+    ((c).u + 1) AS n
+   FROM xs_b;
+xs_v6 |  SELECT (c).u AS u,
+    (c)."W w" AS "W w"
+   FROM xs_b;
+xs_v7 |  SELECT (c).u AS p,
+    (c)."W w" AS q
+   FROM xs_b;
+xs_v8 |  SELECT (ROW(1, 'x'::text)::xs_ct).u AS u,
+    (ROW(1, 'x'::text)::xs_ct)."W w" AS "W w";
+xs_v9 |  SELECT (( SELECT xs_b.c
+           FROM xs_b
+         LIMIT 1)).u AS u,
+    (( SELECT xs_b.c
+           FROM xs_b
+         LIMIT 1))."W w" AS "W w";
+xs_v10 |  SELECT (r).id AS id,
+    (r).x AS x,
+    (r).s AS s
+   FROM ( SELECT xs_a.*::xs_a AS r
+           FROM xs_a) q;
+xs_v11 |  SELECT (l.r).u AS u,
+    (l.r)."W w" AS "W w"
+   FROM (xs_a
+     LEFT JOIN LATERAL ( SELECT ROW(xs_a.id, 'z'::text)::xs_ct AS r) l ON (true));
+xs_v12 |  SELECT (xs_b.c).u AS u,
+    (xs_b.c)."W w" AS "W w"
+   FROM xs_b
+UNION ALL
+ SELECT 1 AS u,
+    'x'::text AS "W w";
+xs_v13 |  SELECT DISTINCT (c).u AS u,
+    (c)."W w" AS "W w"
+   FROM xs_b
+  ORDER BY (c).u;
+xs_v14 |  SELECT (c).u AS u,
+    (c)."W w" AS "W w",
+    count(*) AS count
+   FROM xs_b
+  GROUP BY (c).u, (c)."W w";
+-- SELECT 14
+
+> CREATE TABLE xs_l (u int, w text)
+-- CREATE TABLE
+
+> CREATE RULE xs_r1 AS ON INSERT TO xs_b DO ALSO INSERT INTO xs_l SELECT (new.c).*
+-- CREATE RULE
+
+> SELECT rulename, pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename ~ '^xs_r[0-9]$' ORDER BY 1
+rulename:name | pg_get_ruledef:text
+xs_r1 | CREATE RULE xs_r1 AS
+    ON INSERT TO public.xs_b DO  INSERT INTO xs_l (u, w)  SELECT (new.c).u AS u,
+            (new.c)."W w" AS "W w";
+-- SELECT 1
+
+> CREATE FUNCTION xs_fa() RETURNS SETOF xs_ct LANGUAGE sql BEGIN ATOMIC SELECT (c).* FROM xs_b; END
+-- CREATE FUNCTION
+
+> SELECT pg_get_functiondef('xs_fa'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.xs_fa()
+ RETURNS SETOF xs_ct
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT (xs_b.c).u AS u,
+     (xs_b.c)."W w" AS "W w"
+    FROM xs_b;
+END
+
+-- SELECT 1
+
+> INSERT INTO xs_b VALUES (1, ROW(5, 'five'))
+-- INSERT 0 1
+
+> SELECT * FROM xs_l
+u:int4 | w:text
+5 | five
+-- SELECT 1
+
+> SELECT * FROM xs_v1
+id:int4 | x:int4 | s:text
+2 | 2 | b
+-- SELECT 1
+
+> SELECT * FROM xs_v2
+k:int4 | id:int4 | x:int4 | s:text
+1 | 2 | 2 | b
+-- SELECT 1
+
+> SELECT * FROM xs_v3
+id:int4 | x:int4 | s:text
+1 | 1 | a
+2 | 2 | b
+-- SELECT 2
+
+> SELECT * FROM xs_v4
+id:int4 | x:int4 | s:text | i2:int4
+1 | 1 | a | 1
+2 | 2 | b | 2
+-- SELECT 2
+
+> SELECT * FROM xs_v5
+u:int4 | W w:text | n:int4
+5 | five | 6
+-- SELECT 1
+
+> SELECT * FROM xs_v6
+u:int4 | W w:text
+5 | five
+-- SELECT 1
+
+> SELECT * FROM xs_v7
+p:int4 | q:text
+5 | five
+-- SELECT 1
+
+> SELECT * FROM xs_v8
+u:int4 | W w:text
+1 | x
+-- SELECT 1
+
+> SELECT * FROM xs_v9
+u:int4 | W w:text
+5 | five
+-- SELECT 1
+
+> SELECT * FROM xs_v10
+id:int4 | x:int4 | s:text
+1 | 1 | a
+2 | 2 | b
+-- SELECT 2
+
+> SELECT * FROM xs_v11
+u:int4 | W w:text
+1 | z
+2 | z
+-- SELECT 2
+
+> SELECT * FROM xs_v12
+u:int4 | W w:text
+1 | x
+5 | five
+-- SELECT 2
+
+> SELECT * FROM xs_v13
+u:int4 | W w:text
+5 | five
+-- SELECT 1
+
+> SELECT * FROM xs_v14
+u:int4 | W w:text | count:int8
+5 | five | 1
+-- SELECT 1
+
+> CREATE SCHEMA xs_again
+-- CREATE SCHEMA
+
+> DO $$DECLARE r record; bad text := ''; BEGIN FOR r IN SELECT oid, relname, pg_get_viewdef(oid) d FROM pg_class WHERE relname ~ '^xs_v' AND relnamespace = 'public'::regnamespace ORDER BY oid LOOP EXECUTE 'CREATE VIEW xs_again.' || r.relname || ' AS ' || r.d; IF (SELECT pg_get_viewdef(c.oid) FROM pg_class c WHERE c.relname = r.relname AND c.relnamespace = 'xs_again'::regnamespace) <> r.d THEN bad := bad || ' ' || r.relname; END IF; END LOOP; RAISE NOTICE 'other text:%', bad; END$$
+NOTICE 00000: other text:
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SELECT * FROM xs_again.xs_v1
+id:int4 | x:int4 | s:text
+2 | 2 | b
+-- SELECT 1
+
+> SELECT * FROM xs_again.xs_v4
+id:int4 | x:int4 | s:text | i2:int4
+1 | 1 | a | 1
+2 | 2 | b | 2
+-- SELECT 2
+
+> SELECT * FROM xs_again.xs_v5
+u:int4 | W w:text | n:int4
+5 | five | 6
+-- SELECT 1
+
+> SELECT * FROM xs_again.xs_v8
+u:int4 | W w:text
+1 | x
+-- SELECT 1
+
+> SELECT * FROM xs_again.xs_v9
+u:int4 | W w:text
+5 | five
+-- SELECT 1
+
+> SELECT * FROM xs_again.xs_v11
+u:int4 | W w:text
+1 | z
+2 | z
+-- SELECT 2
+
+> SELECT * FROM xs_again.xs_v14
+u:int4 | W w:text | count:int8
+5 | five | 1
+-- SELECT 1
+
+> ALTER TABLE xs_b RENAME COLUMN c TO cc
+-- ALTER TABLE
+
+> SELECT pg_get_viewdef('xs_v5'::regclass), pg_get_viewdef('xs_v6'::regclass)
+pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT (cc).u AS u,
+    (cc)."W w" AS "W w",
+    ((cc).u + 1) AS n
+   FROM xs_b; |  SELECT (cc).u AS u,
+    (cc)."W w" AS "W w"
+   FROM xs_b;
+-- SELECT 1
+
+> SELECT * FROM xs_v5
+u:int4 | W w:text | n:int4
+5 | five | 6
+-- SELECT 1
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA xs_again CASCADE
+-- DROP SCHEMA
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP TABLE xs_a, xs_b, xs_l CASCADE
+-- DROP TABLE
+
+> DROP FUNCTION IF EXISTS xs_rr(int), xs_fa() CASCADE
+-- DROP FUNCTION
+
+> DROP TYPE xs_ct CASCADE
+-- DROP TYPE
+

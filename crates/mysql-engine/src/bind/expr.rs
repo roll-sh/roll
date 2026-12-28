@@ -100,7 +100,7 @@ impl Binder<'_> {
             }
 
             A::And(list) => logic(ExprKind::And, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
-            A::Or(list) => logic(ExprKind::Or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
+            A::Or(list) => logic(or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
             A::Not(a) => self.not(a)?,
             A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
                 // The one integer whose positive half doesn't fit.
@@ -155,6 +155,7 @@ impl Binder<'_> {
                 let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, By::First)?) else { unreachable!("three") };
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
+                self.numbers_fit((expr, &a), &[(low, &l), (high, &h)])?;
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
@@ -166,7 +167,7 @@ impl Binder<'_> {
                     found
                 } else if let A::Row(_) = expr.kind {
                     let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
-                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
+                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(or, pairs) }
                 } else {
                     let text = Type::varchar(0, self.types.env.collation);
                     let all: Vec<&ast::Expr> = std::iter::once(&**expr).chain(list).collect();
@@ -176,8 +177,17 @@ impl Binder<'_> {
                     // Among numbers a text that is none is an error only when a row gets to it.
                     let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
                     let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
+                    // With a number among them, a text that is no date or time is an error of the row that gets to it.
+                    let later = a.ty.is_temporal() && bound.iter().any(|e| e.ty.is_numeric());
                     for (e, written) in bound.iter_mut().zip(list) {
-                        self.literals((expr, &mut a), (written, e), at)?;
+                        match self.literals((expr, &mut a), (written, e), at) {
+                            Err(Fail::Error(x)) if later && x.code == 1292 && self.types.env.writing => e.kind = ExprKind::Refused(x.message.to_string().into()),
+                            said => said?,
+                        }
+                    }
+                    // (With a text among them they are numbers.)
+                    if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) {
+                        self.numbers_fit((expr, &a), &list.iter().zip(&bound).collect::<Vec<_>>())?;
                     }
                     self.types.in_list(a, bound)?
                 };
@@ -418,11 +428,13 @@ impl Binder<'_> {
         }
         let text = Type::varchar(0, self.types.env.collation);
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
+        self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
             None => (None, whens.iter().map(|(a, _)| self.truth(a)).collect::<Bound<Vec<_>>>()?),
             Some(o) => {
+                self.sits = self.judged(Sits::Among);
                 let mut all = self.operands(&std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect::<Vec<_>>(), text, By::First)?;
                 (Some(all.remove(0)), all)
             }
@@ -561,6 +573,7 @@ impl Binder<'_> {
             let mut its = Vec::with_capacity(r.len());
             for (((a, x), b), column) in left.iter().zip(&bound).zip(r).zip(&mut columns) {
                 let mut y = column.next().expect("one for each row");
+                self.types.time_fits(&mut y, x);
                 // Only a constant becomes another one by what it stands beside. For anything else its type is enough.
                 let own = light || matches!(x.kind, ExprKind::Const(_));
                 let mut beside = if own { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
@@ -569,9 +582,12 @@ impl Binder<'_> {
             }
             made.push(its);
         }
+        if let Some(e) = typing::Typing::refused(made.iter().flatten().map(|(_, y)| y)) {
+            return Ok(Some(e));
+        }
         if light {
             let one = |r: Vec<(Option<Expr>, Expr)>| self.types.compare_rows(Compare::Eq, r.into_iter().map(|(x, y)| (x.expect("its own"), y)).collect(), true);
-            return Ok(Some(logic(ExprKind::Or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
+            return Ok(Some(logic(or, made.into_iter().map(one).collect::<Result<_, _>>()?)));
         }
         Ok(Some(self.types.in_rows(bound, made)?))
     }
@@ -599,6 +615,8 @@ impl Binder<'_> {
                 self.sits = Sits::One;
                 let (mut x, mut y) = self.pair(a, b)?;
                 self.literals((a, &mut x), (b, &mut y), Beside::One)?;
+                self.numbers_fit((a, &x), &[(b, &y)])?;
+                self.numbers_fit((b, &y), &[(a, &x)])?;
                 // A parameter that is no date or no time is NULL to all but this: it isn't the same as one either.
                 let none = |e: &ast::Expr, x: &Expr| matches!((&e.kind, &x.kind), (A::Param(n), ExprKind::Const(Value::Null)) if self.params.get(*n as usize).is_some_and(|(v, _)| !v.is_null()));
                 let never = op == Compare::NullSafeEq && (none(a, &x) || none(b, &y));
@@ -613,22 +631,30 @@ impl Binder<'_> {
     fn literals(&self, a: (&ast::Expr, &mut Expr), b: (&ast::Expr, &mut Expr), at: Beside) -> Bound<()> {
         let local = |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Column(c) if self.is_local(c));
         let said = |e: &ast::Expr| !matches!(e.kind, ast::ExprKind::Param(_)) && !local(e);
-        let column = |e: &ast::Expr| match &e.kind {
-            ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
+        let column = |e: &ast::Expr| match &itself(e).kind {
+            ast::ExprKind::Column(c) if !local(itself(e)) => Some(c.name.name.clone()),
             _ => None,
         };
-        let varies = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::UserVar(_)) || local(e);
         if said(a.0) {
             self.types.literal(a.1, b.1, column(b.0).as_deref(), at)?;
         }
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
         }
-        if !varies(a.0) {
-            self.types.as_counted(a.1, b.1);
-        }
-        if !varies(b.0) {
-            self.types.as_counted(b.1, a.1);
+        let sent = |e: &ast::Expr| at == Beside::One && matches!(e.kind, ast::ExprKind::Param(_));
+        self.types.as_counted(a.1, b.1, sent(a.0));
+        self.types.as_counted(b.1, a.1, sent(b.0));
+        Ok(())
+    }
+
+    /// [`Typing::number_fits`], of what is written beside a column: a variable's number is nobody's mistake, and one that is
+    /// sent was looked at.
+    fn numbers_fit(&self, column: (&ast::Expr, &Expr), others: &[(&ast::Expr, &Expr)]) -> Bound<()> {
+        let ast::ExprKind::Column(c) = &itself(column.0).kind else { return Ok(()) };
+        for (written, e) in others {
+            if !matches!(written.kind, ast::ExprKind::UserVar(_) | ast::ExprKind::Param(_) | ast::ExprKind::Column(_)) {
+                self.types.number_fits(e, column.1, Some(&c.name.name))?;
+            }
         }
         Ok(())
     }
@@ -860,6 +886,10 @@ fn operator(op: BinaryOp) -> &'static str {
     }
 }
 
+fn or(list: Vec<Expr>) -> ExprKind {
+    ExprKind::Or(Arc::new(list))
+}
+
 fn logic(kind: impl FnOnce(Vec<Expr>) -> ExprKind, list: Vec<Expr>) -> Expr {
     let nullable = list.iter().any(|e| e.nullable);
     typing::truth(kind(list), nullable)
@@ -902,6 +932,14 @@ pub fn wrong_arguments(r: &crate::catalog::Routine, given: usize) -> Error {
 
 fn one_column() -> Error {
     Error::new(1241, "Operand should contain 1 column(s)")
+}
+
+/// `c` for `(SELECT c)`, which is the column to all that stands beside it.
+fn itself(e: &ast::Expr) -> &ast::Expr {
+    match &e.kind {
+        ast::ExprKind::Subquery(q) => alone(q).map_or(e, itself),
+        _ => e,
+    }
 }
 
 /// The expression of a query that is nothing but it, of no table: it has one row, whatever is around it.

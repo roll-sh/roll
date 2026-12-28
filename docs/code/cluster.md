@@ -292,6 +292,10 @@ work through any node, and the cursor order the streams rely on is kept by one w
   with the same id (a daemon runs an id once), where a command waits up to 10 s after the move for
   its machine to reconnect. One whose machine has answered is finished where it is, and one with a
   body over 4 MiB, which that node doesn't keep, isn't sent again: the handoff waits for both.
+- Whatever else waits for a machine has the same 2 s (`cluster::hold_briefly`): a sandbox's `runs`
+  and `files`, its previews, and calls to a model through the gateway's public address. A run is
+  asked of the new holder, unless the sandbox was told to start it already; a folder being sent, a
+  preview's page and a model's call end with a 503 to try again, and an answer half sent breaks off.
 - The lease isn't released as idle while any of the owner's machines is connected to its holder,
   or while the owner has sandboxes: their reconciler (docs/code/agents.md, "Sandboxes") runs on
   the holder, starts when it takes the lease, and stops when the lease is gone.

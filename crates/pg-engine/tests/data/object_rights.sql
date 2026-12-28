@@ -14,6 +14,9 @@ create schema s1; create foreign data wrapper fd; create server se foreign data 
 create database db1; select lo_create(4711);
 do $$ declare x text; begin foreach x in array array['table sc.t','table sc.pt','view sc.v','materialized view sc.mv','sequence sc.sq','type sc.ty','type sc.en','type sc.rg','domain sc.dm','type sc.bt','type sc.sh','function sc.f()','procedure sc.pr()','aggregate sc.agg(int)','operator sc.===(int,int)','collation sc.co','conversion sc.cv','text search dictionary sc.di','text search configuration sc.cf','operator family sc.of using btree','operator class sc.oc using btree','statistics sc.st','schema s1','foreign data wrapper fd','server se','foreign table sc.ft','language la','publication pu','database db1','large object 4711','function sc.trg()'] loop begin execute 'alter ' || x || ' owner to ' || case when x like 'foreign data%' then 'su' else 'ow' end; exception when others then raise notice '%: %', x, sqlerrm; end; end loop; end $$;
 
+-- (An extension of `xo`'s, whom all are members of: ALTER EXTENSION asks for it first, then for the object.)
+create role xo; create schema xs; grant usage on schema xs to public; grant xo to lo, cr, ow, mem, noi, so; grant create on database object_rights to xo; set role xo; create extension hstore schema xs; reset role; revoke create on database object_rights from xo;
+
 -- commands
 -- rename
 alter table sc.t rename to z
@@ -354,3 +357,136 @@ comment on function pg_catalog.now() is 'x'
 comment on schema pg_catalog is 'x'
 comment on language plpgsql is 'x'
 comment on subscription nono is 'x'
+-- alter extension: add, drop
+alter extension hstore add table sc.t
+alter extension hstore add foreign table sc.ft
+alter extension hstore add view sc.v
+alter extension hstore add materialized view sc.mv
+alter extension hstore add sequence sc.sq
+alter extension hstore add type sc.ty
+alter extension hstore add type sc.en
+alter extension hstore add type sc.rg
+alter extension hstore add type sc.bt
+alter extension hstore add type sc.sh
+alter extension hstore add type sc.dm
+alter extension hstore add domain sc.dm
+alter extension hstore add function sc.f()
+alter extension hstore add procedure sc.pr()
+alter extension hstore add routine sc.f()
+alter extension hstore add routine sc.pr()
+alter extension hstore add aggregate sc.agg(int)
+alter extension hstore add function sc.agg(int)
+alter extension hstore add operator sc.===(int, int)
+alter extension hstore add operator family sc.of using btree
+alter extension hstore add operator class sc.oc using btree
+alter extension hstore add collation sc.co
+alter extension hstore add conversion sc.cv
+alter extension hstore add text search dictionary sc.di
+alter extension hstore add text search configuration sc.cf
+alter extension hstore add text search parser sc.pa
+alter extension hstore add text search template sc.tt
+alter extension hstore add schema s1
+alter extension hstore add schema sc
+alter extension hstore add schema public
+alter extension hstore add foreign data wrapper fd
+alter extension hstore add server se
+alter extension hstore add language la
+alter extension hstore add event trigger et
+alter extension hstore add access method am
+alter extension hstore add cast (sc.en as int)
+alter extension hstore add transform for sc.ty language plpgsql
+alter extension hstore add view sc.t
+alter extension hstore add table sc.v
+alter extension hstore add sequence sc.t
+alter extension hstore add table sc.nope
+alter extension hstore add view sc.nope
+alter extension hstore add function sc.nope()
+alter extension hstore add type sc.nope
+alter extension hstore add operator sc.=!=(int, int)
+alter extension hstore add cast (sc.dm as int)
+alter extension hstore add table pg_catalog.pg_class
+alter extension hstore add function pg_catalog.now()
+alter extension hstore add type int4
+alter extension hstore add type int4[]
+alter extension hstore add domain sc.en
+alter extension hstore add view pg_catalog.pg_roles
+alter extension hstore add schema pg_catalog
+alter extension hstore add language plpgsql
+alter extension hstore add collation "C"
+alter extension hstore add index sc.ix
+alter extension hstore add extension plpgsql
+alter extension hstore add publication pu
+alter extension hstore add database db1
+alter extension hstore add role nw
+alter extension hstore add tablespace pg_default
+alter extension hstore add subscription nono
+alter extension hstore drop table sc.t
+alter extension hstore drop foreign table sc.ft
+alter extension hstore drop view sc.v
+alter extension hstore drop materialized view sc.mv
+alter extension hstore drop sequence sc.sq
+alter extension hstore drop type sc.ty
+alter extension hstore drop type sc.en
+alter extension hstore drop type sc.rg
+alter extension hstore drop type sc.bt
+alter extension hstore drop type sc.sh
+alter extension hstore drop type sc.dm
+alter extension hstore drop domain sc.dm
+alter extension hstore drop function sc.f()
+alter extension hstore drop procedure sc.pr()
+alter extension hstore drop routine sc.f()
+alter extension hstore drop routine sc.pr()
+alter extension hstore drop aggregate sc.agg(int)
+alter extension hstore drop function sc.agg(int)
+alter extension hstore drop operator sc.===(int, int)
+alter extension hstore drop operator family sc.of using btree
+alter extension hstore drop operator class sc.oc using btree
+alter extension hstore drop collation sc.co
+alter extension hstore drop conversion sc.cv
+alter extension hstore drop text search dictionary sc.di
+alter extension hstore drop text search configuration sc.cf
+alter extension hstore drop text search parser sc.pa
+alter extension hstore drop text search template sc.tt
+alter extension hstore drop schema s1
+alter extension hstore drop schema sc
+alter extension hstore drop schema public
+alter extension hstore drop foreign data wrapper fd
+alter extension hstore drop server se
+alter extension hstore drop language la
+alter extension hstore drop event trigger et
+alter extension hstore drop access method am
+alter extension hstore drop cast (sc.en as int)
+alter extension hstore drop transform for sc.ty language plpgsql
+alter extension hstore drop view sc.t
+alter extension hstore drop table sc.v
+alter extension hstore drop sequence sc.t
+alter extension hstore drop table sc.nope
+alter extension hstore drop view sc.nope
+alter extension hstore drop function sc.nope()
+alter extension hstore drop type sc.nope
+alter extension hstore drop operator sc.=!=(int, int)
+alter extension hstore drop cast (sc.dm as int)
+alter extension hstore drop table pg_catalog.pg_class
+alter extension hstore drop function pg_catalog.now()
+alter extension hstore drop type int4
+alter extension hstore drop type int4[]
+alter extension hstore drop domain sc.en
+alter extension hstore drop view pg_catalog.pg_roles
+alter extension hstore drop schema pg_catalog
+alter extension hstore drop language plpgsql
+alter extension hstore drop collation "C"
+alter extension hstore drop index sc.ix
+alter extension hstore drop extension plpgsql
+alter extension hstore drop publication pu
+alter extension hstore drop database db1
+alter extension hstore drop role nw
+alter extension hstore drop tablespace pg_default
+alter extension hstore drop subscription nono
+alter extension hstore add table sc.t; drop extension hstore; select count(*) from sc.t
+alter extension hstore drop type xs.hstore
+alter extension hstore drop function xs.akeys(xs.hstore)
+alter extension plpgsql add table sc.t
+alter extension plpgsql drop language plpgsql
+alter extension nope add table sc.t
+create extension citext schema xs; alter extension citext add table sc.t
+create extension citext schema xs; alter extension citext drop type xs.citext

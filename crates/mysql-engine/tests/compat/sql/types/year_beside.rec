@@ -1,0 +1,922 @@
+>>> 19ea831d s1 CREATE TABLE t (id INT PRIMARY KEY, y YEAR, da DATE, dt DATETIME, ts TIMESTAMP NULL, ti TIME, k INT,
+  ok 0
+>>> 5cfbd754 s1 INSERT INTO t VALUES (1,2024,'2024-01-01','2024-01-01 00:00:00','2024-01-01 00:00:00','00:20:24',0,1
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 432d328a s1 CREATE TABLE i LIKE t
+  ok 0
+>>> 984571c0 s1 ALTER TABLE i ADD KEY (y), ADD KEY (da), ADD KEY (dt)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> bdb33b50 s1 INSERT INTO i SELECT * FROM t
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 36ba69ac s1 SET @d = '2024-01-01', @dd = DATE'2024-01-01'
+  ok 0
+>>> 883fff51 s1 SELECT id FROM t WHERE y = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 27065548 s1 SELECT id FROM t WHERE y <> da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 8817ec74 s1 SELECT id FROM t WHERE y < da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 3f94ee7d s1 SELECT id FROM t WHERE y >= da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 2282aa6d s1 SELECT id FROM t WHERE y <=> da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8cb6ce56 s1 SELECT id FROM t WHERE y IN (da) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 355f9a3b s1 SELECT id FROM t WHERE y IN (da, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f10bcc90 s1 SELECT id FROM t WHERE y IN (SELECT da FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> 235f9d74 s1 SELECT id FROM t WHERE da IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> ca64b664 s1 SELECT id FROM t WHERE y BETWEEN da AND da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0ebb7978 s1 SELECT id FROM t WHERE da BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 69cf2fb2 s1 SELECT id FROM t WHERE y = dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> d739c557 s1 SELECT id FROM t WHERE y <> dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 5cfd749b s1 SELECT id FROM t WHERE y < dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 44f47236 s1 SELECT id FROM t WHERE y >= dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fc85b346 s1 SELECT id FROM t WHERE y <=> dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> eeffe787 s1 SELECT id FROM t WHERE y IN (dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> addd4cd4 s1 SELECT id FROM t WHERE y IN (dt, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 94a28aaf s1 SELECT id FROM t WHERE y IN (SELECT dt FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> ef712ee9 s1 SELECT id FROM t WHERE dt IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> 9147669a s1 SELECT id FROM t WHERE y BETWEEN dt AND dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> cf2ce60b s1 SELECT id FROM t WHERE dt BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5507b40f s1 SELECT id FROM t WHERE y = ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 4c69723a s1 SELECT id FROM t WHERE y <> ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  rows 3
+>>> c5649a76 s1 SELECT id FROM t WHERE y < ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 08965e5b s1 SELECT id FROM t WHERE y >= ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> c92761cb s1 SELECT id FROM t WHERE y <=> ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 36821d3c s1 SELECT id FROM t WHERE y IN (ts) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> df05c229 s1 SELECT id FROM t WHERE y IN (ts, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f9f2b27e s1 SELECT id FROM t WHERE y IN (SELECT ts FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> 4a48bb56 s1 SELECT id FROM t WHERE ts IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  rows 0
+>>> 0243ae7c s1 SELECT id FROM t WHERE y BETWEEN ts AND ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 737b9dde s1 SELECT id FROM t WHERE ts BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8923ac09 s1 SELECT id FROM t WHERE y = ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> e186d2b0 s1 SELECT id FROM t WHERE y <> ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> b0306d9c s1 SELECT id FROM t WHERE y < ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  4
+  rows 2
+>>> d37b6ee5 s1 SELECT id FROM t WHERE y >= ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> fb1d96b5 s1 SELECT id FROM t WHERE y <=> ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 8769772e s1 SELECT id FROM t WHERE y IN (ti) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c96457d3 s1 SELECT id FROM t WHERE y IN (ti, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> c1b81de8 s1 SELECT id FROM t WHERE y IN (SELECT ti FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 99fbc8dc s1 SELECT id FROM t WHERE ti IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  rows 1
+>>> 2b1a0664 s1 SELECT id FROM t WHERE y BETWEEN ti AND ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> a456cb70 s1 SELECT id FROM t WHERE ti BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 7db96308 s1 SELECT id FROM t WHERE y = DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 6fe66bfe s1 SELECT id FROM t WHERE y <= DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> a7028f53 s1 SELECT id FROM t WHERE y > DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 48f1cd3c s1 SELECT id FROM t WHERE y <=> DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 52cdb886 s1 SELECT id FROM t WHERE y = TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 30ea38b8 s1 SELECT id FROM t WHERE y <= TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 1771abd5 s1 SELECT id FROM t WHERE y > TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 04766fea s1 SELECT id FROM t WHERE y <=> TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 59bdcd36 s1 SELECT id FROM t WHERE y = TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0e2303ac s1 SELECT id FROM t WHERE y <= TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 84e05339 s1 SELECT id FROM t WHERE y > TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ab9c6bd2 s1 SELECT id FROM t WHERE y <=> TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5d73a7c9 s1 SELECT id FROM t WHERE y = DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 466c549f s1 SELECT id FROM t WHERE y <= DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 11292bee s1 SELECT id FROM t WHERE y > DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 3a5a7db5 s1 SELECT id FROM t WHERE y <=> DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 750caf66 s1 SELECT id FROM t WHERE y = @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 8591f49c s1 SELECT id FROM t WHERE y <= @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4f4e5c69 s1 SELECT id FROM t WHERE y > @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5b911db2 s1 SELECT id FROM t WHERE y <=> @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> f917bd12 s1 SELECT id FROM t WHERE y = @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 205d5c0c s1 SELECT id FROM t WHERE y <= @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 56a146e3 s1 SELECT id FROM t WHERE y > @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 460f907e s1 SELECT id FROM t WHERE y <=> @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> cfb394cc s1 SELECT id FROM t WHERE y = '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 5f68834a s1 SELECT id FROM t WHERE y <= '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> c10fc447 s1 SELECT id FROM t WHERE y > '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> fd783408 s1 SELECT id FROM t WHERE y <=> '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  rows 2
+>>> 9e2d6c73 s1 SELECT id FROM t WHERE y = DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 886fe179 s1 SELECT id FROM t WHERE y <= DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 538f7aa8 s1 SELECT id FROM t WHERE y > DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> eb5f2f4f s1 SELECT id FROM t WHERE y <=> DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 691c7a65 s1 SELECT id FROM t WHERE YEAR(da) = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 0f1e62a4 s1 SELECT id FROM t WHERE y+0 = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> c0d1ab9b s1 SELECT id FROM t WHERE MAKEDATE(y,1) = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 60b2213b s1 SELECT id FROM t WHERE CASE y WHEN da THEN 1 END ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 30696456 s1 SELECT id FROM t WHERE NULLIF(y, da) IS NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8080863a s1 SELECT id FROM t WHERE da = 2024 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+>>> 9af039d8 s1 SELECT id FROM t WHERE da = n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a38e5fec s1 SELECT id FROM i WHERE y = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 5463a877 s1 SELECT id FROM i WHERE y <> da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  4
+  rows 3
+>>> a34be849 s1 SELECT id FROM i WHERE y < da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  rows 2
+>>> 24c1338e s1 SELECT id FROM i WHERE y >= da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  4
+  rows 1
+>>> 5b071df4 s1 SELECT id FROM i WHERE y <=> da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 17818231 s1 SELECT id FROM i WHERE y IN (da) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 3a366786 s1 SELECT id FROM i WHERE y IN (da, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> bd271247 s1 SELECT id FROM i WHERE y IN (SELECT da FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  rows 0
+>>> 4a3a22c7 s1 SELECT id FROM i WHERE da IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2001' for column 'da' at row 1
+>>> faf5b1a7 s1 SELECT id FROM i WHERE y BETWEEN da AND da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 9fcd4d05 s1 SELECT id FROM i WHERE da BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> c6305013 s1 SELECT id FROM i WHERE y = dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> d484fde8 s1 SELECT id FROM i WHERE y <> dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 5b5503ea s1 SELECT id FROM i WHERE y < dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  4
+  rows 3
+>>> ec7c9035 s1 SELECT id FROM i WHERE y >= dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 2feca61b s1 SELECT id FROM i WHERE y <=> dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> edf3e2f8 s1 SELECT id FROM i WHERE y IN (dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 9b8debbd s1 SELECT id FROM i WHERE y IN (dt, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> ba5a9a88 s1 SELECT id FROM i WHERE y IN (SELECT dt FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  rows 0
+>>> 4b0d3e92 s1 SELECT id FROM i WHERE dt IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2001' for column 'dt' at row 1
+>>> a5e0f299 s1 SELECT id FROM i WHERE y BETWEEN dt AND dt ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 7666bcba s1 SELECT id FROM i WHERE dt BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 68d2062e s1 SELECT id FROM i WHERE y = ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> f4cb32b9 s1 SELECT id FROM i WHERE y <> ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  4
+  rows 3
+>>> f6d6da67 s1 SELECT id FROM i WHERE y < ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  rows 2
+>>> 19876eac s1 SELECT id FROM i WHERE y >= ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  4
+  rows 1
+>>> 9853cbf6 s1 SELECT id FROM i WHERE y <=> ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> f5a6961b s1 SELECT id FROM i WHERE y IN (ts) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 795df640 s1 SELECT id FROM i WHERE y IN (ts, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> ed008f0d s1 SELECT id FROM i WHERE y IN (SELECT ts FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  rows 0
+>>> 4c82f97d s1 SELECT id FROM i WHERE ts IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  rows 0
+>>> 8238ab6b s1 SELECT id FROM i WHERE y BETWEEN ts AND ts ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 9aceaf0f s1 SELECT id FROM i WHERE ts BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 530e11e4 s1 SELECT id FROM i WHERE y = ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> 73daf61f s1 SELECT id FROM i WHERE y <> ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  2
+  4
+  rows 2
+>>> 7023a591 s1 SELECT id FROM i WHERE y < ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  2
+  4
+  rows 2
+>>> 0bb710a6 s1 SELECT id FROM i WHERE y >= ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> 831f9f1c s1 SELECT id FROM i WHERE y <=> ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> 071a6c69 s1 SELECT id FROM i WHERE y IN (ti) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> 891f3f7e s1 SELECT id FROM i WHERE y IN (ti, 7) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> f44a32ef s1 SELECT id FROM i WHERE y IN (SELECT ti FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  1
+  4
+  rows 2
+>>> e0daa92f s1 SELECT id FROM i WHERE ti IN (SELECT y FROM t) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.i
+  = id
+  1
+  rows 1
+>>> 2e07c4e7 s1 SELECT id FROM i WHERE y BETWEEN ti AND ti ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> 801e6a5d s1 SELECT id FROM i WHERE ti BETWEEN y AND y ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> 735be1a1 s1 SELECT id FROM i WHERE y = DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 24f23ded s1 SELECT id FROM i WHERE y <= DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 281d760a s1 SELECT id FROM i WHERE y > DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> fd97ac09 s1 SELECT id FROM i WHERE y <=> DATE'2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 4678c117 s1 SELECT id FROM i WHERE y = TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 85781903 s1 SELECT id FROM i WHERE y <= TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 112fa514 s1 SELECT id FROM i WHERE y > TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 701cbe2f s1 SELECT id FROM i WHERE y <=> TIMESTAMP'2024-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 9fa9358f s1 SELECT id FROM i WHERE y = TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 67ed0b33 s1 SELECT id FROM i WHERE y <= TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> d7250a20 s1 SELECT id FROM i WHERE y > TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 0cefdcf7 s1 SELECT id FROM i WHERE y <=> TIME'10:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> ec50bc44 s1 SELECT id FROM i WHERE y = DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 68314be8 s1 SELECT id FROM i WHERE y <= DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 8c532573 s1 SELECT id FROM i WHERE y > DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 72d193ec s1 SELECT id FROM i WHERE y <=> DATE(dt) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 828e2367 s1 SELECT id FROM i WHERE y = @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 7467968b s1 SELECT id FROM i WHERE y <= @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4bfabc10 s1 SELECT id FROM i WHERE y > @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 5499bb0f s1 SELECT id FROM i WHERE y <=> @d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> f924f24d s1 SELECT id FROM i WHERE y = @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 290bc941 s1 SELECT id FROM i WHERE y <= @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 625e7fb0 s1 SELECT id FROM i WHERE y > @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 6d11fa45 s1 SELECT id FROM i WHERE y <=> @dd ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4875cd3d s1 SELECT id FROM i WHERE y = '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 4d966121 s1 SELECT id FROM i WHERE y <= '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> d98aac2e s1 SELECT id FROM i WHERE y > '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> a95d67c5 s1 SELECT id FROM i WHERE y <=> '2024-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  4
+  rows 2
+>>> 8e51277e s1 SELECT id FROM i WHERE y = DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> bb560232 s1 SELECT id FROM i WHERE y <= DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 0daf101d s1 SELECT id FROM i WHERE y > DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 00037ec6 s1 SELECT id FROM i WHERE y <=> DATE(CONCAT(y,'-01-01')) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> bf91beaa s1 SELECT id FROM i WHERE YEAR(da) = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 486c46f1 s1 SELECT id FROM i WHERE y+0 = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> 30b1a41e s1 SELECT id FROM i WHERE MAKEDATE(y,1) = da ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  1
+  rows 1
+>>> f5df0f0c s1 SELECT id FROM i WHERE CASE y WHEN da THEN 1 END ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> a6034aad s1 SELECT id FROM i WHERE NULLIF(y, da) IS NULL ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> d261219d s1 SELECT id FROM i WHERE da = 2024 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+>>> dbf3182d s1 SELECT id FROM i WHERE da = n ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.i
+  = id
+  rows 0
+>>> f9b4d614 s1 UPDATE t SET k = k WHERE y = da
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b12e9af7 s1 UPDATE t SET k = k WHERE y <> da
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b334604f s1 UPDATE t SET k = k WHERE y <=> dt
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0d27b45b s1 UPDATE t SET k = k WHERE y < ts
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6c6172cc s1 UPDATE t SET k = k WHERE y = ti
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9f4d7bbf s1 UPDATE t SET k = k WHERE y <> ti
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1293f61f s1 UPDATE t SET k = k WHERE y <= @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 3f6069a7 s1 UPDATE t SET k = k WHERE y = @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> d9b0ca19 s1 UPDATE t SET k = k WHERE y = @dd
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> db58bab9 s1 UPDATE t SET k = k WHERE y = DATE'2024-01-01'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0553d35d s1 UPDATE t SET k = k WHERE y = '2024-01-01'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d9a09e31 s1 UPDATE t SET k = k WHERE y NOT BETWEEN da AND @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4b27aa7e s1 UPDATE t SET k = k WHERE y IN (da, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8501ccb2 s1 UPDATE t SET k = k WHERE da IN (SELECT y FROM i)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1902a392 s1 UPDATE t SET k = k WHERE EXISTS (SELECT 1 FROM i q WHERE q.da = t.y)
+  error 1292 22007 Incorrect date value: '2024' for column 'da' at row 1
+>>> dea32e0f s1 UPDATE t SET k = k WHERE y = 2024
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b7f700a5 s1 UPDATE t SET k = k WHERE y = '2024'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 081c6997 s1 UPDATE t SET k = k WHERE y = '24'
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f898abf3 s1 UPDATE t SET k = k WHERE n = da
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5acb144 s1 UPDATE t SET k = k WHERE da <> n
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 0cc2f869 s1 UPDATE t SET k = k WHERE NULLIF(da, 2) <> 'x'
+  error 1292 22007 Incorrect date value: '2' for column 'da' at row 1
+>>> d7ea0fd1 s1 DELETE FROM t WHERE da IN (SELECT y FROM i)
+  ok 0
+>>> d70d14fc s1 DELETE FROM i WHERE y = da
+  ok 0
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> bf798c94 s1 DROP TABLE t, i
+  ok 0

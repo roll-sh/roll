@@ -860,7 +860,8 @@ mod tests {
     use std::rc::Rc;
     use thread_heap::Measure;
 
-    /// The number of this thread is a script's account and a measure of roll mysql's: neither finds it changed.
+    /// The number of this thread is a script's account and a measure of roll mysql's: neither finds it changed. (Of scopes
+    /// that are dropped. An execution closes its own with nothing passed on: a measure must not span one.)
     #[test]
     fn a_script_and_a_measure_leave_each_other_right() {
         // A script, after which 3000 bytes of it stay: its limit is its own, whatever was held before and is after.

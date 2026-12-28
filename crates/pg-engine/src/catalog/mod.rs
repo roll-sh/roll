@@ -1408,6 +1408,9 @@ pub struct RangeDef {
     /// SUBTYPE_OPCLASS's pg_opclass oid (rngsubopc; 0: the subtype's default btree class).
     #[serde(default)]
     pub subtype_opc: u32,
+    /// SUBTYPE_DIFF's pg_proc oid (rngsubdiff). 0: none, or the type was made before this was kept: `subdiff_function`.
+    #[serde(default)]
+    pub subdiff_fn: u32,
 }
 
 impl Catalog {
@@ -1421,6 +1424,26 @@ impl Catalog {
 }
 
 impl RangeDef {
+    /// The function SUBTYPE_DIFF names, by its oid. A type made before the oid was kept has a name without its schema, which
+    /// others may have given a function too: only one of the type's owner's or a superuser's is taken for it, and only if no
+    /// second one could be meant.
+    pub fn subdiff_function(&self, cat: &Catalog) -> Option<u32> {
+        if self.subdiff_fn != 0 {
+            return Some(self.subdiff_fn);
+        }
+        let name = self.subdiff.as_deref()?;
+        let known = crate::sql::func::registry().funcs.get(name).and_then(|v| v.iter().find(|d| d.args.len() == 2 && d.args.iter().all(|a| *a == self.subtype)));
+        let theirs = cat.functions_named(name).filter(|f| {
+            f.args.len() == 2
+                && f.args.iter().all(|a| a.1 == self.subtype)
+                && f.ret == DataType::Float8
+                && f.volatility == 'i'
+                && (f.owner == self.owner || cat.is_superuser(f.owner))
+        });
+        let mut all = known.map(|d| d.oid).into_iter().chain(theirs.map(|f| f.oid));
+        all.next().filter(|_| all.next().is_none())
+    }
+
     pub fn range_type(&self) -> Arc<crate::types::range::RangeType> {
         Arc::new(crate::types::range::RangeType {
             oid: self.oid,

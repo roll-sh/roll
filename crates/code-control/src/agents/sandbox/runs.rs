@@ -33,10 +33,16 @@ fn machine(code: &Code, caller: &Caller, owner: &str, id: &str) -> Result<Machin
 
 /// Asks the sandbox's daemon, waking it first, and answers as it does.
 async fn ask(code: &Arc<Code>, m: &MachineRow, method: Method, path: &str, body: Body) -> Result<Response> {
+    awake(code, m).await?;
+    asked(code, m, method, path, body).await
+}
+
+/// Up, for someone who uses it.
+async fn awake(code: &Arc<Code>, m: &MachineRow) -> Result<()> {
     code.wake_for_stream(m).await.map_err(Error::Unavailable)?;
     code.agents.reconnected(&m.id, &m.owner_id).await;
     used(code, m).await;
-    asked(code, m, method, path, body).await
+    Ok(())
 }
 
 /// Its daemon's answer: the sandbox is up.
@@ -110,10 +116,16 @@ pub(super) async fn list(State(code): S, caller: Caller, Path((owner, id)): Path
 /// once; the run goes on whether or not anyone reads it.
 pub(super) async fn start(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>, req: Request) -> Result<Response> {
     let m = machine(&code, &caller, &owner, &id)?;
+    let answered = req.extensions().get::<crate::cluster::Answered>().cloned();
     let body = axum::body::to_bytes(req.into_body(), MAX_ASK).await.map_err(|_| Error::Invalid(format!("a run's body is at most {} KiB", MAX_ASK >> 10)))?;
     let run: RunAsk = serde_json::from_slice(&body).map_err(|e| Error::Invalid(format!("a run is {{command, cwd?, env?, timeout_s?, id?}}: {e}")))?;
     run.check().map_err(Error::Invalid)?;
-    ask(&code, &m, Method::POST, "/runs", Body::from(body)).await
+    awake(&code, &m).await?;
+    // Asked once: from here it may have started.
+    if let Some(a) = answered {
+        a.set();
+    }
+    asked(&code, &m, Method::POST, "/runs", Body::from(body)).await
 }
 
 fn known(run: &str) -> Result<&str> {
