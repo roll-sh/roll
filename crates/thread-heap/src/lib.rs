@@ -200,8 +200,8 @@ mod tests {
             kept.set(Some(vec![4u8; 9000]));
             std::panic::resume_unwind(Box::new(()));
         })));
-        // (What the unwinding itself took is little, and is given back.)
-        assert!((700..1200).contains(&m.held()), "{}", m.held());
+        // (The panic's own box was made inside and is dropped outside.)
+        assert!((600..=700).contains(&m.held()), "{}", m.held());
         drop((mine, theirs, kept));
     }
 

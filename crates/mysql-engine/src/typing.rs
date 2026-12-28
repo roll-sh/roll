@@ -433,7 +433,8 @@ impl Typing<'_> {
             return Ok(());
         }
         match &e.kind {
-            ExprKind::And(l) | ExprKind::Or(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
+            ExprKind::And(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
+            ExprKind::Or(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
             ExprKind::Not(e) => crate::walk::deeper(|| self.constants_hold(e)),
             ExprKind::Refused(_) => Ok(()),
             // What stands beside a column of these is made one of its type before.
