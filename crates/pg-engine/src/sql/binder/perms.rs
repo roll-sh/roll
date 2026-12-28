@@ -173,11 +173,25 @@ impl Perms {
         self.funcs.retain(|f| !refused.contains(f) || needed.contains(f) || reached.contains(f));
     }
 
-    /// `exprs` are what was bound, and are run by themselves (`add_plan_locks` of a plan).
-    pub(crate) fn expressions(&mut self, exprs: &[crate::sql::expr::Expr]) {
-        if !self.refused.is_empty() {
-            self.only_reached(super::reached::refused_by(exprs));
+    /// What the finished `plan`, or `exprs` that are run by themselves, still need of functions (`reached`).
+    fn finished(&mut self, plan: Option<&Plan>, exprs: &[crate::sql::expr::Expr], cat: &crate::catalog::Catalog) {
+        if self.refused.is_empty() && cat.opclasses.is_empty() {
+            return;
         }
+        let (reached, grouping) = super::reached::needs(plan, exprs, cat);
+        if !self.refused.is_empty() {
+            self.only_reached(reached);
+        }
+        for f in grouping {
+            if !self.funcs.contains(&f) {
+                self.funcs.push(f);
+            }
+        }
+    }
+
+    /// `exprs` are what was bound, and are run by themselves (`add_plan_locks` of a plan).
+    pub(crate) fn expressions(&mut self, exprs: &[crate::sql::expr::Expr], cat: &crate::catalog::Catalog) {
+        self.finished(None, exprs, cat);
     }
 
     /// The tables `plan` scans or changes that the binding didn't note (inheritance members,
@@ -185,9 +199,7 @@ impl Perms {
     /// (`members`: some table's inheritance members were put in, maybe in a sub-select, whose plans
     /// are looked at only then.)
     pub fn add_plan_locks(&mut self, plan: &Plan, cat: &crate::catalog::Catalog, members: bool) {
-        if !self.refused.is_empty() {
-            self.only_reached(super::reached::refused_in(plan));
-        }
+        self.finished(Some(plan), &[], cat);
         self.named_locks = self.locks.len();
         plan_locks(plan, &mut |oid, mode| self.note_lock(oid, mode));
         if members {

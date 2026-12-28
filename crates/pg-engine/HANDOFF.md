@@ -50613,10 +50613,13 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   doesn't keep a function's value for who may not run it.
 - Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
   row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
-  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator isn't asked for; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
 - Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.35, a built-in CHECK 30.81 / 30.88, a user's functions in CHECK, DEFAULT and
   index 80.41 / 82.71, a domain whose check calls one 69.61 / 71.69. `Catalog::may_execute` answers from the function's own grants where it can; the role's memberships are the dear part.
+- A node that groups rows (Agg, DISTINCT, a set operation but UNION ALL, a recursive UNION, a window's keys, Memoize) asks for the `=` of its keys' type when that is
+  an extension's or a user's (`Catalog::grouping_function`), found on the finished plan by the same walk (`Reached::groups`): it is never run, so nothing else would ask. An
+  aggregate's own DISTINCT and ORDER BY don't ask, nor what an EXISTS drops, as in 18.6. Stricter: a plain EXPLAIN of a hashed one asks too. Golden `a369_execute_grouping`.
 - information_schema's views the engine generates itself (tables, columns, table_constraints, key_column_usage, constraint_column_usage, check_constraints,
   and what reads them) end in the conditions of PostgreSQL's definitions (`Catalog::sees`): a new one of these has to ask it too. `system::row_count` counts
   what a superuser sees. (`a369_information_schema_rows`; a view's column shows its domain.) A foreign table that isn't `updatable` takes no changes
