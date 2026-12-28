@@ -234,7 +234,7 @@ impl Session {
         };
         describe(&mut r, &c.characteristics);
         // What is kept must read as what was written.
-        r.compiled()?;
+        self.compiled(&r).await?;
         let n = Name { schema: r.schema.clone(), name: r.name.clone() };
         self.put_routine(key, Some(&r)).await?;
         self.routine_made(kind == Kind::Function, &n).await

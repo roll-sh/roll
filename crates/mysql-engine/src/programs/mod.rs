@@ -27,6 +27,7 @@ pub(crate) use define::names_of;
 use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::programs::Kind;
+use crate::catalog::shelf::Compiled;
 use crate::catalog::{Made, Routine, Table, same_name};
 use crate::error::from_parser;
 use crate::exec::Cx;
@@ -52,6 +53,27 @@ pub struct Program {
     pub steps: Steps,
     /// The text its statements' spans are places in.
     pub source: Vec<u8>,
+    /// How high its highest tree is, about.
+    height: u32,
+    /// What it takes in memory, and how that is counted for as long as anybody has it.
+    pub bytes: usize,
+    _counted: Counted,
+}
+
+/// (Nobody reads what is in it: it counts until it is dropped.)
+#[expect(dead_code)]
+enum Counted {
+    /// It is kept for the next call, and can go ([`Shelf`](crate::catalog::shelf::Shelf)).
+    Kept(Option<budget::Hold>),
+    /// There was no room for that: it's a part of what its statement holds, and goes with it.
+    Statement(Kept),
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let steps = std::mem::take(&mut self.steps);
+        crate::walk::tall(self.height, || drop(steps));
+    }
 }
 
 /// What a session knows of the programs it runs.
@@ -63,6 +85,9 @@ pub struct State {
     pub nested: Option<Nested>,
     /// PREPARE's and EXECUTE's text is at work: it sees no variables.
     pub dynamic: bool,
+    /// What the statement around a nested session has called: it stays until that is over, or a statement that calls
+    /// something for each row might compile it for each. Not very many: they can't go meanwhile.
+    at_hand: Vec<(Compiled, Arc<Program>)>,
     /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
     pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
@@ -170,12 +195,99 @@ pub fn ends_transaction() -> Error {
     Error::new(1422, "Explicit or implicit commit is not allowed in stored function or trigger.")
 }
 
-/// A definition's text, read as it was when it was made.
-pub fn read(text: &[u8], made: &Made) -> Result<ast::Statement> {
+/// A definition with a body.
+pub(crate) trait Body: Sync {
+    fn compiled(&self) -> &Compiled;
+    fn made(&self) -> &Made;
+    /// A whole statement that has the body, whatever it's for.
+    fn source(&self) -> Vec<u8>;
+    /// The body's steps, in that statement.
+    fn steps(&self, s: &ast::StatementKind) -> Result<Steps>;
+}
+
+/// So many programs a statement has at hand.
+const AT_HAND: usize = 4;
+
+/// A body's steps, its trees' height, and what they take. `tree` counts it all while it's made: three times what the
+/// statement's tree takes, of which that is one and the steps' copy another.
+fn compile(b: &impl Body, source: &[u8], tree: &mut Kept) -> Result<(Steps, u32, usize)> {
+    // As it was read when it was made.
     let mut vars = Vars::default();
-    vars.set_made(made)?;
-    let parsed = mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?;
-    Ok(parsed.statement)
+    vars.set_made(b.made())?;
+    let mode = vars.parser(false);
+    let measure = thread_heap::Measure::begin();
+    let parsed = crate::kept::parse(source, &mode, tree).map_err(from_parser)?;
+    let height = parsed.height;
+    let steps = crate::walk::tall(height, || {
+        let steps = b.steps(&parsed.statement.kind);
+        drop(parsed);
+        steps
+    })?;
+    Ok((steps, height, measure.held() + size_of::<Program>()))
+}
+
+impl Session {
+    /// What a routine or a trigger does, compiled if it isn't there any more, or wasn't yet.
+    pub(crate) async fn compiled(&self, b: &impl Body) -> Result<Arc<Program>> {
+        match self.engine.catalog.kept.body(b.compiled()) {
+            Some(p) => Ok(p),
+            None => Box::pin(self.compile(b)).await,
+        }
+    }
+
+    async fn compile(&self, b: &impl Body) -> Result<Arc<Program>> {
+        let source = b.source();
+        if source.len() > crate::kept::LONG_WORK {
+            crate::exec::turns::hand_on();
+        }
+        let mut tree = Kept::of(&self.engine, &self.killer);
+        let mut tries = 0;
+        let (steps, height, bytes) = loop {
+            tries += 1;
+            match compile(b, &source, &mut tree) {
+                // (A statement that this is a part of begins again itself.)
+                Err(e) if e.code == 1041 && tries <= 3 && self.waits_for_room(&mut tree, tries).await? => {}
+                out => break out?,
+            }
+        };
+        let bytes = bytes + source.capacity();
+        // From here on it is counted as large as it is: for itself if there is room, or else as the statement's.
+        tree.is(bytes);
+        let shelf = &self.engine.catalog.kept;
+        let program = |counted| Arc::new(Program { steps, source, height, bytes, _counted: counted });
+        let out = match shelf.room_for(bytes) {
+            Some(hold) => {
+                drop(tree);
+                shelf.put_body(b.compiled(), program(Counted::Kept(hold)))
+            }
+            None => program(Counted::Statement(tree)),
+        };
+        if tries > 1 {
+            self.has_room_enough();
+        }
+        Ok(out)
+    }
+
+    /// The same for what a statement calls, maybe for each of its rows.
+    pub(super) async fn called(&mut self, b: &impl Body) -> Result<Arc<Program>> {
+        let hand = &self.programs.at_hand;
+        if let Some((_, p)) = hand.iter().find(|h| h.0.is(b.compiled())) {
+            return Ok(p.clone());
+        }
+        let mut found = self.compiled(b).await;
+        if matches!(&found, Err(e) if e.code == 1041) && !self.programs.at_hand.is_empty() {
+            // The others can go before it is refused.
+            self.programs.at_hand.clear();
+            found = self.compiled(b).await;
+        }
+        let p = found?;
+        let hand = &mut self.programs.at_hand;
+        if hand.len() == AT_HAND {
+            hand.remove(0);
+        }
+        hand.push((b.compiled().clone(), p.clone()));
+        Ok(p)
+    }
 }
 
 impl TriggerRow {

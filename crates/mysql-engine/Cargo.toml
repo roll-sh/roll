@@ -20,6 +20,7 @@ memchr.workspace = true
 roll-crypto.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+thread-heap = { path = "../thread-heap" }
 stacker.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

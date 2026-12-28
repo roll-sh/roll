@@ -67,6 +67,15 @@ impl Measure {
     }
 }
 
+/// Runs `f` for somebody else: what it allocates and frees isn't this thread's to whoever measures around it. (Something
+/// that others allocated is dropped, say, where a measure may be at work.)
+pub fn aside<T>(f: impl FnOnce() -> T) -> T {
+    let before = ROOM.get();
+    let out = f();
+    ROOM.set(before);
+    out
+}
+
 /// Whether the program's allocator counts at all.
 pub fn counts() -> bool {
     let measure = Measure::begin();
@@ -167,6 +176,15 @@ mod tests {
         // What the other thread was handed is still this one's.
         assert!(m.held() >= 700);
         drop(mine);
+    }
+
+    #[test]
+    fn what_is_done_aside_isnt_counted() {
+        let theirs = std::thread::spawn(|| vec![1u8; 10_000]).join().unwrap();
+        let (m, mine) = (Measure::begin(), vec![2u8; 700]);
+        let theirs = aside(move || (drop(theirs), vec![3u8; 50]).1);
+        assert_eq!(m.held(), 700);
+        drop((mine, theirs));
     }
 
     /// Until a thread's very end, when its own variables are dropped.

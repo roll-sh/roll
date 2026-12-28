@@ -4,9 +4,11 @@
 //! what is stored, for as long as the lock is held.
 
 use super::programs::Kind;
+use super::shelf::Shelf;
 use super::{Event, Index, IndexKind, Relation, Routine, Schema, Stats, Table, View, keys};
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
+use crate::kept::Room;
 use crate::names::Name;
 use crate::upkeep::{GLANCE, SAMPLE, row_estimate, sample};
 use kv_store::{Batch, Cursor, Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
@@ -31,7 +33,8 @@ pub struct Catalog {
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
     /// The tables whose foreign keys name a table.
     children: Mutex<HashMap<Name, Arc<[Name]>>>,
-    routines: Mutex<HashMap<Name, Arc<Routine>>>,
+    /// What goes when its memory is needed.
+    pub kept: Arc<Shelf>,
     /// Counts the changes. What was read while one was stored may be from before it, and isn't kept.
     changes: AtomicU64,
     /// The last table id given to anybody.
@@ -46,8 +49,8 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), routines: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
+    pub fn new(db: Db, room: Option<Arc<dyn Room>>) -> Catalog {
+        Catalog { db, kept: Shelf::new(room), schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default(), counts: Mutex::default(), swept: Default::default(), changes: AtomicU64::new(0), given_id: Mutex::new(0), moved: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -224,15 +227,13 @@ impl Catalog {
 
     /// A procedure or a function, by [`Kind::name`].
     pub async fn routine(&self, n: &Name) -> Result<Option<Arc<Routine>>> {
-        if let Some(r) = self.routines.lock().unwrap().get(n) {
-            return Ok(Some(r.clone()));
+        if let Some(r) = self.kept.routine(n) {
+            return Ok(Some(r));
         }
         let changes = self.changes.load(Ordering::Acquire);
-        let Some(r) = self.read::<Routine>(&keys::program(n)).await?.map(Arc::new) else { return Ok(None) };
-        let mut routines = self.routines.lock().unwrap();
-        if self.changes.load(Ordering::Acquire) == changes {
-            routines.insert(n.clone(), r.clone());
-        }
+        let Some((r, bytes)) = self.read_sized::<Routine>(&keys::program(n)).await? else { return Ok(None) };
+        let r = Arc::new(r);
+        self.kept.put_routine(n, &r, bytes, || self.changes.load(Ordering::Acquire) == changes);
         Ok(Some(r))
     }
 
@@ -252,11 +253,19 @@ impl Catalog {
     }
 
     async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
+        Ok(self.read_sized(key).await?.map(|(t, _)| t))
+    }
+
+    /// The same, and what it takes in memory.
+    async fn read_sized<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<(T, usize)>> {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
         tx.rollback().await.map_err(from_store)?;
-        found.map(|b| parse(&b)).transpose()
+        let Some(b) = found else { return Ok(None) };
+        let measure = thread_heap::Measure::begin();
+        let t = parse(&b)?;
+        Ok(Some((t, measure.held() + size_of::<T>())))
     }
 
     pub async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
@@ -464,9 +473,7 @@ impl Change<'_> {
         let mut moved = self.catalog.moved.lock().unwrap();
         moved.extend(self.moved.into_iter().map(|n| (n, Instant::now())));
         drop(moved);
-        let mut routines = self.catalog.routines.lock().unwrap();
-        self.routines.iter().for_each(|n| drop(routines.remove(n)));
-        drop(routines);
+        self.catalog.kept.forget_routines(&self.routines);
         let mut relations = self.catalog.relations.lock().unwrap();
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();

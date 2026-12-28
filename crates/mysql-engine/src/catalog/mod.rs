@@ -5,6 +5,7 @@
 //! never by position: adding, dropping and moving a column changes the definition alone.
 
 pub mod programs;
+pub mod shelf;
 pub mod store;
 
 pub use programs::{Event, Kind as ProgramKind, Made, Param, ParamMode, Routine, RowEvent, Schedule, Trigger};

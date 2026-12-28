@@ -68,7 +68,7 @@ impl Engine {
     pub async fn create(options: &Options, schema: &str, retention: Duration) -> Result<()> {
         options.store.create(&options.tenant, retention).await.map_err(from_store)?;
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
-        let catalog = Catalog::new(db.clone());
+        let catalog = Catalog::new(db.clone(), None);
         let mut change = catalog.change()?;
         change.put_schema(Schema { name: schema.into(), collation: Collation::DEFAULT.id(), read_only: false }).await?;
         change.commit().await?;
@@ -86,7 +86,7 @@ impl Engine {
         if let Some(room) = options.room.clone() {
             db.counts_in(move || room.hold());
         }
-        let catalog = Catalog::new(db.clone());
+        let catalog = Catalog::new(db.clone(), options.room.clone());
         let accounts = Accounts::new(db.clone(), options.directory);
         Ok(Arc::new(Engine {
             work: options.work, tenant: options.tenant, db, catalog, accounts,
@@ -217,6 +217,12 @@ impl Engine {
     /// About what it stores while it is open ([`kv_store::Db::size_now`]).
     pub fn size_now(&self) -> u64 {
         self.db.size_now()
+    }
+
+    /// How many definitions of routines and how many compiled bodies are in memory: for tests.
+    #[doc(hidden)]
+    pub fn kept(&self) -> (usize, usize) {
+        self.catalog.kept.kept()
     }
 
     /// What is stored, as it is: for tests. (Opened a second time, this engine would lose it.)
