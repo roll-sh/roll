@@ -520,64 +520,87 @@ impl Ddl<'_, '_> {
         Ok(TAG.into())
     }
 
-    /// Signatures that named the type while it was a shell (or before an ALTER TYPE) take
-    /// its definition.
+    /// Base (or shell) type `oid` gets another name or schema.
+    pub(super) fn base_type_called(&mut self, oid: u32, change: impl FnOnce(&mut BaseType)) {
+        let Some(def) = self.cat.base_types.get(&oid) else { return };
+        let mut ty = (*def.ty).clone();
+        change(&mut ty);
+        let ty = Arc::new(ty);
+        let def = BaseTypeDef { ty: ty.clone(), ..(**def).clone() };
+        self.cat.base_types.insert(oid, Arc::new(def));
+        self.refresh_base_type(&ty);
+    }
+
+    /// What the catalog keeps with a copy of the type's definition (a signature that named it while
+    /// it was a shell, a column) takes the new one. A copy keeps its own type modifier.
     pub(super) fn refresh_base_type(&mut self, ty: &Arc<BaseType>) {
-        fn fix(t: &mut DataType, ty: &Arc<BaseType>) -> bool {
+        fn has(t: &DataType, oid: u32) -> bool {
             match t {
-                DataType::Base(b) if b.oid == ty.oid => {
-                    *b = ty.clone();
-                    true
-                }
-                DataType::Array(e) => fix(e, ty),
+                DataType::Base(b) => b.oid == oid,
+                DataType::Array(e) => has(e, oid),
+                DataType::Range(r) | DataType::Multirange(r) => has(&r.subtype, oid),
+                DataType::Row(r) => r.fields.iter().any(|f| has(&f.1, oid)),
                 _ => false,
             }
         }
-        let funcs: Vec<u32> = self.cat.functions.keys().copied().collect();
-        for oid in funcs {
-            let mut f = (*self.cat.functions[&oid]).clone();
-            let mut changed = fix(&mut f.ret, ty);
-            for a in f.args.iter_mut() {
-                changed |= fix(&mut a.1, ty);
-            }
-            for a in f.out_cols.iter_mut() {
-                changed |= fix(&mut a.1, ty);
-            }
-            if changed {
-                self.cat.functions.insert(oid, Arc::new(f));
-            }
-        }
-        let ops: Vec<u32> = self.cat.operators.keys().copied().collect();
-        for oid in ops {
-            let mut o = (*self.cat.operators[&oid]).clone();
-            let mut changed = fix(&mut o.right, ty);
-            if let Some(l) = o.left.as_mut() {
-                changed |= fix(l, ty);
-            }
-            if let Some(r) = o.result.as_mut() {
-                changed |= fix(r, ty);
-            }
-            if changed {
-                self.cat.operators.insert(oid, Arc::new(o));
-            }
-        }
-        let tables: Vec<u32> = self.cat.tables.keys().copied().collect();
-        for oid in tables {
-            let t = self.cat.tables[&oid].clone();
-            if t.columns.iter().any(|c| matches!(&c.ty, DataType::Base(b) if b.oid == ty.oid) || matches!(&c.ty, DataType::Array(e) if matches!(&**e, DataType::Base(b) if b.oid == ty.oid))) {
-                let mut t = (*t).clone();
-                for c in t.columns.iter_mut() {
-                    fix(&mut c.ty, ty);
+        fn fix(t: &mut DataType, ty: &Arc<BaseType>) {
+            match t {
+                DataType::Base(b) if b.oid == ty.oid => *t = DataType::base_with_typmod(ty, b.typmod),
+                DataType::Array(e) => fix(e, ty),
+                DataType::Range(r) | DataType::Multirange(r) if has(&r.subtype, ty.oid) => fix(&mut Arc::make_mut(r).subtype, ty),
+                DataType::Row(r) if r.fields.iter().any(|f| has(&f.1, ty.oid)) => {
+                    Arc::make_mut(r).fields.iter_mut().for_each(|f| fix(&mut f.1, ty));
                 }
-                self.cat.put_table(t);
+                _ => {}
             }
         }
-        let domains: Vec<u32> = self.cat.domains.keys().copied().collect();
-        for oid in domains {
-            let mut d = (*self.cat.domains[&oid]).clone();
-            if fix(&mut d.base, ty) {
-                self.cat.domains.insert(oid, Arc::new(d));
+        let of = |t: &DataType| has(t, ty.oid);
+        let funcs = self.cat.functions.values().filter(|f| {
+            let agg = f.agg.as_ref().is_some_and(|a| of(&a.transtype) || a.mtranstype.as_ref().is_some_and(of));
+            agg || of(&f.ret) || f.args.iter().any(|a| of(&a.1)) || f.out_cols.iter().any(|a| of(&a.1))
+        });
+        for f in funcs.cloned().collect::<Vec<_>>() {
+            let mut f = (*f).clone();
+            fix(&mut f.ret, ty);
+            f.args.iter_mut().for_each(|a| fix(&mut a.1, ty));
+            f.out_cols.iter_mut().for_each(|a| fix(&mut a.1, ty));
+            if let Some(a) = f.agg.as_mut() {
+                fix(&mut a.transtype, ty);
+                a.mtranstype.iter_mut().for_each(|t| fix(t, ty));
             }
+            self.cat.functions.insert(f.oid, Arc::new(f));
+        }
+        let ops = self.cat.operators.values().filter(|o| of(&o.right) || o.left.as_ref().is_some_and(of) || o.result.as_ref().is_some_and(of));
+        for o in ops.cloned().collect::<Vec<_>>() {
+            let mut o = (*o).clone();
+            fix(&mut o.right, ty);
+            o.left.iter_mut().chain(o.result.iter_mut()).for_each(|t| fix(t, ty));
+            self.cat.operators.insert(o.oid, Arc::new(o));
+        }
+        for t in self.cat.tables.values().filter(|t| t.columns.iter().any(|c| of(&c.ty))).cloned().collect::<Vec<_>>() {
+            let mut t = (*t).clone();
+            t.columns.iter_mut().for_each(|c| fix(&mut c.ty, ty));
+            self.cat.put_table(t);
+        }
+        for v in self.cat.views.values().filter(|v| v.columns.iter().any(|c| of(&c.1))).cloned().collect::<Vec<_>>() {
+            let mut v = (*v).clone();
+            v.columns.iter_mut().for_each(|c| fix(&mut c.1, ty));
+            self.cat.put_view(v);
+        }
+        for c in self.cat.composites.values().filter(|c| c.fields.iter().any(|f| of(&f.1))).cloned().collect::<Vec<_>>() {
+            let mut c = (*c).clone();
+            c.fields.iter_mut().for_each(|f| fix(&mut f.1, ty));
+            self.cat.composites.insert(c.oid, Arc::new(c));
+        }
+        for r in self.cat.ranges.values().filter(|r| of(&r.subtype)).cloned().collect::<Vec<_>>() {
+            let mut r = (*r).clone();
+            fix(&mut r.subtype, ty);
+            self.cat.ranges.insert(r.oid, Arc::new(r));
+        }
+        for d in self.cat.domains.values().filter(|d| of(&d.base)).cloned().collect::<Vec<_>>() {
+            let mut d = (*d).clone();
+            fix(&mut d.base, ty);
+            self.cat.domains.insert(d.oid, Arc::new(d));
         }
     }
 

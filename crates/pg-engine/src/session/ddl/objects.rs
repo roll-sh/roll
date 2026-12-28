@@ -2744,15 +2744,21 @@ impl Ddl<'_, '_> {
 
     // ── TYPES ──
 
-    /// A type of schema `schema`, a new one or one that moves there or is renamed, can't be called
+    /// A type of schema `schema`, a new one or one that moves there (`moved`) or is renamed, can't be called
     /// `name` if another is: a type of its own, or a table's or a view's. (An array type of that name
     /// gives way.)
-    pub(super) fn type_name_free(&self, schema: u32, name: &str, moved: bool) -> Result<()> {
+    pub(super) fn type_name_free(&self, schema: u32, name: &str, moved: Option<u32>) -> Result<()> {
+        let shell = moved.is_some_and(|t| self.cat.base_types.get(&t).is_some_and(|b| b.is_shell()));
         let relation = matches!(self.cat.relation_in(schema, name), Some(Relation::Table(_) | Relation::View(_)));
         if !relation && self.cat.type_by_name(Some(schema), name, &[]).is_none() {
+            // (A type that moves takes its array type along, by its name. A shell has none.)
+            let array = crate::catalog::array_type_name(name);
+            if moved.is_some() && !shell && self.cat.type_by_name(Some(schema), &array, &[]).is_some() {
+                return Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{array}\" already exists in schema \"{}\"", self.cat.schema_name(schema))));
+            }
             return Ok(());
         }
-        let at = if moved { format!(" in schema \"{}\"", self.cat.schema_name(schema)) } else { String::new() };
+        let at = if moved.is_some() { format!(" in schema \"{}\"", self.cat.schema_name(schema)) } else { String::new() };
         Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists{at}")))
     }
 

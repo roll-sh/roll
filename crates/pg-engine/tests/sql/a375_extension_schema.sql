@@ -42,6 +42,9 @@ select a375es_a.akeys('x=>1');
 create type a375es_a.hstore as enum ('mine');
 alter extension hstore set schema a375es_a;
 drop type a375es_a.hstore;
+create type a375es_a._hstore as enum ('mine');
+alter extension hstore set schema a375es_a;
+drop type a375es_a._hstore;
 create function a375es_a.akeys(a375es_b.hstore) returns int language sql as 'select 1';
 alter extension hstore set schema a375es_a;
 drop function a375es_a.akeys;
@@ -51,6 +54,38 @@ alter extension hstore set schema a375es_a;
 alter extension hstore drop table public.a375es_elsewhere;
 select distinct n.nspname from pg_depend d join pg_proc p on p.oid = d.objid and d.classid = 'pg_proc'::regclass join pg_namespace n on n.oid = pronamespace
   where refclassid = 'pg_extension'::regclass and refobjid = (select oid from pg_extension where extname = 'hstore');
+-- A base type alone, by another name and in another schema: what is made of it follows.
+create type a375es_c as (h a375es_b.hstore, hs a375es_b.hstore[]);
+create type a375es_r as range (subtype = a375es_b.hstore);
+create aggregate a375es_g(a375es_b.hstore) (sfunc = a375es_b.hs_concat, stype = a375es_b.hstore);
+create table a375es_w (h a375es_b.hstore, hs a375es_b.hstore[], c a375es_c, r a375es_r, d a375es_d);
+insert into a375es_w values ('a=>1', '{b=>2}', row('c=>3', '{d=>4}'), '[a=>1,b=>2]', 'e=>5');
+alter type a375es_b.hstore rename to hs;
+alter type a375es_b.hs set schema a375es_a;
+select typname, typnamespace::regnamespace from pg_type where typname in ('hs', '_hs', 'hstore', '_hstore') order by 1;
+select a.attname, format_type(atttypid, atttypmod) from pg_attribute a join pg_class c on c.oid = attrelid where relname in ('a375es_w', 'a375es_c', 'a375es_v', 'a375es_u') and attnum > 0 order by relname, attnum;
+select format_type(typbasetype, typtypmod), rngsubtype::regtype, aggtranstype::regtype, proargtypes::regtype[] from pg_type t, pg_range, pg_aggregate a join pg_proc p on p.oid = aggfnoid
+  where t.oid = 'a375es_d'::regtype and rngtypid = 'a375es_r'::regtype and aggfnoid = 'a375es_g'::regproc;
+select * from a375es_w;
+select a375es_g(h), pg_typeof(a375es_g(h)), pg_typeof(array_agg(h)) from a375es_w;
+select h + 1 from a375es_w;
+select (c).h + 1 from a375es_w;
+select lower(r) + 1 from a375es_w;
+select a375es_g(h) + 1 from a375es_w;
+select k from (select h as k from a375es_w) s where k = 1;
+select '{"a=>1"}'::a375es_a.hs[], 'nonsense'::a375es_b.hstore;
+select pg_get_functiondef('a375es_f'::regproc);
+select pg_get_viewdef('a375es_v'::regclass);
+insert into a375es_u (h) values ('x=>9');
+create type a375es_b.hs as (i int);
+alter type a375es_a.hs set schema a375es_b;
+drop type a375es_b.hs;
+alter extension hstore set schema a375es_a;
+alter type a375es_a.hs set schema a375es_b;
+alter type a375es_b.hs rename to hstore;
+drop table a375es_w;
+drop type a375es_c, a375es_r cascade;
+drop aggregate a375es_g(a375es_b.hstore);
 -- What refuses it.
 alter extension hstore set schema a375es_b;
 alter extension nosuch set schema a375es_a;
