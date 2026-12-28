@@ -84,6 +84,9 @@ struct Gxact {
     busy: bool,
     txn: Option<Txn>,
     shut: Option<Shut>,
+    /// The same transaction in the database's instance before (one a failed sync closed), once `txn` is the one read
+    /// from its state record: what waits for its locks there waits until the new instance is open (`settled`).
+    before: Option<Txn>,
 }
 
 /// Why a prepared transaction has no `Txn`: its state record, or that of another in its database, can't be read. The
@@ -146,7 +149,7 @@ impl TwoPhase {
                 .hint(format!("Increase \"max_prepared_transactions\" (currently {}).", self.max)));
         }
         let db = info.db;
-        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None });
+        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None, before: None });
         drop(l);
         (self.on_prepare)(db);
         Ok(())
@@ -243,17 +246,53 @@ impl TwoPhase {
     }
 
     /// A recovered prepared transaction, as its database opens. (One that was shut stays so until all of them are: `opened`.)
-    pub fn recovered(&self, info: Info, txn: Txn) {
+    pub fn recovered(&self, info: Info, mut txn: Txn) {
         let mut l = self.list.lock();
-        match l.iter_mut().find(|g| g.info.gid == info.gid) {
-            Some(g) => (g.info, g.valid, g.busy, g.txn) = (info, true, false, Some(txn)),
-            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None }),
+        let Some(g) = l.iter_mut().find(|g| g.info.gid == info.gid) else {
+            return l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None, before: None });
+        };
+        (g.info, g.valid, g.busy) = (info, true, false);
+        // What the old one has besides its locks there goes now, before anybody can log in. Its strong locks on shared
+        // objects, held in the other databases, are the new one's: somebody may finish that as soon as the database is
+        // open, and they must outlast its commit. And its spilled writes, which the state record has: the new instance
+        // numbers its transactions from the start again, and the files' directory is named by the number.
+        if let Some(t) = &mut g.txn {
+            txn.shared_holds = std::mem::take(&mut t.shared_holds);
+            t.runs = None;
+        }
+        let mut old = g.txn.replace(txn);
+        // (Its ids run on: they are the new one's.)
+        old.iter_mut().for_each(|t| t.leave_ids());
+        // (An opening that failed after this one was read left its own, which nobody has seen: that one goes.)
+        if g.before.is_none() {
+            g.before = old.take();
+        }
+        drop(l);
+        drop(old);
+    }
+
+    /// The prepared transactions of `db` are all recovered: it isn't shut any more. One listed that the store has no
+    /// record of is gone, as after a restart.
+    pub(super) fn opened(&self, db: &Database) {
+        let mut l = self.list.lock();
+        l.iter_mut().filter(|g| g.info.db == db.oid).for_each(|g| g.shut = None);
+        let gone: Vec<Gxact> =
+            l.extract_if(.., |g| g.info.db == db.oid && g.txn.as_ref().is_some_and(|t| t.db.instance != db.instance)).collect();
+        drop(l);
+        for g in &gone {
+            tracing::warn!(database = %db.name, gid = %g.info.gid, xid = g.info.xid, "a prepared transaction has no state record any more");
         }
     }
 
-    /// The prepared transactions of database `db` are all recovered: it isn't shut any more.
-    pub(super) fn opened(&self, db: u32) {
-        self.list.lock().iter_mut().filter(|g| g.info.db == db).for_each(|g| g.shut = None);
+    /// Database `db` is open again, for everybody: its prepared transactions' locks in the instance before go.
+    pub fn settled(&self, db: u32) {
+        let before: Vec<Txn> = self.list.lock().iter_mut().filter(|g| g.info.db == db).filter_map(|g| g.before.take()).collect();
+        drop(before);
+    }
+
+    /// How many prepared transactions hold the open database `instance`.
+    pub fn holding(&self, instance: u64) -> usize {
+        self.list.lock().iter().flat_map(|g| g.txn.iter().chain(&g.before)).filter(|t| t.db.instance == instance).count()
     }
 
     /// Database `db` can't be opened, for `why`: one of its prepared transactions `all` (with their subtransactions' ids)
@@ -267,10 +306,10 @@ impl TwoPhase {
             xids.recover_running(info.xid, &subs);
             debug_assert_eq!(info.db, db);
             let Some(g) = l.iter_mut().find(|g| g.info.gid == info.gid) else {
-                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }) });
+                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }), before: None });
                 continue;
             };
-            read.extend(g.txn.take().map(|mut t| {
+            read.extend(g.txn.take().into_iter().chain(g.before.take()).map(|mut t| {
                 t.leave_ids();
                 t
             }));
@@ -342,7 +381,8 @@ impl TwoPhase {
     /// are held in the others too.
     pub fn hold_shared(&self, db: &Database, locks: &Arc<super::sharedlocks::SharedLocks>) {
         for g in self.list.lock().iter_mut().filter(|g| g.info.db == db.oid) {
-            if let Some(t) = &mut g.txn {
+            // (One that has them since before a failed sync closed the database never let them go: `recovered`.)
+            if let Some(t) = g.txn.as_mut().filter(|t| t.shared_holds.is_empty()) {
                 crate::engine::hold_at(|| format!("prepared shared {}", db.name));
                 t.shared_holds = locks.recovered(db, db.locks.held_by(t.id).into_iter());
             }
@@ -1165,6 +1205,9 @@ mod tests {
         }
     }
 
+    /// `hold_for_test` is one for all tests of the process: a test's would undo another's. Who uses it has this.
+    static HOLDS_USED: Mutex<()> = Mutex::new(());
+
     fn open(dir: &std::path::Path) -> Arc<Engine> {
         let settings = vec![("wal_level".into(), "logical".into())];
         Engine::open(EngineOptions { data_dir: dir.into(), max_prepared_transactions: 5, settings, ..Default::default() }).unwrap()
@@ -1318,6 +1361,172 @@ mod tests {
             _ => assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), "c,b"),
         }
         drop(s);
+        e.shutdown();
+    }
+
+    /// A failed sync closes the database, and the next login opens it again: with a prepared transaction, which held the
+    /// closed one, nobody could log in to finish it until the server was started again. It is there all the while, for the
+    /// other databases too: listed, running, its locks on roles held, also against who waited for one before.
+    #[test]
+    fn a_database_closed_by_a_failed_sync_opens_again_with_what_is_prepared() {
+        use crate::engine::{held_for_test, hold_for_test};
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let _holds = HOLDS_USED.lock();
+        let mut o = connect(&e, 1);
+        o.query("CREATE DATABASE failed").unwrap();
+        let login = |pid: i32| e.connect(pid, "failed", "postgres", "t").unwrap_or_else(|e| panic!("login {pid}: {} {}", e.code, e.message));
+        let mut s = login(2);
+        s.query(SETUP).unwrap();
+        s.query("CREATE TABLE other (i int); CREATE ROLE q").unwrap();
+        s.query(&PREPARE.replace("PREPARE TRANSACTION", "ALTER TABLE n OWNER TO r; DROP ROLE q; PREPARE TRANSACTION")).unwrap();
+        o.query("SET lock_timeout = '50ms'").unwrap();
+        let xid = "SELECT transaction::text || pg_xact_status(transaction::text::xid8) FROM pg_prepared_xacts";
+        let was = get(&mut o, xid);
+        assert!(was.ends_with("in progress"), "{was}");
+        let (tell, told) = std::sync::mpsc::channel();
+        let engine = e.clone();
+        std::thread::spawn(move || tell.send(code_of(&mut connect(&engine, 3), "DROP ROLE r")));
+        while get(&mut o, "SELECT count(*) FROM pg_locks WHERE NOT granted") == "0" {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let held = |o: &mut Session, at: &str| {
+            assert_eq!(get(o, "SELECT gid FROM pg_prepared_xacts"), "p", "{at}");
+            assert_eq!(get(o, xid), was, "{at}");
+            for role in ["r", "q"] {
+                assert_eq!(code_of(o, &format!("DROP ROLE {role}")), "55P03", "{at}: {role}");
+            }
+            assert!(told.try_recv().is_err(), "{at}: who waited for the lock goes on");
+        };
+        held(&mut o, "before");
+        for round in 0..2 {
+            s.state.db.store.fail_next_wal_sync();
+            assert_eq!(s.query("INSERT INTO other VALUES (1)").unwrap_err().severity, crate::error::Severity::Fatal);
+            held(&mut o, "closed");
+            drop(s);
+            held(&mut o, "closed, nobody there");
+            // (Who was let go before the others can see the new instance would get the role's lock now.)
+            hold_for_test(Some("opened failed"));
+            let opened = std::thread::spawn(|| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while held_for_test() == 0 && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                hold_for_test(None);
+            });
+            s = login(4 + round);
+            opened.join().unwrap();
+            held(&mut o, "open again");
+            assert_prepared(&mut s, "open again");
+        }
+        s.query("COMMIT PREPARED 'p'").unwrap();
+        assert_eq!(get(&mut s, "SELECT v FROM t ORDER BY i"), "c,b");
+        assert_eq!(told.recv_timeout(std::time::Duration::from_secs(20)), Ok("2BP01"));
+        assert_eq!(get(&mut o, "SELECT count(*) FROM pg_roles WHERE rolname IN ('r', 'q')"), "1");
+        let left = "SELECT count(*) FROM pg_locks WHERE NOT fastpath AND pid IS NULL";
+        assert_eq!((get(&mut s, left), get(&mut o, left)), ("0".into(), "0".into()));
+        drop((s, o));
+        e.shutdown();
+    }
+
+    /// What to do with database `db`, closed by a failed sync, while the login that opens it again has let others in but isn't
+    /// through itself.
+    fn while_opening_again<R>(e: &Arc<Engine>, db: &str, f: impl FnOnce() -> R) -> R {
+        use crate::engine::{held_for_test, hold_for_test};
+        std::thread::scope(|t| {
+            hold_for_test(Some(&format!("published {db}")));
+            let first = t.spawn(|| e.connect(90, db, "postgres", "t").map(drop).map_err(|e| e.message.clone()));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while held_for_test() == 0 && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let r = f();
+            hold_for_test(None);
+            first.join().unwrap().unwrap();
+            r
+        })
+    }
+
+    /// A prepared DROP ROLE is committed by who logs in before the opening is through: the role's lock holds until then, or
+    /// another database's ALTER TABLE .. OWNER TO gives a table to a role that is no more (rv-a375-5). `through`: the same
+    /// once the opening is.
+    #[test]
+    fn a_prepared_drop_role_keeps_its_lock_while_its_database_opens_again() {
+        use crate::engine::{held_for_test, hold_for_test};
+        let _holds = HOLDS_USED.lock();
+        for through in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut o = connect(&e, 1);
+            for sql in ["CREATE DATABASE gives", "CREATE ROLE q", "CREATE TABLE x (i int)", "SET lock_timeout = '100ms'"] {
+                o.query(sql).unwrap();
+            }
+            let mut s = e.connect(2, "gives", "postgres", "t").unwrap();
+            s.query("BEGIN; DROP ROLE q; PREPARE TRANSACTION 'p'").unwrap();
+            s.state.db.store.fail_next_wal_sync();
+            s.query("CREATE TABLE z ()").unwrap_err();
+            drop(s);
+            let (engine, (tell, told)) = (e.clone(), std::sync::mpsc::channel());
+            let commit = || {
+                // (The commit stops where it is about to be written, and the opening goes on past the old instance's end.)
+                std::thread::spawn(move || tell.send(code_of(&mut engine.connect(3, "gives", "postgres", "t").unwrap(), "COMMIT PREPARED 'p'")));
+                hold_for_test(Some("shared catalog commit"));
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while held_for_test() == 0 && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let during = code_of(&mut o, "ALTER TABLE x OWNER TO q");
+                hold_for_test(None);
+                during
+            };
+            let during = if through {
+                drop(e.connect(90, "gives", "postgres", "t").unwrap());
+                commit()
+            } else {
+                while_opening_again(&e, "gives", commit)
+            };
+            assert_eq!((during, told.recv().unwrap()), ("55P03", ""), "after the opening: {through}");
+            assert_eq!(code_of(&mut o, "ALTER TABLE x OWNER TO q"), "42704");
+            assert_eq!(get(&mut o, "SELECT relowner::regrole::text FROM pg_class WHERE relname = 'x'"), "postgres");
+            drop(o);
+            e.shutdown();
+        }
+    }
+
+    /// Transactions of the new instance spill where the prepared one's old writes were: these are gone before (rv-a375-5: they
+    /// went after, with the files of somebody who then couldn't commit).
+    #[test]
+    fn what_spills_as_a_database_opens_again_is_its_own() {
+        let _holds = HOLDS_USED.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let e = crate::storage::with_txn_spill_bytes(4096, || open(dir.path()));
+        connect(&e, 1).query("CREATE DATABASE spills").unwrap();
+        let mut s = e.connect(2, "spills", "postgres", "t").unwrap();
+        s.query("CREATE TABLE a (i int, t text)").unwrap();
+        s.query("BEGIN; INSERT INTO a SELECT g, repeat('p', 50) FROM generate_series(1, 3000) g; PREPARE TRANSACTION 'p'").unwrap();
+        let old = s.state.db.twophase().list.lock()[0].txn.as_ref().unwrap().id;
+        s.state.db.store.fail_next_wal_sync();
+        s.query("CREATE TABLE z ()").unwrap_err();
+        drop(s);
+        let mut all = while_opening_again(&e, "spills", || {
+            let mut all: Vec<Session> = Vec::new();
+            while all.last().is_none_or(|s| s.state.db.next_txn.load(std::sync::atomic::Ordering::Relaxed) <= old) {
+                let n = all.len();
+                let mut s = e.connect(10 + n as i32, "spills", "postgres", "t").unwrap();
+                s.query(&format!("BEGIN; CREATE TABLE b{n} AS SELECT g AS i, repeat('b', 50) AS t FROM generate_series(1, 3000) g")).unwrap();
+                all.push(s);
+            }
+            all
+        });
+        for (n, s) in all.iter_mut().enumerate() {
+            assert_eq!(code_of(s, "COMMIT"), "", "session {n}");
+            assert_eq!(get(s, &format!("SELECT count(*) FROM b{n}")), "3000");
+        }
+        all[0].query("COMMIT PREPARED 'p'").unwrap();
+        assert_eq!(get(&mut all[0], "SELECT count(*) FROM a"), "3000");
+        drop(all);
         e.shutdown();
     }
 
@@ -1832,11 +2041,11 @@ mod tests {
 
     /// Three databases open at once, each stopped where it holds one lock and wants the next one's: they all go on.
     /// (`claim_open` under `open`; `hold_shared` under the list; `SharedLocks::opened` under its own.)
-    /// (The databases' names are this test's alone: holds go by them, for all tests of the process. `hold_for_test` is one for
-    /// all of them too: a second unit test with holds would undo these. It belongs in a file of its own under tests/, with this.)
+    /// (The databases' names are this test's alone: holds go by them, for all tests of the process.)
     #[test]
     fn openings_that_meet_all_go_on() {
         use crate::engine::{held_for_test, hold_for_test};
+        let _holds = HOLDS_USED.lock();
         let dir = one_unreadable(&["meet_x", "meet_y"]);
         let e = open(dir.path());
         let (tx, rx) = std::sync::mpsc::channel::<(&str, String)>();
