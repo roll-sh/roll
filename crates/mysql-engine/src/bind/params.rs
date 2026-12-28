@@ -223,7 +223,8 @@ impl Binder<'_> {
         Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
     }
 
-    /// A parameter that is compared with a time: of a date its own.
+    /// A parameter that is compared with a time: of a date its own. What is none is NULL, of a text that begins with one
+    /// a query takes that, and a change takes neither. (8.4.13 finds nothing for `=` with such a number, in a change too.)
     fn time(&mut self, at: ast::Span, sent: Expr) -> Bound<Expr> {
         let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
         let mut env = self.types.env.clone();
@@ -233,17 +234,17 @@ impl Binder<'_> {
         if matches!(v, Value::DateTime(_) | Value::Timestamp(_)) {
             return Ok(typing::constant(cast::cast(v, &sent.ty, &ty, &mut env)?, ty));
         }
-        let Value::Bytes(b) = v else { return Ok(sent) };
-        if !sent.ty.is_string() || sent.ty.literal_bits {
+        let text = match v {
+            Value::Bytes(b) if sent.ty.is_string() && !sent.ty.literal_bits => Some(b),
+            Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_) => None,
+            _ => return Ok(sent),
+        };
+        let made = cast::to_time(v, &sent.ty, &mut env)?.filter(|_| text.is_none_or(|b| !b.is_empty()));
+        if made.is_some() && env.warnings.count == 0 {
             return Ok(sent);
         }
-        let made = cast::to_time(v, &sent.ty, &mut env)?.filter(|_| !b.is_empty());
+        let made = made.filter(|_| text.is_some());
         let changes = self.types.env.writing && self.types.env.mode.strict;
-        // (Of a date's text it reads the beginning, and a change takes that.)
-        let day = || cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut self.types.env.clone()).is_ok();
-        if made.is_some() && (env.warnings.count == 0 || changes && day()) {
-            return Ok(sent);
-        }
         let message = format!("Truncated incorrect time value: '{}'", String::from_utf8_lossy(&cast::to_text(v, &sent.ty, &env)));
         if changes {
             return Err(Error::new(1292, message).into());

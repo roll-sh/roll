@@ -2311,6 +2311,21 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
             wrong += &format!("{at} {with}: {said}, not {theirs}\n");
         }
     }
+    // Beside a time a number that is none is NULL, a text is what it begins with, and a change takes neither.
+    c.run("CREATE TABLE h (id INT PRIMARY KEY, ti TIME, KEY (ti)); INSERT INTO h VALUES (1, '00:00:01'), (2, '00:00:02'), (3, '23:00:00'), (4, NULL), (5, '00:00:00'), (6, '00:20:24'); SET @day = '2024-01-02', @iday = 20240102, @big = 9007199254740993, @i90 = 90, @i2 = 2, @d2 = 2.5, @m = -1").await;
+    for (at, with, theirs, deletes) in [
+        ("ti = ?", "@day", "6", ""), ("ti <> ?", "@day", "1 2 3 5", ""), ("ti <> ?", "@iday", "", ""), ("ti <> ?", "@big", "", ""), ("ti > ?", "@i90", "", ""), ("ti NOT IN (?, 1)", "@iday", "", ""), ("ti IN (?, 1)", "@big", "1", ""), ("ti BETWEEN ? AND 230000", "@day", "3 6", ""), ("NOT ti <=> ?", "@iday", "1 2 3 4 5 6", ""),
+        ("ti <> ?", "@i2", "1 3 5 6", "ok 4"), ("ti <> ?", "@d2", "1 2 3 5 6", "ok 5"), ("ti > ?", "@m", "1 2 3 5 6", "ok 5"), ("ti NOT IN (?, 1)", "@i2", "3 5 6", "ok 3"),
+    ] {
+        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM h WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        let gone = c.run(&format!("BEGIN; PREPARE p FROM 'DELETE FROM h WHERE {at}'; EXECUTE p USING {with}")).await;
+        c.run("ROLLBACK").await;
+        let right = if deletes.is_empty() { gone.lines().last().is_some_and(|l| l.starts_with("1292 ")) } else { gone.ends_with(deletes) };
+        if ours != theirs || !right {
+            wrong += &format!("{at} {with}: {said}, not {theirs}; {gone}\n");
+        }
+    }
     // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
     c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;
     for (sum, with, theirs) in [("? + 1", "@a", "3.5"), ("? + 1", "@b", "3"), ("? + 1", "@c", "11"), ("? + 1", "@z", "3.0"), ("? + 1", "@i", "3"), ("? + 1", "@n", "3.5"), ("? * 2", "@a", "5.0"), ("d + ?", "@a", "4.000"), ("d + ?", "@i", "3.500")] {
