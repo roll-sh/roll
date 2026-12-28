@@ -48,6 +48,8 @@ pub struct Perms {
     /// The strength of its first row mark and the query level that has it, outermost first
     /// (the planner's finalrowmarks).
     pub row_mark: Option<(usize, &'static str)>,
+    /// It reads or changes a temporary relation, maybe another session's (`check_temporary`).
+    pub temporary: bool,
     /// A data-modifying WITH query (`hasModifyingCTE`).
     pub modifying_cte: bool,
     /// The version of the catalog it was bound over. A statement may run by it only if that is no
@@ -184,6 +186,7 @@ impl Perms {
 
     /// What `other` needs, too.
     pub fn add(&mut self, other: &Perms) {
+        self.temporary |= other.temporary;
         for r in &other.rels {
             match self.rels.iter_mut().find(|p| p.oid == r.oid && p.as_user == r.as_user) {
                 Some(p) => {
@@ -363,6 +366,9 @@ impl Binder<'_, '_> {
         if self.cat.table(oid).is_some_and(|t| t.temporary) {
             self.ctx.sess.temp_used.set(true);
             self.ctx.sess.temp_ever.set(true);
+            self.perms.temporary = true;
+        } else if self.cat.sequences.get(&oid).is_some_and(|s| self.cat.schema_name(s.schema).starts_with("pg_temp")) {
+            self.perms.temporary = true;
         }
         let as_user = self.check_as;
         match self
@@ -777,9 +783,27 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     }
     // (The catalog by reference: a count every session's statements write, three times
     // a statement with the user and the database owner.)
+    if perms.temporary {
+        ctx.with_catalog(|cat| check_temporary(perms, cat, ctx))?;
+    }
     ctx.with_catalog(|cat| check_privileges(perms, cat, ctx))?;
     ctx.closed_asked.borrow_mut().extend(perms.closed());
     check_xact_read_only(perms, ctx)
+}
+
+/// Another session's temporary relations aren't read or written, whoever asks: Postgres keeps their rows in that
+/// session's local buffers (ReadBufferExtended).
+fn check_temporary(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
+    let schema = |oid: u32| cat.tables.get(&oid).map(|t| t.schema).or_else(|| cat.sequences.get(&oid).map(|s| s.schema));
+    if perms.rels.iter().any(|p| schema(p.oid).is_some_and(|s| ctx.sess.others_temp(cat, s))) {
+        return Err(others_temporary("access"));
+    }
+    Ok(())
+}
+
+/// What a session is told that would `act` on another's temporary table.
+pub(crate) fn others_temporary(act: &str) -> Error {
+    Error::new(code::FEATURE_NOT_SUPPORTED, format!("cannot {act} temporary tables of other sessions"))
 }
 
 /// `check`'s privileges of the relations and functions, over `cat`.
