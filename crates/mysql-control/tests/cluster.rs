@@ -23,7 +23,7 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
-    handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
+    handlers.register_staying(mysql_control::cluster::PRODUCT, node.front.handler());
     let internal = mysql_control::api::router(node.mysql.clone())
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
         .merge(router(Signer::new(SECRET).unwrap(), handlers))

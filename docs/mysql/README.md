@@ -75,6 +75,14 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
+- **A client that closes its connection** while its statement runs ends that, as KILL would: it is rolled back, and what was
+  committed before stays. MySQL goes on computing for it, with its locks, until somebody uses KILL. Here the statement's own
+  task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
+  other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
+  next piece of work, within half a second. A client that is silent or slow, or has sent its next commands already, isn't
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer.
+  (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
+  as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
   let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
   its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a

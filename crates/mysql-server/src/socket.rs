@@ -7,6 +7,7 @@
 //! help: it also ends a connection whose client is there and reads slowly.
 
 use parking_lot::Mutex;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -35,11 +36,19 @@ pub enum Heard {
 
 trait Look: Send + Sync {
     fn look(&self) -> Heard;
+    fn has_closed(&self) -> bool;
 }
 
-impl<F: Fn() -> Heard + Send + Sync> Look for F {
+/// What a [`Link`] is told by somebody else.
+struct Told<H, C>(H, C);
+
+impl<H: Fn() -> Heard + Send + Sync, C: Fn() -> bool + Send + Sync> Look for Told<H, C> {
     fn look(&self) -> Heard {
-        self()
+        self.0()
+    }
+
+    fn has_closed(&self) -> bool {
+        self.1()
     }
 }
 
@@ -48,8 +57,9 @@ impl<F: Fn() -> Heard + Send + Sync> Look for F {
 pub struct Link(Option<Arc<dyn Look>>);
 
 impl Link {
-    pub fn new(look: impl Fn() -> Heard + Send + Sync + 'static) -> Link {
-        Link(Some(Arc::new(look)))
+    /// `heard` and `has_closed` are what the functions of these names say.
+    pub fn new(heard: impl Fn() -> Heard + Send + Sync + 'static, has_closed: impl Fn() -> bool + Send + Sync + 'static) -> Link {
+        Link(Some(Arc::new(Told(heard, has_closed))))
     }
 
     /// One of which nothing is known says that all is well: whoever is at its end watches over it.
@@ -59,6 +69,13 @@ impl Link {
 
     pub fn is_gone(&self) -> bool {
         self.heard() == Heard::Gone
+    }
+
+    /// The other end has closed the connection, or its half: what whoever reads finds out at the end of what was sent.
+    /// This is for a statement that computes, when nobody reads: it asks the kernel, and takes nothing. One that is
+    /// silent, or slow, or has sent more than was read hasn't closed. `false` if nothing is known.
+    pub fn has_closed(&self) -> bool {
+        self.0.as_ref().is_some_and(|l| l.has_closed())
     }
 }
 
@@ -75,12 +92,16 @@ impl Look for Open {
     fn look(&self) -> Heard {
         self.0.lock().map_or(Heard::Gone, look)
     }
+
+    fn has_closed(&self) -> bool {
+        // SAFETY: it is open while its number is locked.
+        self.0.lock().is_none_or(|fd| has_closed(unsafe { BorrowedFd::borrow_raw(fd) }))
+    }
 }
 
 impl Socket {
     /// It is set up as [`crate::prepare_socket`] says.
     pub fn new(io: TcpStream) -> (Socket, Link) {
-        use std::os::fd::AsRawFd;
         crate::prepare_socket(&io);
         let open = Arc::new(Open(Mutex::new(Some(io.as_raw_fd()))));
         let link = Link(Some(open.clone()));
@@ -93,6 +114,19 @@ impl Drop for Socket {
         // Before `io` goes, and not while somebody looks.
         *self.open.0.lock() = None;
     }
+}
+
+/// [`Link::has_closed`] of a TCP connection: a FIN came, or a reset, or keepalive gave it up.
+#[cfg(target_os = "linux")]
+pub fn has_closed(fd: BorrowedFd<'_>) -> bool {
+    let mut asked = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+    // SAFETY: one `pollfd`, which is written to; it doesn't wait.
+    unsafe { libc::poll(&mut asked, 1, 0) == 1 && asked.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn has_closed(_: BorrowedFd<'_>) -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -199,7 +233,38 @@ mod tests {
         if !std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|v| v.contains("gvisor")) {
             assert_eq!(link.heard(), Heard::Waiting);
         }
+        assert!(!link.has_closed());
         drop(socket);
         assert_eq!(link.heard(), Heard::Gone);
+    }
+
+    /// Who only says nothing, or has sent what nobody read yet, is there; who closed isn't, whatever is unread.
+    #[tokio::test]
+    async fn who_has_closed_and_who_is_only_silent() {
+        for (sends, how) in [(0, "close"), (0, "half"), (0, "reset"), (100_000, "close"), (100_000, "half")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (_socket, link) = Socket::new(listener.accept().await.unwrap().0);
+            client.write_all(&vec![7; sends]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!link.has_closed(), "{how} after {sends}");
+            let kept = match how {
+                "half" => {
+                    client.shutdown().await.unwrap();
+                    Some(client)
+                }
+                how => {
+                    if how == "reset" {
+                        socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap();
+                    }
+                    drop(client);
+                    None
+                }
+            };
+            let heard = async { while !link.has_closed() { tokio::time::sleep(Duration::from_millis(1)).await } };
+            tokio::time::timeout(Duration::from_secs(5), heard).await.unwrap_or_else(|_| panic!("{how} after {sends}"));
+            drop(kept);
+        }
+        assert!(!Link::default().has_closed());
     }
 }

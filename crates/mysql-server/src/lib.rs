@@ -40,4 +40,4 @@ pub use node::{Catalog, Config, Known, Lease, Node, OpenError, Owner, Refused, T
 pub use peers::{Asleep, Connections};
 pub use results::{Gone, Results};
 pub use resume::Resume;
-pub use socket::{Heard, Link, Socket};
+pub use socket::{Heard, Link, Socket, has_closed};

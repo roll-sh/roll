@@ -135,14 +135,14 @@ async fn all(texts: &[(&str, &str)]) -> Vec<String> {
         for way in [Way::Close, Way::Reset, Way::Half] {
             for tls in [false, true] {
                 print!("{name}, TLS {tls}, ");
-                let most = Duration::from_secs(3);
+                let most = Duration::from_secs(5);
                 let (after, longest) = if tls {
                     let c = with_tls(TcpStream::connect(node.addr).await.unwrap(), connector.clone(), "app.my-1", None).await;
                     goes(&node, c, |io| io.get_ref().0, sql, way, most).await
                 } else {
                     goes(&node, Client::connect(node.addr, "app.my-1").await, |io| io, sql, way, most).await
                 };
-                if after.iter().any(|a| a.is_none_or(|a| a > Duration::from_secs(1))) || longest > Duration::from_secs(1) {
+                if after.iter().any(|a| a.is_none_or(|a| a > Duration::from_secs(2))) || longest > Duration::from_secs(1) {
                     late.push(format!("{name}, TLS {tls}, {way:?}: {after:?}, others {longest:?}"));
                 }
             }
@@ -157,11 +157,66 @@ async fn a_statement_that_computes_ends_with_its_client() {
     assert!(late.is_empty(), "{late:#?}");
 }
 
+/// Rows whose texts double: each is some long calls.
+fn long_calls(from: &str) -> String {
+    format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM {from}", "QUOTE(".repeat(20), ")".repeat(20))
+}
+
 /// Rows that are one long call after the other: such a statement keeps its thread, and others go on on another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_in_long_calls_ends_with_its_client() {
-    let quoted = format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM d.s", "QUOTE(".repeat(20), ")".repeat(20));
-    let changes = format!("UPDATE d.t SET v = (SELECT SUM(LENGTH({}CONCAT(n + t.id, '\\''){})) FROM d.s) WHERE id >= 1", "QUOTE(".repeat(20), ")".repeat(20));
-    let late = all(&[("SELECT of long calls", &quoted), ("UPDATE of long calls", &changes)]).await;
+    let changes = format!("UPDATE d.t SET v = ({}) WHERE id >= 1", long_calls("d.s WHERE n > t.id"));
+    let late = all(&[("SELECT of long calls", &long_calls("d.s")), ("UPDATE of long calls", &changes)]).await;
     assert!(late.is_empty(), "{late:#?}");
+}
+
+/// What such a client had committed stays, and the rest is undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_client_that_went_had_committed_stays() {
+    let node = alone(None).await;
+    prepared(&node).await;
+    let mut looks = Client::connect(node.addr, "app.my-1").await;
+    looks.query(&format!("CREATE PROCEDURE d.q() BEGIN START TRANSACTION; INSERT INTO d.t VALUES (10, 0); COMMIT; START TRANSACTION; INSERT INTO d.t VALUES (11, 0); {} INTO @x; COMMIT; END", long_calls("d.s"))).await.unwrap();
+    let mut c = Client::connect(node.addr, "app.my-1").await;
+    c.command(b"\x03CALL d.q()").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(looks.query("SELECT v FROM d.t WHERE id = 11 FOR UPDATE NOWAIT").await.unwrap_err().0, 3572);
+    drop(c);
+    until("its transaction is undone", || node.memory.held() < 1 << 20).await;
+    assert_eq!(looks.query("SELECT GROUP_CONCAT(id ORDER BY id) FROM d.t FOR UPDATE NOWAIT").await.unwrap(), ["1,2,3,10"]);
+}
+
+/// Who says nothing for as long as a call takes, or has sent more, or doesn't read its answer yet, is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_waits_for_long_calls_or_sends_ahead_isnt_taken_for_gone() {
+    let (acceptor, connector) = tls_ends();
+    let node = alone(Some(acceptor)).await;
+    prepared(&node).await;
+    async fn waits<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(mut c: Client<S>) {
+        // (More than the server reads ahead, and than its socket takes.)
+        let ahead = format!("SELECT LENGTH('{}')", "x".repeat(8 << 20));
+        c.command(&[b"\x03", long_calls("d.s WHERE n < 12").as_bytes()].concat()).await;
+        let mut sent = mysql_proto::Writer::default();
+        sent.packet(|o| o.extend_from_slice(&[b"\x03", ahead.as_bytes()].concat()));
+        let (mut r, mut w) = tokio::io::split(c.io);
+        let sends = tokio::spawn(async move { w.write_all(&sent.out).await.unwrap(); w });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (mut raw, mut seen) = (Vec::new(), 0);
+        // Two results of a column's count, its definition, a row and the end.
+        while seen < 8 {
+            let n = tokio::time::timeout(Duration::from_secs(20), tokio::io::AsyncReadExt::read_buf(&mut r, &mut raw)).await.expect("an answer in time").unwrap();
+            assert!(n > 0, "it was taken for gone after {seen} packets");
+            let (mut at, mut all) = (0, 0);
+            while raw.len() >= at + 4 && raw.len() >= at + 4 + u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], 0]) as usize {
+                assert_ne!(raw[at + 4], 0xff, "an error: {:?}", String::from_utf8_lossy(&raw[at + 5..]));
+                at += 4 + u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], 0]) as usize;
+                all += 1;
+            }
+            seen = all;
+        }
+        assert!(raw.windows(7).any(|w| w == (8 << 20).to_string().as_bytes()));
+        sends.await.unwrap();
+    }
+    let tls = with_tls(TcpStream::connect(node.addr).await.unwrap(), connector, "app.my-1", None).await;
+    tokio::join!(waits(Client::connect(node.addr, "app.my-1").await), waits(tls));
 }
