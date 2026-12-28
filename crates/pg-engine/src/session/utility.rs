@@ -660,8 +660,10 @@ impl Session {
             let b = self.bound(&p, &stmt, &values);
             self.defer_procs = defer;
             let b = b.map_err(strip)?;
+            // (equalRowTypes, by the types' oids: a composite is the same one whatever columns it has now, and a record is a record.)
             let now = super::result_types(&b.cols);
-            if now != cols {
+            let same = |((a, x), (b, y)): (&super::ResultType, &super::ResultType)| (a.oid(), a.typmod(), x) == (b.oid(), b.typmod(), y);
+            if now.len() != cols.len() || !now.iter().zip(&cols).all(same) {
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
                     "cached plan must not change result type",
