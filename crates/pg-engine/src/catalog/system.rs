@@ -7523,7 +7523,7 @@ fn constraint_row(ctx: &ExecCtx, cat: &Catalog, t: &Arc<Table>, con: &super::Con
 /// family of the referenced index's column; an FK type the family has no operators for
 /// is compared as the PK's type (it coerces to it), all three the PK's own. A PERIOD
 /// key's last pair is compared by overlaps, the rest by equality (GiST strategies).
-fn fk_eq_ops(
+pub fn fk_eq_ops(
     cat: &Catalog,
     t: &Table,
     columns: &[usize],
