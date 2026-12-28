@@ -9,7 +9,7 @@ use std::time::Duration;
 use tenant_log::*;
 use tokio::time::Instant;
 
-const S3: Faults = Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(10), refused: 0.0, unanswered: 0.0, slow: 0.0, speed: 0 };
+const S3: Faults = Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(10), refused: 0.0, unanswered: 0.0, slow: 0.0, speed: 0, clock: None };
 
 async fn node(b: &Arc<Bucket>) -> Arc<Log> {
     Log::start("n", b.objects(), LogConfig::default()).await.unwrap()

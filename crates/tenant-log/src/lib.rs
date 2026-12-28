@@ -78,11 +78,16 @@
 //! no index covers stays for thirty quarantines: until then the writer finds it at `k`, whatever it
 //! believes the time to be. (One that an index covers it has met: it writes the index.)
 //!
-//! *One case rests on the clocks alone.* A manifest is stored later than a quarantine after it was built, by
-//! a machine whose two clocks both don't say so, and nobody else wrote it meanwhile. It may name an object
-//! that is gone. If it is the one that names the log, segments behind the number it names may be gone too:
-//! what is acknowledged in the log after that can be lost, since the next owner takes the first gap for the end. It takes a
-//! suspension of more than a day in the middle of that one write, and a wall clock that is still wrong after it.
+//! *One case rests on the clocks alone.* A manifest is stored later than a quarantine after it was built, or after
+//! an object that it names first, by a machine whose two clocks both don't say so, and nobody else wrote it
+//! meanwhile. It may name an object that is gone. If it is the one that names the log, segments behind the number it
+//! names may be gone too: what is acknowledged in the log after that can be lost, since the next owner takes the first
+//! gap for the end. It takes a suspension of more than a day in the middle of that one write, and a wall clock that is
+//! still wrong after it. S3 refuses even that write, as it takes no request whose signature is more than 15 minutes
+//! off: object_store's own retries keep the signature from before the suspension, and the log's second try
+//! (`Log::twice`), which signs anew, does so by the wrong clock. (With a right one it isn't sent: each try looks at the
+//! clocks first.) What is left is a clock that is set right between that look and the signature, and storage that
+//! doesn't look at when a request was signed.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
@@ -134,7 +139,10 @@
 //!   may take it from a manifest it read before: once it's stored, it looks whether its parent names
 //!   that still, and begins again if not. A manifest is stored within a quarter of it after its note, or the note is
 //!   written again. If the manifest was never stored the key is still named, and stays.
-//! - *What nobody ever named* (a product's or the log's object whose manifest wasn't stored) is noted
+//! - *What nobody ever named* (a product's or the log's object whose manifest wasn't stored) goes a
+//!   quarantine after its key was given out. So a state that names it first isn't stored any more once that is half
+//!   a quarantine ago, by either of this process's clocks, or once the wall clock was set back by as much: a machine
+//!   may be suspended between the two. The tenant is given up, and its next open has everything from the log. It is noted
 //!   when the handle goes. If the process dies: the next owner of a tenant whose manifest names a log
 //!   has it searched for. Only an object stored while the manifest named none is missed, until the
 //!   tenant is deleted.
@@ -765,8 +773,9 @@ impl Tenant {
         let _ = self.shared.status.clone().wait_for(|s| s.gone).await;
     }
 
-    /// Where a new object of this tenant goes: a key never used before. It must be in a stored state
-    /// within the quarantine, and before this handle is closed or dropped: after that it's garbage.
+    /// Where a new object of this tenant goes: a key never used before. It must be in a state within half
+    /// the quarantine, and before this handle is closed or dropped: after that it's garbage. A state that
+    /// comes later is refused, and the tenant given up ([`Error::Fenced`]).
     pub fn new_key(&self, kind: &str) -> String {
         let kind: String = kind.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
         let key = format!("{}{}/o/{kind}-{:x}-{:08x}-{:x}", manifest::TENANTS, self.id(), now_ms(), self.random, self.keys.fetch_add(1, Relaxed));
