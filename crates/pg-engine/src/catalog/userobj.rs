@@ -722,8 +722,8 @@ impl Catalog {
     /// default equality (`type_hashable`), a made base type when it has a default hash
     /// operator class (the type cache's hash_proc).
     pub fn type_hashable(&self, ty: &crate::types::DataType) -> bool {
-        // (Its default btree class's `=` isn't its hash class's.)
-        if self.sorts_by_class(ty) {
+        // (Its default btree class's `=` isn't its hash class's. varchar's `=` is text's whatever class it has.)
+        if self.sorts_by_class(ty) && !matches!(ty, crate::types::DataType::Varchar(_)) {
             return false;
         }
         type_hashable(ty, &|oid| {
@@ -920,7 +920,7 @@ impl Catalog {
     /// The comparison function of type `ty`'s made default btree operator class (`made_order`): what ORDER BY, GROUP
     /// BY, DISTINCT and their like go by (GetDefaultOpClass takes a class for the type itself before any other).
     pub fn type_made_order(&self, ty: &crate::types::DataType) -> Option<u32> {
-        if self.opclasses.is_empty() || !ty.may_sort_by_class() {
+        if self.opclasses.is_empty() || !(ty.may_sort_by_class() || matches!(ty, crate::types::DataType::Varchar(_))) {
             return None;
         }
         let oid = super::system::type_oid(self, ty);

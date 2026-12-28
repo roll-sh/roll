@@ -1461,10 +1461,10 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
         // Over window functions: the clauses on columns every window partitions by.
         Plan::Project { input, exprs }
             if matches!(&*input, Plan::Window { .. })
-                && parts.iter().any(|p| window_pushable(p, &exprs, &input)) =>
+                && parts.iter().any(|p| window_pushable(cat, p, &exprs, &input)) =>
         {
             let (down, up): (Vec<Expr>, Vec<Expr>) =
-                parts.into_iter().partition(|p| window_pushable(p, &exprs, &input));
+                parts.into_iter().partition(|p| window_pushable(cat, p, &exprs, &input));
             let inner = Expr::And(down)
                 .transform(&mut |e| {
                     Ok(match e {
@@ -1738,9 +1738,12 @@ pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Pl
         Plan::Agg { input, groups, sets: None, aggs } if !groups.is_empty() => {
             let ng = groups.len();
             // (Nor does one that can tell apart rows of a group: create_agg_plan's HAVING keeps it.)
-            let key = |c: usize| match groups.get(c)? {
-                Expr::Collate(_, name, _) => Some(nondeterministic(cat, Some(name.clone()))),
-                _ => Some(None),
+            let key = |c: usize, t: &DataType| {
+                let coll = match groups.get(c)? {
+                    Expr::Collate(_, name, _) => Some(name.as_str()),
+                    _ => None,
+                };
+                Some(GroupKey::of(cat, coll, t))
             };
             let (below, above): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| {
                 let cols = p.columns();
@@ -1910,9 +1913,20 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
     }
 }
 
-/// `name`, where that collation is nondeterministic (`grouping_conflict`'s key).
-pub(crate) fn nondeterministic(cat: &Catalog, name: Option<String>) -> Option<String> {
-    name.filter(|n| crate::types::collation::by_name(cat, n).is_some_and(|c| !c.deterministic))
+/// How a grouping key's values are told apart (`grouping_conflict`).
+pub(crate) struct GroupKey {
+    /// Its collation's name, where that is nondeterministic.
+    pub coll: Option<String>,
+    /// By a made default btree class: its type's own operators are of another family.
+    pub class: bool,
+}
+
+impl GroupKey {
+    /// A key of type `ty` under the collation named `coll`.
+    pub(crate) fn of(cat: &Catalog, coll: Option<&str>, ty: &DataType) -> GroupKey {
+        let coll = coll.filter(|n| crate::types::collation::by_name(cat, n).is_some_and(|c| !c.deterministic)).map(String::from);
+        GroupKey { coll, class: cat.type_made_order(ty).is_some() }
+    }
 }
 
 /// The collation, where it isn't by bytes, that output column `c` of `p` is told apart under by what merges rows in it: a DISTINCT, a
@@ -1956,7 +1970,7 @@ fn grouped_collation(p: &Plan, c: usize) -> Option<String> {
 
 /// Whether the clause `e` over `p`'s output could tell apart rows that `p` merges, by its columns.
 pub(crate) fn merged_tells_apart(cat: &Catalog, p: &Plan, e: &Expr) -> bool {
-    tells_grouped_apart(e, &|c| Some(nondeterministic(cat, grouped_collation(p, c))))
+    tells_grouped_apart(e, &|c, t| Some(GroupKey::of(cat, grouped_collation(p, c).as_deref(), t)))
 }
 
 /// Whether `level` merges rows (qual_is_pushdown_safe: by DISTINCT, or holds them together in a window's partition) that `e` could tell
@@ -1966,17 +1980,16 @@ pub(crate) fn merged_apart(cat: &Catalog, level: &Plan, e: &Expr) -> bool {
 }
 
 /// Whether `e` may not go below a grouping by the keys `key` says.
-fn tells_grouped_apart(e: &Expr, key: &dyn Fn(usize) -> Option<Option<String>>) -> bool {
+fn tells_grouped_apart(e: &Expr, key: &dyn Fn(usize, &DataType) -> Option<GroupKey>) -> bool {
     foreign_family_op(e) || grouping_conflict(e, key)
 }
 
 /// expression_has_grouping_conflict (Postgres 18.6): whether `e` could tell apart rows a
-/// grouping merged. `key(k)`: column k is a grouping key, with Some(its collation's name)
-/// when that is nondeterministic. A key is safe only as a direct operand of a btree
-/// comparison under the grouping's equality (an operator of another family conflicts)
-/// and, when nondeterministic, under its own collation; any other reference to a
+/// grouping merged. `key(k, its type)`: how, where column k is a grouping key. A key is safe only as a direct operand of a btree
+/// comparison under the grouping's equality (an operator of another family conflicts: the type's own one where a made default class
+/// groups) and, when nondeterministic, under its own collation; any other reference to a
 /// nondeterministic key (a function over it, `<>`, LIKE, another collation) conflicts.
-pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<String>>) -> bool {
+pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize, &DataType) -> Option<GroupKey>) -> bool {
     fn strip(e: &Expr) -> &Expr {
         match e {
             Expr::Relabel(x, _) | Expr::Collate(x, ..) => strip(x),
@@ -1995,13 +2008,22 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
     let coll_of = |d: &crate::sql::func::FuncDef| d.coll.as_ref().map(|c| c.name.clone());
     let mut handled: Vec<*const Expr> = Vec::new();
     let mut conflict = false;
-    let operand = |arg: &Expr, d: &crate::sql::func::FuncDef, handled: &mut Vec<*const Expr>| {
+    // (`NOT a = b` is `a <> b` by the time PostgreSQL asks, an operator of no btree family.)
+    let mut unequal: Vec<*const Expr> = Vec::new();
+    e.walk(&mut |x| {
+        if let Expr::Not(x) = x
+            && matches!(&**x, Expr::Call(d, ..) if d.name == "=")
+        {
+            unequal.push(&**x);
+        }
+    });
+    let operand = |arg: &Expr, d: &crate::sql::func::FuncDef, not: bool, handled: &mut Vec<*const Expr>| {
         let a = strip(arg);
-        if let Expr::Col(k, _) = a
-            && let Some(nd) = key(*k)
+        if let Expr::Col(k, t) = a
+            && let Some(GroupKey { coll: nd, class }) = key(*k, t)
         {
             // (text_pattern_ops' `~<~` is of a family with text's `=`.)
-            if matches!(d.name, "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=") {
+            if class && !not || matches!(d.name, "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=") {
                 return true;
             }
             // (`~<~` runs by bytes and says no collation of its own: it is called under its operand's.)
@@ -2026,23 +2048,24 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
     };
     e.walk(&mut |x| match x {
         Expr::Call(d, args, _) if args.len() == 2 && cmp(d) => {
+            let not = unequal.contains(&(x as *const Expr));
             for a in args {
-                conflict |= operand(a, d, &mut handled);
+                conflict |= operand(a, d, not, &mut handled);
             }
         }
         // (An array key itself: its elements' operator isn't the arrays'.)
         Expr::ArrayOp { left, op, right, .. } if cmp(op) => {
-            conflict |= operand(left, op, &mut handled) || matches!(&**right, Expr::Col(k, _) if key(*k).is_some());
+            conflict |= operand(left, op, false, &mut handled) || matches!(&**right, Expr::Col(k, t) if key(*k, t).is_some());
         }
         Expr::InList(left, items, _) => {
             for (_, d) in items {
-                conflict |= operand(left, d, &mut handled);
+                conflict |= operand(left, d, false, &mut handled);
             }
         }
         Expr::Case { operand: Some(op), whens, .. } => {
             let a = strip(op);
-            if let Expr::Col(k, _) = a
-                && let Some(nd) = key(*k)
+            if let Expr::Col(k, t) = a
+                && let Some(GroupKey { coll: nd, .. }) = key(*k, t)
             {
                 if let Some(n) = nd {
                     for (w, _) in whens {
@@ -2062,8 +2085,8 @@ pub(crate) fn grouping_conflict(e: &Expr, key: &dyn Fn(usize) -> Option<Option<S
         return true;
     }
     e.walk(&mut |x| {
-        if let Expr::Col(k, _) = x
-            && let Some(Some(_)) = key(*k)
+        if let Expr::Col(k, t) = x
+            && let Some(GroupKey { coll: Some(_), .. }) = key(*k, t)
             && !handled.contains(&(x as *const Expr))
         {
             conflict = true;
@@ -2370,7 +2393,7 @@ fn member_column(e: Expr, exprs: &[Expr]) -> Expr {
 
 /// A clause over a projection of window functions that can go below them: its columns
 /// are input columns every window partitions by (check_output_expressions).
-fn window_pushable(p: &Expr, exprs: &[Expr], window: &Plan) -> bool {
+fn window_pushable(cat: &Catalog, p: &Expr, exprs: &[Expr], window: &Plan) -> bool {
     let Plan::Window { input, calls } = window else {
         return false;
     };
@@ -2380,7 +2403,7 @@ fn window_pushable(p: &Expr, exprs: &[Expr], window: &Plan) -> bool {
     p.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..)));
     // (A key under a collation that counts here is wrapped, and none of these.)
     plain
-        && !tells_grouped_apart(p, &|_| Some(None))
+        && !tells_grouped_apart(p, &|_, t| Some(GroupKey::of(cat, None, t)))
         && cols.iter().all(|&c| match exprs.get(c) {
             Some(Expr::Col(j, _)) if *j < iw => calls.iter().all(|w| {
                 w.partition_by.iter().any(|k| {

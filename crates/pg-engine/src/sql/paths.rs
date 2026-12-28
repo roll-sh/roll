@@ -8883,7 +8883,8 @@ fn class_order(cat: &crate::catalog::Catalog, class: u32, ty: &DataType) -> Opti
         // (An extension's type sorts by its default class as one of its own: citext by the collation.)
         Some(_) if cat.default_opclass(403, ty) == class => None,
         Some((f, ops)) => lt(crate::catalog::partition::comparator_for_op(f, ops.iter().find(|o| o.1 == "<").map_or("", |o| &o.0), 0)),
-        None if !cat.sorts_by_class(ty) => None,
+        // (varchar by text's class: in its collation's order, as without a class of its own.)
+        None if !cat.sorts_by_class(ty) || ty.collatable() => None,
         // (Values with ones of such a type inside: `<` calls the class's function for those, the index has them by their bytes.)
         None if crate::types::collation::for_operator(cat, ty).is_some_and(|c| c.by_function()) => {
             let lt = lt(None)?;

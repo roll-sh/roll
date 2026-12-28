@@ -1,0 +1,633 @@
+> create schema a370_cl
+-- CREATE SCHEMA
+
+> set search_path = a370_cl
+-- SET
+
+> create function vc(varchar,varchar) returns int language sql immutable as $$ select btint4cmp(length($1),length($2)) $$
+-- CREATE FUNCTION
+
+> create function vl(varchar,varchar) returns bool language sql immutable as $$ select length($1)<length($2) $$
+-- CREATE FUNCTION
+
+> create function ve(varchar,varchar) returns bool language sql immutable as $$ select length($1)=length($2) $$
+-- CREATE FUNCTION
+
+> create function vg(varchar,varchar) returns bool language sql immutable as $$ select length($1)>length($2) $$
+-- CREATE FUNCTION
+
+> create operator <~~~ (leftarg=varchar,rightarg=varchar,function=vl)
+-- CREATE OPERATOR
+
+> create operator =~~~ (leftarg=varchar,rightarg=varchar,function=ve,commutator = =~~~)
+-- CREATE OPERATOR
+
+> create operator >~~~ (leftarg=varchar,rightarg=varchar,function=vg)
+-- CREATE OPERATOR
+
+> create operator class vo default for type varchar using btree as operator 1 <~~~, operator 3 =~~~, operator 5 >~~~, function 1 vc(varchar,varchar)
+-- CREATE OPERATOR CLASS
+
+> create domain dv as varchar(9)
+-- CREATE DOMAIN
+
+> create type cv as (v varchar, n int)
+-- CREATE TYPE
+
+> create table t(v varchar, w varchar(6), x text, d dv, a varchar[], c cv, n int)
+-- CREATE TABLE
+
+> insert into t select s,s,s,s,array[s]::varchar[],row(s,1)::cv,g from (select g, repeat(chr(97+g%5),g%4+1) s from generate_series(1,20) g) q
+-- INSERT 0 20
+
+> insert into t(n) values (21)
+-- INSERT 0 1
+
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table z(e text collate ci,c text, n int)
+-- CREATE TABLE
+
+> insert into z select case when g%2=0 then upper(s) else s end,s,g from (select g, repeat(chr(97+g%5),g%4+1) s from generate_series(1,20) g) q
+-- INSERT 0 20
+
+> create type cx as (n int)
+-- CREATE TYPE
+
+> create type en as enum('p','q','r','s')
+-- CREATE TYPE
+
+> create function xc(cx,cx) returns int language sql immutable as $$ select btint4cmp(($1).n%3,($2).n%3) $$
+-- CREATE FUNCTION
+
+> create function xl(cx,cx) returns bool language sql immutable as $$ select ($1).n%3<($2).n%3 $$
+-- CREATE FUNCTION
+
+> create function xe(cx,cx) returns bool language sql immutable as $$ select ($1).n%3=($2).n%3 $$
+-- CREATE FUNCTION
+
+> create function xg(cx,cx) returns bool language sql immutable as $$ select ($1).n%3>($2).n%3 $$
+-- CREATE FUNCTION
+
+> create function nc(en,en) returns int language sql immutable as $$ select btint4cmp(ascii($1::text)%2,ascii($2::text)%2) $$
+-- CREATE FUNCTION
+
+> create function nl(en,en) returns bool language sql immutable as $$ select ascii($1::text)%2<ascii($2::text)%2 $$
+-- CREATE FUNCTION
+
+> create function ne(en,en) returns bool language sql immutable as $$ select ascii($1::text)%2=ascii($2::text)%2 $$
+-- CREATE FUNCTION
+
+> create function ng(en,en) returns bool language sql immutable as $$ select ascii($1::text)%2>ascii($2::text)%2 $$
+-- CREATE FUNCTION
+
+> create operator <~~+ (leftarg=cx,rightarg=cx,function=xl)
+-- CREATE OPERATOR
+
+> create operator =~~+ (leftarg=cx,rightarg=cx,function=xe,commutator = =~~+)
+-- CREATE OPERATOR
+
+> create operator >~~+ (leftarg=cx,rightarg=cx,function=xg)
+-- CREATE OPERATOR
+
+> create operator class xo default for type cx using btree as operator 1 <~~+, operator 3 =~~+, operator 5 >~~+, function 1 xc(cx,cx)
+-- CREATE OPERATOR CLASS
+
+> create operator <~~+ (leftarg=en,rightarg=en,function=nl)
+-- CREATE OPERATOR
+
+> create operator =~~+ (leftarg=en,rightarg=en,function=ne,commutator = =~~+)
+-- CREATE OPERATOR
+
+> create operator >~~+ (leftarg=en,rightarg=en,function=ng)
+-- CREATE OPERATOR
+
+> create operator class eo default for type en using btree as operator 1 <~~+, operator 3 =~~+, operator 5 >~~+, function 1 nc(en,en)
+-- CREATE OPERATOR CLASS
+
+> create table ii(ia int[],ic cx,ie en,b char(5),x text)
+-- CREATE TABLE
+
+> insert into ii select array[g],row(g)::cx,(enum_range(null::en))[g%4+1],'a'||g%4,'a'||g%4 from generate_series(1,20) g
+-- INSERT 0 20
+
+> create function filtered(q text) returns text language plpgsql as $$ declare l text; n text := ''; r text[] := '{}'; begin for l in execute 'explain (costs off) ' || q loop if l ~ '^\s*Filter:' then r := r || n; elsif l !~ '^\s*(Group Key|Sort Key|Window):' then n := case when l ~ 'Subquery Scan' then 'above' when l ~ 'Aggregate|Group' then 'having' when l ~ 'Seq Scan' then 'below' else l end; end if; end loop; return array_to_string(array(select distinct unnest(r) order by 1), ', '); end $$
+-- CREATE FUNCTION
+
+> select filtered($q$select v,count(*) from t group by v having v='aa'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v='aa'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v='aa'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t union all select v from t) q where v='aa'$q$)
+filtered:text
+above, below
+-- SELECT 1
+
+> select filtered($q$select * from (select v from t union select v from t) q where v='aa'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v<'c'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v<'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v<'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t union all select v from t) q where v<'c'$q$)
+filtered:text
+above, below
+-- SELECT 1
+
+> select filtered($q$select * from (select v from t union select v from t) q where v<'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v =~~~ 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v =~~~ 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v =~~~ 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t union all select v from t) q where v =~~~ 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select v from t union select v from t) q where v =~~~ 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v in ('aa','bb')$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v in ('aa','bb')$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v in ('aa','bb')$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v like 'a%'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v like 'a%'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v like 'a%'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having not v='aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where not v='aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where not v='aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v::text='aa'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v::text='aa'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v::text='aa'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v=any(array['aa','c'])$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v=any(array['aa','c'])$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v=any(array['aa','c'])$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v between 'a' and 'c'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v between 'a' and 'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v between 'a' and 'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v is distinct from 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v is distinct from 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v is distinct from 'aa'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having row(v,1)=row('aa'::varchar,1)$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where row(v,1)=row('aa'::varchar,1)$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where row(v,1)=row('aa'::varchar,1)$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having v ~<~ 'c'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where v ~<~ 'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where v ~<~ 'c'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select v,count(*) from t group by v having case v when 'aa' then true end$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct v from t) q where case v when 'aa' then true end$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select v,count(*) over (partition by v) from t) q where case v when 'aa' then true end$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select ic,count(*) from ii group by ic having ic=row(5)::cx$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii) q where ic=row(5)::cx$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select ic,count(*) over (partition by ic) from ii) q where ic=row(5)::cx$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii union all select ic from ii) q where ic=row(5)::cx$q$)
+filtered:text
+above, below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic from ii union select ic from ii) q where ic=row(5)::cx$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select ic,count(*) from ii group by ic having (ic).n=5$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii) q where (ic).n=5$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic,count(*) over (partition by ic) from ii) q where (ic).n=5$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii union all select ic from ii) q where (ic).n=5$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic from ii union select ic from ii) q where (ic).n=5$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select ic,count(*) from ii group by ic having ic<row(5)::cx$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii) q where ic<row(5)::cx$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select ic,count(*) over (partition by ic) from ii) q where ic<row(5)::cx$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii union all select ic from ii) q where ic<row(5)::cx$q$)
+filtered:text
+above, below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic from ii union select ic from ii) q where ic<row(5)::cx$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select ic,count(*) from ii group by ic having ic =~~+ row(5)::cx$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii) q where ic =~~+ row(5)::cx$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic,count(*) over (partition by ic) from ii) q where ic =~~+ row(5)::cx$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select ic,count(*) from ii group by ic having ic<>row(5)::cx$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii) q where ic<>row(5)::cx$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic,count(*) over (partition by ic) from ii) q where ic<>row(5)::cx$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select ic,count(*) from ii group by ic having ic is null$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ic from ii) q where ic is null$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ic,count(*) over (partition by ic) from ii) q where ic is null$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select ie,count(*) from ii group by ie having ie='q'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii) q where ie='q'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select ie,count(*) over (partition by ie) from ii) q where ie='q'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii union all select ie from ii) q where ie='q'$q$)
+filtered:text
+above, below
+-- SELECT 1
+
+> select filtered($q$select * from (select ie from ii union select ie from ii) q where ie='q'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select ie,count(*) from ii group by ie having ie<'r'$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii) q where ie<'r'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select ie,count(*) over (partition by ie) from ii) q where ie<'r'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii union all select ie from ii) q where ie<'r'$q$)
+filtered:text
+above, below
+-- SELECT 1
+
+> select filtered($q$select * from (select ie from ii union select ie from ii) q where ie<'r'$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select ie,count(*) from ii group by ie having ie<>'q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii) q where ie<>'q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ie,count(*) over (partition by ie) from ii) q where ie<>'q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii union all select ie from ii) q where ie<>'q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ie from ii union select ie from ii) q where ie<>'q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select ie,count(*) from ii group by ie having ie in ('p','q')$q$)
+filtered:text
+having
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii) q where ie in ('p','q')$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select * from (select ie,count(*) over (partition by ie) from ii) q where ie in ('p','q')$q$)
+filtered:text
+above
+-- SELECT 1
+
+> select filtered($q$select ie,count(*) from ii group by ie having ie::text='q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct ie from ii) q where ie::text='q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select ie,count(*) over (partition by ie) from ii) q where ie::text='q'$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select a,count(*) from t group by a having a=array['aa']::varchar[]$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct a from t) q where a=array['aa']::varchar[]$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select a,count(*) over (partition by a) from t) q where a=array['aa']::varchar[]$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct a from t union all select a from t) q where a=array['aa']::varchar[]$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select a from t union select a from t) q where a=array['aa']::varchar[]$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select c,count(*) from t group by c having c=row('aa',1)::cv$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct c from t) q where c=row('aa',1)::cv$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select c,count(*) over (partition by c) from t) q where c=row('aa',1)::cv$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select distinct c from t union all select c from t) q where c=row('aa',1)::cv$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select filtered($q$select * from (select c from t union select c from t) q where c=row('aa',1)::cv$q$)
+filtered:text
+below
+-- SELECT 1
+
+> select sum(c) from (select ic, count(*) c from ii group by ic) q where ic =~~+ row(4)::cx
+sum:numeric
+7
+-- SELECT 1
+
+> select sum(c) from (select v, count(*) c from t group by v) q where v =~~~ 'xx'
+sum:numeric
+5
+-- SELECT 1
+
+> set client_min_messages = error
+-- SET
+
+> drop schema a370_cl cascade
+-- DROP SCHEMA
+

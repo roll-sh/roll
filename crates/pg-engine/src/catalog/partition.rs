@@ -499,6 +499,11 @@ pub fn comparator_cmp(c: &Collation, a: &Value, b: &Value) -> Option<Ordering> {
     call_comparator(f, rest.strip_prefix('@'), a, b)
 }
 
+/// The name of the collation a `comparator_under` stand-in calls its function under. None: the default one.
+pub fn comparator_collation(c: &Collation) -> Option<&str> {
+    stand_in(c)?.1.strip_prefix('@')
+}
+
 /// The comparison function a `comparator` stand-in collation names.
 pub fn comparator_fn(c: &Collation) -> Option<u32> {
     stand_in(c).map(|x| x.0)
