@@ -129,6 +129,53 @@ impl Addrs {
     }
 }
 
+/// Invite somebody with the operator's token and `body` (`{email, admin?, handle?}`), and sign them in by email code (from the
+/// outbox): the session cookie, as `name=value`.
+pub async fn sign_in(http: &reqwest::Client, api: &str, operator: &str, outbox: &Path, body: serde_json::Value) -> String {
+    let email = body["email"].as_str().unwrap().to_string();
+    let email = email.as_str();
+    let invite: serde_json::Value = http
+        .post(format!("{api}/v1/accounts/invites"))
+        .bearer_auth(operator)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let start: serde_json::Value = http
+        .post(format!("{api}/v1/accounts/email/start"))
+        .json(&serde_json::json!({ "email": email, "invite": invite["token"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut code = None;
+    for _ in 0..200 {
+        let mails = std::fs::read_dir(outbox).into_iter().flatten().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.'));
+        code = mails
+            .filter_map(|e| serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).ok()?).ok())
+            .filter(|m| m["to"].as_str() == Some(email))
+            .find_map(|m| m["subject"].as_str().filter(|s| s.contains("sign-in code")).map(|s| s[..6].to_string()));
+        if code.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let verify = http
+        .post(format!("{api}/v1/accounts/email/verify"))
+        .json(&serde_json::json!({ "challenge": start["challenge"], "code": code.expect("a sign-in mail") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify.status(), 200);
+    let set = verify.headers()["set-cookie"].to_str().unwrap();
+    set.split(';').next().unwrap().to_string()
+}
+
 /// Takes away what roll apps made in Docker for the rolld of `home`, when dropped: a rolld killed in
 /// the middle of a build leaves its builder and its networks, and those hold the range of addresses
 /// the next rolld wants. Make it before the rolld, so that it's dropped after it. Without Docker it

@@ -120,7 +120,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn crowded(&self) -> Result<Vec<String>> {
+    pub(crate) fn crowded(&self) -> Result<Vec<String>> {
         Ok(self.sql().query("SELECT account FROM crowded ORDER BY account", params![], |r| r.get(0))?)
     }
 

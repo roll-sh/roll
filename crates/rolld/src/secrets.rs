@@ -4165,6 +4165,9 @@ impl roll_secrets::Workloads for Workloads {
     /// As the gate decides a request about the resource: resolved as one (`Access::resource_as`), a
     /// person's session with what they own of the product (`Access::own_rule`), as its `judge` adds.
     fn grant_allows(&self, g: &roll_auth::Grant, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+        if self.0.off_to(product, g.user.as_deref()) {
+            return false;
+        }
         let mut scope = (*g.scope).clone();
         if g.kind == roll_auth::GrantKind::Session
             && let Some(user) = g.user.as_deref()

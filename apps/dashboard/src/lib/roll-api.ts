@@ -115,6 +115,8 @@ export interface Info {
   version: string;
   node: string;
   products: Product[];
+  /** Those only roll's admins have yet (`ROLL_SQLITE_TRIAL`). `api.info` puts them among `products` for whoever has them. */
+  trial?: Product[];
   /** The commit this node's image was built from, and when it was made (null outside roll cloud). */
   commit?: string | null;
   committed_at?: string | null;
@@ -281,7 +283,13 @@ async function sendOnce<T>(method: string, path: string, body: unknown, headers:
 }
 
 export const api = {
-  info: () => call<Info>("GET", "/v1/info"),
+  info: async () => {
+    const info = await call<Info>("GET", "/v1/info");
+    if (!info.trial?.length) return info;
+    // Everybody is told of it here, and its own door says who has it: to the others it's a product that's off.
+    const here = await Promise.all(info.trial.map((p) => callQuiet(`/v1/${p}`).then(() => true, (e) => (e as { status?: unknown } | null)?.status !== 404)));
+    return { ...info, products: [...info.products, ...info.trial.filter((_, i) => here[i])] };
+  },
   health: () => call<Health>("GET", "/v1/health"),
   projects: () => call<Project[]>("GET", "/v1/projects"),
   /** With `projectId`, made in that workspace project (`X-Roll-Project`): a member's role there decides, and it's at home there. */

@@ -856,6 +856,9 @@ async fn decide(access: Arc<Access>, mut req: Request, next: Next) -> Response {
         }
     };
     let as_user = person.as_ref().is_some_and(|p| !p.admin);
+    if as_user && let Some(off) = tried_out(&access, &ctx.method, &ctx.route, &req) {
+        return off;
+    }
     let reachable = matches!(
         req.extensions().get::<roll_auth::RouteAccess>(),
         Some(roll_auth::RouteAccess(roll_auth::Access::Public(_) | roll_auth::Access::Product(_) | roll_auth::Access::User(_) | roll_auth::Access::UserOrCredential(_)))
@@ -912,6 +915,17 @@ struct Judge {
     elevated: Option<crate::elevation::Session>,
 }
 
+/// The answer to a person who isn't roll's admin about a product that is only tried out ([`crate::Config::trial`]): it's off. Before
+/// anything is said of what they named.
+fn tried_out(access: &Access, method: &str, route: &str, req: &Request) -> Option<Response> {
+    if access.config.trial.is_empty() {
+        return None;
+    }
+    let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path(), |o| o.0.path());
+    let product = catalog::find(method, route, path)?.row.product;
+    access.tried_out(product).then(|| roll_auth::product_off(product))
+}
+
 /// A signed-in person's request (not an admin's) on a route their session may call: on a member
 /// product's route (docs/members.md, "Phasing"), their memberships' rules decide it exactly as a
 /// token's would. Anything else goes on as it did before members.
@@ -919,6 +933,9 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let Some(person) = req.extensions().get::<roll_auth::SignedIn>().cloned() else { return next.run(req).await };
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let method = req.method().as_str().to_string();
+    if let Some(off) = tried_out(&access, &method, &route, &req) {
+        return off;
+    }
     // What the product decides itself is only watched: one that changes something is an audit row
     // all the same (`audit::witness`), as the ones their memberships decide are below.
     // A person's own (making a project, which they then own): the product decides.
@@ -2753,6 +2770,8 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
         let mut lent_env: Option<String> = None;
         let (found, rule) = match catalog::link_target(&l.kind) {
             None => ((Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)), None),
+            // (Its credentials would open what is off to them.)
+            Some((product, _)) if person && access.tried_out(product) => ((Outcome::Deny, product, l.action, l.r#ref.clone()), None),
             // A bot's turn: what the product says the bot may do now (its access, its person's and
             // asker's rights, read on every request), never a list kept on its grant.
             Some((product, rkind)) if let (Some((bot, grant)), Some(f)) = (turn, access.resolvers.turn_reach.get(product).cloned()) => {

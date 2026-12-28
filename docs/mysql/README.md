@@ -60,7 +60,12 @@ What `mysql-control` decides:
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
-    10 seconds.
+    10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
+    by then: their way goes through the old one.
+  - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
+    own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
+    after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
+    there. The databases themselves had moved at once, and a busy client waited 0.2 to 1.6 s at most for an answer meanwhile.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
     run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
     (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
@@ -576,6 +581,7 @@ columns 15 were of these kinds, and 2 more changed other rows than MySQL's.
 | `ti NOT BETWEEN i AND (i + u)` | the sum is out of range in a row that the first bound has already decided |
 | `(SELECT MAX(ti) …) > ts` | the time isn't taken for one of today |
 | `NULLIF(da, 2) <> v` | 2 is no date |
+| `t.y BETWEEN o.v AND 2024` between a YEAR and another table's text | the text is no number |
 | `ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND ?` with a day that isn't there | the value is no date |
 | a list inside a `CASE` that is itself a bound: `u BETWEEN CASE WHEN u NOT IN (…) THEN …` | a value of the list's column is no date |
 | `id > 0 OR ti < ?` with a text that is no time | it looks at the value although `id > 0` has decided every row |
