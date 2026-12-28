@@ -1020,14 +1020,25 @@ impl Store {
 
     // ── write-ahead log ──
 
-    /// Record a write-ahead log object: from here on the records in it are acknowledged.
+    /// Record a write-ahead log object: from here on the records in it are acknowledged. Again if
+    /// it's not known whether that worked: its key is its owner's alone. Another owner's in its place
+    /// ends the tenure, as a fenced write does.
     pub fn insert_wal(&self, stream: &str, w: &WalRow) -> anyhow::Result<()> {
         let ends: WalEnds = w.ends.iter().map(|(t, p, f, e)| (t.to_string(), *p, *f, *e)).collect();
         let ends = json(&ends);
-        self.fenced(stream, |c| {
-            c.execute("INSERT INTO wal (stream_id, seq, key, ends, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![stream, w.seq, w.key, ends, w.bytes, w.created_at])
-                .map(drop)
-        })
+        let key: String = self.fenced(stream, |c| {
+            c.execute(
+                "INSERT INTO wal (stream_id, seq, key, ends, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (stream_id, seq) DO NOTHING",
+                params![stream, w.seq, w.key, ends, w.bytes, w.created_at],
+            )?;
+            c.query_row("SELECT key FROM wal WHERE stream_id = ?1 AND seq = ?2", params![stream, w.seq], |r| r.get(0))
+        })?;
+        if key != w.key {
+            self.end_tenure(stream);
+            return Err(Fenced(stream.to_string()).into());
+        }
+        Ok(())
     }
 
     /// A stream's write-ahead log, oldest first.
@@ -1223,5 +1234,21 @@ mod tests {
         assert!(a.tenure("st_a").is_none(), "a fenced write ends the tenure");
         b.insert_chunk("st_a", &id, 0, &ch(1), 0).unwrap();
         assert_eq!(b.chunks(&id, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_write_ahead_log_row_is_recorded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::on(Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("stream.db")), "streams").unwrap(), true).unwrap();
+        stream(&s, "st_a");
+        s.claim("st_a", "a").unwrap();
+        let row = |seq, key: &str| WalRow { seq, key: key.into(), ends: vec![(Uuid::from_u128(1), 0, 0, 3)], bytes: 10, created_at: 5 };
+        s.insert_wal("st_a", &row(1, "a1")).unwrap();
+        s.insert_wal("st_a", &row(1, "a1")).unwrap();
+        s.insert_wal("st_a", &row(2, "a2")).unwrap();
+        assert_eq!(s.wal("st_a").unwrap().iter().map(|r| (r.seq, r.key.as_str())).collect::<Vec<_>>(), [(1, "a1"), (2, "a2")]);
+        assert!(is_fenced(&s.insert_wal("st_a", &row(2, "b2")).unwrap_err()));
+        assert!(s.tenure("st_a").is_none(), "whoever takes the stream next starts from what's there");
+        assert_eq!(s.wal("st_a").unwrap().len(), 2);
     }
 }
