@@ -1,0 +1,2927 @@
+>>> 93d4360c s1 CREATE FUNCTION slow(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'slow' has the same name as a native function
+>>> 1fb0f91d s1 SELECT slow(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 00d6fe2b s1 SELECT test.slow(1)
+# test.slow(1) long(11) charset 63
+  = test.slow(1)
+  2
+  rows 1
+  note 1585 This function 'slow' has the same name as a native function
+>>> 0a2a7143 s1 SELECT slow (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a7c2dee3 s1 DROP FUNCTION IF EXISTS slow
+  ok 0
+>>> a65e9159 s1 CREATE FUNCTION status(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'status' has the same name as a native function
+>>> 5383b3b0 s1 SELECT status(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4a4aeed2 s1 SELECT test.status(1)
+# test.status(1) long(11) charset 63
+  = test.status(1)
+  2
+  rows 1
+  note 1585 This function 'status' has the same name as a native function
+>>> 1d2e9ef4 s1 SELECT status (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f981a164 s1 DROP FUNCTION IF EXISTS status
+  ok 0
+>>> 92997d98 s1 CREATE FUNCTION value(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'value' has the same name as a native function
+>>> 96c9e911 s1 SELECT value(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 062fc8b3 s1 SELECT test.value(1)
+# test.value(1) long(11) charset 63
+  = test.value(1)
+  2
+  rows 1
+  note 1585 This function 'value' has the same name as a native function
+>>> c351b4cf s1 SELECT value (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 09a397fb s1 DROP FUNCTION IF EXISTS value
+  ok 0
+>>> 95b0e071 s1 CREATE FUNCTION action(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'action' has the same name as a native function
+>>> bd7d97b8 s1 SELECT action(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e21f478e s1 SELECT test.action(1)
+# test.action(1) long(11) charset 63
+  = test.action(1)
+  2
+  rows 1
+  note 1585 This function 'action' has the same name as a native function
+>>> 3fe839cc s1 SELECT action (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 132bff98 s1 DROP FUNCTION IF EXISTS action
+  ok 0
+>>> 328461a1 s1 CREATE FUNCTION active(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'active' has the same name as a native function
+>>> 3cd5e4b8 s1 SELECT active(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c5ab7f4a s1 SELECT test.active(1)
+# test.active(1) long(11) charset 63
+  = test.active(1)
+  2
+  rows 1
+  note 1585 This function 'active' has the same name as a native function
+>>> b7e970cc s1 SELECT active (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e03ec3ec s1 DROP FUNCTION IF EXISTS active
+  ok 0
+>>> 510485fe s1 CREATE FUNCTION admin(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'admin' has the same name as a native function
+>>> 408a632b s1 SELECT admin(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7ee364c5 s1 SELECT test.admin(1)
+# test.admin(1) long(11) charset 63
+  = test.admin(1)
+  2
+  rows 1
+  note 1585 This function 'admin' has the same name as a native function
+>>> e2c09f6d s1 SELECT admin (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> bafe0d21 s1 DROP FUNCTION IF EXISTS admin
+  ok 0
+>>> 84799151 s1 CREATE FUNCTION after(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'after' has the same name as a native function
+>>> 95010030 s1 SELECT after(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e82e05a6 s1 SELECT test.after(1)
+# test.after(1) long(11) charset 63
+  = test.after(1)
+  2
+  rows 1
+  note 1585 This function 'after' has the same name as a native function
+>>> b56e0c74 s1 SELECT after (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2cd82980 s1 DROP FUNCTION IF EXISTS after
+  ok 0
+>>> d8e871cc s1 CREATE FUNCTION at(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'at' has the same name as a native function
+>>> 5eb2b2fd s1 SELECT at(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 29bb7e37 s1 SELECT test.at(1)
+# test.at(1) long(11) charset 63
+  = test.at(1)
+  2
+  rows 1
+  note 1585 This function 'at' has the same name as a native function
+>>> 785b0123 s1 SELECT at (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ff2b8dc7 s1 DROP FUNCTION IF EXISTS at
+  ok 0
+>>> 521f0bc5 s1 CREATE FUNCTION backup(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'backup' has the same name as a native function
+>>> 8a090c24 s1 SELECT backup(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> be06736a s1 SELECT test.backup(1)
+# test.backup(1) long(11) charset 63
+  = test.backup(1)
+  2
+  rows 1
+  note 1585 This function 'backup' has the same name as a native function
+>>> a20ac850 s1 SELECT backup (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8667a70c s1 DROP FUNCTION IF EXISTS backup
+  ok 0
+>>> 459a611c s1 CREATE FUNCTION begin(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'begin' has the same name as a native function
+>>> 4ebc0395 s1 SELECT begin(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1215d017 s1 SELECT test.begin(1)
+# test.begin(1) long(11) charset 63
+  = test.begin(1)
+  2
+  rows 1
+  note 1585 This function 'begin' has the same name as a native function
+>>> b3caef4b s1 SELECT begin (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f6353ca7 s1 DROP FUNCTION IF EXISTS begin
+  ok 0
+>>> afeb3612 s1 CREATE FUNCTION bit(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'bit' has the same name as a native function
+>>> 21b92b67 s1 SELECT bit(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8cc36739 s1 SELECT test.bit(1)
+# test.bit(1) long(11) charset 63
+  = test.bit(1)
+  2
+  rows 1
+  note 1585 This function 'bit' has the same name as a native function
+>>> 5970ae71 s1 SELECT bit (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> cb2a56ad s1 DROP FUNCTION IF EXISTS bit
+  ok 0
+>>> 4ad76c58 s1 CREATE FUNCTION block(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'block' has the same name as a native function
+>>> fc6f5191 s1 SELECT block(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 112f0c87 s1 SELECT test.block(1)
+# test.block(1) long(11) charset 63
+  = test.block(1)
+  2
+  rows 1
+  note 1585 This function 'block' has the same name as a native function
+>>> 46b5364f s1 SELECT block (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a652d697 s1 DROP FUNCTION IF EXISTS block
+  ok 0
+>>> c0b240e1 s1 CREATE FUNCTION cache(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'cache' has the same name as a native function
+>>> e00a2ea0 s1 SELECT cache(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 51d9666e s1 SELECT test.cache(1)
+# test.cache(1) long(11) charset 63
+  = test.cache(1)
+  2
+  rows 1
+  note 1585 This function 'cache' has the same name as a native function
+>>> ffb0a2c4 s1 SELECT cache (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 13b14b78 s1 DROP FUNCTION IF EXISTS cache
+  ok 0
+>>> fac0a200 s1 CREATE FUNCTION chain(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'chain' has the same name as a native function
+>>> f84a46c1 s1 SELECT chain(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5445fa6f s1 SELECT test.chain(1)
+# test.chain(1) long(11) charset 63
+  = test.chain(1)
+  2
+  rows 1
+  note 1585 This function 'chain' has the same name as a native function
+>>> c01600df s1 SELECT chain (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8587ee6f s1 DROP FUNCTION IF EXISTS chain
+  ok 0
+>>> 99656826 s1 CREATE FUNCTION client(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'client' has the same name as a native function
+>>> 7f44c893 s1 SELECT client(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fd03d2a5 s1 SELECT test.client(1)
+# test.client(1) long(11) charset 63
+  = test.client(1)
+  2
+  rows 1
+  note 1585 This function 'client' has the same name as a native function
+>>> 6b88d505 s1 SELECT client (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 43d38a01 s1 DROP FUNCTION IF EXISTS client
+  ok 0
+>>> c835f21b s1 CREATE FUNCTION close(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'close' has the same name as a native function
+>>> d82e8b3e s1 SELECT close(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5d202cc8 s1 SELECT test.close(1)
+# test.close(1) long(11) charset 63
+  = test.close(1)
+  2
+  rows 1
+  note 1585 This function 'close' has the same name as a native function
+>>> fb58224e s1 SELECT close (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fa841196 s1 DROP FUNCTION IF EXISTS close
+  ok 0
+>>> 6d37daec s1 CREATE FUNCTION code(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'code' has the same name as a native function
+>>> 588e81dd s1 SELECT code(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 57f45d4f s1 SELECT test.code(1)
+# test.code(1) long(11) charset 63
+  = test.code(1)
+  2
+  rows 1
+  note 1585 This function 'code' has the same name as a native function
+>>> 4ee8b783 s1 SELECT code (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> b39c3aaf s1 DROP FUNCTION IF EXISTS code
+  ok 0
+>>> 510c8a3c s1 CREATE FUNCTION comment(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'comment' has the same name as a native function
+>>> 89477b5d s1 SELECT comment(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> cb03c31f s1 SELECT test.comment(1)
+# test.comment(1) long(11) charset 63
+  = test.comment(1)
+  2
+  rows 1
+  note 1585 This function 'comment' has the same name as a native function
+>>> 82197c03 s1 SELECT comment (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6e9c583f s1 DROP FUNCTION IF EXISTS comment
+  ok 0
+>>> ae39c8f4 s1 CREATE FUNCTION commit(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'commit' has the same name as a native function
+>>> 642b757d s1 SELECT commit(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f98bd82f s1 SELECT test.commit(1)
+# test.commit(1) long(11) charset 63
+  = test.commit(1)
+  2
+  rows 1
+  note 1585 This function 'commit' has the same name as a native function
+>>> 957530a3 s1 SELECT commit (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0ba806ef s1 DROP FUNCTION IF EXISTS commit
+  ok 0
+>>> 345b6af6 s1 CREATE FUNCTION component(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'component' has the same name as a native function
+>>> f07f5503 s1 SELECT component(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8ec2a545 s1 SELECT test.component(1)
+# test.component(1) long(11) charset 63
+  = test.component(1)
+  2
+  rows 1
+  note 1585 This function 'component' has the same name as a native function
+>>> b1f5e495 s1 SELECT component (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> aee3f461 s1 DROP FUNCTION IF EXISTS component
+  ok 0
+>>> 085a212c s1 CREATE FUNCTION condition(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'condition(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> eac8c50d s1 SELECT condition(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'condition(1)' at line 1
+>>> 815da637 s1 SELECT test.condition(1)
+  error 1630 42000 FUNCTION test.condition does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> a47d3093 s1 SELECT condition (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'condition (1)' at line 1
+>>> ff636de7 s1 DROP FUNCTION IF EXISTS condition
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'condition' at line 1
+>>> a91616ef s1 CREATE FUNCTION connection(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'connection' has the same name as a native function
+>>> 0cbdddd2 s1 SELECT connection(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ec94bfb0 s1 SELECT test.connection(1)
+# test.connection(1) long(11) charset 63
+  = test.connection(1)
+  2
+  rows 1
+  note 1585 This function 'connection' has the same name as a native function
+>>> bf1f258a s1 SELECT connection (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> adbb5a4e s1 DROP FUNCTION IF EXISTS connection
+  ok 0
+>>> 6b55a7b0 s1 CREATE FUNCTION contains(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'contains' has the same name as a native function
+>>> 3d227a51 s1 SELECT contains(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ea4545ef s1 SELECT test.contains(1)
+# test.contains(1) long(11) charset 63
+  = test.contains(1)
+  2
+  rows 1
+  note 1585 This function 'contains' has the same name as a native function
+>>> e0be5c8f s1 SELECT contains (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 78e1a90f s1 DROP FUNCTION IF EXISTS contains
+  ok 0
+>>> 9d4ed231 s1 CREATE FUNCTION cpu(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'cpu' has the same name as a native function
+>>> f6f002f0 s1 SELECT cpu(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4387004a s1 SELECT test.cpu(1)
+# test.cpu(1) long(11) charset 63
+  = test.cpu(1)
+  2
+  rows 1
+  note 1585 This function 'cpu' has the same name as a native function
+>>> a0af60b4 s1 SELECT cpu (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d61fa74c s1 DROP FUNCTION IF EXISTS cpu
+  ok 0
+>>> b047dedf s1 CREATE FUNCTION data(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'data' has the same name as a native function
+>>> eff1303a s1 SELECT data(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 895bd8c4 s1 SELECT test.data(1)
+# test.data(1) long(11) charset 63
+  = test.data(1)
+  2
+  rows 1
+  note 1585 This function 'data' has the same name as a native function
+>>> c8726742 s1 SELECT data (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2b4e8fda s1 DROP FUNCTION IF EXISTS data
+  ok 0
+>>> e152303b s1 CREATE FUNCTION date(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'date' has the same name as a native function
+>>> 4bd93d36 s1 SELECT date(1)
+# date(1) date(10) charset 63 binary
+  = date(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> b788e410 s1 SELECT test.date(1)
+# test.date(1) long(11) charset 63
+  = test.date(1)
+  2
+  rows 1
+  note 1585 This function 'date' has the same name as a native function
+>>> a435d636 s1 SELECT date (1)
+# date (1) date(10) charset 63 binary
+  = date (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> efb35dee s1 DROP FUNCTION IF EXISTS date
+  ok 0
+>>> 1925b47c s1 CREATE FUNCTION datetime(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'datetime' has the same name as a native function
+>>> 94bf7915 s1 SELECT datetime(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> bfd74f2f s1 SELECT test.datetime(1)
+# test.datetime(1) long(11) charset 63
+  = test.datetime(1)
+  2
+  rows 1
+  note 1585 This function 'datetime' has the same name as a native function
+>>> 6b3ce7cb s1 SELECT datetime (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5ab2050f s1 DROP FUNCTION IF EXISTS datetime
+  ok 0
+>>> 360f7811 s1 CREATE FUNCTION day(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'day' has the same name as a native function
+>>> 9b9185c0 s1 SELECT day(1)
+# day(1) longlong(3) charset 63 binary
+  = day(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 6b6a539e s1 SELECT test.day(1)
+# test.day(1) long(11) charset 63
+  = test.day(1)
+  2
+  rows 1
+  note 1585 This function 'day' has the same name as a native function
+>>> f2db74e4 s1 SELECT day (1)
+# day (1) longlong(3) charset 63 binary
+  = day (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 14f3e3c8 s1 DROP FUNCTION IF EXISTS day
+  ok 0
+>>> 6a602c63 s1 CREATE FUNCTION disable(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'disable' has the same name as a native function
+>>> c2adf716 s1 SELECT disable(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> df30da8c s1 SELECT test.disable(1)
+# test.disable(1) long(11) charset 63
+  = test.disable(1)
+  2
+  rows 1
+  note 1585 This function 'disable' has the same name as a native function
+>>> 05f40b96 s1 SELECT disable (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4f2ee452 s1 DROP FUNCTION IF EXISTS disable
+  ok 0
+>>> 20b475a0 s1 CREATE FUNCTION do(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'do' has the same name as a native function
+>>> 6510a9f1 s1 SELECT do(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 3d1cc957 s1 SELECT test.do(1)
+# test.do(1) long(11) charset 63
+  = test.do(1)
+  2
+  rows 1
+  note 1585 This function 'do' has the same name as a native function
+>>> 5df22caf s1 SELECT do (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1b58d787 s1 DROP FUNCTION IF EXISTS do
+  ok 0
+>>> 9dc05158 s1 CREATE FUNCTION dynamic(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'dynamic' has the same name as a native function
+>>> 2a9152c9 s1 SELECT dynamic(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> bdec597f s1 SELECT test.dynamic(1)
+# test.dynamic(1) long(11) charset 63
+  = test.dynamic(1)
+  2
+  rows 1
+  note 1585 This function 'dynamic' has the same name as a native function
+>>> f7dd6dd7 s1 SELECT dynamic (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 710da95f s1 DROP FUNCTION IF EXISTS dynamic
+  ok 0
+>>> a2cf7ac6 s1 CREATE FUNCTION enable(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'enable' has the same name as a native function
+>>> 8ce9dd63 s1 SELECT enable(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ffd7a335 s1 SELECT test.enable(1)
+# test.enable(1) long(11) charset 63
+  = test.enable(1)
+  2
+  rows 1
+  note 1585 This function 'enable' has the same name as a native function
+>>> 2c22be75 s1 SELECT enable (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d2499271 s1 DROP FUNCTION IF EXISTS enable
+  ok 0
+>>> 69a6006c s1 CREATE FUNCTION end(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'end' has the same name as a native function
+>>> a32badb5 s1 SELECT end(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 320b673f s1 SELECT test.end(1)
+# test.end(1) long(11) charset 63
+  = test.end(1)
+  2
+  rows 1
+  note 1585 This function 'end' has the same name as a native function
+>>> 8929966b s1 SELECT end (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 68723b3f s1 DROP FUNCTION IF EXISTS end
+  ok 0
+>>> 1b672f19 s1 CREATE FUNCTION engine(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'engine' has the same name as a native function
+>>> a7717570 s1 SELECT engine(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 297b3606 s1 SELECT test.engine(1)
+# test.engine(1) long(11) charset 63
+  = test.engine(1)
+  2
+  rows 1
+  note 1585 This function 'engine' has the same name as a native function
+>>> fc76a034 s1 SELECT engine (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0192a4c0 s1 DROP FUNCTION IF EXISTS engine
+  ok 0
+>>> ce15ff3d s1 CREATE FUNCTION error(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'error' has the same name as a native function
+>>> f696b78c s1 SELECT error(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 81939f7a s1 SELECT test.error(1)
+# test.error(1) long(11) charset 63
+  = test.error(1)
+  2
+  rows 1
+  note 1585 This function 'error' has the same name as a native function
+>>> 258147c8 s1 SELECT error (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7a332e9c s1 DROP FUNCTION IF EXISTS error
+  ok 0
+>>> ebe8b506 s1 CREATE FUNCTION errors(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'errors' has the same name as a native function
+>>> e968a453 s1 SELECT errors(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8e846c41 s1 SELECT test.errors(1)
+# test.errors(1) long(11) charset 63
+  = test.errors(1)
+  2
+  rows 1
+  note 1585 This function 'errors' has the same name as a native function
+>>> 41fbc445 s1 SELECT errors (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4e97f485 s1 DROP FUNCTION IF EXISTS errors
+  ok 0
+>>> b7943f7f s1 CREATE FUNCTION event(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'event' has the same name as a native function
+>>> 0c8756ca s1 SELECT event(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8e5cff58 s1 SELECT test.event(1)
+# test.event(1) long(11) charset 63
+  = test.event(1)
+  2
+  rows 1
+  note 1585 This function 'event' has the same name as a native function
+>>> 8b0b15f2 s1 SELECT event (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d3f54046 s1 DROP FUNCTION IF EXISTS event
+  ok 0
+>>> adc40f18 s1 CREATE FUNCTION events(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'events' has the same name as a native function
+>>> 4738fa11 s1 SELECT events(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 52f6e907 s1 SELECT test.events(1)
+# test.events(1) long(11) charset 63
+  = test.events(1)
+  2
+  rows 1
+  note 1585 This function 'events' has the same name as a native function
+>>> 822977cf s1 SELECT events (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 49cea7d7 s1 DROP FUNCTION IF EXISTS events
+  ok 0
+>>> 828c0d5a s1 CREATE FUNCTION every(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'every' has the same name as a native function
+>>> b019999f s1 SELECT every(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d6a90625 s1 SELECT test.every(1)
+# test.every(1) long(11) charset 63
+  = test.every(1)
+  2
+  rows 1
+  note 1585 This function 'every' has the same name as a native function
+>>> 9d56f2b9 s1 SELECT every (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 46c06b61 s1 DROP FUNCTION IF EXISTS every
+  ok 0
+>>> eddbdd36 s1 CREATE FUNCTION execute(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'execute' has the same name as a native function
+>>> 6f6ed1c3 s1 SELECT execute(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 842d5925 s1 SELECT test.execute(1)
+# test.execute(1) long(11) charset 63
+  = test.execute(1)
+  2
+  rows 1
+  note 1585 This function 'execute' has the same name as a native function
+>>> 44f746d5 s1 SELECT execute (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6e249061 s1 DROP FUNCTION IF EXISTS execute
+  ok 0
+>>> adf8efc6 s1 CREATE FUNCTION expire(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'expire' has the same name as a native function
+>>> 57007dc3 s1 SELECT expire(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a8a795f1 s1 SELECT test.expire(1)
+# test.expire(1) long(11) charset 63
+  = test.expire(1)
+  2
+  rows 1
+  note 1585 This function 'expire' has the same name as a native function
+>>> cf490ad5 s1 SELECT expire (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 02a22855 s1 DROP FUNCTION IF EXISTS expire
+  ok 0
+>>> 255c9afd s1 CREATE FUNCTION export(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'export' has the same name as a native function
+>>> 0d41c98c s1 SELECT export(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fd6ee14e s1 SELECT test.export(1)
+# test.export(1) long(11) charset 63
+  = test.export(1)
+  2
+  rows 1
+  note 1585 This function 'export' has the same name as a native function
+>>> d4ce9dc8 s1 SELECT export (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 71769778 s1 DROP FUNCTION IF EXISTS export
+  ok 0
+>>> e8990738 s1 CREATE FUNCTION extended(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'extended' has the same name as a native function
+>>> b7e4d631 s1 SELECT extended(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 272b13df s1 SELECT test.extended(1)
+# test.extended(1) long(11) charset 63
+  = test.extended(1)
+  2
+  rows 1
+  note 1585 This function 'extended' has the same name as a native function
+>>> 01f3d56f s1 SELECT extended (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1a62a4bf s1 DROP FUNCTION IF EXISTS extended
+  ok 0
+>>> 73b61255 s1 CREATE FUNCTION fast(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'fast' has the same name as a native function
+>>> 410784bc s1 SELECT fast(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9f959fe6 s1 SELECT test.fast(1)
+# test.fast(1) long(11) charset 63
+  = test.fast(1)
+  2
+  rows 1
+  note 1585 This function 'fast' has the same name as a native function
+>>> 2dd2b3d8 s1 SELECT fast (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 20bdc0e0 s1 DROP FUNCTION IF EXISTS fast
+  ok 0
+>>> 01d5e424 s1 CREATE FUNCTION fields(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'fields' has the same name as a native function
+>>> 3eda731d s1 SELECT fields(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9d0f777f s1 SELECT test.fields(1)
+# test.fields(1) long(11) charset 63
+  = test.fields(1)
+  2
+  rows 1
+  note 1585 This function 'fields' has the same name as a native function
+>>> 18757f43 s1 SELECT fields (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c179dc3f s1 DROP FUNCTION IF EXISTS fields
+  ok 0
+>>> 48be2a95 s1 CREATE FUNCTION first(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'first' has the same name as a native function
+>>> c195bf64 s1 SELECT first(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2efbeda6 s1 SELECT test.first(1)
+# test.first(1) long(11) charset 63
+  = test.first(1)
+  2
+  rows 1
+  note 1585 This function 'first' has the same name as a native function
+>>> 5488f610 s1 SELECT first (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> de2b68e0 s1 DROP FUNCTION IF EXISTS first
+  ok 0
+>>> 57809f71 s1 CREATE FUNCTION fixed(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'fixed' has the same name as a native function
+>>> 1cedaac0 s1 SELECT fixed(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> beced8c2 s1 SELECT test.fixed(1)
+# test.fixed(1) long(11) charset 63
+  = test.fixed(1)
+  2
+  rows 1
+  note 1585 This function 'fixed' has the same name as a native function
+>>> 96e9b3e4 s1 SELECT fixed (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 07be5cf4 s1 DROP FUNCTION IF EXISTS fixed
+  ok 0
+>>> 759e7c4d s1 CREATE FUNCTION flush(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'flush' has the same name as a native function
+>>> b2f3e674 s1 SELECT flush(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2664935a s1 SELECT test.flush(1)
+# test.flush(1) long(11) charset 63
+  = test.flush(1)
+  2
+  rows 1
+  note 1585 This function 'flush' has the same name as a native function
+>>> 26b44880 s1 SELECT flush (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6ef33fdc s1 DROP FUNCTION IF EXISTS flush
+  ok 0
+>>> b4492c5a s1 CREATE FUNCTION format(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'format' has the same name as a native function
+>>> a5b953df s1 SELECT format(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> 0dfa90a5 s1 SELECT test.format(1)
+# test.format(1) long(11) charset 63
+  = test.format(1)
+  2
+  rows 1
+  note 1585 This function 'format' has the same name as a native function
+>>> 87c92579 s1 SELECT format (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> dacf64a1 s1 DROP FUNCTION IF EXISTS format
+  ok 0
+>>> 37d6cffb s1 CREATE FUNCTION found(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'found' has the same name as a native function
+>>> ab1fd02e s1 SELECT found(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ce254558 s1 SELECT test.found(1)
+# test.found(1) long(11) charset 63
+  = test.found(1)
+  2
+  rows 1
+  note 1585 This function 'found' has the same name as a native function
+>>> 0b9a059e s1 SELECT found (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 647cc5e6 s1 DROP FUNCTION IF EXISTS found
+  ok 0
+>>> 3d9721ac s1 CREATE FUNCTION full(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  warning 4119 Using FULL as unquoted identifier is deprecated, please use quotes or rename the identifier.
+  note 1585 This function 'full' has the same name as a native function
+>>> 0ad67605 s1 SELECT full(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 495f6383 s1 SELECT test.full(1)
+# test.full(1) long(11) charset 63
+  = test.full(1)
+  2
+  rows 1
+  note 1585 This function 'full' has the same name as a native function
+>>> c5c3465b s1 SELECT full (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 86a31f4b s1 DROP FUNCTION IF EXISTS full
+  ok 0
+  warning 4119 Using FULL as unquoted identifier is deprecated, please use quotes or rename the identifier.
+>>> 5d7d203f s1 CREATE FUNCTION function(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'function(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 5238c0da s1 SELECT function(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'function(1)' at line 1
+>>> c218aae0 s1 SELECT test.function(1)
+  error 1630 42000 FUNCTION test.function does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 16dff2e2 s1 SELECT function (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'function (1)' at line 1
+>>> acf11b1e s1 DROP FUNCTION IF EXISTS function
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'function' at line 1
+>>> 3157436f s1 CREATE FUNCTION general(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'general' has the same name as a native function
+>>> d90a73da s1 SELECT general(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fce5d97c s1 SELECT test.general(1)
+# test.general(1) long(11) charset 63
+  = test.general(1)
+  2
+  rows 1
+  note 1585 This function 'general' has the same name as a native function
+>>> 52fcbbe2 s1 SELECT general (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 179c4b82 s1 DROP FUNCTION IF EXISTS general
+  ok 0
+>>> 5f8acba3 s1 CREATE FUNCTION get(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'get(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 78568556 s1 SELECT get(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'get(1)' at line 1
+>>> 21552fb8 s1 SELECT test.get(1)
+  error 1630 42000 FUNCTION test.get does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 3e4bfa56 s1 SELECT get (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'get (1)' at line 1
+>>> f1d725c6 s1 DROP FUNCTION IF EXISTS get
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'get' at line 1
+>>> f07d030e s1 CREATE FUNCTION global(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'global' has the same name as a native function
+>>> b9a697db s1 SELECT global(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a872b2b9 s1 SELECT test.global(1)
+# test.global(1) long(11) charset 63
+  = test.global(1)
+  2
+  rows 1
+  note 1585 This function 'global' has the same name as a native function
+>>> 4f3391bd s1 SELECT global (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c1e5326d s1 DROP FUNCTION IF EXISTS global
+  ok 0
+>>> 0b978713 s1 CREATE FUNCTION handler(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'handler' has the same name as a native function
+>>> f1d4e12e s1 SELECT handler(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5122644c s1 SELECT test.handler(1)
+# test.handler(1) long(11) charset 63
+  = test.handler(1)
+  2
+  rows 1
+  note 1585 This function 'handler' has the same name as a native function
+>>> 5aa3c89e s1 SELECT handler (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 42490792 s1 DROP FUNCTION IF EXISTS handler
+  ok 0
+>>> be08a5f7 s1 CREATE FUNCTION hash(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'hash' has the same name as a native function
+>>> d331fc02 s1 SELECT hash(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 64367500 s1 SELECT test.hash(1)
+# test.hash(1) long(11) charset 63
+  = test.hash(1)
+  2
+  rows 1
+  note 1585 This function 'hash' has the same name as a native function
+>>> d682f01a s1 SELECT hash (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 56fda95e s1 DROP FUNCTION IF EXISTS hash
+  ok 0
+>>> 4811cd6a s1 CREATE FUNCTION help(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'help' has the same name as a native function
+>>> cf4cc2ef s1 SELECT help(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 79cdc321 s1 SELECT test.help(1)
+# test.help(1) long(11) charset 63
+  = test.help(1)
+  2
+  rows 1
+  note 1585 This function 'help' has the same name as a native function
+>>> 70c03fa9 s1 SELECT help (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d4463505 s1 DROP FUNCTION IF EXISTS help
+  ok 0
+>>> 85a7eb29 s1 CREATE FUNCTION host(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'host' has the same name as a native function
+>>> c1e83ac8 s1 SELECT host(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ac35e3f2 s1 SELECT test.host(1)
+# test.host(1) long(11) charset 63
+  = test.host(1)
+  2
+  rows 1
+  note 1585 This function 'host' has the same name as a native function
+>>> 7ba7bbbc s1 SELECT host (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 57633b64 s1 DROP FUNCTION IF EXISTS host
+  ok 0
+>>> 224e6dad s1 CREATE FUNCTION hour(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'hour' has the same name as a native function
+>>> a994b844 s1 SELECT hour(1)
+# hour(1) longlong(4) charset 63 binary
+  = hour(1)
+  0
+  rows 1
+>>> f4ba4f1e s1 SELECT test.hour(1)
+# test.hour(1) long(11) charset 63
+  = test.hour(1)
+  2
+  rows 1
+  note 1585 This function 'hour' has the same name as a native function
+>>> b790b470 s1 SELECT hour (1)
+# hour (1) longlong(4) charset 63 binary
+  = hour (1)
+  0
+  rows 1
+>>> 3c79b808 s1 DROP FUNCTION IF EXISTS hour
+  ok 0
+>>> 85cbf6dc s1 CREATE FUNCTION identified(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'identified' has the same name as a native function
+>>> 19dc056d s1 SELECT identified(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9b64adb7 s1 SELECT test.identified(1)
+# test.identified(1) long(11) charset 63
+  = test.identified(1)
+  2
+  rows 1
+  note 1585 This function 'identified' has the same name as a native function
+>>> 74ae4073 s1 SELECT identified (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6cfc4b07 s1 DROP FUNCTION IF EXISTS identified
+  ok 0
+>>> 09ebdca4 s1 CREATE FUNCTION import(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'import' has the same name as a native function
+>>> 44d91ec5 s1 SELECT import(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0e27443f s1 SELECT test.import(1)
+# test.import(1) long(11) charset 63
+  = test.import(1)
+  2
+  rows 1
+  note 1585 This function 'import' has the same name as a native function
+>>> d7f2ec9b s1 SELECT import (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 53aff57f s1 DROP FUNCTION IF EXISTS import
+  ok 0
+>>> 8c9d1333 s1 CREATE FUNCTION index(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'index(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 96cf5456 s1 SELECT index(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'index(1)' at line 1
+>>> 63427ee0 s1 SELECT test.index(1)
+  error 1630 42000 FUNCTION test.index does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 3679d756 s1 SELECT index (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'index (1)' at line 1
+>>> 3162cf1e s1 DROP FUNCTION IF EXISTS index
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'index' at line 1
+>>> 110fa3c7 s1 CREATE FUNCTION inner(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'inner(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 2af41182 s1 SELECT inner(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'inner(1)' at line 1
+>>> ef0378c4 s1 SELECT test.inner(1)
+  error 1630 42000 FUNCTION test.inner does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 7d0ac89a s1 SELECT inner (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'inner (1)' at line 1
+>>> 132dbb7a s1 DROP FUNCTION IF EXISTS inner
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'inner' at line 1
+>>> 46d1c53b s1 CREATE FUNCTION input(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+>>> 404d908e s1 SELECT input(1)
+# input(1) long(11) charset 63
+  = input(1)
+  2
+  rows 1
+>>> a87d3220 s1 SELECT test.input(1)
+# test.input(1) long(11) charset 63
+  = test.input(1)
+  2
+  rows 1
+>>> c3ddea7e s1 SELECT input (1)
+# input (1) long(11) charset 63
+  = input (1)
+  2
+  rows 1
+>>> ddeec65e s1 DROP FUNCTION IF EXISTS input
+  ok 0
+>>> b58232ea s1 CREATE FUNCTION insert_method(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'insert_method' has the same name as a native function
+>>> dad3412f s1 SELECT insert_method(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ef202711 s1 SELECT test.insert_method(1)
+# test.insert_method(1) long(11) charset 63
+  = test.insert_method(1)
+  2
+  rows 1
+  note 1585 This function 'insert_method' has the same name as a native function
+>>> d578fe69 s1 SELECT insert_method (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8a21b295 s1 DROP FUNCTION IF EXISTS insert_method
+  ok 0
+>>> cb12b30a s1 CREATE FUNCTION install(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'install' has the same name as a native function
+>>> 445a50b7 s1 SELECT install(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e26d2705 s1 SELECT test.install(1)
+# test.install(1) long(11) charset 63
+  = test.install(1)
+  2
+  rows 1
+  note 1585 This function 'install' has the same name as a native function
+>>> 222a3261 s1 SELECT install (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f9c15e21 s1 DROP FUNCTION IF EXISTS install
+  ok 0
+>>> ac78e792 s1 CREATE FUNCTION instance(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'instance' has the same name as a native function
+>>> 13a11957 s1 SELECT instance(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8ba4af99 s1 SELECT test.instance(1)
+# test.instance(1) long(11) charset 63
+  = test.instance(1)
+  2
+  rows 1
+  note 1585 This function 'instance' has the same name as a native function
+>>> b73ae481 s1 SELECT instance (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 861b0d4d s1 DROP FUNCTION IF EXISTS instance
+  ok 0
+>>> afd487bd s1 CREATE FUNCTION invoker(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'invoker' has the same name as a native function
+>>> cc8338cc s1 SELECT invoker(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 14fae0ee s1 SELECT test.invoker(1)
+# test.invoker(1) long(11) charset 63
+  = test.invoker(1)
+  2
+  rows 1
+  note 1585 This function 'invoker' has the same name as a native function
+>>> 28d0bf88 s1 SELECT invoker (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 18d354f8 s1 DROP FUNCTION IF EXISTS invoker
+  ok 0
+>>> 34678343 s1 CREATE FUNCTION io(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'io' has the same name as a native function
+>>> 60e495ae s1 SELECT io(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e8e53c5c s1 SELECT test.io(1)
+# test.io(1) long(11) charset 63
+  = test.io(1)
+  2
+  rows 1
+  note 1585 This function 'io' has the same name as a native function
+>>> b05cee1e s1 SELECT io (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2d9250e2 s1 DROP FUNCTION IF EXISTS io
+  ok 0
+>>> 4a944aba s1 CREATE FUNCTION job(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+>>> 54702eaf s1 SELECT job(1)
+# job(1) long(11) charset 63
+  = job(1)
+  2
+  rows 1
+>>> e376f601 s1 SELECT test.job(1)
+# test.job(1) long(11) charset 63
+  = test.job(1)
+  2
+  rows 1
+>>> c782dee9 s1 SELECT job (1)
+# job (1) long(11) charset 63
+  = job (1)
+  2
+  rows 1
+>>> e17cf625 s1 DROP FUNCTION IF EXISTS job
+  ok 0
+>>> 481a7699 s1 CREATE FUNCTION json(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'json' has the same name as a native function
+>>> de0e8288 s1 SELECT json(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 860584d2 s1 SELECT test.json(1)
+# test.json(1) long(11) charset 63
+  = test.json(1)
+  2
+  rows 1
+  note 1585 This function 'json' has the same name as a native function
+>>> 8beaaefc s1 SELECT json (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8fbfb8a4 s1 DROP FUNCTION IF EXISTS json
+  ok 0
+>>> 7a2555f6 s1 CREATE FUNCTION key(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'key(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> e393c523 s1 SELECT key(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'key(1)' at line 1
+>>> a863fe2d s1 SELECT test.key(1)
+  error 1630 42000 FUNCTION test.key does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 599a91b5 s1 SELECT key (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'key (1)' at line 1
+>>> d27ff7d9 s1 DROP FUNCTION IF EXISTS key
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'key' at line 1
+>>> 2cae0c27 s1 CREATE FUNCTION kill(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'kill(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> b1461cb2 s1 SELECT kill(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'kill(1)' at line 1
+>>> 6389aae0 s1 SELECT test.kill(1)
+  error 1630 42000 FUNCTION test.kill does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> ad026cea s1 SELECT kill (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'kill (1)' at line 1
+>>> 3e8d419e s1 DROP FUNCTION IF EXISTS kill
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'kill' at line 1
+>>> 0e650bf1 s1 CREATE FUNCTION language(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'language' has the same name as a native function
+>>> 241e2b90 s1 SELECT language(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c221c91e s1 SELECT test.language(1)
+# test.language(1) long(11) charset 63
+  = test.language(1)
+  2
+  rows 1
+  note 1585 This function 'language' has the same name as a native function
+>>> 7d930cd4 s1 SELECT language (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 95021028 s1 DROP FUNCTION IF EXISTS language
+  ok 0
+>>> dc1e8847 s1 CREATE FUNCTION last(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'last' has the same name as a native function
+>>> ae2a42a2 s1 SELECT last(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d2325c50 s1 SELECT test.last(1)
+# test.last(1) long(11) charset 63
+  = test.last(1)
+  2
+  rows 1
+  note 1585 This function 'last' has the same name as a native function
+>>> 97b5d7ba s1 SELECT last (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5797d08e s1 DROP FUNCTION IF EXISTS last
+  ok 0
+>>> 1ce7e3c6 s1 CREATE FUNCTION leave(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'leave(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 5d627ebb s1 SELECT leave(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'leave(1)' at line 1
+>>> 0eb83e0d s1 SELECT test.leave(1)
+  error 1630 42000 FUNCTION test.leave does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> e902189d s1 SELECT leave (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'leave (1)' at line 1
+>>> 699d4af9 s1 DROP FUNCTION IF EXISTS leave
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'leave' at line 1
+>>> 49848eed s1 CREATE FUNCTION level(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'level' has the same name as a native function
+>>> a85c6b44 s1 SELECT level(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 594f158e s1 SELECT test.level(1)
+# test.level(1) long(11) charset 63
+  = test.level(1)
+  2
+  rows 1
+  note 1585 This function 'level' has the same name as a native function
+>>> cbef7d70 s1 SELECT level (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> daba54b8 s1 DROP FUNCTION IF EXISTS level
+  ok 0
+>>> 085f09df s1 CREATE FUNCTION list(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'list' has the same name as a native function
+>>> b133defa s1 SELECT list(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d7701698 s1 SELECT test.list(1)
+# test.list(1) long(11) charset 63
+  = test.list(1)
+  2
+  rows 1
+  note 1585 This function 'list' has the same name as a native function
+>>> c46b7f82 s1 SELECT list (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 712a5ae6 s1 DROP FUNCTION IF EXISTS list
+  ok 0
+>>> bdf26bc2 s1 CREATE FUNCTION local(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'local' has the same name as a native function
+>>> 8cf0c9c7 s1 SELECT local(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8709e04d s1 SELECT test.local(1)
+# test.local(1) long(11) charset 63
+  = test.local(1)
+  2
+  rows 1
+  note 1585 This function 'local' has the same name as a native function
+>>> f2dc9951 s1 SELECT local (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 69622799 s1 DROP FUNCTION IF EXISTS local
+  ok 0
+>>> 622c4d2e s1 CREATE FUNCTION lock(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'lock(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> eb862c9b s1 SELECT lock(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'lock(1)' at line 1
+>>> 160d0dc9 s1 SELECT test.lock(1)
+  error 1630 42000 FUNCTION test.lock does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 922abbfd s1 SELECT lock (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'lock (1)' at line 1
+>>> cc7f973d s1 DROP FUNCTION IF EXISTS lock
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'lock' at line 1
+>>> 52d6639a s1 CREATE FUNCTION logs(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'logs' has the same name as a native function
+>>> fcf47297 s1 SELECT logs(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 61870605 s1 SELECT test.logs(1)
+# test.logs(1) long(11) charset 63
+  = test.logs(1)
+  2
+  rows 1
+  note 1585 This function 'logs' has the same name as a native function
+>>> 45706441 s1 SELECT logs (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9eb49121 s1 DROP FUNCTION IF EXISTS logs
+  ok 0
+>>> af7fec2d s1 CREATE FUNCTION master(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'master' has the same name as a native function
+>>> 6f840d0c s1 SELECT master(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e3b6ce7e s1 SELECT test.master(1)
+# test.master(1) long(11) charset 63
+  = test.master(1)
+  2
+  rows 1
+  note 1585 This function 'master' has the same name as a native function
+>>> 031ee048 s1 SELECT master (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> b0e4b848 s1 DROP FUNCTION IF EXISTS master
+  ok 0
+>>> 02196216 s1 CREATE FUNCTION medium(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'medium' has the same name as a native function
+>>> e0ab359b s1 SELECT medium(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d485d4a5 s1 SELECT test.medium(1)
+# test.medium(1) long(11) charset 63
+  = test.medium(1)
+  2
+  rows 1
+  note 1585 This function 'medium' has the same name as a native function
+>>> 7b77e6fd s1 SELECT medium (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 677fc781 s1 DROP FUNCTION IF EXISTS medium
+  ok 0
+>>> 6554e95a s1 CREATE FUNCTION memory(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'memory' has the same name as a native function
+>>> 01dc2fcf s1 SELECT memory(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1decb359 s1 SELECT test.memory(1)
+# test.memory(1) long(11) charset 63
+  = test.memory(1)
+  2
+  rows 1
+  note 1585 This function 'memory' has the same name as a native function
+>>> 7c2cea89 s1 SELECT memory (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4e2c23cd s1 DROP FUNCTION IF EXISTS memory
+  ok 0
+>>> 110562f3 s1 CREATE FUNCTION merge(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'merge' has the same name as a native function
+>>> 2db29d0e s1 SELECT merge(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> edc9e20c s1 SELECT test.merge(1)
+# test.merge(1) long(11) charset 63
+  = test.merge(1)
+  2
+  rows 1
+  note 1585 This function 'merge' has the same name as a native function
+>>> f9f097fe s1 SELECT merge (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 97943cd2 s1 DROP FUNCTION IF EXISTS merge
+  ok 0
+>>> 7b73e58e s1 CREATE FUNCTION message(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+>>> 62c187a3 s1 SELECT message(1)
+# message(1) long(11) charset 63
+  = message(1)
+  2
+  rows 1
+>>> 7998613d s1 SELECT test.message(1)
+# test.message(1) long(11) charset 63
+  = test.message(1)
+  2
+  rows 1
+>>> 0ea3c135 s1 SELECT message (1)
+# message (1) long(11) charset 63
+  = message (1)
+  2
+  rows 1
+>>> 02338f89 s1 DROP FUNCTION IF EXISTS message
+  ok 0
+>>> 33d5335f s1 CREATE FUNCTION minute(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'minute' has the same name as a native function
+>>> 530506b2 s1 SELECT minute(1)
+# minute(1) longlong(3) charset 63 binary
+  = minute(1)
+  0
+  rows 1
+>>> 1302f830 s1 SELECT test.minute(1)
+# test.minute(1) long(11) charset 63
+  = test.minute(1)
+  2
+  rows 1
+  note 1585 This function 'minute' has the same name as a native function
+>>> 4c8ccaea s1 SELECT minute (1)
+# minute (1) longlong(3) charset 63 binary
+  = minute (1)
+  0
+  rows 1
+>>> e19033ae s1 DROP FUNCTION IF EXISTS minute
+  ok 0
+>>> 87e49e0a s1 CREATE FUNCTION mode(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'mode' has the same name as a native function
+>>> f67e750f s1 SELECT mode(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 640c711d s1 SELECT test.mode(1)
+# test.mode(1) long(11) charset 63
+  = test.mode(1)
+  2
+  rows 1
+  note 1585 This function 'mode' has the same name as a native function
+>>> d79fee49 s1 SELECT mode (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ed97a309 s1 DROP FUNCTION IF EXISTS mode
+  ok 0
+>>> e1c30415 s1 CREATE FUNCTION modify(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'modify' has the same name as a native function
+>>> 36bc94ec s1 SELECT modify(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d087b756 s1 SELECT test.modify(1)
+# test.modify(1) long(11) charset 63
+  = test.modify(1)
+  2
+  rows 1
+  note 1585 This function 'modify' has the same name as a native function
+>>> 33399ba8 s1 SELECT modify (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2a4d4430 s1 DROP FUNCTION IF EXISTS modify
+  ok 0
+>>> 259a5765 s1 CREATE FUNCTION month(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'month' has the same name as a native function
+>>> 2d55d884 s1 SELECT month(1)
+# month(1) longlong(3) charset 63 binary
+  = month(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 8449a7fa s1 SELECT test.month(1)
+# test.month(1) long(11) charset 63
+  = test.month(1)
+  2
+  rows 1
+  note 1585 This function 'month' has the same name as a native function
+>>> 60967930 s1 SELECT month (1)
+# month (1) longlong(3) charset 63 binary
+  = month (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> afb4625c s1 DROP FUNCTION IF EXISTS month
+  ok 0
+>>> 16579027 s1 CREATE FUNCTION names(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'names' has the same name as a native function
+>>> f4ded2a2 s1 SELECT names(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> b5017ad8 s1 SELECT test.names(1)
+# test.names(1) long(11) charset 63
+  = test.names(1)
+  2
+  rows 1
+  note 1585 This function 'names' has the same name as a native function
+>>> e5f487ba s1 SELECT names (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 3d566f26 s1 DROP FUNCTION IF EXISTS names
+  ok 0
+>>> 97f19a2d s1 CREATE FUNCTION national(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'national' has the same name as a native function
+>>> 1ca1426c s1 SELECT national(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> da59293a s1 SELECT test.national(1)
+# test.national(1) long(11) charset 63
+  = test.national(1)
+  2
+  rows 1
+  note 1585 This function 'national' has the same name as a native function
+>>> 9a36bc28 s1 SELECT national (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 67c26abc s1 DROP FUNCTION IF EXISTS national
+  ok 0
+>>> b624e6a5 s1 CREATE FUNCTION new(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'new' has the same name as a native function
+>>> 35fabe7c s1 SELECT new(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e70ccdf2 s1 SELECT test.new(1)
+# test.new(1) long(11) charset 63
+  = test.new(1)
+  2
+  rows 1
+  note 1585 This function 'new' has the same name as a native function
+>>> 88b69d18 s1 SELECT new (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> eb7072a4 s1 DROP FUNCTION IF EXISTS new
+  ok 0
+>>> 90865ab8 s1 CREATE FUNCTION next(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'next' has the same name as a native function
+>>> 251e57d1 s1 SELECT next(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1cce622f s1 SELECT test.next(1)
+# test.next(1) long(11) charset 63
+  = test.next(1)
+  2
+  rows 1
+  note 1585 This function 'next' has the same name as a native function
+>>> 923c0d0f s1 SELECT next (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a29c0f8f s1 DROP FUNCTION IF EXISTS next
+  ok 0
+>>> 7deffe46 s1 CREATE FUNCTION no(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'no' has the same name as a native function
+>>> 3a0fc123 s1 SELECT no(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 840ac415 s1 SELECT test.no(1)
+# test.no(1) long(11) charset 63
+  = test.no(1)
+  2
+  rows 1
+  note 1585 This function 'no' has the same name as a native function
+>>> 7ec845b5 s1 SELECT no (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ab47f151 s1 DROP FUNCTION IF EXISTS no
+  ok 0
+>>> 3bcd9919 s1 CREATE FUNCTION none(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'none' has the same name as a native function
+>>> d1225188 s1 SELECT none(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> aa384426 s1 SELECT test.none(1)
+# test.none(1) long(11) charset 63
+  = test.none(1)
+  2
+  rows 1
+  note 1585 This function 'none' has the same name as a native function
+>>> 34198bfc s1 SELECT none (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6114f4e0 s1 DROP FUNCTION IF EXISTS none
+  ok 0
+>>> f449fe98 s1 CREATE FUNCTION number(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'number' has the same name as a native function
+>>> fff36a59 s1 SELECT number(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9fe521bf s1 SELECT test.number(1)
+# test.number(1) long(11) charset 63
+  = test.number(1)
+  2
+  rows 1
+  note 1585 This function 'number' has the same name as a native function
+>>> 15e95707 s1 SELECT number (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 517b889f s1 DROP FUNCTION IF EXISTS number
+  ok 0
+>>> 431b788e s1 CREATE FUNCTION offline(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+>>> 4f28b3b3 s1 SELECT offline(1)
+# offline(1) long(11) charset 63
+  = offline(1)
+  2
+  rows 1
+>>> 8fb15999 s1 SELECT test.offline(1)
+# test.offline(1) long(11) charset 63
+  = test.offline(1)
+  2
+  rows 1
+>>> d1d00425 s1 SELECT offline (1)
+# offline (1) long(11) charset 63
+  = offline (1)
+  2
+  rows 1
+>>> 46c48b6d s1 DROP FUNCTION IF EXISTS offline
+  ok 0
+>>> c3ad4fca s1 CREATE FUNCTION offset(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'offset' has the same name as a native function
+>>> 6eef8a37 s1 SELECT offset(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e2e35471 s1 SELECT test.offset(1)
+# test.offset(1) long(11) charset 63
+  = test.offset(1)
+  2
+  rows 1
+  note 1585 This function 'offset' has the same name as a native function
+>>> ab13b6e1 s1 SELECT offset (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8731f0f5 s1 DROP FUNCTION IF EXISTS offset
+  ok 0
+>>> ff591c7b s1 CREATE FUNCTION one(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'one' has the same name as a native function
+>>> ac8b513e s1 SELECT one(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 780427ec s1 SELECT test.one(1)
+# test.one(1) long(11) charset 63
+  = test.one(1)
+  2
+  rows 1
+  note 1585 This function 'one' has the same name as a native function
+>>> 4963d44e s1 SELECT one (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d5e6c892 s1 DROP FUNCTION IF EXISTS one
+  ok 0
+>>> 2e41e0fa s1 CREATE FUNCTION online(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+>>> a14c90f7 s1 SELECT online(1)
+# online(1) long(11) charset 63
+  = online(1)
+  2
+  rows 1
+>>> a56bab45 s1 SELECT test.online(1)
+# test.online(1) long(11) charset 63
+  = test.online(1)
+  2
+  rows 1
+>>> b3855721 s1 SELECT online (1)
+# online (1) long(11) charset 63
+  = online (1)
+  2
+  rows 1
+>>> 20f7aa01 s1 DROP FUNCTION IF EXISTS online
+  ok 0
+>>> 7749b289 s1 CREATE FUNCTION only(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'only' has the same name as a native function
+>>> 98f80e40 s1 SELECT only(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 75c88e3a s1 SELECT test.only(1)
+# test.only(1) long(11) charset 63
+  = test.only(1)
+  2
+  rows 1
+  note 1585 This function 'only' has the same name as a native function
+>>> 5b445664 s1 SELECT only (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c8dd663c s1 DROP FUNCTION IF EXISTS only
+  ok 0
+>>> fd3f871f s1 CREATE FUNCTION open(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'open' has the same name as a native function
+>>> 6a0e9622 s1 SELECT open(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7a26d44c s1 SELECT test.open(1)
+# test.open(1) long(11) charset 63
+  = test.open(1)
+  2
+  rows 1
+  note 1585 This function 'open' has the same name as a native function
+>>> e0254a3a s1 SELECT open (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d9d7a1b2 s1 DROP FUNCTION IF EXISTS open
+  ok 0
+>>> cd1b7890 s1 CREATE FUNCTION option(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'option(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 81ec71a1 s1 SELECT option(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'option(1)' at line 1
+>>> 87b1fcb7 s1 SELECT test.option(1)
+  error 1630 42000 FUNCTION test.option does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 36bc02bf s1 SELECT option (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'option (1)' at line 1
+>>> 777dd527 s1 DROP FUNCTION IF EXISTS option
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'option' at line 1
+>>> fae2e8f5 s1 CREATE FUNCTION options(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'options' has the same name as a native function
+>>> 2a01e8a4 s1 SELECT options(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 18356c22 s1 SELECT test.options(1)
+# test.options(1) long(11) charset 63
+  = test.options(1)
+  2
+  rows 1
+  note 1585 This function 'options' has the same name as a native function
+>>> f6cde5d0 s1 SELECT options (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 611aeb14 s1 DROP FUNCTION IF EXISTS options
+  ok 0
+>>> 2255fbee s1 CREATE FUNCTION owner(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'owner' has the same name as a native function
+>>> e1f6aaa3 s1 SELECT owner(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> bf57a6f9 s1 SELECT test.owner(1)
+# test.owner(1) long(11) charset 63
+  = test.owner(1)
+  2
+  rows 1
+  note 1585 This function 'owner' has the same name as a native function
+>>> 4f49da35 s1 SELECT owner (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4da7088d s1 DROP FUNCTION IF EXISTS owner
+  ok 0
+>>> db2da332 s1 CREATE FUNCTION page(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'page' has the same name as a native function
+>>> 6c82cb77 s1 SELECT page(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7593197d s1 SELECT test.page(1)
+# test.page(1) long(11) charset 63
+  = test.page(1)
+  2
+  rows 1
+  note 1585 This function 'page' has the same name as a native function
+>>> 19e36ea1 s1 SELECT page (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 698b8649 s1 DROP FUNCTION IF EXISTS page
+  ok 0
+>>> 52ec045e s1 CREATE FUNCTION parser(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'parser' has the same name as a native function
+>>> 2daf9203 s1 SELECT parser(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 31e16b11 s1 SELECT test.parser(1)
+# test.parser(1) long(11) charset 63
+  = test.parser(1)
+  2
+  rows 1
+  note 1585 This function 'parser' has the same name as a native function
+>>> 04e5eb95 s1 SELECT parser (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 883a1415 s1 DROP FUNCTION IF EXISTS parser
+  ok 0
+>>> 872c4000 s1 CREATE FUNCTION partial(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'partial' has the same name as a native function
+>>> 5dea6339 s1 SELECT partial(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ee20cf5b s1 SELECT test.partial(1)
+# test.partial(1) long(11) charset 63
+  = test.partial(1)
+  2
+  rows 1
+  note 1585 This function 'partial' has the same name as a native function
+>>> 9959b3e7 s1 SELECT partial (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8e452a93 s1 DROP FUNCTION IF EXISTS partial
+  ok 0
+>>> 2b2db110 s1 CREATE FUNCTION password(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'password' has the same name as a native function
+>>> 2c14fca9 s1 SELECT password(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 30873b6f s1 SELECT test.password(1)
+# test.password(1) long(11) charset 63
+  = test.password(1)
+  2
+  rows 1
+  note 1585 This function 'password' has the same name as a native function
+>>> dba8e537 s1 SELECT password (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d9f6b2af s1 DROP FUNCTION IF EXISTS password
+  ok 0
+>>> 6c1e194e s1 CREATE FUNCTION phase(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'phase' has the same name as a native function
+>>> 4e26b16b s1 SELECT phase(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a2380d1d s1 SELECT test.phase(1)
+# test.phase(1) long(11) charset 63
+  = test.phase(1)
+  2
+  rows 1
+  note 1585 This function 'phase' has the same name as a native function
+>>> 8fcfce2d s1 SELECT phase (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e982ee29 s1 DROP FUNCTION IF EXISTS phase
+  ok 0
+>>> 64155b3a s1 CREATE FUNCTION plugin(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'plugin' has the same name as a native function
+>>> 840683ef s1 SELECT plugin(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 93d3f5d9 s1 SELECT test.plugin(1)
+# test.plugin(1) long(11) charset 63
+  = test.plugin(1)
+  2
+  rows 1
+  note 1585 This function 'plugin' has the same name as a native function
+>>> f12b12a9 s1 SELECT plugin (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0a4ca5cd s1 DROP FUNCTION IF EXISTS plugin
+  ok 0
+>>> 590afa8d s1 CREATE FUNCTION point(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'point' has the same name as a native function
+>>> 756beaa4 s1 SELECT point(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> 8e8b48aa s1 SELECT test.point(1)
+# test.point(1) long(11) charset 63
+  = test.point(1)
+  2
+  rows 1
+  note 1585 This function 'point' has the same name as a native function
+>>> aeaf0bd0 s1 SELECT point (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> c67f9a2c s1 DROP FUNCTION IF EXISTS point
+  ok 0
+>>> 05cd97d2 s1 CREATE FUNCTION port(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'port' has the same name as a native function
+>>> c08b8a47 s1 SELECT port(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7891c289 s1 SELECT test.port(1)
+# test.port(1) long(11) charset 63
+  = test.port(1)
+  2
+  rows 1
+  note 1585 This function 'port' has the same name as a native function
+>>> af79a2d1 s1 SELECT port (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0aa2ca5d s1 DROP FUNCTION IF EXISTS port
+  ok 0
+>>> c56f7a5a s1 CREATE FUNCTION prepare(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'prepare' has the same name as a native function
+>>> 2f7a38a7 s1 SELECT prepare(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 337f8fcd s1 SELECT test.prepare(1)
+# test.prepare(1) long(11) charset 63
+  = test.prepare(1)
+  2
+  rows 1
+  note 1585 This function 'prepare' has the same name as a native function
+>>> 40588a31 s1 SELECT prepare (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 71c21459 s1 DROP FUNCTION IF EXISTS prepare
+  ok 0
+>>> f453056f s1 CREATE FUNCTION preserve(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'preserve' has the same name as a native function
+>>> 1c84d56a s1 SELECT preserve(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 901a2a2c s1 SELECT test.preserve(1)
+# test.preserve(1) long(11) charset 63
+  = test.preserve(1)
+  2
+  rows 1
+  note 1585 This function 'preserve' has the same name as a native function
+>>> 8c466092 s1 SELECT preserve (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 671cde52 s1 DROP FUNCTION IF EXISTS preserve
+  ok 0
+>>> 1d5a6994 s1 CREATE FUNCTION process(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'process' has the same name as a native function
+>>> c9800155 s1 SELECT process(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 946e361f s1 SELECT test.process(1)
+# test.process(1) long(11) charset 63
+  = test.process(1)
+  2
+  rows 1
+  note 1585 This function 'process' has the same name as a native function
+>>> b653648b s1 SELECT process (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8c34929f s1 DROP FUNCTION IF EXISTS process
+  ok 0
+>>> 63a133ec s1 CREATE FUNCTION profile(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'profile' has the same name as a native function
+>>> 776affdd s1 SELECT profile(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 91925cef s1 SELECT test.profile(1)
+# test.profile(1) long(11) charset 63
+  = test.profile(1)
+  2
+  rows 1
+  note 1585 This function 'profile' has the same name as a native function
+>>> e4031183 s1 SELECT profile (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 964a126f s1 DROP FUNCTION IF EXISTS profile
+  ok 0
+>>> dbe5e4f7 s1 CREATE FUNCTION proxy(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'proxy' has the same name as a native function
+>>> 55d19152 s1 SELECT proxy(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 15d1ea98 s1 SELECT test.proxy(1)
+# test.proxy(1) long(11) charset 63
+  = test.proxy(1)
+  2
+  rows 1
+  note 1585 This function 'proxy' has the same name as a native function
+>>> 4922b80a s1 SELECT proxy (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6ad04286 s1 DROP FUNCTION IF EXISTS proxy
+  ok 0
+>>> 0db18e8b s1 CREATE FUNCTION quarter(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'quarter' has the same name as a native function
+>>> 19a129ee s1 SELECT quarter(1)
+# quarter(1) longlong(2) charset 63 binary
+  = quarter(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 7e632644 s1 SELECT test.quarter(1)
+# test.quarter(1) long(11) charset 63
+  = test.quarter(1)
+  2
+  rows 1
+  note 1585 This function 'quarter' has the same name as a native function
+>>> c13a4ede s1 SELECT quarter (1)
+# quarter (1) longlong(2) charset 63 binary
+  = quarter (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 95cf10fa s1 DROP FUNCTION IF EXISTS quarter
+  ok 0
+>>> fdbc6f4b s1 CREATE FUNCTION query(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'query' has the same name as a native function
+>>> 8b5caa16 s1 SELECT query(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a26bdac8 s1 SELECT test.query(1)
+# test.query(1) long(11) charset 63
+  = test.query(1)
+  2
+  rows 1
+  note 1585 This function 'query' has the same name as a native function
+>>> f0f7d496 s1 SELECT query (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 108c8c36 s1 DROP FUNCTION IF EXISTS query
+  ok 0
+>>> a113ef4e s1 CREATE FUNCTION quick(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'quick' has the same name as a native function
+>>> 3ff9276b s1 SELECT quick(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4de7bdb1 s1 SELECT test.quick(1)
+# test.quick(1) long(11) charset 63
+  = test.quick(1)
+  2
+  rows 1
+  note 1585 This function 'quick' has the same name as a native function
+>>> 3e1f902d s1 SELECT quick (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ba4174d5 s1 DROP FUNCTION IF EXISTS quick
+  ok 0
+>>> 7ee6cb9b s1 CREATE FUNCTION read(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'read(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 7a0a5ebe s1 SELECT read(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'read(1)' at line 1
+>>> c1f2708c s1 SELECT test.read(1)
+  error 1630 42000 FUNCTION test.read does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 486614ce s1 SELECT read (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'read (1)' at line 1
+>>> 987485f2 s1 DROP FUNCTION IF EXISTS read
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'read' at line 1
+>>> 27a9899e s1 CREATE FUNCTION rebuild(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'rebuild' has the same name as a native function
+>>> 7dd32ba3 s1 SELECT rebuild(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7f2ff691 s1 SELECT test.rebuild(1)
+# test.rebuild(1) long(11) charset 63
+  = test.rebuild(1)
+  2
+  rows 1
+  note 1585 This function 'rebuild' has the same name as a native function
+>>> ab68ed35 s1 SELECT rebuild (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ee947f75 s1 DROP FUNCTION IF EXISTS rebuild
+  ok 0
+>>> da63e58b s1 CREATE FUNCTION recover(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'recover' has the same name as a native function
+>>> 6997f636 s1 SELECT recover(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d6b3f360 s1 SELECT test.recover(1)
+# test.recover(1) long(11) charset 63
+  = test.recover(1)
+  2
+  rows 1
+  note 1585 This function 'recover' has the same name as a native function
+>>> 77731136 s1 SELECT recover (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1b93089e s1 DROP FUNCTION IF EXISTS recover
+  ok 0
+>>> 9c4cbeaf s1 CREATE FUNCTION redo(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+>>> 6e2acdf2 s1 SELECT redo(1)
+# redo(1) long(11) charset 63
+  = redo(1)
+  2
+  rows 1
+>>> 139c954c s1 SELECT test.redo(1)
+# test.redo(1) long(11) charset 63
+  = test.redo(1)
+  2
+  rows 1
+>>> 490574aa s1 SELECT redo (1)
+# redo (1) long(11) charset 63
+  = redo (1)
+  2
+  rows 1
+>>> 7c473c32 s1 DROP FUNCTION IF EXISTS redo
+  ok 0
+>>> 5432adac s1 CREATE FUNCTION reload(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'reload' has the same name as a native function
+>>> 748231a5 s1 SELECT reload(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 170b3e27 s1 SELECT test.reload(1)
+# test.reload(1) long(11) charset 63
+  = test.reload(1)
+  2
+  rows 1
+  note 1585 This function 'reload' has the same name as a native function
+>>> a1e1eafb s1 SELECT reload (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8f8203b7 s1 DROP FUNCTION IF EXISTS reload
+  ok 0
+>>> 0393ce7f s1 CREATE FUNCTION remove(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'remove' has the same name as a native function
+>>> da1fa112 s1 SELECT remove(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7eae34b0 s1 SELECT test.remove(1)
+# test.remove(1) long(11) charset 63
+  = test.remove(1)
+  2
+  rows 1
+  note 1585 This function 'remove' has the same name as a native function
+>>> 5005834a s1 SELECT remove (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> dfca6b6e s1 DROP FUNCTION IF EXISTS remove
+  ok 0
+>>> a24795cc s1 CREATE FUNCTION repair(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'repair' has the same name as a native function
+>>> 4c0eb43d s1 SELECT repair(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 931e60df s1 SELECT test.repair(1)
+# test.repair(1) long(11) charset 63
+  = test.repair(1)
+  2
+  rows 1
+  note 1585 This function 'repair' has the same name as a native function
+>>> 6030f8e3 s1 SELECT repair (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ef0ad95f s1 DROP FUNCTION IF EXISTS repair
+  ok 0
+>>> 882d5b83 s1 CREATE FUNCTION replica(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'replica' has the same name as a native function
+>>> a3e5847e s1 SELECT replica(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4750a5c4 s1 SELECT test.replica(1)
+# test.replica(1) long(11) charset 63
+  = test.replica(1)
+  2
+  rows 1
+  note 1585 This function 'replica' has the same name as a native function
+>>> ec62820e s1 SELECT replica (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c5f5ea5a s1 DROP FUNCTION IF EXISTS replica
+  ok 0
+>>> 8e395676 s1 CREATE FUNCTION reset(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'reset' has the same name as a native function
+>>> d5a3eba3 s1 SELECT reset(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c919f7a1 s1 SELECT test.reset(1)
+# test.reset(1) long(11) charset 63
+  = test.reset(1)
+  2
+  rows 1
+  note 1585 This function 'reset' has the same name as a native function
+>>> e9072d35 s1 SELECT reset (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 24d908e5 s1 DROP FUNCTION IF EXISTS reset
+  ok 0
+>>> a65e28eb s1 CREATE FUNCTION resource(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'resource' has the same name as a native function
+>>> 481f225e s1 SELECT resource(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 252dacbc s1 SELECT test.resource(1)
+# test.resource(1) long(11) charset 63
+  = test.resource(1)
+  2
+  rows 1
+  note 1585 This function 'resource' has the same name as a native function
+>>> fcf61c6e s1 SELECT resource (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 665aba82 s1 DROP FUNCTION IF EXISTS resource
+  ok 0
+>>> ef598cb9 s1 CREATE FUNCTION restore(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'restore' has the same name as a native function
+>>> a8281e70 s1 SELECT restore(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9f2ec166 s1 SELECT test.restore(1)
+# test.restore(1) long(11) charset 63
+  = test.restore(1)
+  2
+  rows 1
+  note 1585 This function 'restore' has the same name as a native function
+>>> 1c02ab34 s1 SELECT restore (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 892f2400 s1 DROP FUNCTION IF EXISTS restore
+  ok 0
+>>> 9d1c3a3a s1 CREATE FUNCTION resume(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'resume' has the same name as a native function
+>>> ceca515f s1 SELECT resume(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 949ac3a9 s1 SELECT test.resume(1)
+# test.resume(1) long(11) charset 63
+  = test.resume(1)
+  2
+  rows 1
+  note 1585 This function 'resume' has the same name as a native function
+>>> ad8835f9 s1 SELECT resume (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0e5873fd s1 DROP FUNCTION IF EXISTS resume
+  ok 0
+>>> 81577ecd s1 CREATE FUNCTION return(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'return(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 7db4a904 s1 SELECT return(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'return(1)' at line 1
+>>> 4a521c62 s1 SELECT test.return(1)
+  error 1630 42000 FUNCTION test.return does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 65d8b2b0 s1 SELECT return (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'return (1)' at line 1
+>>> 5df0b5d4 s1 DROP FUNCTION IF EXISTS return
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'return' at line 1
+>>> 00f4b3dd s1 CREATE FUNCTION reverse(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'reverse' has the same name as a native function
+>>> 8abe502c s1 SELECT reverse(1)
+# reverse(1) var_string(8,31) charset 255
+  = reverse(1)
+  1
+  rows 1
+>>> 84e43372 s1 SELECT test.reverse(1)
+# test.reverse(1) long(11) charset 63
+  = test.reverse(1)
+  2
+  rows 1
+  note 1585 This function 'reverse' has the same name as a native function
+>>> b1f36168 s1 SELECT reverse (1)
+# reverse (1) var_string(8,31) charset 255
+  = reverse (1)
+  1
+  rows 1
+>>> bbdbafc4 s1 DROP FUNCTION IF EXISTS reverse
+  ok 0
+>>> 53c97797 s1 CREATE FUNCTION role(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'role' has the same name as a native function
+>>> bb3dbc7a s1 SELECT role(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fe45e894 s1 SELECT test.role(1)
+# test.role(1) long(11) charset 63
+  = test.role(1)
+  2
+  rows 1
+  note 1585 This function 'role' has the same name as a native function
+>>> 11f33002 s1 SELECT role (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> bdc32d2a s1 DROP FUNCTION IF EXISTS role
+  ok 0
+>>> 7742a49b s1 CREATE FUNCTION rollback(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'rollback' has the same name as a native function
+>>> 6e7f5f36 s1 SELECT rollback(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> cc8984fc s1 SELECT test.rollback(1)
+# test.rollback(1) long(11) charset 63
+  = test.rollback(1)
+  2
+  rows 1
+  note 1585 This function 'rollback' has the same name as a native function
+>>> 2fbd5c36 s1 SELECT rollback (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 96286122 s1 DROP FUNCTION IF EXISTS rollback
+  ok 0
+>>> 760e6d16 s1 CREATE FUNCTION rotate(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'rotate' has the same name as a native function
+>>> 7c6f5b03 s1 SELECT rotate(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 67261aa5 s1 SELECT test.rotate(1)
+# test.rotate(1) long(11) charset 63
+  = test.rotate(1)
+  2
+  rows 1
+  note 1585 This function 'rotate' has the same name as a native function
+>>> fccf5695 s1 SELECT rotate (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 48590241 s1 DROP FUNCTION IF EXISTS rotate
+  ok 0
+>>> fadcbf2b s1 CREATE FUNCTION row(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'row(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 3d11b416 s1 SELECT row(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> 48464c48 s1 SELECT test.row(1)
+  error 1630 42000 FUNCTION test.row does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> b0f69296 s1 SELECT row (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> c8d877f6 s1 DROP FUNCTION IF EXISTS row
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'row' at line 1
+>>> 70baaa8c s1 CREATE FUNCTION rows(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'rows(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 378267c5 s1 SELECT rows(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'rows(1)' at line 1
+>>> f90cc3b7 s1 SELECT test.rows(1)
+  error 1630 42000 FUNCTION test.rows does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> d870d79b s1 SELECT rows (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'rows (1)' at line 1
+>>> 8b002847 s1 DROP FUNCTION IF EXISTS rows
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'rows' at line 1
+>>> d2186b31 s1 CREATE FUNCTION rtree(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'rtree' has the same name as a native function
+>>> e54f3220 s1 SELECT rtree(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7afca506 s1 SELECT test.rtree(1)
+# test.rtree(1) long(11) charset 63
+  = test.rtree(1)
+  2
+  rows 1
+  note 1585 This function 'rtree' has the same name as a native function
+>>> cb552544 s1 SELECT rtree (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9eca9ac0 s1 DROP FUNCTION IF EXISTS rtree
+  ok 0
+>>> c1b25c20 s1 CREATE FUNCTION savepoint(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'savepoint' has the same name as a native function
+>>> 21585f51 s1 SELECT savepoint(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> aa9c2ca7 s1 SELECT test.savepoint(1)
+# test.savepoint(1) long(11) charset 63
+  = test.savepoint(1)
+  2
+  rows 1
+  note 1585 This function 'savepoint' has the same name as a native function
+>>> 2195db8f s1 SELECT savepoint (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 02a55b37 s1 DROP FUNCTION IF EXISTS savepoint
+  ok 0
+>>> 6a140be4 s1 CREATE FUNCTION schedule(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'schedule' has the same name as a native function
+>>> dc4e0025 s1 SELECT schedule(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e13dba27 s1 SELECT test.schedule(1)
+# test.schedule(1) long(11) charset 63
+  = test.schedule(1)
+  2
+  rows 1
+  note 1585 This function 'schedule' has the same name as a native function
+>>> 87b7fe7b s1 SELECT schedule (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a583d957 s1 DROP FUNCTION IF EXISTS schedule
+  ok 0
+>>> 44c35fd3 s1 CREATE FUNCTION second(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'second' has the same name as a native function
+>>> 9a6ae786 s1 SELECT second(1)
+# second(1) longlong(3) charset 63 binary
+  = second(1)
+  1
+  rows 1
+>>> c47dcd28 s1 SELECT test.second(1)
+# test.second(1) long(11) charset 63
+  = test.second(1)
+  2
+  rows 1
+  note 1585 This function 'second' has the same name as a native function
+>>> e6488c66 s1 SELECT second (1)
+# second (1) longlong(3) charset 63 binary
+  = second (1)
+  1
+  rows 1
+>>> 0b380056 s1 DROP FUNCTION IF EXISTS second
+  ok 0
+>>> c1874aad s1 CREATE FUNCTION security(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'security' has the same name as a native function
+>>> 1e51a11c s1 SELECT security(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> abe24b32 s1 SELECT test.security(1)
+# test.security(1) long(11) charset 63
+  = test.security(1)
+  2
+  rows 1
+  note 1585 This function 'security' has the same name as a native function
+>>> d49cadb8 s1 SELECT security (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d5e61744 s1 DROP FUNCTION IF EXISTS security
+  ok 0
+>>> c862295b s1 CREATE FUNCTION serial(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'serial' has the same name as a native function
+>>> e77cdfee s1 SELECT serial(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9d1650a0 s1 SELECT test.serial(1)
+# test.serial(1) long(11) charset 63
+  = test.serial(1)
+  2
+  rows 1
+  note 1585 This function 'serial' has the same name as a native function
+>>> d219d0de s1 SELECT serial (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 27b8559e s1 DROP FUNCTION IF EXISTS serial
+  ok 0
+>>> 35f71ff2 s1 CREATE FUNCTION server(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'server' has the same name as a native function
+>>> 4158c06f s1 SELECT server(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9f615751 s1 SELECT test.server(1)
+# test.server(1) long(11) charset 63
+  = test.server(1)
+  2
+  rows 1
+  note 1585 This function 'server' has the same name as a native function
+>>> 79a05029 s1 SELECT server (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 18c73495 s1 DROP FUNCTION IF EXISTS server
+  ok 0
+>>> fe5036c3 s1 CREATE FUNCTION session(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'session' has the same name as a native function
+>>> 827418f6 s1 SELECT session(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 57522b50 s1 SELECT test.session(1)
+# test.session(1) long(11) charset 63
+  = test.session(1)
+  2
+  rows 1
+  note 1585 This function 'session' has the same name as a native function
+>>> 59fdc576 s1 SELECT session (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4f75080e s1 DROP FUNCTION IF EXISTS session
+  ok 0
+>>> 4a9f74b2 s1 CREATE FUNCTION share(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'share' has the same name as a native function
+>>> b0e49777 s1 SELECT share(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d1c157ad s1 SELECT test.share(1)
+# test.share(1) long(11) charset 63
+  = test.share(1)
+  2
+  rows 1
+  note 1585 This function 'share' has the same name as a native function
+>>> bfd792a1 s1 SELECT share (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 852cc0b9 s1 DROP FUNCTION IF EXISTS share
+  ok 0
+>>> 6affc31f s1 CREATE FUNCTION signed(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'signed' has the same name as a native function
+>>> d252f7ba s1 SELECT signed(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> bcfc3a88 s1 SELECT test.signed(1)
+# test.signed(1) long(11) charset 63
+  = test.signed(1)
+  2
+  rows 1
+  note 1585 This function 'signed' has the same name as a native function
+>>> a85f75c2 s1 SELECT signed (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f7f210f6 s1 DROP FUNCTION IF EXISTS signed
+  ok 0
+>>> dc345f81 s1 CREATE FUNCTION simple(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'simple' has the same name as a native function
+>>> 5f785d78 s1 SELECT simple(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> cad0fa8e s1 SELECT test.simple(1)
+# test.simple(1) long(11) charset 63
+  = test.simple(1)
+  2
+  rows 1
+  note 1585 This function 'simple' has the same name as a native function
+>>> fdad870c s1 SELECT simple (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 499d4c78 s1 DROP FUNCTION IF EXISTS simple
+  ok 0
+>>> b065394b s1 CREATE FUNCTION snapshot(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'snapshot' has the same name as a native function
+>>> 8bd2d466 s1 SELECT snapshot(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> da2dbbf8 s1 SELECT test.snapshot(1)
+# test.snapshot(1) long(11) charset 63
+  = test.snapshot(1)
+  2
+  rows 1
+  note 1585 This function 'snapshot' has the same name as a native function
+>>> 97993846 s1 SELECT snapshot (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 7d8659c6 s1 DROP FUNCTION IF EXISTS snapshot
+  ok 0
+>>> 2c4f22c0 s1 CREATE FUNCTION soname(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'soname' has the same name as a native function
+>>> b5676c41 s1 SELECT soname(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fba65abf s1 SELECT test.soname(1)
+# test.soname(1) long(11) charset 63
+  = test.soname(1)
+  2
+  rows 1
+  note 1585 This function 'soname' has the same name as a native function
+>>> f4f8095f s1 SELECT soname (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 67b917ff s1 DROP FUNCTION IF EXISTS soname
+  ok 0
+>>> eb01ba1b s1 CREATE FUNCTION sounds(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'sounds' has the same name as a native function
+>>> 7133b15e s1 SELECT sounds(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 547ee1e8 s1 SELECT test.sounds(1)
+# test.sounds(1) long(11) charset 63
+  = test.sounds(1)
+  2
+  rows 1
+  note 1585 This function 'sounds' has the same name as a native function
+>>> a853396e s1 SELECT sounds (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d847e196 s1 DROP FUNCTION IF EXISTS sounds
+  ok 0
+>>> 72efdb3c s1 CREATE FUNCTION source(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'source' has the same name as a native function
+>>> 65ddc38d s1 SELECT source(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ce4824ff s1 SELECT test.source(1)
+# test.source(1) long(11) charset 63
+  = test.source(1)
+  2
+  rows 1
+  note 1585 This function 'source' has the same name as a native function
+>>> e689d413 s1 SELECT source (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e7fa7b7f s1 DROP FUNCTION IF EXISTS source
+  ok 0
+>>> 45951bf0 s1 CREATE FUNCTION stacked(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'stacked' has the same name as a native function
+>>> e19402b1 s1 SELECT stacked(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ec63135b s1 SELECT test.stacked(1)
+# test.stacked(1) long(11) charset 63
+  = test.stacked(1)
+  2
+  rows 1
+  note 1585 This function 'stacked' has the same name as a native function
+>>> 20b6e2ef s1 SELECT stacked (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2cbeb9b3 s1 DROP FUNCTION IF EXISTS stacked
+  ok 0
+>>> a91415e3 s1 CREATE FUNCTION start(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'start' has the same name as a native function
+>>> 251ceb2e s1 SELECT start(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f16d708c s1 SELECT test.start(1)
+# test.start(1) long(11) charset 63
+  = test.start(1)
+  2
+  rows 1
+  note 1585 This function 'start' has the same name as a native function
+>>> 150b869e s1 SELECT start (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8ec2c1f2 s1 DROP FUNCTION IF EXISTS start
+  ok 0
+>>> aff67ff4 s1 CREATE FUNCTION starts(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'starts' has the same name as a native function
+>>> 68db03ed s1 SELECT starts(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c96ddf53 s1 SELECT test.starts(1)
+# test.starts(1) long(11) charset 63
+  = test.starts(1)
+  2
+  rows 1
+  note 1585 This function 'starts' has the same name as a native function
+>>> 5018e3f3 s1 SELECT starts (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8b19c81b s1 DROP FUNCTION IF EXISTS starts
+  ok 0
+>>> a549dd7f s1 CREATE FUNCTION stop(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'stop' has the same name as a native function
+>>> 26f27f5a s1 SELECT stop(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 02fa9d8c s1 SELECT test.stop(1)
+# test.stop(1) long(11) charset 63
+  = test.stop(1)
+  2
+  rows 1
+  note 1585 This function 'stop' has the same name as a native function
+>>> 7746d662 s1 SELECT stop (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5984d7b2 s1 DROP FUNCTION IF EXISTS stop
+  ok 0
+>>> 72401288 s1 CREATE FUNCTION storage(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'storage' has the same name as a native function
+>>> 053d0ef1 s1 SELECT storage(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ebff0247 s1 SELECT test.storage(1)
+# test.storage(1) long(11) charset 63
+  = test.storage(1)
+  2
+  rows 1
+  note 1585 This function 'storage' has the same name as a native function
+>>> 83d52baf s1 SELECT storage (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 618f40b7 s1 DROP FUNCTION IF EXISTS storage
+  ok 0
+>>> 5b05d6a0 s1 CREATE FUNCTION string(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'string' has the same name as a native function
+>>> 06eb17a9 s1 SELECT string(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5409ee03 s1 SELECT test.string(1)
+# test.string(1) long(11) charset 63
+  = test.string(1)
+  2
+  rows 1
+  note 1585 This function 'string' has the same name as a native function
+>>> 5ab56637 s1 SELECT string (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 22c1d14b s1 DROP FUNCTION IF EXISTS string
+  ok 0
+>>> 82fb335f s1 CREATE FUNCTION subject(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'subject' has the same name as a native function
+>>> 1778b0ba s1 SELECT subject(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2b322240 s1 SELECT test.subject(1)
+# test.subject(1) long(11) charset 63
+  = test.subject(1)
+  2
+  rows 1
+  note 1585 This function 'subject' has the same name as a native function
+>>> 82c1b0c2 s1 SELECT subject (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a566bafe s1 DROP FUNCTION IF EXISTS subject
+  ok 0
+>>> 5fa5a9d2 s1 CREATE FUNCTION super(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'super' has the same name as a native function
+>>> 172a6baf s1 SELECT super(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> b7fe0df5 s1 SELECT test.super(1)
+# test.super(1) long(11) charset 63
+  = test.super(1)
+  2
+  rows 1
+  note 1585 This function 'super' has the same name as a native function
+>>> 52b0e5e9 s1 SELECT super (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a318ead1 s1 DROP FUNCTION IF EXISTS super
+  ok 0
+>>> c4f9f3f3 s1 CREATE FUNCTION suspend(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'suspend' has the same name as a native function
+>>> 683daa4e s1 SELECT suspend(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 275c44e8 s1 SELECT test.suspend(1)
+# test.suspend(1) long(11) charset 63
+  = test.suspend(1)
+  2
+  rows 1
+  note 1585 This function 'suspend' has the same name as a native function
+>>> 62d673be s1 SELECT suspend (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 809ad816 s1 DROP FUNCTION IF EXISTS suspend
+  ok 0
+>>> c02d90e7 s1 CREATE FUNCTION swaps(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'swaps' has the same name as a native function
+>>> 528c7272 s1 SELECT swaps(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 656bc034 s1 SELECT test.swaps(1)
+# test.swaps(1) long(11) charset 63
+  = test.swaps(1)
+  2
+  rows 1
+  note 1585 This function 'swaps' has the same name as a native function
+>>> 4ebb6a2a s1 SELECT swaps (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 74ccbe4a s1 DROP FUNCTION IF EXISTS swaps
+  ok 0
+>>> b2e837df s1 CREATE FUNCTION switches(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'switches' has the same name as a native function
+>>> a16f2872 s1 SELECT switches(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fe54eeec s1 SELECT test.switches(1)
+# test.switches(1) long(11) charset 63
+  = test.switches(1)
+  2
+  rows 1
+  note 1585 This function 'switches' has the same name as a native function
+>>> 7d9fec2a s1 SELECT switches (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 045daf32 s1 DROP FUNCTION IF EXISTS switches
+  ok 0
+>>> 3a4a7828 s1 CREATE FUNCTION system(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'system(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 3079d571 s1 SELECT system(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'system(1)' at line 1
+>>> c2766d13 s1 SELECT test.system(1)
+  error 1630 42000 FUNCTION test.system does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 1481a72f s1 SELECT system (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'system (1)' at line 1
+>>> 889b6c3b s1 DROP FUNCTION IF EXISTS system
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'system' at line 1
+>>> 70b6624c s1 CREATE FUNCTION tables(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'tables' has the same name as a native function
+>>> 951abcfd s1 SELECT tables(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 0ae8c7ff s1 SELECT test.tables(1)
+# test.tables(1) long(11) charset 63
+  = test.tables(1)
+  2
+  rows 1
+  note 1585 This function 'tables' has the same name as a native function
+>>> 1e22bf23 s1 SELECT tables (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c1d5999f s1 DROP FUNCTION IF EXISTS tables
+  ok 0
+>>> 9ed0941e s1 CREATE FUNCTION temporary(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'temporary' has the same name as a native function
+>>> 68357333 s1 SELECT temporary(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> d4a0194d s1 SELECT test.temporary(1)
+# test.temporary(1) long(11) charset 63
+  = test.temporary(1)
+  2
+  rows 1
+  note 1585 This function 'temporary' has the same name as a native function
+>>> c0e17aa5 s1 SELECT temporary (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6501baf9 s1 DROP FUNCTION IF EXISTS temporary
+  ok 0
+>>> 6e37cb9e s1 CREATE FUNCTION text(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'text' has the same name as a native function
+>>> c74dcd93 s1 SELECT text(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> c543a1ed s1 SELECT test.text(1)
+# test.text(1) long(11) charset 63
+  = test.text(1)
+  2
+  rows 1
+  note 1585 This function 'text' has the same name as a native function
+>>> d1bbb405 s1 SELECT text (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5180ce39 s1 DROP FUNCTION IF EXISTS text
+  ok 0
+>>> d97b7172 s1 CREATE FUNCTION than(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'than' has the same name as a native function
+>>> 060970f7 s1 SELECT than(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2012ac4d s1 SELECT test.than(1)
+# test.than(1) long(11) charset 63
+  = test.than(1)
+  2
+  rows 1
+  note 1585 This function 'than' has the same name as a native function
+>>> 48d9f721 s1 SELECT than (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 161933d9 s1 DROP FUNCTION IF EXISTS than
+  ok 0
+>>> 4a085070 s1 CREATE FUNCTION time(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'time' has the same name as a native function
+>>> 8fd70129 s1 SELECT time(1)
+# time(1) time(10) charset 63 binary
+  = time(1)
+  00:00:01
+  rows 1
+>>> 45250cbb s1 SELECT test.time(1)
+# test.time(1) long(11) charset 63
+  = test.time(1)
+  2
+  rows 1
+  note 1585 This function 'time' has the same name as a native function
+>>> 6615fab7 s1 SELECT time (1)
+# time (1) time(10) charset 63 binary
+  = time (1)
+  00:00:01
+  rows 1
+>>> ee82ca53 s1 DROP FUNCTION IF EXISTS time
+  ok 0
+>>> 61ba6ab7 s1 CREATE FUNCTION timestamp(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'timestamp' has the same name as a native function
+>>> 89b5fba2 s1 SELECT timestamp(1)
+# timestamp(1) datetime(19) charset 63 binary
+  = timestamp(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> b1f93cfc s1 SELECT test.timestamp(1)
+# test.timestamp(1) long(11) charset 63
+  = test.timestamp(1)
+  2
+  rows 1
+  note 1585 This function 'timestamp' has the same name as a native function
+>>> 34aa12ba s1 SELECT timestamp (1)
+# timestamp (1) datetime(19) charset 63 binary
+  = timestamp (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 104f2662 s1 DROP FUNCTION IF EXISTS timestamp
+  ok 0
+>>> fb02583f s1 CREATE FUNCTION transaction(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'transaction' has the same name as a native function
+>>> bf13da7a s1 SELECT transaction(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 18f15ec8 s1 SELECT test.transaction(1)
+# test.transaction(1) long(11) charset 63
+  = test.transaction(1)
+  2
+  rows 1
+  note 1585 This function 'transaction' has the same name as a native function
+>>> 1c046a02 s1 SELECT transaction (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e230f6b6 s1 DROP FUNCTION IF EXISTS transaction
+  ok 0
+>>> 38a57481 s1 CREATE FUNCTION truncate(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'truncate' has the same name as a native function
+>>> a5d7de78 s1 SELECT truncate(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> cba5f5de s1 SELECT test.truncate(1)
+# test.truncate(1) long(11) charset 63
+  = test.truncate(1)
+  2
+  rows 1
+  note 1585 This function 'truncate' has the same name as a native function
+>>> c6059a0c s1 SELECT truncate (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> 4148c808 s1 DROP FUNCTION IF EXISTS truncate
+  ok 0
+>>> 12b724ef s1 CREATE FUNCTION type(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'type' has the same name as a native function
+>>> 9f8bdfba s1 SELECT type(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 8a1e0754 s1 SELECT test.type(1)
+# test.type(1) long(11) charset 63
+  = test.type(1)
+  2
+  rows 1
+  note 1585 This function 'type' has the same name as a native function
+>>> b8f4adc2 s1 SELECT type (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> fbc3d5aa s1 DROP FUNCTION IF EXISTS type
+  ok 0
+>>> 1bfc7fe1 s1 CREATE FUNCTION unknown(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'unknown' has the same name as a native function
+>>> 31a823f8 s1 SELECT unknown(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 910f772e s1 SELECT test.unknown(1)
+# test.unknown(1) long(11) charset 63
+  = test.unknown(1)
+  2
+  rows 1
+  note 1585 This function 'unknown' has the same name as a native function
+>>> 5ee3028c s1 SELECT unknown (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 492a7df8 s1 DROP FUNCTION IF EXISTS unknown
+  ok 0
+>>> 95bcd76f s1 CREATE FUNCTION until(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'until' has the same name as a native function
+>>> 8d277452 s1 SELECT until(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 5eb4ff5c s1 SELECT test.until(1)
+# test.until(1) long(11) charset 63
+  = test.until(1)
+  2
+  rows 1
+  note 1585 This function 'until' has the same name as a native function
+>>> 6557110a s1 SELECT until (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2d325502 s1 DROP FUNCTION IF EXISTS until
+  ok 0
+>>> a5749133 s1 CREATE FUNCTION upgrade(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'upgrade' has the same name as a native function
+>>> 326432ee s1 SELECT upgrade(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> f5a6320c s1 SELECT test.upgrade(1)
+# test.upgrade(1) long(11) charset 63
+  = test.upgrade(1)
+  2
+  rows 1
+  note 1585 This function 'upgrade' has the same name as a native function
+>>> bc4179de s1 SELECT upgrade (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 470f2e92 s1 DROP FUNCTION IF EXISTS upgrade
+  ok 0
+>>> 11cc792a s1 CREATE FUNCTION use(x INT) RETURNS INT NO SQL RETURN x + 1
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'use(x INT) RETURNS INT NO SQL RETURN x + 1' at line 1
+>>> 4521d287 s1 SELECT use(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'use(1)' at line 1
+>>> 35147d21 s1 SELECT test.use(1)
+  error 1630 42000 FUNCTION test.use does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> a80d5f91 s1 SELECT use (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'use (1)' at line 1
+>>> afb98a05 s1 DROP FUNCTION IF EXISTS use
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'use' at line 1
+>>> dacb2b5a s1 CREATE FUNCTION user(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'user' has the same name as a native function
+>>> e4da7eef s1 SELECT user(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '1)' at line 1
+>>> f8af4a41 s1 SELECT test.user(1)
+# test.user(1) long(11) charset 63
+  = test.user(1)
+  2
+  rows 1
+  note 1585 This function 'user' has the same name as a native function
+>>> 5edf33a9 s1 SELECT user (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '1)' at line 1
+>>> 49666865 s1 DROP FUNCTION IF EXISTS user
+  ok 0
+>>> dc5ac01a s1 CREATE FUNCTION validation(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'validation' has the same name as a native function
+>>> 9175270f s1 SELECT validation(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ffb8b4c5 s1 SELECT test.validation(1)
+# test.validation(1) long(11) charset 63
+  = test.validation(1)
+  2
+  rows 1
+  note 1585 This function 'validation' has the same name as a native function
+>>> c9fa2449 s1 SELECT validation (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> b914fb81 s1 DROP FUNCTION IF EXISTS validation
+  ok 0
+>>> ef1ca2d0 s1 CREATE FUNCTION variables(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'variables' has the same name as a native function
+>>> f3591d91 s1 SELECT variables(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 2fed366f s1 SELECT test.variables(1)
+# test.variables(1) long(11) charset 63
+  = test.variables(1)
+  2
+  rows 1
+  note 1585 This function 'variables' has the same name as a native function
+>>> f8c15a4f s1 SELECT variables (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 1554b94f s1 DROP FUNCTION IF EXISTS variables
+  ok 0
+>>> c4fb03e8 s1 CREATE FUNCTION view(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'view' has the same name as a native function
+>>> 99a3f1f1 s1 SELECT view(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 6b6e1ec3 s1 SELECT test.view(1)
+# test.view(1) long(11) charset 63
+  = test.view(1)
+  2
+  rows 1
+  note 1585 This function 'view' has the same name as a native function
+>>> 21cc84af s1 SELECT view (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ef0cb6eb s1 DROP FUNCTION IF EXISTS view
+  ok 0
+>>> cdd6e158 s1 CREATE FUNCTION wait(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'wait' has the same name as a native function
+>>> e5cffa39 s1 SELECT wait(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 4ef4a827 s1 SELECT test.wait(1)
+# test.wait(1) long(11) charset 63
+  = test.wait(1)
+  2
+  rows 1
+  note 1585 This function 'wait' has the same name as a native function
+>>> 87c668e7 s1 SELECT wait (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> ef463497 s1 DROP FUNCTION IF EXISTS wait
+  ok 0
+>>> 07d73eb4 s1 CREATE FUNCTION warnings(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'warnings' has the same name as a native function
+>>> a29d619d s1 SELECT warnings(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> a71ec637 s1 SELECT test.warnings(1)
+# test.warnings(1) long(11) charset 63
+  = test.warnings(1)
+  2
+  rows 1
+  note 1585 This function 'warnings' has the same name as a native function
+>>> a452f2c3 s1 SELECT warnings (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9703e0c7 s1 DROP FUNCTION IF EXISTS warnings
+  ok 0
+>>> bc2bf1b3 s1 CREATE FUNCTION week(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'week' has the same name as a native function
+>>> 5575852e s1 SELECT week(1)
+# week(1) longlong(3) charset 63 binary
+  = week(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 3fe21f48 s1 SELECT test.week(1)
+# test.week(1) long(11) charset 63
+  = test.week(1)
+  2
+  rows 1
+  note 1585 This function 'week' has the same name as a native function
+>>> 3085f49e s1 SELECT week (1)
+# week (1) longlong(3) charset 63 binary
+  = week (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> b46d4eb6 s1 DROP FUNCTION IF EXISTS week
+  ok 0
+>>> 08efafe4 s1 CREATE FUNCTION work(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'work' has the same name as a native function
+>>> 4e3b101d s1 SELECT work(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> eb5e50e7 s1 SELECT test.work(1)
+# test.work(1) long(11) charset 63
+  = test.work(1)
+  2
+  rows 1
+  note 1585 This function 'work' has the same name as a native function
+>>> 4d8ca643 s1 SELECT work (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 90c2ab57 s1 DROP FUNCTION IF EXISTS work
+  ok 0
+>>> 4dc9b072 s1 CREATE FUNCTION wrapper(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'wrapper' has the same name as a native function
+>>> fec76b3f s1 SELECT wrapper(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e26b3081 s1 SELECT test.wrapper(1)
+# test.wrapper(1) long(11) charset 63
+  = test.wrapper(1)
+  2
+  rows 1
+  note 1585 This function 'wrapper' has the same name as a native function
+>>> 57bb21d9 s1 SELECT wrapper (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> b9e2c805 s1 DROP FUNCTION IF EXISTS wrapper
+  ok 0
+>>> 94177cac s1 CREATE FUNCTION xid(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'xid' has the same name as a native function
+>>> c22384d5 s1 SELECT xid(1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> 9aca843b s1 SELECT test.xid(1)
+# test.xid(1) long(11) charset 63
+  = test.xid(1)
+  2
+  rows 1
+  note 1585 This function 'xid' has the same name as a native function
+>>> 9fbb670b s1 SELECT xid (1)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '(1)' at line 1
+>>> e81030f3 s1 DROP FUNCTION IF EXISTS xid
+  ok 0
+>>> a021e3b0 s1 CREATE FUNCTION year(x INT) RETURNS INT NO SQL RETURN x + 1
+  ok 0
+  note 1585 This function 'year' has the same name as a native function
+>>> 30906299 s1 SELECT year(1)
+# year(1) year(4) charset 63 unsigned binary
+  = year(1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> d3ba529f s1 SELECT test.year(1)
+# test.year(1) long(11) charset 63
+  = test.year(1)
+  2
+  rows 1
+  note 1585 This function 'year' has the same name as a native function
+>>> dd0423c7 s1 SELECT year (1)
+# year (1) year(4) charset 63 unsigned binary
+  = year (1)
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '1'
+>>> 6dc23e7f s1 DROP FUNCTION IF EXISTS year
+  ok 0
