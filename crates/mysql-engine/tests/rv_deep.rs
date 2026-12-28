@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::Server;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// A name, how it is prepared, what is asked, and whether it has to work.
 struct Case {
     name: String,

@@ -12,6 +12,7 @@ use crate::pace::{self, Goes, Hold, Pace};
 use crate::policy::{self, Target};
 use crate::queue::config::{Overflow, QueueConfig, QueueType, declared_type};
 use crate::queue::engine::QueueHost;
+use crate::queue::unopened;
 use crate::queue::letters::{Arrived, Handed};
 use crate::queue::{ConfirmTicket, ConnId, PublishResult, QueueCmd, QueueMeta, QueueRef};
 use crate::value::{FieldTable, FieldValue};
@@ -193,7 +194,7 @@ pub struct VHost {
     /// destination → sources bound to it (for cleanup when the destination goes away).
     reverse: Mutex<HashMap<Dest, HashSet<String>>>,
     /// Serialises topology changes (declares, deletes, binds) within the vhost.
-    topo: tokio::sync::Mutex<()>,
+    pub(crate) topo: tokio::sync::Mutex<()>,
     delayed: Mutex<HashMap<String, Arc<Delayed>>>,
     /// Exchange-level dedup caches (`x-message-deduplication` exchanges).
     dedup: Arc<Mutex<HashMap<String, DedupCache>>>,
@@ -327,6 +328,20 @@ fn describe_arg(v: Option<&FieldValue>) -> String {
     match v {
         None => "none".into(),
         Some(v) => format!("the value '{}'", v.to_json().to_string().trim_matches('"')),
+    }
+}
+
+/// The queue a row declares.
+pub(crate) fn meta_of(vhost: &str, row: &Value) -> QueueMeta {
+    QueueMeta {
+        name: row["name"].as_str().unwrap_or_default().into(),
+        vhost: vhost.into(),
+        durable: true,
+        auto_delete: row["auto_delete"].as_bool().unwrap_or(false),
+        exclusive_owner: None,
+        arguments: FieldTable::from_json(&row["arguments"]),
+        created_at: row["created_at"].as_i64().unwrap_or(0),
+        generation: meta::generation_of(row).into(),
     }
 }
 
@@ -525,6 +540,10 @@ impl VHost {
 
     fn host(&self) -> Arc<dyn QueueHost> {
         Arc::new(Host(self.me.clone()))
+    }
+
+    fn me(&self) -> Arc<VHost> {
+        self.me.upgrade().expect("in use")
     }
 
     pub fn touch(&self) {
@@ -758,25 +777,82 @@ impl VHost {
             exclusive_owner: d.exclusive_owner,
             arguments: d.args.clone(),
             created_at: crate::now_ms() as i64 / 1000,
+            generation: format!("{:016x}", crate::rand_u64()),
         };
-        let generation = format!("{:016x}", crate::rand_u64());
-        let q = self.start_queue(meta, &generation).await?;
+        let (kind, _) = self.declared(&meta)?;
         if d.durable && d.exclusive_owner.is_none() {
             let v = json!({
                 "name": name, "vhost": self.name, "durable": true, "auto_delete": d.auto_delete,
-                "arguments": d.args.to_json(), "type": q.kind.name(), "generation": generation,
-                "created_at": q.meta.created_at,
+                "arguments": d.args.to_json(), "type": kind.name(), "generation": meta.generation,
+                "created_at": meta.created_at,
             });
-            self.broker().meta.put(kind::QUEUE, &meta::key(&[&self.name, &name]), &v).await?;
+            // First its row, then its log: a queue has one of each, whichever node declares it.
+            let row = self.claim_queue(&name, &v).await?;
+            // One that's new here has none yet.
+            let mine = meta::generation_of(&row) == meta.generation;
+            let bindings = if mine { Vec::new() } else { self.broker().bindings_to(self, &name).await? };
+            unopened::open(&self.me(), meta_of(&self.name, &row), unopened::OPENS_WITHIN).await;
+            bindings.into_iter().for_each(|b| self.restore_binding(b));
+            let q = self.queue(&name).ok_or_else(|| AmqpError::internal(format!("queue '{name}' is gone")))?;
+            return self.redeclare(q, &d, None).await;
         }
+        let q = self.start_queue(meta).await?;
         self.queues.write().insert(name.clone(), q.clone());
         Ok(DeclareOk { queue: q, name, messages: 0, consumers: 0 })
     }
 
-    /// Start a queue actor (new, or recovered from the metadata store).
-    pub(crate) async fn start_queue(&self, meta: QueueMeta, generation: &str) -> Result<QueueRef> {
-        let (name, vh) = (meta.name.clone(), self.name.clone());
-        let kind = declared_type(&meta.arguments, &name, &vh, self.default_queue_type())?;
+    /// Write a new queue's row, unless it has one already. Returns the one it has.
+    async fn claim_queue(&self, name: &str, row: &Value) -> Result<Value> {
+        let (meta, key) = (&self.broker().meta, meta::key(&[&self.name, name]));
+        for _ in 0..10 {
+            let claimed = meta.cas(kind::QUEUE, &key, None, row).await;
+            if let Ok(Some(_)) = claimed {
+                return Ok(row.clone());
+            }
+            // It has one. Or it's written, and the answer got lost.
+            if let Some(there) = meta.get(kind::QUEUE, &key).await? {
+                return Ok(there);
+            }
+            claimed?;
+        }
+        Err(AmqpError::internal(format!("queue '{name}' in vhost '{}' is declared and deleted all the time", self.name)))
+    }
+
+    /// What kind of queue `meta` declares.
+    pub(crate) fn kind_of(&self, meta: &QueueMeta) -> Result<QueueType> {
+        declared_type(&meta.arguments, &meta.name, &self.name, self.default_queue_type())
+    }
+
+    /// `new` takes the place of the queue `old`, if that still has it, after `first`: whoever looks
+    /// the name up meanwhile waits. Whether it did.
+    pub(crate) fn replace_queue(&self, old: &Weak<crate::queue::QueueHandle>, new: &QueueRef, first: impl FnOnce()) -> bool {
+        let mut queues = self.queues.write();
+        let there = queues.get(&new.meta.name).is_some_and(|q| std::ptr::eq(Arc::as_ptr(q), old.as_ptr()));
+        if there {
+            first();
+            queues.insert(new.meta.name.clone(), new.clone());
+        }
+        there
+    }
+
+    /// `name` was started, and is gone: a cluster lets go of it too.
+    pub(crate) fn forget_placed(&self, name: &str) {
+        if self.queue(name).is_none()
+            && let Some(p) = self.broker().placement()
+        {
+            p.forget(&self.name, name);
+        }
+    }
+
+    /// The queue is gone, by its own doing.
+    pub(crate) fn removed(&self, name: &str) {
+        self.host().queue_removed(name);
+    }
+
+    /// What `meta` declares, if that can be.
+    fn declared(&self, meta: &QueueMeta) -> Result<(QueueType, QueueConfig)> {
+        let (name, vh) = (&meta.name, &self.name);
+        let kind = self.kind_of(meta)?;
         if kind != QueueType::Classic {
             let bad = if !meta.durable {
                 Some("non-durable")
@@ -791,10 +867,21 @@ impl VHost {
                 return Err(AmqpError::precondition(format!("invalid property '{b}' for queue '{name}' in vhost '{vh}'")));
             }
         }
-        let config = self.queue_config(kind, &meta.arguments, &name)?;
+        let config = self.queue_config(kind, &meta.arguments, name)?;
+        let durable = meta.durable && meta.exclusive_owner.is_none();
+        if kind != QueueType::Stream && config.partitions > 1 && (!durable || meta.auto_delete || config.expires.is_some()) {
+            return Err(AmqpError::precondition(format!("invalid property 'x-partitions' for queue '{name}' in vhost '{vh}': partitioned queues must be durable, not exclusive, not auto-delete and without x-expires")));
+        }
+        Ok((kind, config))
+    }
+
+    /// Start a queue actor (new, or recovered from the metadata store).
+    pub(crate) async fn start_queue(&self, meta: QueueMeta) -> Result<QueueRef> {
+        let name = meta.name.clone();
+        let (kind, config) = self.declared(&meta)?;
         let broker = self.broker();
         let durable = meta.durable && meta.exclusive_owner.is_none();
-        let log_key = format!("q/{}/{}/{}", self.name, name, generation);
+        let log_key = format!("q/{}/{}/{}", self.name, name, meta.generation);
         let partitions = if kind == QueueType::Stream { 1 } else { config.partitions.max(1) };
         let start = crate::cluster::QueueStart { meta, kind, config, log_key, durable, host: self.host(), partition: 0 };
         let placement = broker.placement();
@@ -804,10 +891,6 @@ impl VHost {
         };
         if partitions == 1 {
             return place(start).await;
-        }
-        let m = &start.meta;
-        if !durable || m.auto_delete || start.config.expires.is_some() {
-            return Err(AmqpError::precondition(format!("invalid property 'x-partitions' for queue '{name}' in vhost '{vh}': partitioned queues must be durable, not exclusive, not auto-delete and without x-expires")));
         }
         let mut parts = Vec::with_capacity(partitions as usize);
         for i in 0..partitions {
@@ -904,11 +987,25 @@ impl VHost {
         }
         if q.meta.durable && q.meta.exclusive_owner.is_none() {
             let broker = self.broker();
-            if let Err(e) = broker.meta.delete(kind::QUEUE, &meta::key(&[&self.name, &q.meta.name])).await {
+            if let Err(e) = self.delete_row(&q.meta).await {
                 warn!(queue = %q.meta.name, error = %e, "failed to delete queue metadata");
             }
             broker.on_queue_deleted(&self.name, &q.meta.name).await;
         }
+    }
+
+    /// Delete a queue's row, but not that of another queue declared under its name since.
+    async fn delete_row(&self, q: &QueueMeta) -> anyhow::Result<()> {
+        let (meta, key) = (&self.broker().meta, meta::key(&[&self.name, &q.name]));
+        while let Some((row, version)) = meta.get_versioned(kind::QUEUE, &key).await? {
+            if meta::generation_of(&row) != q.generation && !meta::same_queue(&meta.history(kind::QUEUE, &key).await?, &q.generation) {
+                break;
+            }
+            if meta.delete_at(kind::QUEUE, &key, version).await? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Delete the exclusive queues of a closed connection.
@@ -1199,7 +1296,11 @@ impl VHost {
         let msg = without_bcc(Arc::new(msg));
         let mut routed = 0;
         for name in names {
-            let Some(q) = self.queue(&name) else { continue };
+            let Some(q) = self.queue(&name) else {
+                // Gone since it was routed: a share of the ticket let go says no.
+                drop(confirm.as_ref().map(|c| c.share()));
+                continue;
+            };
             self.letters_first(&q, until).await;
             let ticket = confirm.as_ref().map(|c| c.share());
             if q.publish(msg.clone(), ticket).await.is_ok() {

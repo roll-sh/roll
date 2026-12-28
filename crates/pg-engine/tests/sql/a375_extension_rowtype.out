@@ -1,0 +1,250 @@
+> SET client_min_messages = warning
+-- SET
+
+> CREATE ROLE a375_row
+-- CREATE ROLE
+
+> CREATE ROLE a375_row2
+-- CREATE ROLE
+
+> CREATE SCHEMA a375r
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a375r TO a375_row, a375_row2
+-- GRANT
+
+> DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO a375_row, a375_row2', current_database()); END $$
+-- DO
+
+> SET ROLE a375_row
+-- SET
+
+> CREATE EXTENSION hstore SCHEMA a375r
+-- CREATE EXTENSION
+
+> CREATE TABLE a375r.t (a int)
+-- CREATE TABLE
+
+> INSERT INTO a375r.t VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE TABLE a375r.u (a int)
+-- CREATE TABLE
+
+> CREATE VIEW a375r.v AS SELECT 1 a
+-- CREATE VIEW
+
+> CREATE MATERIALIZED VIEW a375r.mv AS SELECT 1 a
+-- SELECT 1
+
+> CREATE FUNCTION a375r.members() RETURNS SETOF text LANGUAGE sql AS $$ SELECT pg_describe_object(d.classid, d.objid, 0) COLLATE "C" FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid WHERE d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e' AND e.extname = 'hstore' AND (d.classid = 'pg_class'::regclass OR d.classid = 'pg_type'::regclass AND d.objid::regtype::text !~ 'hstore') ORDER BY 1 $$
+-- CREATE FUNCTION
+
+> ALTER EXTENSION hstore ADD TYPE a375r.t
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore ADD TYPE a375r.v
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore ADD TYPE a375r.mv
+-- ALTER EXTENSION
+
+> SELECT * FROM a375r.members()
+members:text
+type a375r.mv
+type a375r.mv[]
+type a375r.t
+type a375r.t[]
+type a375r.v
+type a375r.v[]
+-- SELECT 6
+
+> CREATE TABLE a375r.w (a int)
+-- CREATE TABLE
+
+> ALTER TABLE a375r.t ADD b text
+-- ALTER TABLE
+
+> ALTER TABLE a375r.t RENAME TO t1
+-- ALTER TABLE
+
+> SELECT * FROM a375r.members()
+members:text
+type a375r.mv
+type a375r.mv[]
+type a375r.t1
+type a375r.t1[]
+type a375r.v
+type a375r.v[]
+-- SELECT 6
+
+> ALTER TABLE a375r.t1 RENAME TO t
+-- ALTER TABLE
+
+> ALTER EXTENSION hstore ADD TYPE a375r.t
+ERROR 55000: type a375r.t is already a member of extension "hstore"
+
+> ALTER EXTENSION hstore ADD TYPE a375r.t[]
+ERROR 55000: type a375r.t[] is already a member of extension "hstore"
+
+> ALTER EXTENSION hstore ADD TABLE a375r.t
+ERROR 55000: type a375r.t is already a member of extension "hstore"
+
+> ALTER EXTENSION hstore DROP TABLE a375r.t
+ERROR 55000: table a375r.t is not a member of extension "hstore"
+
+> DROP TABLE a375r.t
+ERROR 2BP01: cannot drop table a375r.t because other objects depend on it
+DETAIL: extension hstore depends on table a375r.t
+DETAIL: view a375r.v depends on extension hstore
+DETAIL: materialized view a375r.mv depends on extension hstore
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW a375r.v
+ERROR 2BP01: cannot drop view a375r.v because other objects depend on it
+DETAIL: extension hstore depends on view a375r.v
+DETAIL: table a375r.t depends on extension hstore
+DETAIL: materialized view a375r.mv depends on extension hstore
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP EXTENSION hstore
+ERROR 2BP01: cannot drop extension hstore because other objects depend on it
+DETAIL: table a375r.t depends on extension hstore
+DETAIL: view a375r.v depends on extension hstore
+DETAIL: materialized view a375r.mv depends on extension hstore
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> SELECT * FROM a375r.t
+a:int4 | b:text
+1 | NULL
+2 | NULL
+-- SELECT 2
+
+> ALTER EXTENSION hstore DROP TYPE a375r.v
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore DROP TYPE a375r.mv
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore DROP TYPE a375r.t
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore DROP TYPE a375r.t
+ERROR 55000: type a375r.t is not a member of extension "hstore"
+
+> SELECT * FROM a375r.members()
+members:text
+-- SELECT 0
+
+> ALTER EXTENSION hstore ADD TABLE a375r.u
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore ADD TYPE a375r.u
+ERROR 55000: type a375r.u is already a member of extension "hstore"
+
+> ALTER EXTENSION hstore DROP TABLE a375r.u
+-- ALTER EXTENSION
+
+> DROP VIEW a375r.v
+-- DROP VIEW
+
+> DROP EXTENSION hstore
+-- DROP EXTENSION
+
+> SELECT * FROM a375r.t
+a:int4 | b:text
+1 | NULL
+2 | NULL
+-- SELECT 2
+
+> CREATE EXTENSION hstore SCHEMA a375r
+-- CREATE EXTENSION
+
+> ALTER EXTENSION hstore ADD TYPE a375r.u
+-- ALTER EXTENSION
+
+> BEGIN
+-- BEGIN
+
+> DROP EXTENSION hstore CASCADE
+-- DROP EXTENSION
+
+> SELECT to_regclass('a375r.u'), to_regclass('a375r.t') IS NULL
+to_regclass:regclass | ?column?:bool
+NULL | f
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DROP TABLE a375r.u CASCADE
+-- DROP TABLE
+
+> SELECT count(*) FROM pg_extension WHERE extname = 'hstore'
+count:int8
+0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER EXTENSION hstore DROP TYPE a375r.u
+-- ALTER EXTENSION
+
+> CREATE FUNCTION a375r.f(a375r.t) RETURNS int LANGUAGE sql AS 'SELECT 1'
+-- CREATE FUNCTION
+
+> CREATE CAST (a375r.t AS int) WITH FUNCTION a375r.f(a375r.t)
+-- CREATE CAST
+
+> ALTER EXTENSION hstore ADD CAST (a375r.t AS int)
+-- ALTER EXTENSION
+
+> ALTER EXTENSION hstore DROP CAST (a375r.t AS int)
+-- ALTER EXTENSION
+
+> SET ROLE a375_row2
+-- SET
+
+> DROP CAST (a375r.t AS int)
+ERROR 42501: must be owner of type a375r.t or type integer
+
+> CREATE CAST (a375r.t AS bigint) WITH FUNCTION a375r.f(a375r.t)
+ERROR 42501: must be owner of type a375r.t or type bigint
+
+> CREATE EXTENSION citext SCHEMA a375r
+-- CREATE EXTENSION
+
+> ALTER EXTENSION citext ADD TYPE a375r.t
+ERROR 42501: must be owner of type a375r.t
+
+> ALTER EXTENSION citext ADD CAST (a375r.t AS int)
+ERROR 42501: must be owner of type a375r.t or type integer
+
+> SET ROLE a375_row
+-- SET
+
+> DROP CAST (a375r.t AS int)
+-- DROP CAST
+
+> RESET ROLE
+-- RESET
+
+> ALTER EXTENSION hstore ADD SCHEMA a375r
+ERROR 55000: cannot add schema "a375r" to extension "hstore" because the schema contains the extension
+
+> DROP EXTENSION hstore, citext
+-- DROP EXTENSION
+
+> DROP SCHEMA a375r CASCADE
+-- DROP SCHEMA
+
+> DROP OWNED BY a375_row, a375_row2
+-- DROP OWNED
+
+> DROP ROLE a375_row, a375_row2
+-- DROP ROLE
+

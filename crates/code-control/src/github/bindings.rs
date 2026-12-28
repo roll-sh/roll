@@ -289,7 +289,7 @@ pub fn migrate(code: &Code) -> Result<usize> {
 
 /// The owner `name` for someone who may read its repos (a member, or who manages it): 404 to
 /// anyone else, 401 anonymous.
-fn readable(code: &Code, caller: &Caller, name: &str) -> Result<crate::model::Owner> {
+pub(crate) fn readable(code: &Code, caller: &Caller, name: &str) -> Result<crate::model::Owner> {
     if *caller == Caller::Anonymous {
         return Err(Error::Unauthorized);
     }
@@ -331,7 +331,7 @@ fn may_move_for(code: &Code, by: &str) -> impl Fn(&str) -> bool {
 
 // ── routes ──
 
-fn manage_url(code: &Code, b: &Binding) -> Option<String> {
+pub(crate) fn manage_url(code: &Code, b: &Binding) -> Option<String> {
     let hub = code.github_hub()?;
     Some(match b.account_type.as_deref() {
         Some("Organization") => format!("{}/organizations/{}/settings/installations/{}", hub.config.web_base, b.account, b.installation_id),

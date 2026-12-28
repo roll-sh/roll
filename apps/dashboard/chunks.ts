@@ -16,7 +16,7 @@ import type { Plugin, Rolldown } from "vite";
 
 /** What one more request counts for, in bytes of code. */
 const A_FILE = 4 * 1024;
-/** How much each first load counts: one with a budget (weight-budget.json), what people open most, a page, and what's loaded when it's needed. */
+/** How much each first load counts: one with a budget (weight-budget.json), what people open most, a page (what Home opens by itself too), and what's loaded when it's needed. */
 const BUDGET = 60;
 const OFTEN = 6;
 const PAGE = 1;
@@ -78,9 +78,11 @@ function plan(any: string, get: Get): Map<string, string> {
           ? [[], OFTEN]
           : is(/\/components\/resource\/\w+\/page\.tsx$/)
             ? [card, OFTEN]
-            : is(/\/routes\/.*\?/)
-              ? [is(/\/projects\/\$id\//) ? project : [], PAGE]
-              : [shell, LATER];
+            : HOME_OPENS.some((path) => r.endsWith(`/src/${path}`))
+              ? [shell, PAGE]
+              : is(/\/routes\/.*\?/)
+                ? [is(/\/projects\/\$id\//) ? project : [], PAGE]
+                : [shell, LATER];
     return { all: new Set([...first, ...under, ...needs.get(r)!]), weight };
   });
 
@@ -256,7 +258,7 @@ export function styleOrder(): Plugin {
 }
 
 /** What Home opens by itself right after its first view: its panels, the sidebar's bots and what waits for somebody. */
-const HOME_OPENS = ["components/workspace/home-numbers.tsx", "components/workspace/home-panels.tsx", "components/workspace/recently-deleted.tsx", "components/bots/teammate-host.tsx", "lib/bots-api.ts", "lib/code-api.ts"];
+const HOME_OPENS = ["components/workspace/home-numbers.tsx", "components/workspace/home-panels.tsx", "components/workspace/recently-deleted.tsx", "components/ci/home-ci.tsx", "components/bots/teammate-host.tsx", "lib/bots-api.ts", "lib/code-api.ts"];
 
 /** Says which files hold those, for scripts/weight.mjs: the manifest names a shared file only after itself. */
 export function homeFiles(): Plugin {

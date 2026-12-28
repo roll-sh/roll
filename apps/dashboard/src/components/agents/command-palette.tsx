@@ -49,9 +49,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, u
 import { createPortal } from "react-dom";
 import { isBusy, reachable, type Machine, type Thread } from "@/lib/agents-api";
 import type { Direction } from "@/lib/agents-layout";
-import { ALL, HIDEABLE, type Display, type Hideable } from "@/lib/agents-views";
+import { byMachine, ALL, HIDEABLE, type Display, type Hideable } from "@/lib/agents-views";
 import { requestView } from "./views";
-import { rolling } from "@/lib/agents-graph";
+import { rolling } from "@/lib/agents-rolling";
 import { agentsPalette, closePalette, noteThreadOpen, threadOpens, usePalette, type PaletteIntent } from "@/lib/agents-palette";
 import { setAgentsView, useAgentsSurface } from "@/lib/agents-surface";
 import { splitSearchText, type SearchMatchHint } from "@/lib/palette-search";
@@ -113,7 +113,7 @@ function displayItems(host: PaletteHost): PaletteItem[] {
         run: set({ hide: hidden.includes(h) ? hidden.filter((x) => x !== h) : [...hidden, h] }),
       }),
     ),
-    { kind: "action", value: "display:group", title: d.group === "project" ? "Group by machine" : "Group by project", icon: <LayoutGrid className={ICON} />, run: set({ group: d.group === "project" ? undefined : "project" }) },
+    { kind: "action", value: "display:group", title: byMachine(d) ? "Group by project" : "Group by machine", icon: <LayoutGrid className={ICON} />, run: set({ group: byMachine(d) ? undefined : "machine" }) },
   ];
 }
 
@@ -515,7 +515,7 @@ function PaletteDialog({ session, intent, host }: { session: number; intent: Pal
         icon: <SlidersHorizontal className={ICON} />,
         view: { label: "Display options", placeholder: "Change how the canvas shows…", groups: [{ value: "display", label: currentView, items: displayItems(host) }] },
       },
-      { kind: "action", value: "action:settings", title: "Agents settings", searchTerms: ["owner", "preferences", "configure", "providers", "endpoints", "gateway", "integrations"], icon: <Settings2 className={ICON} />, shortcut: "⌘,", run: () => setAgentsView({ kind: "settings", target: "owner" }) },
+      { kind: "action", value: "action:settings", title: "Settings", searchTerms: ["owner", "preferences", "configure", "providers", "endpoints", "gateway", "integrations"], icon: <Settings2 className={ICON} />, shortcut: "⌘,", run: () => setAgentsView({ kind: "settings", target: "owner" }) },
       { kind: "action", value: "action:fit", title: "Fit the canvas", searchTerms: ["zoom", "view", "overview", "all"], icon: <Maximize className={ICON} />, shortcut: "1", run: () => (setAgentsView({ kind: "canvas" }), host.fit()) },
       host.direction === "vertical"
         ? { kind: "action", value: "action:direction", title: "Lay out left to right", searchTerms: ["horizontal", "direction", "layout", "sideways", "tree"], icon: <ArrowRightFromLine className={ICON} />, shortcut: "⇧D", run: () => (setAgentsView({ kind: "canvas" }), host.setDirection("horizontal")) }

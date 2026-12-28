@@ -94,15 +94,10 @@ const shared: { [K in ResourceKind]?: (ref: string, roles: readonly Role[], user
 };
 /** It has signing keys, not a password: whoever knows them can send apps calls that look like its own. */
 export const signs = (card: string) => card.startsWith("tasks:");
-/** The pages these had before, for as long as their cards don't open one. */
-const before: { [K in ResourceKind]?: (ref: string) => string } = {
-  postgres: (ref) => `/dashboard/databases?project=${at(ref)}`,
-};
 /** Where a new password is made ("Who can use it" in its settings), or signing keys are switched. */
 export function passwordAt(project: string, card: string): string | undefined {
-  const cut = card.indexOf(":");
-  const kind = card.slice(0, cut) as ResourceKind;
-  if (!opensPage(kind)) return before[kind]?.(card.slice(cut + 1));
+  const kind = card.slice(0, card.indexOf(":")) as ResourceKind;
+  if (!opensPage(kind)) return;
   // Switching keys has a deploy in between, so its page explains it and no button here does it.
   return `/dashboard/projects/${at(project)}${searchOf({ card, place: "settings", item: signs(card) ? "signing" : kind === "postgres" ? "who" : undefined })}`;
 }

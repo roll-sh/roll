@@ -427,7 +427,7 @@ impl World {
 async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     let mut rng = StdRng::seed_from_u64(seed);
     let p = if rng.gen_bool(0.3) { 0.0 } else { 0.03 };
-    let faults = Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(rng.gen_range(0..25)), refused: p, unanswered: p, slow: p, speed: 0 };
+    let faults = Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(rng.gen_range(0..25)), refused: p, unanswered: p, slow: p, speed: 0, clock: None };
     // How long between two things that happen: from seconds, to all at the same time.
     let pause = rng.gen_range(5..1500u64);
     let crashes = rng.gen_range(0..4u32);

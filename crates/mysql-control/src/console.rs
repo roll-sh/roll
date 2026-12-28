@@ -277,6 +277,10 @@ mod bucket;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[global_allocator]
+    static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
     use tenant_control::Error::{Busy, Uncertain};
     use mysql_types::{DateTime, Decimal};
 

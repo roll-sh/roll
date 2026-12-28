@@ -354,7 +354,9 @@ and no such limit by address, for any product's HTTP.
 
 A worker is never believed: rolld counts its rows as it decodes them and ends one that says more than
 the answer may take, that commits for a read-only request, or that doesn't stop. What it says a request cost is
-billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. It can make no thread,
+billed up to 1,000 rows for each microsecond the request took, more than SQLite can read. Its working time it isn't asked: rolld has it
+from the kernel, by the clock of the worker's process, whose number the nursery says (that one never runs a tenant's SQL). Where a system
+doesn't have that clock, the time that statements took counts instead, and the log says so once. It can make no thread,
 process, file or connection, and when the node's memory ends the kernel picks a worker, not rolld.
 An imported SQLite file is looked at by SQLite in such a worker before it's committed (whole up to
 256 MiB, its schema beyond).
@@ -668,7 +670,7 @@ The record is `usage_days` in each product's catalog: a database has a row for a
 which what it stores or who pays for it changed. A row holds until the next one, so a database that sleeps has none, and
 costs nothing for it.
 
-- **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
+- **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, and its next close says the number.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
@@ -734,8 +736,8 @@ two products only once there are prices.
   times as many busy threads as processors. To read the processor's clock from the start would cost point reads 2 to 3% (28
   December 2026, x86-64 and arm64).
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
-  minute. And rows of a request whose client left before its end are counted nowhere, only its working time: without a price
-  for that, whoever reads a hundred million rows and leaves just before the answer pays nothing.
+  minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is
+  all there is.
 - **Rows read.** A core that scans a million rows a second costs about $0.04 an hour, $0.000011 per
   million; the rest is for reads from object storage: at 100 rows a block, a million rows read one
   block at a time is 10,000 GETs, $0.004. That case costs more than its price. Caches and scans in

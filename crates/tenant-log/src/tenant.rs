@@ -1,8 +1,8 @@
 //! An open tenant and the writes of its manifest (the crate's documentation, "Who may commit").
 
-use crate::manifest::{self, Manifest, Piece, Run, now_ms};
+use crate::manifest::{self, Manifest, Piece, Run, Unnamed, now_ms};
 use crate::segment::{Batch, Note};
-use crate::tuning::{HashSet, Moment, tuning};
+use crate::tuning::{Moment, tuning};
 use crate::writer::{Log, Status};
 use crate::{Error, Lsn, Result, State};
 use parking_lot::Mutex;
@@ -30,7 +30,7 @@ pub(crate) struct Shared {
 pub(crate) struct Spare {
     pub log: Arc<Log>,
     pub id: Arc<str>,
-    pub keys: Arc<Mutex<HashSet<String>>>,
+    pub keys: Arc<Mutex<Unnamed>>,
 }
 
 impl Spare {
@@ -41,7 +41,7 @@ impl Spare {
     /// A key for an object of the product's.
     pub fn add(&self, key: String) {
         self.log.sizes.lock().insert(key.clone(), 0);
-        self.keys.lock().insert(key);
+        self.keys.lock().insert(key, Moment::now());
     }
 
     /// The stored manifest names these.
@@ -49,7 +49,7 @@ impl Spare {
         let mut keys = self.keys.lock();
         if !keys.is_empty() {
             let mut sizes = self.log.sizes.lock();
-            for k in named.into_iter().filter(|k| keys.remove(k)) {
+            for k in named.into_iter().filter(|k| keys.remove(k).is_some()) {
                 sizes.remove(&k);
             }
         }
@@ -58,7 +58,7 @@ impl Spare {
 
 impl Drop for Spare {
     fn drop(&mut self) {
-        let keys: Vec<String> = std::mem::take(&mut *self.keys.lock()).into_iter().collect();
+        let keys: Vec<String> = std::mem::take(&mut *self.keys.lock()).into_keys().collect();
         let mut sizes = self.log.sizes.lock();
         for k in &keys {
             sizes.remove(k);
@@ -171,8 +171,17 @@ impl Shared {
             let built = self.build(&mut m, held.swaps, step).await;
             if let Err(e) = built {
                 // Long after a takeover this node knows nothing of, what it goes by may be gone.
-                let now = manifest::read_any(self.log.objects(), &self.id).await?.map(|n| n.0);
-                return Err(if now.as_ref().is_some_and(|m| held.wrote(m)) { e } else { self.lost(held, now.as_ref()) });
+                let gives_up = matches!(e, Error::Fenced(_));
+                let now = match manifest::read_any(self.log.objects(), &self.id).await {
+                    Ok(now) => now.map(|n| n.0),
+                    Err(_) if gives_up => return Err(self.fenced()),
+                    Err(e) => return Err(e),
+                };
+                return Err(match now.as_ref().is_some_and(|m| held.wrote(m)) {
+                    true if gives_up => self.fenced(),
+                    true => e,
+                    false => self.lost(held, now.as_ref()),
+                });
             }
             (m.wrote, m.made) = (mark, (tuning().random)());
             // The same mark again may have fewer: then less is known of it.
@@ -194,7 +203,12 @@ impl Shared {
                     continue 'again;
                 }
                 let data = m.json()?;
-                let put = self.log.twice(data.len(), || self.log.objects().put_if(&key, data.clone(), Some(&held.version)));
+                // (Each time it's sent: the machine may have been suspended since.)
+                let send = async || {
+                    anyhow::ensure!(began.elapsed() <= limit, "it was too late to send it");
+                    self.log.objects().put_if(&key, data.clone(), Some(&held.version)).await
+                };
+                let put = self.log.twice(data.len(), send);
                 let failed = match put.await {
                     Ok(Some(version)) => {
                         self.stored(held, m, version);
@@ -257,6 +271,20 @@ impl Shared {
         held.tried.clear();
     }
 
+    /// `state` is `m`'s from now on. Not if it names a new object that was stored long ago: nobody named it since, so a
+    /// collector may have deleted it (this machine was suspended, say). Then the tenant is given up here. Its frames are
+    /// where they were, and the next open writes them out anew.
+    async fn advance(&self, m: &mut Manifest, state: &State) -> Result<()> {
+        let quarantine = self.log.config().quarantine;
+        if !quarantine.is_zero()
+            && let Some(key) = m.too_late(state, quarantine / 2)
+        {
+            tracing::error!(key, tenant = &*self.id, "a state comes too long after an object that it names, and the open tenant is given up");
+            return Err(Error::Fenced(self.id.to_string()));
+        }
+        Ok(m.advance(self.log.objects(), &self.id, state.clone()).await?)
+    }
+
     /// The manifest after `step`. With every frame it has in storage of the tenant's own it names no
     /// log: nothing is left to do when the tenant sleeps, or for its next owner to look for.
     async fn build(&self, m: &mut Manifest, swaps: u32, step: &Step) -> Result<()> {
@@ -292,7 +320,7 @@ impl Shared {
                     m.extend(log.fresh(id, self.handle)?.0);
                 }
                 if let Some((state, keep)) = state {
-                    m.advance(log.objects(), id, state.clone()).await?;
+                    self.advance(m, state).await?;
                     m.keep |= keep;
                 }
                 m.settle(log.objects(), id, if run.is_some() { m.state.covered } else { Lsn::MAX }).await?;
@@ -301,7 +329,7 @@ impl Shared {
                 log.leave(id, self.handle)?;
                 m.extend(log.fresh(id, self.handle)?.0);
                 if let Some(state) = state {
-                    m.advance(log.objects(), id, state.clone()).await?;
+                    self.advance(m, state).await?;
                 }
                 m.trim(now_ms());
                 m.settle(log.objects(), id, Lsn::MAX).await?;

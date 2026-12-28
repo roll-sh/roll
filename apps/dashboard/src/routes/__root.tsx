@@ -7,7 +7,8 @@ import { MarkStateProvider } from "@/components/mark-state";
 import { shellPresence } from "@/lib/bots-panel";
 import { NotFound } from "@/components/not-found";
 import { titled } from "@/lib/head";
-import { drawnSignedIn } from "@/lib/public-pages";
+import { drawnSignedIn, signedInHint } from "@/lib/public-pages";
+import { sheetReady } from "@/components/sheet/frame";
 import { bootGuardScript } from "@/lib/boot-guard";
 import { DESKTOP_MARK } from "@/lib/desktop-frame";
 import { asksScript } from "@/lib/html-asks";
@@ -17,6 +18,7 @@ import css from "../globals.css?url";
 
 export const Route = createRootRoute({
   validateSearch: anySearch,
+  beforeLoad: ({ location }) => (import.meta.env.SSR ? undefined : sheetReady(location.pathname, signedInHint())),
   head: ({ matches }) => {
     // A 404: a loader's `notFound()`, or a path no route matches (`_notFound`, the router's own mark).
     const missing = matches.some((m) => m._notFound || isNotFound(m.error));

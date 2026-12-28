@@ -69,7 +69,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
   if (r.state === "login" && access?.editable && access.planKnown && !alone && !signIns.length) {
     const machines = [...client.data.machines.values()].map((x) => x.value);
     const offer = accessOffer(machine, access.plan, machines);
-    // Among many machines its mark in the header pulses while it joins (`ViaMarks`).
+    // Among many machines the gateway's chip on it pulses while it joins (`ViaChips`).
     if (tiled && offer.kind === "joining") return null;
     return (
       <AccessOfferPanel
@@ -101,7 +101,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
     <div data-nodrag role="group" aria-label={r.state === "none" ? "Set up a provider" : "Log in to a provider"} className={`space-y-2 rounded-lg border border-accent/35 px-3 py-2.5 ${className}`}>
       {r.state === "none" ? (
         <>
-          <p data-line className="text-[12px]">No agent can run on {machine.name} yet: it has no provider.</p>
+          <p className="text-[12px]">No agent can run on {machine.name} yet: it has no provider.</p>
           <div className="flex flex-wrap gap-1.5">
             <button type="button" onClick={() => openRegistry(machine.id)} className={primary}>
               <Plus className="size-3.5" /> Add from the ACP registry
@@ -120,7 +120,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
         </>
       ) : (
         <>
-          <p data-line className="text-[12px]">Sign in to a provider to start working on {machine.name}.</p>
+          <p className="text-[12px]">Sign in to a provider to start working on {machine.name}.</p>
           {signIns.map((s) => (
             <SignInPanel key={s.key} s={s} client={client} focus={focus} />
           ))}
@@ -183,14 +183,14 @@ function AccessOfferPanel({ machine, offer, className, onSetUp, onUse, onAlone, 
   return (
     <div data-nodrag role="group" aria-label="Model access" className={`space-y-2 rounded-lg border border-accent/35 px-3 py-2.5 ${className}`}>
       {offer.kind === "joining" ? (
-        <p data-line className="text-[12px]">
+        <p className="text-[12px]">
           <span className="shimmer">Joining your model access…</span>
         </p>
       ) : offer.kind === "setup" && going ? (
         <OneClickLine />
       ) : (
         <>
-          <p data-line className="text-[12px]">{offer.kind === "use" ? `Use ${offer.name} to start working on ${machine.name}.` : `Give ${machine.name} and your other machines their models, in one click.`}</p>
+          <p className="text-[12px]">{offer.kind === "use" ? `Use ${offer.name} to start working on ${machine.name}.` : `Give ${machine.name} and your other machines their models, in one click.`}</p>
           <button type="button" disabled={busy || (offer.kind === "use" && !reachable(machine))} onClick={offer.kind === "use" ? () => void use() : onSetUp} className={primary}>
             <Sparkles className="size-3.5" /> {busy ? <span className="shimmer">Joining…</span> : offer.kind === "use" ? `Use ${offer.host?.name ?? "the gateway"}` : "Set up model access"}
           </button>

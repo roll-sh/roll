@@ -66,6 +66,21 @@ afterEach(() => {
 });
 
 describe("a bot's one chat", () => {
+  it("tells the bot which page the person is on, shows it as a link under their words, and leaves it out when they say so", async () => {
+    history.replaceState(null, "", "/dashboard/agents/project/prj_1");
+    document.title = "api · Workspaces · roll";
+    bots.say.mockImplementation(async (_o: string, _h: string, b: { message: string }) => turn({ id: "btn_50", seq: 50, session: "bss_c", origin: "chat", message: b.message }));
+    show(true);
+    expect(await screen.findByText(/Knows you're on/)).toHaveTextContent("api · Workspaces");
+    await userEvent.type(screen.getByRole("textbox", { name: "Message Rev" }), "why is this slow?{Enter}");
+    await waitFor(() => expect(bots.say.mock.calls[0]![2].message).toBe("why is this slow?\n\n> Asked from [api · Workspaces](/dashboard/agents/project/prj_1)"));
+    const said = (await screen.findByText("why is this slow?", { selector: "p" })).closest<HTMLElement>("[role=group]")!;
+    expect(within(said).getByRole("link", { name: "on api · Workspaces" })).toHaveAttribute("href", "/dashboard/agents/project/prj_1");
+    await userEvent.click(screen.getByRole("button", { name: "Don't mention api · Workspaces" }));
+    expect(screen.queryByText(/Knows you're on/)).toBeNull();
+    history.replaceState(null, "", "/");
+  });
+
   it("opens the bot's repository access from its answer without leaving the chat", async () => {
     const reply = "I need write access to acme/web. [Repository access](/dashboard/bots/acme/rev?settings=access)";
     bots.chat.mockResolvedValue({ ...chat(), turns: [turn({ origin: "chat", state: "done", reply })] });

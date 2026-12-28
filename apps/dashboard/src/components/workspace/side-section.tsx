@@ -1,15 +1,16 @@
 import { ChevronRight, GripVertical } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
-/** Whether a section of the sidebar is open: it is, until the viewer folds it (kept in this browser). */
-export function useFolded(id: string): [open: boolean, toggle: () => void] {
+/** Whether a section of the sidebar is open: it is, until the viewer folds it (kept in this browser). `tall`: from the start only in a window with the room. */
+export function useFolded(id: string, tall = 0): [open: boolean, toggle: () => void] {
   const key = `roll.sidebar.folded.${id}`;
   const [open, setOpen] = useState(true);
   useEffect(() => {
     try {
-      setOpen(localStorage.getItem(key) !== "1");
+      const kept = localStorage.getItem(key);
+      setOpen(kept === null ? window.innerHeight >= tall : kept !== "1");
     } catch {}
-  }, [key]);
+  }, [key, tall]);
   const toggle = () => {
     setOpen(!open);
     try {
@@ -34,7 +35,7 @@ export function Grip({ className }: { className: string }) {
 /** A section's heading: a click folds it, a drag moves the whole section, and `children` (its "+") stand at the end. */
 export function SectionHead({ title, open, onToggle, mark, children }: { title: string; open: boolean; onToggle: () => void; mark?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="group/head relative flex items-center gap-1 pb-0.5">
+    <div data-head className="group/head relative flex items-center gap-1 pb-0.5">
       <Grip className="inset-y-0 group-hover/head:opacity-100" />
       <button
         type="button"

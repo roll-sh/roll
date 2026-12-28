@@ -10,8 +10,10 @@ pub mod engine;
 pub mod letters;
 pub mod partitioned;
 pub mod stream;
+pub(crate) mod unopened;
 
 use crate::error::{AmqpError, Result};
+use crate::log::Log;
 use crate::message::MessageRef;
 use crate::value::FieldTable;
 pub use config::{Overflow, QueueConfig, QueueType};
@@ -19,7 +21,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 /// A connection, globally unique within a broker process.
 pub type ConnId = u64;
@@ -39,6 +41,9 @@ pub struct QueueMeta {
     #[serde(serialize_with = "ser_table")]
     pub arguments: FieldTable,
     pub created_at: i64,
+    /// Names its log. Drawn when it's declared.
+    #[serde(skip)]
+    pub generation: String,
 }
 
 impl QueueMeta {
@@ -229,9 +234,23 @@ pub struct QueueShared {
     pub deleted: AtomicBool,
     /// Acks waiting for a classic or quorum queue's actor, ahead of its mailbox.
     pub settles: SettleLane,
+    /// It's asked to stop: what takes long in its log breaks off ([`cut`]).
+    pub(crate) stopping: watch::Sender<bool>,
+    /// Declared, but its log can't be opened yet ([`unopened`]).
+    pub(crate) unopened: AtomicBool,
 }
 
 impl QueueShared {
+    /// Whoever looks for the queue's owner stops looking.
+    pub fn give_up(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Whether it's asked to stop.
+    pub fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
     pub fn messages(&self) -> u64 {
         self.ready.load(Ordering::Relaxed) + self.unacked.load(Ordering::Relaxed)
     }
@@ -380,6 +399,21 @@ fn gone(q: &QueueMeta) -> AmqpError {
     AmqpError::not_found(format!("queue '{}' in vhost '{}'", q.name, q.vhost))
 }
 
+fn unopened(q: &QueueMeta) -> AmqpError {
+    AmqpError::internal(format!("queue '{}' in vhost '{}' can't be opened right now; try again", q.name, q.vhost))
+}
+
+/// Drop what `log` holds before `before`, unless the queue is asked to stop meanwhile: its next
+/// owner waits for that, and does the rest. `None`: it was.
+pub(crate) async fn cut(log: &dyn Log, shared: &QueueShared, before: u64) -> Option<anyhow::Result<u64>> {
+    let mut stopping = shared.stopping.subscribe();
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|s| *s) => None,
+        r = log.truncate_prefix(before) => Some(r),
+    }
+}
+
 impl QueueHandle {
     pub fn new(meta: QueueMeta, kind: QueueType, shared: Arc<QueueShared>, tx: mpsc::Sender<QueueCmd>) -> Self {
         QueueHandle { meta, kind, shared, tx, wake_pending: AtomicBool::new(false), settle_lane: false, stream_tx: None }
@@ -397,6 +431,16 @@ impl QueueHandle {
         self
     }
 
+    /// Nobody answers.
+    fn gone(&self) -> AmqpError {
+        if self.shared.unopened.load(Ordering::Acquire) { unopened(&self.meta) } else { gone(&self.meta) }
+    }
+
+    /// Hand a command over without waiting for room. One there's no room for is refused.
+    fn pass_on(&self, cmd: QueueCmd) {
+        let _ = self.tx.try_send(cmd);
+    }
+
     pub fn name(&self) -> &str {
         &self.meta.name
     }
@@ -406,7 +450,7 @@ impl QueueHandle {
     }
 
     pub async fn send(&self, cmd: QueueCmd) -> Result<()> {
-        self.tx.send(cmd).await.map_err(|_| gone(&self.meta))
+        self.tx.send(cmd).await.map_err(|_| self.gone())
     }
 
     pub async fn publish(&self, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<()> {
@@ -417,13 +461,13 @@ impl QueueHandle {
     pub async fn publish_wait(&self, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<PublishResult> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::Publish { msg, confirm, reply: Some(reply) }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn consume(&self, spec: ConsumerSpec) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::Consume { spec: Box::new(spec), reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))?
+        rx.await.map_err(|_| self.gone())?
     }
 
     pub async fn cancel(&self, channel: ChannelId, tag: Arc<str>) -> bool {
@@ -437,7 +481,7 @@ impl QueueHandle {
     pub async fn get(&self, channel: ChannelId, no_ack: bool) -> Result<Option<Delivery>> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::Get { channel, no_ack, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))?
+        rx.await.map_err(|_| self.gone())?
     }
 
     pub async fn settle(&self, channel: ChannelId, seqs: Vec<u64>, outcome: Outcome) {
@@ -478,31 +522,31 @@ impl QueueHandle {
     pub async fn purge(&self) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::Purge { reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn lease(&self, max: usize, visibility_ms: u64) -> Result<Vec<Leased>> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::Lease { max, visibility_ms, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn settle_lease(&self, seq: u64, delivery_count: u32, outcome: Outcome) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::SettleLease { seq, delivery_count, outcome, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn extend_lease(&self, seq: u64, delivery_count: u32, visibility_ms: u64) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::ExtendLease { seq, delivery_count, visibility_ms, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn peek(&self, offset: usize, count: usize) -> Result<Vec<Peeked>> {
         let (reply, rx) = oneshot::channel();
         self.send(QueueCmd::Peek { offset, count, reply }).await?;
-        rx.await.map_err(|_| gone(&self.meta))
+        rx.await.map_err(|_| self.gone())
     }
 
     pub async fn consumers(&self) -> Vec<ConsumerInfo> {
@@ -513,7 +557,9 @@ impl QueueHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// Flush and stop. Once this returns, the queue touches its log no more.
     pub async fn stop(&self) {
+        self.shared.stopping.send_replace(true);
         let (reply, rx) = oneshot::channel();
         if self.send(QueueCmd::Stop { reply }).await.is_ok() {
             let _ = rx.await;

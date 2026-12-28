@@ -143,8 +143,7 @@ Checks, in this order:
 
    In the nodes' log: `edge: ordering a certificate`, then `edge: certificate installed`, with `set=databases`. If it isn't there after
    ten minutes, the log says why (`edge: certificate sync failed`). The other certificates aren't touched by that.
-3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, the Add menu doesn't show it, and
-   `/dashboard/sqlite` says that this roll doesn't run it.
+3. Somebody who isn't roll's admin has nothing of it: signed in as such a person, neither the Add menu nor ⌘K shows it.
 4. As an admin, a database of our own, in a project that only admins are in:
 
    ```sh
@@ -164,8 +163,9 @@ Checks, in this order:
    for p in $(pgrep -f '^roll-sqlite-workers'); do grep -E '^(Uid|CapEff|NoNewPrivs|Seccomp|Threads)' /proc/$p/status; ls -l /proc/$p/fd; grep -E 'open files|file size|core' /proc/$p/limits; done
    ```
 
-   `Uid` 10001, `CapEff` 0, `NoNewPrivs` 1, `Seccomp_filters` 2 (with 1 it's Docker's alone), only sockets open, and the limits 256, 0
-   and 0. The other one, their parent, has one thread, one filter and `NoNewPrivs` 0.
+   `Uid` 10001, `CapEff` 0, `NoNewPrivs` 1, `Seccomp_filters` 2 (with 1 it's Docker's alone), and the limits 256, 0 and 0. Open are
+   sockets, and `/dev/null` as 1 and 2: rolld starts it so, and what it writes there goes nowhere. Any other file is wrong. The other
+   process, their parent, has one thread, one filter and `NoNewPrivs` 0.
 5. The same `SELECT` after twenty minutes without use: it wakes. Then `roll sqlite restore switch-test --at 10m`, and
    `roll sqlite delete switch-test --forever`.
 6. After an hour: every alarm is OK, `StoreWait` (README.md, "What to watch") is some milliseconds, no line says
@@ -198,7 +198,19 @@ read of its card in the project's events, and nobody else's work should hang on 
    and slow routes), the reads' own p50 and p99, and on the system database
    `SELECT state, count(*) FROM pg_stat_activity GROUP BY state`. It's good when the other products' p99 is what it was without
    load. If it isn't, more connections come first, and step 5 waits. Then the same once during a swap.
-4. The nodes' memory and the bill of the bucket after a week.
+4. **On the first day: who gets the cores.** How long one owner's query takes beside another's long ones was measured on GitHub's
+   machines only (Linux 7.0), and the fleet's kernel may share differently. In a quiet hour, with eight databases in one account and one in
+   another (an admin's second organization):
+
+   ```sh
+   scripts/sqlite-fair.py a.txt b.txt     # each line: a database's http_url and a token of it; mode 0600, and delete both files afterwards
+   ```
+
+   It puts 32 long queries on the eight for about 20 seconds and writes nothing; ctrl-c ends it. That is load on nodes that everybody uses:
+   keep `deploy/cloud/deploy.sh diagnose 1` beside it, and stop if another product gets slower. A database is on one node, so with
+   eight some are most likely on the one that has B's. Write down its lines, the build and the nodes' `uname -r`. Before roll sqlite takes
+   turns (#3330) B's counting query is expected to take many times as long as alone; with it, about twice at most.
+5. The nodes' memory and the bill of the bucket after a week.
 
 **Back** is as in step 3, and touches nobody but us.
 
@@ -227,7 +239,9 @@ Afterwards:
 - Tried on 2026-12-28: rolld with roll sqlite in a Docker container with the fleet's user (uid 10001), Docker's own seccomp profile
   and no added rights, on x86-64. Its workers start, have their own filter besides Docker's, and answer.
 - On arm64 the same day, on GitHub's machines: `sqlite-worker/tests/confined.rs`, 17 of 17, on the machine itself and in such a container.
-  **Open:** a look at a worker in the fleet's own image there, and any of it on Graviton with ECS's kernel, which step 3 looks at.
+- A worker in the fleet's own image on arm64, the same day (GitHub's machine, kernel 7.0, Docker 28.0.4 with its own profile): it's
+  as step 4 says, each of its 37 threads too, and its parent has one filter. Without use the worker ended after 3 s and its parent 7 s later, and with rolld killed no worker
+  was left after 0.1 s. **Open:** any of it on Graviton with ECS's kernel, which step 3 looks at.
 - `cfn-lint` finds nothing in the template. With `Sqlite=false` it differs from the one before by the bucket's rule alone.
 - `rolld/tests/databases.rs`, `what_is_tried_out_is_there_for_admins_alone`: an admin, a person's session and a token of theirs
   with `*`, against a real rolld.

@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 use tenant_log::{Log, LogConfig};
 use tokio::net::TcpListener;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const ROWS: usize = 100_000;
 
 struct Nobody;

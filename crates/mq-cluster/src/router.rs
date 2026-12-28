@@ -7,6 +7,7 @@
 //! subscriptions by offset): a subscription moves with the stream from the offset after the last
 //! chunk its client was handed, so it sees every entry once, in order, whichever node serves it.
 
+use crate::naming::log_key;
 use crate::rpc::{Offset, Peer, Push, PushHandler, Reply, Req};
 use crate::{Cluster, Decision, OwnedQueue, outcome_code};
 use bytes::{Bytes, BytesMut};
@@ -25,7 +26,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 pub(crate) enum Ctl {
@@ -39,6 +40,8 @@ pub(crate) enum Ctl {
     Forget { deleted: bool },
     /// The owner's connection dropped or the queue moved: re-subscribe consumers.
     Resubscribe,
+    /// The queue's log has this generation, should it move here.
+    Renamed(String),
 }
 
 #[derive(Clone)]
@@ -57,6 +60,17 @@ pub(crate) struct RouterRef {
     pub remote: Mutex<Option<Arc<Peer>>>,
     /// How often in a row that node had no numbers for it.
     pub missing: AtomicU32,
+    /// The router has stopped, and its actor too if it ran here.
+    pub ended: watch::Sender<bool>,
+}
+
+/// Says that a router has ended, also one that was given up while it started.
+struct Ended(Arc<RouterRef>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.ended.send_replace(true);
+    }
 }
 
 impl RouterRef {
@@ -338,6 +352,8 @@ pub(crate) struct Router {
     /// Stream queues: where stream-protocol commands come in (retries go back in here).
     stream_tx: Option<mpsc::Sender<StreamCmd>>,
     rref: Arc<RouterRef>,
+    /// The last to go: after the actor.
+    _ended: Ended,
 }
 
 fn encode_msg(m: &Message) -> Bytes {
@@ -368,7 +384,7 @@ impl Router {
             _ => (None, None),
         };
         let handle = Arc::new(handle);
-        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None), missing: AtomicU32::new(0) });
+        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None), missing: AtomicU32::new(0), ended: watch::channel(false).0 });
         let host = start.host.clone();
         let mut r = Router {
             key,
@@ -384,6 +400,7 @@ impl Router {
             ctl_tx,
             stream_tx,
             rref: rref.clone(),
+            _ended: Ended(rref.clone()),
         };
         // Registered before it routes: taking the lease announces it (`Acquired`), and the
         // cluster must find the router starting rather than a queue it doesn't know.
@@ -427,7 +444,8 @@ impl Router {
                 }
                 Decision::Wait => {}
             }
-            if c.stopped() {
+            // Whoever asks it to stop waits for the router's answer.
+            if c.stopped() || self.shared.is_stopping() {
                 return Err(AmqpError::internal("cluster stopped"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -438,14 +456,20 @@ impl Router {
     /// every earlier owner out of the log store.
     async fn start_local(&mut self, c: &Arc<Cluster>, guard: Guard) -> mq_core::Result<()> {
         let epoch = guard.epoch();
+        c.find_log(&mut self.start).await?;
         let mut s = self.start.clone();
         s.host = Arc::new(RouterHost { inner: self.host.clone(), shared: self.shared.clone() });
         let inner = s.spawn_local(c.broker_logs().as_ref(), epoch.max(0) as u64).await?;
         if !guard.is_valid() {
             inner.stop().await;
+            drop(inner);
+            // The lease goes with the guard: the next owner finds the log closed.
+            if self.start.durable {
+                let _ = tokio::time::timeout(Duration::from_secs(10), c.broker_logs().released(&self.start.log_key)).await;
+            }
             return Err(AmqpError::internal(format!("queue '{}' moved while it started", self.start.meta.name)));
         }
-        let owned = Arc::new(OwnedQueue { inner, paused: Arc::new(AtomicBool::new(false)) });
+        let owned = Arc::new(OwnedQueue { inner, paused: Arc::new(AtomicBool::new(false)), generation: s.log_key.split('/').rev().find(|p| !p.starts_with('p')).unwrap_or_default().into() });
         c.owned.write().insert(self.key.clone(), owned.clone());
         *self.rref.remote.lock() = None;
         let (ending, ctl) = (guard.ending(), self.ctl_tx.clone());
@@ -641,6 +665,12 @@ impl Router {
                         return;
                     }
                     None => break,
+                    Some(Ctl::Renamed(generation)) => {
+                        // Running here it has its log, and the row will say so.
+                        if !matches!(self.target, Target::Local(_)) {
+                            self.start.log_key = log_key(&self.start, &generation);
+                        }
+                    }
                     Some(Ctl::Retarget) => self.retarget().await,
                     Some(Ctl::Resubscribe) => {
                         // The owner we talked to is gone or no longer has the queue: ask the

@@ -1,6 +1,8 @@
 # GitHub Actions on roll
 
-Keep your workflows and change one line:
+Keep your workflows, and your repositories on GitHub. Open **Set up CI** on roll's Home, or add **CI** to a
+project's canvas, and press **Move to roll** beside a repository: roll finds the jobs it can run, changes one line of each, and opens that as a pull request
+on GitHub.
 
 ```yaml
 jobs:
@@ -28,18 +30,42 @@ longest ago goes, as does what nobody used for 14 days.
 
 ## Turning it on
 
-Connect the GitHub organisation to the owner first ([github-app.md](github-app.md)). Then someone who
-manages the owner turns it on in its settings (**GitHub Actions**), or with
-`roll ci actions acme on`. `roll ci actions acme` says what runs now.
+1. **Connect GitHub** in the popup ([github-app.md](github-app.md)). Nothing is imported: roll reads the
+   workflows on GitHub.
+2. **Pick a repository.** Each lists its jobs, what its `runs-on` says now and would say, and what a minute costs.
+   Jobs that stay where they are say why. **Move to roll** opens the pull request. The first one also turns roll on
+   for the organisation, so someone who manages the owner presses it.
+3. **Merge it.** Jobs that run on pull requests run at roll on this one, so you see them work first. To go back,
+   revert it.
 
-- **Organisations only.** GitHub shares runners between the repositories of an organisation. A
-  personal account can't have shared ones: move the repositories to an organisation (free at
-  GitHub).
-- **One permission.** roll's GitHub App needs "Self-hosted runners" (read and write) on the
-  organisation. If GitHub refuses, the settings say so where the switch is.
-- **Which repositories** may use it is the organisation's own setting: roll's runners are in its
-  default runner group. GitHub leaves public repositories out of that group unless an admin lets
-  them in.
+Home then shows the month's minutes against the plan's free ones, a bar a day, and what each repository used. On a
+project's canvas a repository's CI is a card, joined to the app that's built from it: what runs now, its minutes,
+and its jobs. The card only shows it. Taking it off changes no workflow.
+
+In a terminal it's `roll ci actions acme/web`, then the same with `--open`. Or write `runs-on: roll` yourself, and
+turn it on under **Machines and prices** in the popup or with `roll ci actions acme on`.
+
+**What moves.** Each job gets a machine of the size it had:
+
+| it says | it gets |
+| --- | --- |
+| `ubuntu-latest`, `ubuntu-24.04` | `roll` (GitHub's size for private repositories) |
+| `ubuntu-slim` | `roll-1` |
+| Blacksmith, Jog, Depot, Ubicloud or WarpBuild, Linux x86-64 | the roll machine with as many vCPUs |
+
+**What stays:** macOS, Windows and ARM jobs, other Ubuntu versions, more than 16 vCPUs, your own runners, and
+jobs whose machine comes from a matrix or an expression. roll changes a file only when the result is the same
+workflow with nothing but those values changed. Otherwise it says which line to write.
+
+**What it needs from GitHub:**
+
+- **An organisation.** GitHub shares runners between the repositories of an organisation. A personal account
+  can't have shared ones: move the repositories to an organisation (free at GitHub).
+- **Two permissions.** roll's GitHub App needs "Self-hosted runners" on the organisation and "Workflows" on
+  its repositories, both read and write. While one is missing, the popup links to where an owner of the
+  organisation approves it.
+- **A private repository.** GitHub runs public ones for free, and leaves them out of the default runner group, where
+  roll's runners are, unless an admin lets them in. An admin who does can write the line by hand.
 
 Turned off, jobs that are going end where they are; waiting ones stay at GitHub until something
 else runs them.
@@ -64,7 +90,7 @@ only answer where.
 
 ## How it works
 
-`crates/code-control/src/ci_runners/actions/` is roll's side, `crates/gh-scaleset` speaks to GitHub,
+`crates/code-control/src/ci_runners/actions/` is roll's side (`moving.rs` is the pull request), `crates/gh-scaleset` speaks to GitHub,
 `crates/ci-cache` is the cache, and `crates/ci-runner/src/actions/` runs on the machine.
 
 1. Each organisation has one **runner scale set** per size at GitHub. The node that holds its lease

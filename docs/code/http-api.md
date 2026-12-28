@@ -1174,6 +1174,43 @@ ActionsOnRoll = {available: bool, unavailable_because: string | null,
                  cache_bytes: number, cache_limit_bytes: number}
 ```
 
+Its repositories on GitHub, and one's jobs moved by one call. They're read and changed on GitHub: none has to be
+on roll.
+
+```
+GET  /v1/code/owners/{owner}/ci/actions/repos?q= → {repos: RepoActions[], accounts: {installation_id, account, organisation: bool, on: bool}[],
+                                   without: number /* read, with no GitHub Actions */, more: number /* older ones not read: q finds them */,
+                                   unavailable_because: string | null}
+                                   those who may write in the owner (404 to others, agent tokens too). The 100
+                                   pushed to last whose name has `q`, of its GitHub organisations; nothing is changed
+POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo} → RepoActions   turns it on for the organisation if it wasn't (those who
+                                   manage the owner), and opens a pull request on GitHub that changes the jobs' `runs-on` lines
+                                   and nothing else. Asked again while it's open: the same one. 403 `manager`, 503 `machines` or
+                                   GitHub not answering, 409 for every other `needs`, with nothing to move, and when GitHub
+                                   refuses it. Audited `ci.actions_moved`
+
+RepoActions = {repo /* on GitHub */, account: string, private: bool, on: bool,
+               needs: null /* the call works */ | "machines" | "organisation" | "public" | "permission" | "manager" | "minutes",
+               needs_because: string | null, approve_url: string | null /* on GitHub, for "permission" */,
+               moves: {workflow, job, line, from, to /* what runs-on says, and would */, vcpus, memory_gb,
+                       nanos_per_minute, tried: bool /* it runs on that pull request */}[],
+               stays: {workflow, job: string | null /* the whole file */, why}[],
+               here: number /* jobs that say one of roll's sizes already */,
+               pull: {number, url} | null /* while it's open */}
+```
+
+What ran here this month, for Home and a project's CI cards. Nothing is asked of GitHub.
+
+```
+GET /v1/code/ci/repos → {available: bool, accounts: {account /* on GitHub */, owner /* on roll */, on: bool /* its jobs run here */}[],
+                         repos: CiRepo[]}   of every owner the caller may write in; 401 anonymous
+
+CiRepo = {repo /* on GitHub */, owner /* on roll */, running: number /* jobs, now */,
+          minutes: number /* this month (UTC), of 2 vCPU, as the plan counts them */,
+          price_nanos: number | null /* null for those who don't manage the owner */,
+          last_at: number | null /* unix ms, to ten minutes */, days: {day: "YYYY-MM-DD", minutes: number}[]}
+```
+
 A job's machine calls these with its own token (rlca_…), and nobody else:
 
 ```

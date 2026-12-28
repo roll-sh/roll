@@ -407,6 +407,15 @@ alter extension hstore add cast (sc.dm as int)
 alter extension hstore add table pg_catalog.pg_class
 alter extension hstore add function pg_catalog.now()
 alter extension hstore add type int4
+alter extension hstore add type sc.t
+alter extension hstore add type sc.mv
+alter extension hstore add type pg_catalog.pg_class
+alter extension hstore add operator +(int, int)
+alter extension hstore add operator pg_catalog.=(text, text)
+alter extension hstore add operator -(none, int)
+alter extension hstore add operator +(int, text)
+alter extension hstore add operator +(nosuch, int)
+alter extension hstore add operator +(int, nosuch)
 alter extension hstore add type int4[]
 alter extension hstore add domain sc.en
 alter extension hstore add view pg_catalog.pg_roles
@@ -469,6 +478,15 @@ alter extension hstore drop cast (sc.dm as int)
 alter extension hstore drop table pg_catalog.pg_class
 alter extension hstore drop function pg_catalog.now()
 alter extension hstore drop type int4
+alter extension hstore drop type sc.t
+alter extension hstore drop type sc.mv
+alter extension hstore drop type pg_catalog.pg_class
+alter extension hstore drop operator +(int, int)
+alter extension hstore drop operator pg_catalog.=(text, text)
+alter extension hstore drop operator -(none, int)
+alter extension hstore drop operator +(int, text)
+alter extension hstore drop operator +(nosuch, int)
+alter extension hstore drop operator +(int, nosuch)
 alter extension hstore drop type int4[]
 alter extension hstore drop domain sc.en
 alter extension hstore drop view pg_catalog.pg_roles

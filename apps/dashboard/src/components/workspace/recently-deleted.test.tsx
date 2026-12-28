@@ -4,8 +4,9 @@ import { forgetKnown } from "@/lib/known";
 import { RecentlyDeleted } from "./recently-deleted";
 
 const H = 3_600_000;
+const here = vi.hoisted(() => ({ projects: [] as object[], kinds: new Set<string>() }));
 vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<object>()), useNavigate: () => vi.fn() }));
-vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig<object>()), loadWorkspace: vi.fn(async () => {}), useWorkspace: () => ({ projects: [] }) }));
+vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig<object>()), loadWorkspace: vi.fn(async () => {}), useWorkspace: () => here }));
 vi.mock("../link", () => ({ Link: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 
 type Answer = { status?: number; body: unknown };
@@ -24,6 +25,8 @@ function server(answers: Record<string, () => Answer>) {
 afterEach(() => {
   cleanup();
   forgetKnown();
+  here.projects = [];
+  here.kinds = new Set();
   vi.unstubAllGlobals();
 });
 
@@ -60,4 +63,28 @@ it("still brings one back on a server that doesn't know /v1/workspace/deleted, t
   fireEvent.click(screen.getByRole("button", { name: "Bring it back" }));
   await waitFor(() => expect(screen.queryByText("Recently deleted")).toBeNull());
   expect(wrote).toEqual(["POST /v1/secrets/projects/prj_1/recover"]);
+});
+
+it("brings a deleted database back, says which project's it is, and asks nothing of a product that isn't run", async () => {
+  here.kinds = new Set(["sqlite"]);
+  here.projects = [{ id: "prj_1", name: "shop", owner: "org_1", resources: [{ kind: "sqlite", ref: "sq-1" }] }];
+  let left = ["orders", "alone"].map((name, i) => ({ id: `sq-${i + 1}`, name, deleted_ms: Date.now() - 3.5 * H, purge_ms: Date.now() + 100 * H }));
+  const mysql = vi.fn(() => ({ body: [] }));
+  const wrote = server({
+    "GET /v1/sqlite/databases": () => ({ body: left }),
+    "GET /v1/mysql/databases": mysql,
+    "POST /v1/sqlite/databases/sq-1/undelete": () => ((left = left.slice(1)), { body: {} }),
+  });
+  // An organisation has its projects' alone.
+  const org = render(<RecentlyDeleted scope="org_1" />);
+  expect(await screen.findByText("orders in shop")).toBeInTheDocument();
+  expect(screen.queryByText("alone")).toBeNull();
+  org.unmount();
+  render(<RecentlyDeleted scope="personal" />);
+  expect(await screen.findByText("alone")).toBeInTheDocument();
+  expect(screen.getAllByText("SQLite database, deleted 3 hours ago. Gone for good in 4 days.")).toHaveLength(2);
+  fireEvent.click(screen.getAllByRole("button", { name: "Bring it back" })[0]);
+  await waitFor(() => expect(screen.queryByText("orders in shop")).toBeNull());
+  expect(wrote).toEqual(["POST /v1/sqlite/databases/sq-1/undelete"]);
+  expect(mysql).not.toHaveBeenCalled();
 });

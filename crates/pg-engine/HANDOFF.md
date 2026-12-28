@@ -42329,6 +42329,23 @@ Golden a365_with_order.
   doesn't show the Subquery Scan over a view's HashAggregate under a Hash.
 Golden a365_view_chains.
 
+## A WITH that fails is failed for all that read it (agent 365, cand/a365-58, 2026-12-27)
+
+- **`CteState::failed`**: a hash join whose inner side failed asks its outer side for a row (`outer_empty_or`: 18.6 would have read that side first, and without a row there never run the inner one). Where both read the same WITH, the outer one said it had no more, so the error was dropped and the join was empty:
+  a count of 0, nothing inserted, every row deleted by a NOT IN over it. The WITH gives its error to every reader now. Whatever is read by several nodes and can fail has to do the same.
+- A cancel, a timeout and want of memory or disk (57, 53, 58, XX) are never dropped there.
+- Open: a hash join whose inner side has no rows doesn't read the outer side's first row, which 18.6 has read before the build where that side starts sooner than the other is hashed: an error there is lost. Reading it cured 286 of 52,000 random joins and gave 80 others an error 18.6 doesn't raise, nearly all where our plan isn't 18.6's.
+Golden a365_with_fails.
+
+## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
+
+- **A set-returning one in FROM runs to its end once its first row is asked for** (ExecMakeTableFunctionResult's tuplestore; `ContextNode::whole`, on disk past work_mem): under a LIMIT, an EXISTS or a cursor it stopped with them, so that what it writes, and an error in a later row, was missing.
+  One whose body is put in place of its call (STABLE, IMMUTABLE) is read as far as it is needed, now also where the call stands alone: the one row of no columns beside it is no join.
+- **In a select list it runs row by row** (fmgr_sql's lazyEval; `Set::Lazy`), begun when its first row is computed, after the calls before it: it ran to its end. One that writes itself (INSERT .. RETURNING) runs to its end there too.
+- Open: in a select list these run to their end, in 18.6 row by row: the last of several statements, a function with a SET clause, one that calls itself in a UNION ALL; of a function that gives no set 18.6 reads the last statement's first row. `FROM f() WITH ORDINALITY LIMIT 0` runs a STABLE body.
+  DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
+Golden a365_set_functions.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
@@ -50403,7 +50420,7 @@ SHARE UPDATE EXCLUSIVE first and looked at after that, and has to be of the kind
 To let go what an earlier build recorded (`tools/extension-members.sql`) takes the object's owner who owns the extension as well, or a superuser, as in 18.6.
 **What was taken that way before**: `tools/extension-members.sql` lists every member that is another role's than the extension's owner's (or the initial superuser's, whose a trusted extension's objects are), in whatever schema, with the statement that
 lets it go: run it before the extension's owner drops the extension. That also finds more of what CREATE EXTENSION took beside other sessions (above).
-On purpose not 18.6's: adding a built-in object, a table's row type or an array type is 0A000 (it was taken and forgotten at the next DDL), and so is adding to plpgsql, which a superuser could.
+On purpose not 18.6's: adding a built-in object or an array type is 0A000 (it was taken and forgotten at the next DDL), and so is adding to plpgsql, which a superuser could.
 Tests: tests/data/object_rights.sql, "alter extension: add, drop": every kind from six logins, recorded from 18.6. Golden a375_extension_owner (and that DROP EXTENSION doesn't reach
 what was refused).
 
@@ -50411,3 +50428,13 @@ what was refused).
 **A range type's own SUBTYPE_DIFF** (a369-0r, 2026-12-27). `RangeDef::subdiff_fn` keeps the function's oid (`subdiff_function`): ANALYZE runs that one and
 pg_range shows it. A type made before has a name only: a function of the type's owner or a superuser is taken for it if no second one could be meant, else
 its length statistics are made without one, as for a type that has none. Golden `a369_range_subdiff`. A function is never to be found by its name alone.
+
+**A volatile SQL function in FROM of a sub-select runs once** (a373-15a, 2026-12-27; wrong rows): `DELETE FROM b WHERE EXISTS (SELECT 1 FROM f() v WHERE v = b.x)`, f reading b, deleted 10 rows for 18.6's 20: f was run again for each row, without the rows already gone. A FunctionScan reads its tuplestore again (`exec/kept.rs` keeps a node whose run can be seen, `plan_observable`); a call of an SQL function is a join with `from_call`, whose volatility nothing asked. Golden `a373_function_once`.
+
+**A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
+relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
+CASCADE. A table that is a member has no row type listed beside it here, so letting only its type go says "is not a member"; 18.6 does it.
+So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `drop_temp_objects`
+(a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
+take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
+Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).

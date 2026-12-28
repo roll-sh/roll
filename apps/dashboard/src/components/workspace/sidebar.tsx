@@ -1,10 +1,10 @@
-import { Bot, House, Inbox, Plus, Search } from "lucide-react";
+import { Container, House, Inbox, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { Link } from "@/components/link";
 import { arrange, inOrder, useArranged } from "@/lib/arrange";
 import { requestSignIn } from "@/lib/code-token";
-import { agentsHref, viewFromPath } from "@/lib/agents-surface";
+import { agentsHref, SPACE, viewFromPath } from "@/lib/agents-surface";
 import { openAgentsWindow } from "@/lib/desktop";
 import { useInboxCount } from "@/lib/inbox-count";
 import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
@@ -23,7 +23,7 @@ import { ProjectItem, resourceAt } from "./project-row";
 import { SidebarBots } from "../bots/sidebar-bots";
 import { useReorder } from "./reorder";
 import { SidebarShortcuts } from "./shortcuts";
-import { navRow, Slide, Slot } from "./side-slide";
+import { navRow, SideScroll, Slide, Slot } from "./side-slide";
 import { Grip, SectionHead, useFolded } from "./side-section";
 
 const SECTIONS = ["bots", "projects"] as const;
@@ -34,7 +34,7 @@ const SECTIONS = ["bots", "projects"] as const;
  * places, with the way back over them. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
  */
-export function Sidebar({ inside = null }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode }) {
+export function Sidebar({ inside = null, slim = false }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode; /** Beside a public page, where it can show only its icons (sheet/side.tsx): search has a row. */ slim?: boolean }) {
   const pathname = useLocation({ select: (l) => l.pathname });
   const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
   const reorder = useReorder((ids) => arrange("sections", ids));
@@ -62,22 +62,32 @@ export function Sidebar({ inside = null }: { /** What's opened, whose places it 
       </div>
 
       <Slide inside={inside}>
-        <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
-          <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard" || pathname === "/dashboard/explore"}>
-            Home
-          </SideLink>
-          <InboxLink active={pathname === "/dashboard/inbox"} />
-          <AgentsLink open={viewFromPath(pathname) !== null} />
-        </nav>
-
-        {/* One scroller for everything that grows, its two sections in the order the viewer drags them into. It fades out over its last 20 px, which its padding clears at the end of the list. */}
-        <div data-scroll {...reorder.list} className="-mx-2.5 mt-6 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-2.5 pb-5 [mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)] [scrollbar-width:none]">
-          {sections.map((id) => (
-            <div key={id} data-row={id} className="empty:hidden">
-              {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
-            </div>
-          ))}
-        </div>
+        <SideScroll keep="home">
+          <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
+            <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard" || pathname === "/dashboard/explore"}>
+              Home
+            </SideLink>
+            {slim && (
+              <button type="button" onClick={(e) => openPalette(e.currentTarget)} aria-label="Search or ask" className={`sheet-search w-full text-left ${navRow(false).replace("flex ", "")}`}>
+                <Slot>
+                  <Search className="size-4" />
+                </Slot>
+                Search
+                <kbd className="ml-auto font-mono text-[11px] text-subtle">⌘K</kbd>
+              </button>
+            )}
+            <InboxLink active={pathname === "/dashboard/inbox"} />
+            <AgentsLink open={viewFromPath(pathname) !== null} />
+          </nav>
+          {/* Its two sections, in the order the viewer drags them into. */}
+          <div {...reorder.list} data-sections className="mt-6 flex flex-col gap-5">
+            {sections.map((id) => (
+              <div key={id} data-row={id} className="empty:hidden">
+                {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
+              </div>
+            ))}
+          </div>
+        </SideScroll>
         {reorder.status}
       </Slide>
 
@@ -126,7 +136,7 @@ function InboxLink({ active }: { active: boolean }) {
   );
 }
 
-/** The Agents row opens the canvas (⌘J), with how many wait for the viewer. It stays current on every view of the agents page. */
+/** The space where agents work: its row opens the canvas (⌘J), with how many wait for the viewer. It stays current on every page there. */
 function AgentsLink({ open }: { open: boolean }) {
   const search = useLocation({ select: (l) => l.searchStr ?? "" });
   const data = useAgents();
@@ -138,13 +148,13 @@ function AgentsLink({ open }: { open: boolean }) {
         if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && openAgentsWindow({ kind: "canvas" })) e.preventDefault();
       }}
       aria-current={open ? "page" : undefined}
-      title={waiting ? `${waiting} waiting for you (⌘J)` : "All agents (⌘J)"}
+      title="Agents and sandboxes (⌘J)"
       className={navRow(open)}
     >
       <Slot>
-        <Bot className="size-4" />
+        <Container className="size-4" />
       </Slot>
-      Agents
+      {SPACE}
       {waiting > 0 && (
         <span className="ml-auto font-mono text-[11px] text-accent tabular-nums" aria-label={`${waiting} waiting for you`}>
           {waiting}

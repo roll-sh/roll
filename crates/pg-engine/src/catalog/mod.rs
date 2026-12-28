@@ -4462,6 +4462,11 @@ impl Catalog {
         }))
     }
 
+    /// The table or view whose row type (false) or its array type (true) `oid` is.
+    pub fn rowtype_rel(&self, oid: u32) -> Option<(u32, bool)> {
+        self.tables.ix().rowtypes.get(&oid).or_else(|| self.views.ix().rowtypes.get(&oid)).copied()
+    }
+
     /// Whether `oid` is a table's or view's row type (Some(false)) or the array type of one
     /// (Some(true)).
     pub fn rel_rowtype(&self, oid: u32) -> Option<bool> {

@@ -420,7 +420,9 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
-                match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                // (Whatever becomes of the text: see `bounds`.)
+                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
+                match bound {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
@@ -516,7 +518,9 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
-        let (mut rows, columns) = self.small_query_as(&q, params, Relations::new(), usize::MAX, self.programs.nested.as_ref().is_none_or(|n| n.locks)).await?;
+        let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
+        // (A program's step may be where this is asked, and a function's call in it the next one.)
+        let (mut rows, columns) = deep(self.small_query_as(&q, params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
@@ -532,9 +536,15 @@ impl Session {
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
     pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+        let _bound = self.grown.until_dropped();
         let mut env = self.env();
-        // The query says what is wrong with one that can't be bound.
-        let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
+        let e = match self.bind(&env, params, Mode::Use, What::Alone(e)).await {
+            Ok(Meant::Alone(Some(e))) => e,
+            // It would only take as long once more.
+            Err(e) if matches!(e.code, 1041 | 1053 | 1317 | 1927 | 3024) => return Err(e),
+            // The query says what is wrong with one that can't be bound.
+            _ => return Ok(None),
+        };
         let waits = |e: &crate::plan::Expr| matches!(e.kind, ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..));
         if e.any(&mut { waits }) {
             return Ok(None);
@@ -597,6 +607,7 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
+        let _bound = self.grown.until_dropped();
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
@@ -782,6 +793,7 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
+        let _bound = self.grown.until_dropped();
         let plan = self.bind(env, params, Mode::Use, What::Query(q)).await?.query();
         let (skip, limit) = plan.counts.unwrap_or((0, u64::MAX));
         let mut window = Window { skip, limit, count_all: plan.counts.is_some() };
@@ -814,6 +826,7 @@ impl Session {
         self.described.clear();
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
+        let _planned = self.grown.planned(tree.plan());
         // PREPARE has a text of its own around this.
         let around = std::mem::take(&mut self.text);
         let mut copy = Kept::of(&self.engine, &self.killer);
@@ -943,6 +956,8 @@ impl Session {
             S::Delete(d) => !d.ignore,
             _ => true,
         };
+        // (A long INSERT and a file come in many pieces.)
+        let _bound = self.grown.until_dropped();
         let meant = self.bind(env, params, Mode::Write, what).await?;
         let tables = match &meant {
             Meant::Insert(i) => vec![i.table.clone()],
@@ -1054,6 +1069,7 @@ impl Session {
 
     /// Whether an INSERT and its rows are right, for the error.
     pub(crate) async fn bind_insert(&mut self, env: &Env, params: &Params, i: &ast::Insert) -> Result<()> {
+        let _bound = self.grown.until_dropped();
         self.bind(env, params, Mode::Write, What::Insert(i)).await.map(drop)
     }
 
@@ -1068,6 +1084,7 @@ impl Session {
 
     /// A view's columns, and what its names are.
     pub(crate) async fn bind_view(&mut self, env: &Env, params: &Params, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
+        let _bound = self.grown.until_dropped();
         match self.bind(env, params, Mode::Use, What::View(q, naming)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
             _ => unreachable!("a view was bound"),
@@ -1076,6 +1093,7 @@ impl Session {
 
     /// Whether rows can be changed through a view.
     pub(crate) async fn bind_updatable(&mut self, env: &Env, v: &crate::catalog::View) -> Result<bool> {
+        let _bound = self.grown.until_dropped();
         match self.bind(env, &[], Mode::Use, What::Updatable(v)).await? {
             Meant::Updatable(is) => Ok(is),
             _ => unreachable!("a view was bound"),

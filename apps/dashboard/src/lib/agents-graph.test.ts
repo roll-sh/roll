@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, keyOf, rolling, sharedProjectEdges, SHOWN_THREADS } from "./agents-graph";
+import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, keyOf, sharedProjectEdges, SHOWN_THREADS } from "./agents-graph";
+import { rolling } from "./agents-rolling";
 import { arrange, bounds, dropIndex, fitPlan, fitView, fitZoom, layoutCanvas, mergeOrder, moveTo, nextCard, NO_WRAPS, planWraps, roomFor, ROOTS, withOrder, workFirst, zoomAt, type Level, type Point, type Rect, type Room, type Size, type Wraps } from "./agents-layout";
 import { applyDisplay, applyView, focusOn } from "./agents-views";
 import { applyEvents, emptyData, follow, stranded } from "./agents-store";
@@ -411,14 +412,14 @@ describe("projects without threads", () => {
   it("gives even empty projects their own edges unless hidden, and respects pins and focus", () => {
     const g = deriveGraph(world());
     const opts = { idle: () => false };
-    const all = applyDisplay(g, {}, opts);
+    const all = applyDisplay(g, { group: "machine" }, opts);
     expect(all.nodes.get("m:mch_1")!.children).toEqual(["p:prj_cli", "p:prj_docs", "p:prj_1"]);
     expect(all.edges).toContainEqual(expect.objectContaining({ from: "m:mch_2", to: "p:prj_2" }));
-    const hidden = applyDisplay(g, { hide: ["emptyProjects"] }, opts);
+    const hidden = applyDisplay(g, { group: "machine", hide: ["emptyProjects"] }, opts);
     expect(hidden.nodes.has("p:prj_docs")).toBe(false);
     expect(hidden.nodes.get("m:mch_2")!.children).toEqual([]);
     expect(hidden.nodes.has("p:prj_cli")).toBe(true); // terminal
-    const kept = applyDisplay(g, { hide: ["emptyProjects"], keep: ["prj_docs"] }, { ...opts, keepProject: (p) => p === "prj_2" });
+    const kept = applyDisplay(g, { group: "machine", hide: ["emptyProjects"], keep: ["prj_docs"] }, { ...opts, keepProject: (p) => p === "prj_2" });
     expect(kept.nodes.has("p:prj_docs")).toBe(true);
     expect([...focusOn(kept, "p:prj_2").nodes.keys()]).toEqual(["m:mch_2", "p:prj_2"]);
   });

@@ -41,7 +41,7 @@ impl Kind {
             Kind::Stream => "streams",
             Kind::Bucket => "storage",
             Kind::Queue => "queues",
-            Kind::Repo => "code",
+            Kind::Repo | Kind::Ci => "code",
             Kind::Service => "apps",
             Kind::McpUpstream => "mcp",
             k => k.as_str(),

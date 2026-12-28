@@ -125,7 +125,7 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
       </AppShell>
     );
   return (
-    <AppShell crumb={crumb} wide>
+    <AppShell crumb={crumb}>
       {s.status === "loading" || who.status === "loading" ? (
         <Rows n={5} />
       ) : s.status === "absent" ? (

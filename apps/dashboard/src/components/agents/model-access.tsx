@@ -446,7 +446,7 @@ function CardAccounts({ host, rows, editable }: { host: Machine; rows: ProviderA
         <ul aria-label="Your accounts" className="-mx-1 space-y-px">
           {on.map((p) => (
             <li key={p.provider.id} className="flex min-w-0 items-center gap-2 rounded-md px-1 py-0.5 text-[11.5px]">
-              <AccountLogo provider={p.provider.id} className={cn("size-3.5", failing(p) ? "text-danger" : "text-fg")} />
+              <AccountLogo provider={p.provider.id} className="size-3.5" />
               <span className="min-w-0 flex-1 truncate">
                 <span className="text-fg">{p.provider.name}</span>
                 <span className={failing(p) ? "text-danger" : "text-subtle"}> · {failing(p) ? "signed out" : accountsWords(p)}</span>
@@ -969,8 +969,8 @@ export function AccountNeeded({ machine, provider }: { machine: Machine; provide
   if (readOnly || !host || !needed) return null;
   return (
     <div data-nodrag role="group" aria-label="Connect an account" className="mx-3 mb-2 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line-2 px-3 py-2">
-      <AccountLogo provider={needed.id} className="size-3.5 text-muted" />
-      <p data-line className="min-w-0 flex-1 text-[12px] text-muted">
+      <AccountLogo provider={needed.id} className="size-3.5" />
+      <p className="min-w-0 flex-1 text-[12px] text-muted">
         This model needs {needed.name} access on your gateway.
       </p>
       <ConnectAccount

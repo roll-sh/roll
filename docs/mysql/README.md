@@ -85,8 +85,9 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left; if it has sent more ahead than the sockets take, it isn't noticed either when it does leave, until
-  that is read, because its end waits behind it (a reset is noticed). One that closes only its sending half is: MySQL would still send it the answer.
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
+  is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
   as there. `max_execution_time` ends a SELECT for good.)
 - **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
@@ -307,6 +308,15 @@ in `tests/compat/pending.txt`.
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
   with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
   that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
+- **A row can be read a moment before it is stored, by a transaction that holds a lock. MySQL doesn't do that by
+  default.** A commit gives up its locks before object storage has it, so that nobody waits for storage in line. Who is
+  given a lock meanwhile sees that commit, in plain reads after it too, and is answered at its own end, `COMMIT` or
+  `ROLLBACK`, once the commit is stored. If the node is lost in those milliseconds, such a row never was: the client gets
+  error 1053 or finds its connection gone, whichever way it ends the transaction. So what a transaction with a lock
+  read is certain once its end is answered; a client that closes the connection instead is told nothing. Everybody else
+  reads only what is stored. A locking read outside a transaction is over only then too, but if its answer is longer
+  than 32 KB, its first rows are sent before. MySQL has its log on disk before it lets go of the locks
+  (`sync_binlog` and `innodb_flush_log_at_trx_commit` at 1).
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -388,7 +398,7 @@ one budget holds everything that clients make the node keep in memory:
 | What | Counted |
 | --- | --- |
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
-| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
+| The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
@@ -423,6 +433,15 @@ counts for both, down to 32 MB, which any database has.
   third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
+- **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
+  numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
+  102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
+  sets 315 aside; a pair of numbers takes about 1,100 in the plan and an operator with a constant about 700. The rows of
+  an `INSERT` aren't bound by this: they are read some at a time.
+- What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
+  goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
+  37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
+  turns, for a database half as many at once as there are processors and for a node as many: so often that can be there.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
@@ -445,6 +464,11 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   and ORDER BY, a common table). `crates/mysql-engine/tests/doubling.rs` goes through every way to nest and says which
   grow; `nothing_doubles_with_each_level` holds some of them in the gate. What still grows is what the text asks for: every
   row of sixty tables with every other, and texts in texts (`QUOTE(QUOTE(…`, JSON as text), up to `max_allowed_packet`.
+- Should another form of a text double all the same, it ends within its limits: whatever a statement builds while it is
+  bound and planned is measured by the allocator (`thread-heap`) and counts against its memory (1041), and every step
+  into a tree asks for its time and for KILL (`bounds.rs`). No statement works at that for more than five minutes, waits
+  not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
+  `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
   thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100

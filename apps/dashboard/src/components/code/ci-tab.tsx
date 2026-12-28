@@ -172,11 +172,20 @@ export function RunsTab({ repo, list, checks, counters = null, green = null, fil
   );
 }
 
-/** No runs yet: the checks the repo's own files suggest, ready to open as a change. */
+/** No runs yet: the checks its own files suggest, as one button that opens a pull request. */
 function NoRuns({ repo, hasChecks }: { repo: string; hasChecks: boolean }) {
   return (
     <div className="px-3 py-6">
       <h2 className="text-[15px] font-medium">{hasChecks ? "No runs yet" : "No checks yet"}</h2>
+      <OwnChecks repo={repo} hasChecks={hasChecks} />
+    </div>
+  );
+}
+
+/** roll's own checks: what they do, and the ones the repo's files suggest. */
+function OwnChecks({ repo, hasChecks }: { repo: string; hasChecks: boolean }) {
+  return (
+    <div>
       <p className="mt-2 max-w-2xl text-[13px] text-muted">
         {hasChecks
           ? "Checks run on every pull request, again in the queue before it lands, and once more after. Their results show here."

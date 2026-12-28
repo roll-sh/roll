@@ -5,10 +5,16 @@ import { projectInScope, type Scope } from "@/lib/org-scope";
 import { useKnown } from "@/lib/known";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
+import { call } from "@/lib/roll-api";
 import type { DeletedProject } from "@/lib/secrets-api";
 import { deletedProjects, recoverEnvironment } from "@/lib/secrets-home";
+import type { ServerlessDb } from "@/lib/serverless-api";
+import type { ServerlessKind } from "@/lib/serverless-databases";
 import type { DeletedWorkspaceProject } from "@/lib/workspace-api";
-import { useWorkspace } from "@/lib/workspace-store";
+import { KIND_LABEL } from "@/lib/workspace-resources";
+import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { openHref } from "../resource/address";
+import { Face } from "../resource/face";
 import { envName, refusalOf } from "../resource/service/words";
 import { Link } from "../link";
 import { bringProjectBack, useDeletedProjects } from "./back";
@@ -16,7 +22,7 @@ import { ProjectIcon } from "./project-icon";
 import { few, fewOf, near, some } from "./settings/words";
 
 const EVERY = { every: 60_000 };
-/** Projects that were deleted, and environments of the ones that weren't, for as long as they can come back. Nothing when there are none. */
+/** Projects that were deleted, and environments and serverless databases of the ones that weren't, for as long as they can come back. Nothing when there are none. */
 export function RecentlyDeleted({ scope }: { scope: Scope }) {
   const { projects } = useWorkspace();
   const navigate = useNavigate();
@@ -30,7 +36,9 @@ export function RecentlyDeleted({ scope }: { scope: Scope }) {
     const project = e.environment && projects.find((p) => p.id === e.project);
     return project && (scope === "personal" || projectInScope(project, scope)) ? [{ ...e, environment: e.environment!, of: project }] : [];
   });
-  if (!mine.length && !old.length && !theirs.length) return null;
+  const databases = [...useDeletedDatabases("sqlite", scope), ...useDeletedDatabases("mysql", scope)];
+  const [every, showEvery] = useState(false);
+  if (!mine.length && !old.length && !theirs.length && !databases.length) return null;
   return (
     <section className="arrive mt-10" id="deleted">
       <h2 className="text-[17px] font-semibold tracking-[-0.03em]">Recently deleted</h2>
@@ -64,9 +72,45 @@ export function RecentlyDeleted({ scope }: { scope: Scope }) {
             }}
           />
         ))}
+        {databases.slice(0, every ? undefined : FIRST).map(({ kind, db, of, again }) => (
+          <Row
+            key={db.id}
+            face={
+              <span className="grid size-7 shrink-0 place-items-center">
+                <Face kind={kind} size={18} />
+              </span>
+            }
+            name={of ? `${db.name} in ${of}` : db.name}
+            says={`${KIND_LABEL[kind]} database, deleted ${near(db.deleted_ms!)}.${db.purge_ms ? ` Gone for good ${near(db.purge_ms)}.` : ""}`}
+            back={async () => {
+              await toDo(`Bring back ${db.name}`, () => call("POST", `/v1/${kind}/databases/${encodeURIComponent(db.id)}/undelete`));
+              await Promise.all([again(), loadWorkspace()]);
+              showNotice({ text: `${db.name} is back`, action: { label: "Open it", run: () => void navigate({ href: openHref(`${kind}:${db.id}`) }) } });
+            }}
+          />
+        ))}
+        {!every && databases.length > FIRST && (
+          <li className="px-5 py-3">
+            <button type="button" onClick={() => showEvery(true)} className={BUTTON}>
+              {databases.length - FIRST} more
+            </button>
+          </li>
+        )}
       </ul>
     </section>
   );
+}
+
+/** Somebody who has a database for each customer may have deleted many. */
+const FIRST = 5;
+/** The deleted ones of one product. A card stays on its canvas, so its project is known; the ones of no project are the person's own. */
+function useDeletedDatabases(kind: ServerlessKind, scope: Scope) {
+  const { projects, kinds } = useWorkspace();
+  const { value, again } = useKnown<ServerlessDb[]>(kinds.has(kind) ? `/v1/${kind}/databases?limit=200&deleted=true` : null, EVERY);
+  return (value ?? []).flatMap((db) => {
+    const of = projects.find((p) => p.resources.some((r) => r.kind === kind && r.ref === db.id));
+    return scope === "personal" || (of && projectInScope(of, scope)) ? [{ kind, db, of: of?.name, again }] : [];
+  });
 }
 
 /** "by iris ", or nothing where nobody can say. */

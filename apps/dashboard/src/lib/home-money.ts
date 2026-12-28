@@ -69,7 +69,7 @@ const KIND = Object.fromEntries(Object.entries(KIND_PRODUCT).map(([kind, product
 const KINDS = Object.keys(KIND_PRODUCT) as ResourceKind[];
 /** The kind of resource a product makes; none for what isn't on a canvas. */
 export const kindOfProduct = (product: string) => KIND[product];
-export const productSaid = (product: string) => (KIND[product] ? KIND_LABEL[KIND[product]] : ({ machines: "Agents' computers", packages: "Packages" }[product] ?? product));
+export const productSaid = (product: string) => (KIND[product] ? KIND_LABEL[KIND[product]] : ({ machines: "Agents' computers", packages: "Packages", ci: "CI" }[product] ?? product));
 
 function added(cells: readonly Cell[]) {
   const [projects, products, accounts] = [new Map<string, number>(), new Map<string, number>(), new Map<string, number>()];

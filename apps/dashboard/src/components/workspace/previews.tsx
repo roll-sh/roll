@@ -152,7 +152,7 @@ export function ProjectPreviews({
       {/* On a wide screen the list makes room for the open sheet (522 px and its insets), so
           no card hides under it; on a narrow one the sheet covers the list, as a drawer does. */}
       <div className={`absolute inset-0 overflow-y-auto [scrollbar-width:thin] transition-[padding] duration-300 ease-drawer motion-reduce:transition-none ${opened ? "xl:pr-[538px]" : ""}`}>
-        <div className="mx-auto w-full max-w-[1180px] px-4 pt-8 pb-16 md:px-6">
+        <div className="w-full px-4 pt-8 pb-16 md:px-6">
           <header className="flex flex-wrap items-start gap-x-4 gap-y-4">
             {/* Room for the summary line: on a narrow screen the buttons go under it, not beside. */}
             <div className="min-w-0 flex-1 basis-[220px]">

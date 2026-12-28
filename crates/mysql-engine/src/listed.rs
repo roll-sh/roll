@@ -33,6 +33,7 @@ struct Rows {
     at: usize,
     most: usize,
     tree: Kept,
+    planned: Option<crate::bind::Planned>,
 }
 
 impl Session {
@@ -43,7 +44,7 @@ impl Session {
         let whole = i.on_duplicate.iter().any(|a| walk::any(&a.value, &mut |e: &Expr| {
             matches!(e.kind, ExprKind::Subquery(_) | ExprKind::Exists(_) | ExprKind::InQuery { .. } | ExprKind::Quantified { .. })
         }));
-        let rows = Rows { text: text.0.slice(its), at: 0, most: if whole { usize::MAX } else { SOME }, tree: Kept::of(&self.engine, &self.killer) };
+        let rows = Rows { text: text.0.slice(its), at: 0, most: if whole { usize::MAX } else { SOME }, tree: Kept::of(&self.engine, &self.killer), planned: None };
         let some = Insert { source: InsertSource::Values(vec![]), ..i.clone() };
         let around = (self.rows_before, self.among.replace(Among::default()));
         let out = self.insert_some(some, rows, params, env).await;
@@ -97,7 +98,9 @@ impl Session {
         // Those before go first, and what was counted of them.
         i.source = InsertSource::Values(vec![]);
         rows.tree.is(0);
+        rows.planned = None;
         let (values, next) = crate::kept::rows(&rows.text.slice(rows.at..), &self.parser(), rows.most, &mut rows.tree).map_err(from_parser)?;
+        rows.planned = Some(self.grown.planned(rows.tree.plan()));
         rows.at += next;
         let n = values.len() as u64;
         i.source = InsertSource::Values(values);
