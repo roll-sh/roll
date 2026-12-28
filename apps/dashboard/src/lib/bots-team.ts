@@ -11,6 +11,7 @@
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { saidFrom } from "./here";
 import type { BotRequest, BotRow, Chat, ChatLast, ChatSummary, DisplayState, InboxItem, ManageRequest, SessionView, Turn } from "./bots-api";
 import type { BotLiveEvent } from "./bots-events";
 import { activeTurn, live, planOf, reported, STATES, stepLine } from "./bot-state";
@@ -450,7 +451,7 @@ export interface RosterLine {
  */
 /** A chat's last line as the roster says it: whose words, then the words. */
 export function lastLine(last: ChatLast): string {
-  if (last.from === "me") return `You: ${last.text}`;
+  if (last.from === "me") return `You: ${saidFrom(last.text).text}`;
   if ((last.from === "asked" || last.from === "answered") && last.by) return `@${last.by} ${last.from}: ${last.text}`;
   return last.text;
 }

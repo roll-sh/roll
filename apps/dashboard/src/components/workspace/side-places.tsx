@@ -1,7 +1,7 @@
 import { ArrowLeft, type LucideIcon } from "lucide-react";
 import { Link } from "@/components/link";
 import { Skeleton } from "../loading";
-import { navRow, Slot } from "./side-slide";
+import { navRow, SideScroll, Slot } from "./side-slide";
 
 /** One place of what's opened. `go` is what a plain click does; the link is for a tab of its own. */
 export type SideRow = { id: string; name: string; icon: LucideIcon; href: string; here?: boolean; count?: number; go?: () => void };
@@ -20,14 +20,14 @@ const click = (go?: () => void) =>
 /** An opened thing's places. What opens it brings them, so Home loads without. */
 export function Places({ label, back, groups }: Inside) {
   return (
-    <>
+    <SideScroll keep={groups.flat()[0]?.href ?? label}>
       <Link href={back.href} onClick={click(back.go)} data-goes="" aria-label={`Back to ${back.name || "the project"}`} title={`Back to ${back.name || "the project"}`} className={`${navRow(false)} shrink-0 font-medium`}>
         <Slot>
           <ArrowLeft className="size-4" />
         </Slot>
         {back.name ? <span className="truncate">{back.name}</span> : <Skeleton className="h-2.5 w-20" />}
       </Link>
-      <nav aria-label={label} className="mt-4 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pb-5 [scrollbar-width:none]">
+      <nav aria-label={label} className="mt-4 flex flex-col gap-4">
         {groups
           .filter((g) => g.length)
           .map((g) => (
@@ -44,6 +44,6 @@ export function Places({ label, back, groups }: Inside) {
             </div>
           ))}
       </nav>
-    </>
+    </SideScroll>
   );
 }
