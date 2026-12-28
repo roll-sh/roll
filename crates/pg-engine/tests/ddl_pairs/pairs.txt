@@ -845,8 +845,8 @@ CREATE TEXT SEARCH TEMPLATE sr.zz (LEXIZE = dsimple_lexize) | DROP SCHEMA sr | w
 DROP SCHEMA sr | CREATE TEXT SEARCH TEMPLATE sr.zz (LEXIZE = dsimple_lexize) | waits, ERR 42704 referenced schema was concurrently dropped
 ALTER EXTENSION hstore ADD FUNCTION fc(int) | DROP FUNCTION fc | waits, ERR 2BP01 cannot drop function fc(integer) because extension hstore requires it
 DROP FUNCTION fc | ALTER EXTENSION hstore ADD FUNCTION fc(int) | waits, ERR 42883 function fc(integer) does not exist
-ALTER EXTENSION hstore ADD FUNCTION fc(int) | ALTER EXTENSION plpgsql ADD FUNCTION fc(int) | waits, ERR 55000 function fc(integer) is already a member of extension "hstore"
+ALTER EXTENSION hstore ADD FUNCTION fc(int) | ALTER EXTENSION citext ADD FUNCTION fc(int) | waits, ERR 55000 function fc(integer) is already a member of extension "hstore"
 ALTER EXTENSION hstore ADD COLLATION cl | DROP COLLATION cl | waits, ERR 2BP01 cannot drop collation cl because extension hstore requires it
 DROP COLLATION cl | ALTER EXTENSION hstore ADD COLLATION cl | waits, ERR 42704 collation "cl" for encoding "UTF8" does not exist
 ALTER EXTENSION hstore ADD TEXT SEARCH CONFIGURATION tc | DROP TEXT SEARCH CONFIGURATION tc | waits, ERR 2BP01 cannot drop text search configuration tc because extension hstore requires it
-ALTER EXTENSION hstore ADD TYPE e | ALTER EXTENSION plpgsql ADD TYPE e | waits, ERR 55000 type e is already a member of extension "hstore"
+ALTER EXTENSION hstore ADD TYPE e | ALTER EXTENSION citext ADD TYPE e | waits, ERR 55000 type e is already a member of extension "hstore"
