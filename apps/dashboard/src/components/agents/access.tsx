@@ -24,7 +24,6 @@ import {
   GATEWAY_CARD,
   linkKey,
   onAccessChange,
-  providerWords,
   settled,
   type AccessCard,
   type AccessLink,
@@ -370,7 +369,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
         <div className="flex items-center gap-2.5">
           <KindTile kind={c.kind} />
           <div className="min-w-0 flex-1">
-            <p data-line className="font-mono text-[10.5px] tracking-[0.06em] text-subtle uppercase">
+            <p className="font-mono text-[10.5px] tracking-[0.06em] text-subtle uppercase">
               {c.label}
             </p>
             <p data-title className="truncate text-[13.5px] font-semibold tracking-[-0.015em]">
@@ -391,24 +390,24 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
           )}
         </div>
         {c.kind !== "gateway" && (
-          <p data-line className="truncate font-mono text-[11px] text-subtle" title={c.detail}>
+          <p className="truncate font-mono text-[11px] text-subtle" title={c.detail}>
             {c.detail}
           </p>
         )}
         {host && (
-          <p data-line className="text-[11.5px] text-muted">
+          <p className="text-[11.5px] text-muted">
             Runs on <span className="font-medium text-fg">{host}</span>
           </p>
         )}
         {c.readOnly ? (
-          <p data-line className="text-[11.5px] leading-snug text-subtle">
+          <p className="text-[11.5px] leading-snug text-subtle">
             Bots only.{" "}
             <a data-nodrag href={poolSettingsHref(owner)} className="text-accent hover:underline">
               Pool settings
             </a>
           </p>
         ) : (
-          <p data-line className="text-[11.5px] text-subtle" title={users.length > 3 ? listNames(users.map((u) => name(u.machine))) : undefined}>
+          <p className="text-[11.5px] text-subtle" title={users.length > 3 ? listNames(users.map((u) => name(u.machine))) : undefined}>
             {users.length ? `Used by ${shortNames(users.map((u) => name(u.machine)))}` : a.editable ? "No machine uses it: drag a machine's dot here." : "No machine uses it."}
           </p>
         )}
@@ -429,7 +428,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
             {users.some((u) => u.machine !== c.host) && (
               <PoolNotice variant="inline" className="[[data-density=compact]_&]:hidden" host={host} who={users.filter((u) => u.machine !== c.host).map((u) => name(u.machine))} sandbox={!!c.sandbox} />
             )}
-            <a data-nodrag data-line href={poolSettingsHref(owner)} className="block text-[11.5px] text-accent hover:underline">
+            <a data-nodrag href={poolSettingsHref(owner)} className="block text-[11.5px] text-accent hover:underline">
               Pool settings
             </a>
           </>
@@ -459,7 +458,7 @@ function GatewayAccounts({ host: hostId, editable }: { host: MachineId; editable
   const host = a?.gatewayHost?.id === hostId ? a.gatewayHost : undefined;
   if (!host?.info?.settings?.gateway || (!host.online && !gatewayProviders(host).some(served))) return null;
   return (
-    <div data-line className="space-y-1 border-t border-line pt-2 [[data-density=compact]_&]:hidden">
+    <div className="space-y-1 border-t border-line pt-2 [[data-density=compact]_&]:hidden">
       <p className="text-[11px] font-medium text-subtle">Your accounts</p>
       <ProviderList host={host} compact editable={editable} />
     </div>
@@ -475,7 +474,7 @@ export function CardAccountNeeded({ machine }: { machine: Machine }) {
   if (!a?.editable || !a.gatewayHost) return null;
   if (!accountsNeeded(machine, a.plan, a.gatewayHost).length) return null;
   return (
-    <p data-line data-nodrag className="flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
+    <p data-nodrag className="flex min-w-0 items-center gap-2 text-[11.5px] text-subtle">
       <ProviderMarks max={5} className="text-subtle" />
       <span className="sr-only">Your gateway has no account yet.</span>
       <button type="button" onClick={() => openGatewayPopup("accounts")} className="min-w-0 truncate text-accent hover:underline">
@@ -505,56 +504,40 @@ export function MachinePort({ machine }: { machine: Machine }) {
   );
 }
 
-/** "via CLIProxyAPI": what a machine's providers go through, one chip each. */
+/** What a machine's agents reach models through, by name: a chip each, and a click shows its card. Its own sign-ins when it goes through nothing. */
 export function ViaChips({ machine }: { machine: Machine }) {
   const a = useCanvasAccess();
-  const via = (a?.linksOf(machine.id) ?? []).filter((l) => l.kind === "uses" && l.state !== "failed");
-  if (!a || !via.length) return null;
+  const { focus } = useAgents();
+  const via = (a?.linksOf(machine.id) ?? []).filter((l) => l.kind === "uses");
+  if (!a || (!via.length && !machine.info?.providers.some((p) => p.installed && p.auth === "ready"))) return null;
   return (
-    <ul data-chips aria-label="Model access" className="flex flex-wrap gap-1">
+    <ul aria-label="Model access" className="flex flex-wrap items-center gap-1 text-[11px] text-muted">
+      {via.length ? <li className="mr-0.5 text-subtle">via</li> : <li title="Its agents use the accounts signed in on it, not a gateway">Its own sign-ins</li>}
       {via.map((l) => {
         const c = a.cards.get(l.card);
+        const name = c?.name ?? l.card;
+        const Icon = c && KIND_ICON[c.kind];
+        const says = l.state === "failed" ? `Couldn't join ${name}${l.error ? `: ${l.error}` : ""}` : l.state === "pending" ? `Connecting to ${name}…` : `${carries(l.providers)} through ${name}`;
         return (
           <li key={l.key} className="flex min-w-0">
-            <span className={cn("inline-flex min-w-0 items-center rounded-md border px-1.5 py-0.5 text-[11px]", l.state === "on" ? "border-accent/35 bg-accent/[0.08] text-fg" : "border-dashed border-accent/35 text-muted")} title={`${providerWords(l.providers) || "Every provider"} via ${c?.name ?? l.card}`}>
-              <span className="truncate">via {c?.name ?? l.card}</span>
-            </span>
+            <button
+              type="button"
+              data-nodrag
+              onClick={() => focus(l.card)}
+              aria-label={says}
+              title={says}
+              className={cn(
+                "inline-flex h-5 min-w-0 items-center gap-1 rounded-md border px-1.5 outline-none transition-colors hover:border-line-3 hover:text-fg focus-visible:ring-1 focus-visible:ring-accent/50",
+                l.state === "failed" ? "border-danger/40 text-danger" : l.state === "on" ? "border-line-2 text-fg/85" : "border-dashed border-accent/35",
+              )}
+            >
+              {Icon && <Icon className={cn("size-3 shrink-0", l.state === "on" ? "text-subtle" : l.state === "failed" ? "" : "pulse-dot text-accent")} strokeWidth={1.75} />}
+              <span className="truncate">{name}</span>
+            </button>
           </li>
         );
       })}
     </ul>
-  );
-}
-
-/** In a tile, what a machine's agents reach models through: the access cards' own icons in its header; a click shows the card. */
-export function ViaMarks({ machine }: { machine: Machine }) {
-  const a = useCanvasAccess();
-  const { focus } = useAgents();
-  const via = (a?.linksOf(machine.id) ?? []).filter((l) => l.kind === "uses");
-  if (!a || !via.length) return null;
-  return (
-    <span className="flex shrink-0 items-center gap-0.5">
-      {via.map((l) => {
-        const c = a.cards.get(l.card);
-        if (!c) return null;
-        const Icon = KIND_ICON[c.kind];
-        const says = l.state === "failed" ? `Couldn't join ${c.name}${l.error ? `: ${l.error}` : ""}` : l.state === "pending" ? `Connecting to ${c.name}…` : `${carries(l.providers)} through ${c.name}`;
-        return (
-          <button
-            key={l.key}
-            type="button"
-            data-nodrag
-            data-chips
-            onClick={() => focus(l.card)}
-            aria-label={says}
-            title={says}
-            className={cn("grid size-[18px] place-items-center rounded-[5px] outline-none transition-colors hover:bg-fg/[0.08] focus-visible:ring-1 focus-visible:ring-accent/50", l.state === "failed" ? "text-danger" : l.state === "on" ? "text-muted hover:text-fg" : "pulse-dot text-accent")}
-          >
-            <Icon className="size-3" strokeWidth={1.75} />
-          </button>
-        );
-      })}
-    </span>
   );
 }
 

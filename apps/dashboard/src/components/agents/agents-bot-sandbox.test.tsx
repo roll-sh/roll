@@ -10,6 +10,7 @@ import { applyTeamEvent, resetTeam } from "@/lib/bots-team";
 import { M1, machine, mirrored, project, run, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
 import { publicBot, request, session, T0, turn } from "@/test/bots";
+import { MarkStateProvider } from "../mark-state";
 import { AgentsSurface } from "./agents-page";
 
 afterEach(() => {
@@ -35,7 +36,7 @@ it("opens the right bot from its sandbox and follows its activity without drawin
   });
   renderAgents(
     <PanelLinks.Provider value={true}>
-      <AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />
+      <MarkStateProvider><AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="window" /></MarkStateProvider>
     </PanelLinks.Provider>,
     h,
   );
