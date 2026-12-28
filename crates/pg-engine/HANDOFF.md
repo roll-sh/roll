@@ -50519,3 +50519,9 @@ remove was the next one's: `SELECT * FROM secret` read the rows of an ended sess
 Tests: tests/temp_objects.rs (a374's five and two more), `session::temp::tests`, `a_sessions_end_is_not_stopped_while_it_waits` and `commit_and_prepare_beside_temporary_tables` (tests/ddl_merge.rs).
 Open, older: DROP EXTENSION .. CASCADE (any DROP that reaches it) beside the removal of a function or a type that is its member is 40001 "concurrent schema change", 18.6 waits for the object's lock (AcquireDeletionLock of each object found; ours locks relations only).
 Nothing is lost, and the removal at a session's end tries again. DISCARD in a function is 0A000.
+
+## A NOT EXISTS over a join checks all its conditions (agent 365, cand/a365-84, 2026-12-28)
+
+A NOT EXISTS pulled up as an anti join has its written equalities put back where its level had replaced them by comparisons with the outer value (`anti_written`, binder/sublink.rs), unless its FROM list still has them. What it still has was read from every join of it, a semi or anti join's own clauses included. Such a join gives its left side's columns only, so over the FROM list's row its right side's numbers are those of the item next to it: `x.k = y.k` of a view's EXISTS stood for `x.k = t.k`, and the condition between the view and `t` was checked nowhere. Only what holds for every row counts now: inner joins' clauses, and those below an outer, semi or anti join's kept side.
+- Open, older: such a NOT EXISTS stays a SubPlan where 18.6 joins it when the outer value has reached the view's own EXISTS (`Filter: (o.k = y.k)` on its right side; `sub_join` gives up there). The rows are right, the time isn't.
+Golden a365_not_exists_joins.
