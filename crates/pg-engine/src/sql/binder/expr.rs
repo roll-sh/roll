@@ -2058,9 +2058,6 @@ impl Binder<'_, '_> {
         let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql)| Ok((name, self.bind_def_at(super::place::Place::Domain(&d.base), &sql)?))).collect();
         self.open_domains.pop();
         checks.extend(bound?);
-        let shown =
-            crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path())
-                .unwrap_or_else(|| d.name.clone());
         // Over an array of a domain: the value is first that array type (its elements
         // checked).
         let base = match self.cat.domain_array_base(&d) {
@@ -2070,7 +2067,6 @@ impl Binder<'_, '_> {
         Ok(Some(Arc::new(crate::sql::expr::DomainCoerce {
             oid,
             name: d.name.clone(),
-            shown,
             schema: self.cat.schema_name(d.schema).to_string(),
             array,
             not_null,
@@ -2117,7 +2113,6 @@ impl Binder<'_, '_> {
         let name = row.name.as_deref().unwrap_or_default().to_string();
         Ok(Some(Arc::new(crate::sql::expr::DomainCoerce {
             oid: if array { row.array_oid } else { row.oid },
-            shown: name.clone(),
             name,
             schema: String::new(),
             array,
@@ -11966,7 +11961,6 @@ pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::exp
     crate::sql::expr::DomainCoerce {
         oid: dc.oid,
         name: dc.name.clone(),
-        shown: dc.shown.clone(),
         schema: dc.schema.clone(),
         array: dc.array,
         not_null: false,
