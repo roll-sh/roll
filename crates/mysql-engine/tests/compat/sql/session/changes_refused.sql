@@ -499,4 +499,484 @@ UPDATE ce SET k = k WHERE id = 9 AND v IN ('', 0) ORDER BY id DESC;
 UPDATE ce SET k = k WHERE id = 9 AND v IN (?, ?) ORDER BY id DESC;
 -- with: '', 'Bob ', '2024-01-01', '2024-02-29 25:00:00'
 DELETE FROM t WHERE k NOT BETWEEN ? AND ? AND d BETWEEN ? AND ? ORDER BY id;
-DROP TABLE t, e, c, ce;
+CREATE TABLE m (id INT PRIMARY KEY, n INT, u BIGINT UNSIGNED, de DECIMAL(6,2), db DOUBLE, y YEAR, d DATE, ti TIME, v VARCHAR(9), k INT);
+INSERT INTO m VALUES (1, 0, 0, 0, 0, 0, '2024-01-01', '00:00:00', '', 0), (2, 5, 5, 5, 5, 2024, '2024-02-29', '10:00:00', 'x', 0);
+CREATE TABLE me LIKE m;
+UPDATE m SET k = k WHERE n BETWEEN '' AND '';
+UPDATE m SET k = k WHERE n BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE n BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE n NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE n BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE n BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE n = '';
+UPDATE m SET k = k WHERE n IN ('', 5);
+UPDATE m SET k = k WHERE n IN (NULL, 2);
+UPDATE m SET k = k WHERE n NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE n > '';
+UPDATE m SET k = k WHERE u BETWEEN '' AND '';
+UPDATE m SET k = k WHERE u BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE u BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE u NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE u BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE u BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE u = '';
+UPDATE m SET k = k WHERE u IN ('', 5);
+UPDATE m SET k = k WHERE u IN (NULL, 2);
+UPDATE m SET k = k WHERE u NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE u > '';
+UPDATE m SET k = k WHERE de BETWEEN '' AND '';
+UPDATE m SET k = k WHERE de BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE de BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE de NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE de BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE de BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE de = '';
+UPDATE m SET k = k WHERE de IN ('', 5);
+UPDATE m SET k = k WHERE de IN (NULL, 2);
+UPDATE m SET k = k WHERE de NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE de > '';
+UPDATE m SET k = k WHERE db BETWEEN '' AND '';
+UPDATE m SET k = k WHERE db BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE db BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE db NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE db BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE db BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE db = '';
+UPDATE m SET k = k WHERE db IN ('', 5);
+UPDATE m SET k = k WHERE db IN (NULL, 2);
+UPDATE m SET k = k WHERE db NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE db > '';
+UPDATE m SET k = k WHERE y BETWEEN '' AND '';
+UPDATE m SET k = k WHERE y BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE y BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE y NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE y BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE y BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE y = '';
+UPDATE m SET k = k WHERE y IN ('', 5);
+UPDATE m SET k = k WHERE y IN (NULL, 2);
+UPDATE m SET k = k WHERE y NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE y > '';
+UPDATE m SET k = k WHERE v BETWEEN '' AND '';
+UPDATE m SET k = k WHERE v BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE v BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE v NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE v BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE v BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE v = '';
+UPDATE m SET k = k WHERE v IN ('', 5);
+UPDATE m SET k = k WHERE v IN (NULL, 2);
+UPDATE m SET k = k WHERE v NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE v > '';
+UPDATE m SET k = k WHERE ti BETWEEN '' AND '';
+UPDATE m SET k = k WHERE ti BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE ti BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE ti NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE ti BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE ti BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE ti = '';
+UPDATE m SET k = k WHERE ti IN ('', 5);
+UPDATE m SET k = k WHERE ti IN (NULL, 2);
+UPDATE m SET k = k WHERE ti NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE ti > '';
+UPDATE m SET k = k WHERE d BETWEEN '' AND '';
+UPDATE m SET k = k WHERE d BETWEEN 0 AND '';
+UPDATE m SET k = k WHERE d BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE d NOT BETWEEN '' AND 9;
+UPDATE m SET k = k WHERE d BETWEEN 5 AND '';
+UPDATE m SET k = k WHERE d BETWEEN ' ' AND 9;
+UPDATE m SET k = k WHERE d = '';
+UPDATE m SET k = k WHERE d IN ('', 5);
+UPDATE m SET k = k WHERE d IN (NULL, 2);
+UPDATE m SET k = k WHERE d NOT IN (NULL, 2);
+UPDATE m SET k = k WHERE d > '';
+UPDATE me SET k = k WHERE n BETWEEN '' AND '';
+UPDATE me SET k = k WHERE n BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE n BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE n NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE n BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE n BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE n = '';
+UPDATE me SET k = k WHERE n IN ('', 5);
+UPDATE me SET k = k WHERE n IN (NULL, 2);
+UPDATE me SET k = k WHERE n NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE n > '';
+UPDATE me SET k = k WHERE u BETWEEN '' AND '';
+UPDATE me SET k = k WHERE u BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE u BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE u NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE u BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE u BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE u = '';
+UPDATE me SET k = k WHERE u IN ('', 5);
+UPDATE me SET k = k WHERE u IN (NULL, 2);
+UPDATE me SET k = k WHERE u NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE u > '';
+UPDATE me SET k = k WHERE de BETWEEN '' AND '';
+UPDATE me SET k = k WHERE de BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE de BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE de NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE de BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE de BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE de = '';
+UPDATE me SET k = k WHERE de IN ('', 5);
+UPDATE me SET k = k WHERE de IN (NULL, 2);
+UPDATE me SET k = k WHERE de NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE de > '';
+UPDATE me SET k = k WHERE db BETWEEN '' AND '';
+UPDATE me SET k = k WHERE db BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE db BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE db NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE db BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE db BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE db = '';
+UPDATE me SET k = k WHERE db IN ('', 5);
+UPDATE me SET k = k WHERE db IN (NULL, 2);
+UPDATE me SET k = k WHERE db NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE db > '';
+UPDATE me SET k = k WHERE y BETWEEN '' AND '';
+UPDATE me SET k = k WHERE y BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE y BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE y NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE y BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE y BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE y = '';
+UPDATE me SET k = k WHERE y IN ('', 5);
+UPDATE me SET k = k WHERE y IN (NULL, 2);
+UPDATE me SET k = k WHERE y NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE y > '';
+UPDATE me SET k = k WHERE v BETWEEN '' AND '';
+UPDATE me SET k = k WHERE v BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE v BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE v NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE v BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE v BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE v = '';
+UPDATE me SET k = k WHERE v IN ('', 5);
+UPDATE me SET k = k WHERE v IN (NULL, 2);
+UPDATE me SET k = k WHERE v NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE v > '';
+UPDATE me SET k = k WHERE ti BETWEEN '' AND '';
+UPDATE me SET k = k WHERE ti BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE ti BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE ti NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE ti BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE ti BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE ti = '';
+UPDATE me SET k = k WHERE ti IN ('', 5);
+UPDATE me SET k = k WHERE ti IN (NULL, 2);
+UPDATE me SET k = k WHERE ti NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE ti > '';
+UPDATE me SET k = k WHERE d BETWEEN '' AND '';
+UPDATE me SET k = k WHERE d BETWEEN 0 AND '';
+UPDATE me SET k = k WHERE d BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE d NOT BETWEEN '' AND 9;
+UPDATE me SET k = k WHERE d BETWEEN 5 AND '';
+UPDATE me SET k = k WHERE d BETWEEN ' ' AND 9;
+UPDATE me SET k = k WHERE d = '';
+UPDATE me SET k = k WHERE d IN ('', 5);
+UPDATE me SET k = k WHERE d IN (NULL, 2);
+UPDATE me SET k = k WHERE d NOT IN (NULL, 2);
+UPDATE me SET k = k WHERE d > '';
+UPDATE m SET k = k WHERE d IN ('x', 2);
+UPDATE m SET k = k WHERE d NOT IN ('x', 2);
+UPDATE m SET k = k WHERE d IN (2, 'x');
+UPDATE m SET k = k WHERE d IN ('x', '2024-01-01');
+UPDATE m SET k = k WHERE ti = '';
+UPDATE m SET k = k WHERE ti <> '';
+UPDATE m SET k = k WHERE ti <=> '';
+UPDATE m SET k = k WHERE ti > '';
+UPDATE m SET k = k WHERE ti IN ('', '10:00:00');
+UPDATE m SET k = k WHERE ti NOT IN (0, '2024-01-01');
+UPDATE m SET k = k WHERE ti IN ('2024-01-01', 2);
+UPDATE m SET k = k WHERE ti IN ('x', '10:00:00');
+UPDATE m SET k = k WHERE u BETWEEN 'x' AND 'x';
+UPDATE m SET k = k WHERE n NOT IN (0, '2024-01-01');
+UPDATE m SET k = k WHERE db IN ('x', 2);
+UPDATE m SET k = k WHERE id = 9 AND d IN ('x', 2);
+UPDATE m SET k = k WHERE id = 0x32;
+UPDATE m SET k = k WHERE id = 0x32 OR id = x'31';
+UPDATE m SET k = k WHERE id IN (0x31, 7);
+UPDATE m SET k = k WHERE n >= 0b110010;
+UPDATE me SET k = k WHERE d IN ('x', 2);
+UPDATE me SET k = k WHERE d NOT IN ('x', 2);
+UPDATE me SET k = k WHERE d IN (2, 'x');
+UPDATE me SET k = k WHERE d IN ('x', '2024-01-01');
+UPDATE me SET k = k WHERE ti = '';
+UPDATE me SET k = k WHERE ti <> '';
+UPDATE me SET k = k WHERE ti <=> '';
+UPDATE me SET k = k WHERE ti > '';
+UPDATE me SET k = k WHERE ti IN ('', '10:00:00');
+UPDATE me SET k = k WHERE ti NOT IN (0, '2024-01-01');
+UPDATE me SET k = k WHERE ti IN ('2024-01-01', 2);
+UPDATE me SET k = k WHERE ti IN ('x', '10:00:00');
+UPDATE me SET k = k WHERE u BETWEEN 'x' AND 'x';
+UPDATE me SET k = k WHERE n NOT IN (0, '2024-01-01');
+UPDATE me SET k = k WHERE db IN ('x', 2);
+UPDATE me SET k = k WHERE id = 9 AND d IN ('x', 2);
+UPDATE me SET k = k WHERE id = 0x32;
+UPDATE me SET k = k WHERE id = 0x32 OR id = x'31';
+UPDATE me SET k = k WHERE id IN (0x31, 7);
+UPDATE me SET k = k WHERE n >= 0b110010;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE n WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET n = COALESCE(n, ?);
+-- with: 'x'
+UPDATE m SET n = IF(1, n, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN y ELSE ? END = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(y, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE y WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET y = COALESCE(y, ?);
+-- with: 'x'
+UPDATE m SET y = IF(1, y, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE d WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET d = COALESCE(d, ?);
+-- with: 'x'
+UPDATE m SET d = IF(1, d, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND COALESCE(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND CASE ti WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET ti = COALESCE(ti, ?);
+-- with: 'x'
+UPDATE m SET ti = IF(1, ti, ?);
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE COALESCE(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE COALESCE(d, ?) IS NULL;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE IFNULL(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE IF(id > 0, d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN d ELSE ? END = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 ELSE 1 END;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE NULLIF(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE GREATEST(d, ?) = d;
+-- with: '2024-01-01'
+UPDATE m SET k = k WHERE LEAST(d, ?) IS NOT NULL;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) IS NULL;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE IFNULL(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE IF(id > 0, ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN ti ELSE ? END = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 ELSE 1 END;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti;
+-- with: '10:00:00'
+UPDATE m SET k = k WHERE LEAST(ti, ?) IS NOT NULL;
+-- with: 5
+UPDATE m SET k = k WHERE COALESCE(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE COALESCE(n, ?) IS NULL;
+-- with: 5
+UPDATE m SET k = k WHERE IFNULL(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE IF(id > 0, n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE CASE WHEN id > 0 THEN n ELSE ? END = n;
+-- with: 5
+UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 ELSE 1 END;
+-- with: 5
+UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL;
+-- with: 5
+UPDATE m SET k = k WHERE NULLIF(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
+-- with: 5
+UPDATE m SET k = k WHERE LEAST(n, ?) IS NOT NULL;
+INSERT INTO m (id, k) VALUES (3, 0);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN n ELSE ? END = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE n WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(n, ?) = n;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(n, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(n, ?) = n;
+-- with: 'x'
+UPDATE m SET n = COALESCE(n, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET n = COALESCE(n, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN y ELSE ? END = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE y WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(y, ?) = y;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(y, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(y, ?) = y;
+-- with: 'x'
+UPDATE m SET y = COALESCE(y, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET y = COALESCE(y, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN d ELSE ? END = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE d WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(d, ?) = d;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(d, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(d, ?) = d;
+-- with: 'x'
+UPDATE m SET d = COALESCE(d, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET d = COALESCE(d, ?);
+-- with: 'x'
+UPDATE m SET k = k WHERE COALESCE(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE IFNULL(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE IF(id < 3, ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE WHEN id < 3 THEN ti ELSE ? END = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE CASE ti WHEN ? THEN 1 END;
+-- with: 'x'
+UPDATE m SET k = k WHERE NULLIF(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE GREATEST(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND NULLIF(ti, ?) IS NULL;
+-- with: 'x'
+UPDATE m SET k = k WHERE id = 9 AND GREATEST(ti, ?) = ti;
+-- with: 'x'
+UPDATE m SET ti = COALESCE(ti, ?) WHERE id < 3;
+-- with: 'x'
+UPDATE m SET ti = COALESCE(ti, ?);
+DROP TABLE t, e, c, ce, m, me;

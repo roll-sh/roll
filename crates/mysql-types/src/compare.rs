@@ -104,7 +104,8 @@ pub enum As {
     Str(Collation),
     DateTime,
     Time,
-    /// A YEAR beside a date or time, of which only the year counts.
+    /// A YEAR beside a constant date or time, of which only the year counts. (Beside a column it's a date without a month, or
+    /// the time that its digits say.)
     Year,
     Json,
 }
@@ -239,7 +240,11 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
         // A constant beside a column is read as the column's type if it can be.
         let reads = |f: fn(&Value) -> bool| t.column && o.value.as_ref().is_some_and(f);
         if o.ty.kind == Kind::Year && o.column {
-            return As::Year;
+            return match t.ty.kind {
+                _ if t.value.is_some() => As::Year,
+                Kind::Time => As::Time,
+                _ => As::DateTime,
+            };
         }
         if o.ty.is_numeric() {
             return match t.ty.kind {
@@ -283,6 +288,11 @@ fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) ->
     match v {
         Value::DateTime(d) => Ok(*d),
         Value::Timestamp(x) => Ok(timestamp_local(*x, &env.zone)),
+        // A year is before all its days, and equals none. A strict change doesn't take one for a date.
+        Value::UInt(y) if t.kind == Kind::Year && *y > 0 && env.writing && env.mode.strict => {
+            Err(Error::new(1292, format!("Incorrect {} value: '{y}'", if other == Kind::Date { "date" } else { "datetime" })))
+        }
+        Value::UInt(y) if t.kind == Kind::Year => Ok(crate::temporal::DateTime { year: *y as u16, month: 0, day: 0, hour: 0, minute: 0, second: 0, micros: 0 }),
         _ => cast::to_datetime_checked(v, t, other, constant, env),
     }
 }
