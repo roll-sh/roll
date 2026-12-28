@@ -22,7 +22,7 @@ it("shows the month against the free minutes, and each repository's part, which 
   expect(await screen.findByText("1,240")).toBeInTheDocument();
   expect(await screen.findByText(/3,000 are free/)).toBeInTheDocument();
   expect(screen.getByText("2 running now")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: /^web/ })).toHaveAttribute("href", "/dashboard/projects/prj_1?card=ci%3Aacme-inc%2Fweb");
+  expect(screen.getByRole("link", { name: /^web/ })).toHaveAttribute("href", "/dashboard/projects/prj_1?card=ci:acme-inc/web");
   expect(screen.getByRole("link", { name: /^api/ })).toHaveAttribute("href", "/dashboard/open/ci/acme-inc/api");
   expect(screen.queryByText("x")).toBeNull();
 });
