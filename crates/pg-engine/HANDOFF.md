@@ -50681,3 +50681,12 @@ A view, rule or BEGIN ATOMIC body over `ROWS FROM (f() AS (a int)) WITH ORDINALI
 A catalog's row (pg_rewrite, pg_views, pg_policy ..) warns of nothing any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
 Open: a function read in FROM without an alias, renamed: the stored definition fails with XX000 (the alias is its name then, `decisions::Ask::Column`).
 Open, older: COLLATE in such a column list is ignored, and not printed. CREATE VIEW and CREATE RULE look into a SQL function's body and fail where it names a table that search_path doesn't have, as in the restore of a dump; 18.6 doesn't look.
+
+## The row a hash join reads before its build (agent 365, cand/a365-83, 2026-12-28)
+
+ExecHashJoin reads the outer side's first row before it hashes the inner one, where the outer side starts cheaper (`JoinMeta::outer_first`). An inner side without rows ended the join here without that read, and an error in it, or a function it calls, was lost.
+
+- `read_first` reads it now, for a Hash Join and a Hash Right Semi Join: the scan's row, without what a sub-select put in place of its name computes of it (18.6 computes that above the join), unless that is volatile.
+- Counted in 28,000 random joins with sides that fail or are empty: 449 errors of 18.6's were missed, 300 now, none newly; the rows are the same. The price: 43 queries more fail that 18.6 answers, mostly where our plan reads a side that 18.6's doesn't (a WITH computed whole for one row, an incremental sort read whole, a computed column costed at the scan, another plan).
+- Open: the errors still missed, on the same plan as 18.6's too (start costs that differ, so that another side is read first; a column a DELETE computes in 18.6 and not here), and a correlated sub-select whose inner side is empty, which reads the outer row again at every run where 18.6 keeps its empty hash table and reads it once.
+Golden a365_with_fails.
