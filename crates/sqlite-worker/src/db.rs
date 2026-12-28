@@ -4,6 +4,7 @@ use budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
 use crate::process::{Pool, Tell, Worker};
 use crate::store::{self, Snapshot, Writer};
+use crate::turns::Working;
 use crate::wire::{self, Bounds, Column, Cost, Counts, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -143,11 +144,13 @@ struct Link {
     /// frame's head, and what is still to come of the frame before it.
     head: ([u8; 8], usize),
     left: usize,
+    /// While a request runs.
+    working: Option<Working>,
 }
 
 impl Link {
     fn new(id: u64, socket: UnixStream, worker: Arc<Worker>) -> Self {
-        Link { id, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker, head: Default::default(), left: 0 }
+        Link { id, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker, head: Default::default(), left: 0, working: None }
     }
 
     /// The next frame's lengths: of its message, and of the bytes behind it.
@@ -211,7 +214,7 @@ impl Db {
     ///
     /// `meter` hears of all that is done with it: each statement once it ended, failed ones too. One whose client left counts for
     /// what it had done. Where its process had to be ended nobody knows what it read, and its working time counts alone. (It's told
-    /// under locks of this database's: it calls nothing of it.)
+    /// under locks of this database's, and also when that is dropped: it calls nothing of it, and needs no runtime that may be gone.)
     pub fn open(pool: &Arc<Pool>, store: store::Db, meter: impl Fn(Used) + Send + Sync + 'static) -> Result<Arc<Self>, Error> {
         let who = Who::new(store.id(), store.id());
         Self::open_of(pool, who, store, meter)
@@ -608,10 +611,35 @@ pub struct Conn {
     /// When its worker is told to stop the request, and when it's ended because it didn't.
     stop_at: Instant,
     kill_at: Instant,
+    /// While others had their turn it stood still, which doesn't count: both are later by that, but no more than by the request's
+    /// own time again.
+    turns: Turns,
+    /// So much later was it, and the requests before it that nobody asked about yet; and how much that may be ([`Conn::may_wait`]).
+    waited: Duration,
+    may_wait: Duration,
     /// It was told.
     stopped: bool,
     user: User,
     slot: Option<OwnedSemaphorePermit>,
+}
+
+/// What a request's time doesn't count.
+#[derive(Clone, Copy, Default)]
+struct Turns {
+    /// How long its worker had stood still when it began, or when more was last given for that.
+    stood: Duration,
+    /// How much later its end may still become.
+    left: Duration,
+}
+
+impl Turns {
+    /// How much later it ends for what its worker stood still meanwhile.
+    fn later(&mut self, worker: &Worker) -> Duration {
+        let stood = worker.stood();
+        let more = (stood - self.stood).min(self.left);
+        (self.stood, self.left) = (stood, self.left - more);
+        more
+    }
 }
 
 /// What a client can have heard of: the newest version that each connection made for it ([`Db::connect_for`]) read or wrote. They
@@ -681,7 +709,7 @@ impl Conn {
     fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, writes: true, handed: false, pages: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, writes: true, handed: false, pages: None, told, stop_at: now, kill_at: now, turns: Turns::default(), waited: Duration::ZERO, may_wait: Duration::MAX, stopped: false, user, slot }
     }
 
     /// Its user had another before, which had come to these counts: this one goes on from there. (Before anything runs on it.)
@@ -692,6 +720,17 @@ impl Conn {
     /// How the last request left it.
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// The next requests don't end later than that for others' turns: what is left to whoever gives several of them a time together.
+    pub fn may_wait(&mut self, most: Duration) {
+        self.may_wait = most;
+    }
+
+    /// How long its requests stood still while others had their turn, since this was asked last: whoever gives several of them a time
+    /// together adds that.
+    pub fn waited(&mut self) -> Duration {
+        std::mem::take(&mut self.waited)
     }
 
     /// What its worker may use.
@@ -807,7 +846,7 @@ impl Conn {
         Ok(())
     }
 
-    async fn request(&mut self, message: ToWorker, bounds: Bounds) -> Result<(), Error> {
+    async fn request(&mut self, mut message: ToWorker, bounds: Bounds) -> Result<(), Error> {
         const LOST: Error = Error::Lost("the connection was lost, and its transaction rolled back");
         // (A worker that is to be ended still answers for a moment: with what a database was before it was restored, say.)
         if self.link.as_ref().is_some_and(|link| link.worker.dead()) {
@@ -825,6 +864,10 @@ impl Conn {
         };
         let db = &self.user.0;
         let _held = db.pool.moving.wait(&db.who(), size, Instant::now() + db.pool.cfg.wait).await?;
+        // (Its own clock doesn't know when it stood still: it's told here when its time is over.)
+        if let ToWorker::Execute { bounds, .. } | ToWorker::Sequence { bounds, .. } = &mut message {
+            bounds.time_ms *= 2;
+        }
         let frame = wire::header(&message, 0).map_err(|_| SqlError { code: 18, message: "the statement and its values are too large".into() })?;
         self.busy = true;
         self.began = Instant::now();
@@ -835,7 +878,11 @@ impl Conn {
         self.stop_at = self.began + Duration::from_millis(bounds.time_ms);
         self.kill_at = self.stop_at + GRACE;
         self.stopped = false;
+        self.turns = Turns { stood: link.worker.stood(), left: Duration::from_millis(bounds.time_ms).min(self.may_wait) };
         link.requests += 1;
+        (link.working, self.stopped) = (None, false);
+        let payer = Arc::downgrade(db);
+        link.working = Some(Working::new(&link.worker, link.id, link.requests, self.stop_at, self.turns.left, || Box::new(move || Some(payer.upgrade()?.who()))));
         drop(message);
         match tokio::time::timeout_at(self.kill_at, link.socket.get_mut().write_all(&frame)).await {
             Ok(Ok(())) => Ok(()),
@@ -888,26 +935,37 @@ impl Conn {
         if !self.busy {
             return Err(self.lose());
         }
-        let (stop_at, mut kill_at) = (if self.stopped { self.kill_at } else { self.stop_at }, self.kill_at);
+        // (Without its worker it's lost, which `serve` says.)
         let running = self.link.as_ref().map(|l| (l.worker.clone(), Order::Interrupt { id: l.id, request: l.requests }));
-        let mut stopped = self.stopped;
+        let (mut stop_at, mut kill_at, mut stopped, mut turns, mut waited) = (self.stop_at, self.kill_at, self.stopped, self.turns, self.waited);
         let served = {
             let mut served = std::pin::pin!(self.serve());
-            match tokio::time::timeout_at(stop_at, &mut served).await {
-                Ok(r) => Ok(r),
-                Err(_) => {
+            loop {
+                if let Ok(r) = tokio::time::timeout_at(if stopped { kill_at } else { stop_at }, &mut served).await {
+                    break Ok(r);
+                }
+                let later = running.as_ref().map_or(Duration::ZERO, |(worker, _)| turns.later(worker));
+                if !later.is_zero() {
+                    (stop_at, kill_at) = (stop_at + later, kill_at + later);
+                    waited += if stopped { Duration::ZERO } else { later };
+                } else if stopped {
+                    break Err(());
+                } else {
                     // Its time is over. It is asked to stop, and gets a moment for that.
-                    if let Some((worker, order)) = running.filter(|_| !stopped) {
-                        let _ = worker.order(order, None);
-                        // (Counted from now if nobody has asked for its rows in a while.)
+                    if let Some((worker, order)) = &running {
+                        let _ = worker.order(*order, None);
+                        // (Counted from now if nobody has asked for its rows in a while. Standing still isn't stopping either.)
                         kill_at = kill_at.max(Instant::now() + GRACE);
+                        turns = Turns { stood: worker.stood(), left: GRACE };
                     }
                     stopped = true;
-                    tokio::time::timeout_at(kill_at, served).await
                 }
             }
         };
-        (self.stopped, self.kill_at) = (stopped, kill_at);
+        if !self.busy && !stopped {
+            waited += running.map_or(Duration::ZERO, |(worker, _)| turns.later(&worker));
+        }
+        (self.stop_at, self.kill_at, self.stopped, self.turns, self.waited) = (stop_at, kill_at, stopped, turns, waited);
         match served {
             Ok(Ok(m)) => Ok(m),
             Ok(Err(e @ (Error::Storage(_) | Error::Unsure))) => {
@@ -1030,6 +1088,9 @@ impl Conn {
                     self.state = state;
                     self.told.add(&self.user.0, state.version);
                     self.busy = false;
+                    if let Some(link) = &mut self.link {
+                        link.working = None;
+                    }
                     if state.autocommit && !self.whole {
                         self.writer = None;
                     }
@@ -1169,6 +1230,8 @@ impl Left {
         let _ = self.link.worker.order(Order::Interrupt { id: self.link.id, request: self.link.requests }, None);
         let _ = self.link.socket.get_mut().shutdown().await;
         let left = Instant::now();
+        let worker = self.link.worker.clone();
+        let mut turns = Turns { stood: worker.stood(), left: GRACE };
         // What it did for nobody counts as if somebody had waited, or whoever leaves just before the end would read for nothing.
         let mut cost = Cost::default();
         let ends = async {
@@ -1178,7 +1241,19 @@ impl Left {
             // Once its thread closes the socket it has stopped.
             tokio::io::copy(&mut self.link.socket, &mut tokio::io::sink()).await
         };
-        let stopped = tokio::time::timeout_at(self.kill_at, ends).await.is_ok();
+        let stopped = {
+            let mut ends = std::pin::pin!(ends);
+            loop {
+                match tokio::time::timeout_at(self.kill_at, &mut ends).await {
+                    Ok(_) => break true,
+                    // (Not for what it stood still.)
+                    Err(_) => match turns.later(&worker) {
+                        Duration::ZERO => break false,
+                        later => self.kill_at += later,
+                    },
+                }
+            }
+        };
         let used = Used { work_us: self.link.worker.worked(left.elapsed()), ..believed(cost, self.began.elapsed()) };
         if used != Used::default() {
             (self.db.meter)(used);

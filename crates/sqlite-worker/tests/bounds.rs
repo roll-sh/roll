@@ -78,8 +78,9 @@ fn probe(what: &str) -> String {
             String::new()
         }
         // It ends its request itself, at no cost, and works on.
-        "works on" => {
+        "rests, and works on" => {
             say(&[6, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[]);
+            std::thread::sleep(Duration::from_millis(100));
             let began = Instant::now();
             while began.elapsed() < Duration::from_secs(1) {
                 std::hint::spin_loop();
@@ -307,8 +308,8 @@ async fn working_time_is_counted_and_waiting_is_not() {
     assert!(took >= 1000 && worked < took / 5, "{worked} of {took} ms");
 }
 
-/// However a worker ends, what it had worked until then counts: its database is closed under its statements (deleted, restored, moved),
-/// or a tenant's code worked on after its last answer. Once its nursery is gone, its number may be somebody else's: nothing does.
+/// However a worker ends, what it had worked until then counts: its database is closed under its statements (deleted, restored, moved).
+/// A tenant's code can't work on after its last answer. Once its nursery is gone, its number may be somebody else's: nothing does.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn working_time_is_counted_to_a_workers_end() {
@@ -329,12 +330,14 @@ async fn working_time_is_counted_to_a_workers_end() {
     assert!(running.await.unwrap());
     assert!(billed.load(Relaxed) >= 400_000, "closed: {} us", billed.load(Relaxed));
 
+    // Once it has no statement any more it stands still. (Nobody asked for what would be done there.)
     let (db, mut c, billed) = open().await;
-    assert!(run(&mut c, "SELECT roll_probe('works on')").await.is_err());
-    drop(c);
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(db.try_close());
-    assert!(billed.load(Relaxed) >= 400_000, "worked on: {} us", billed.load(Relaxed));
+    assert!(run(&mut c, "SELECT roll_probe('rests, and works on')").await.is_err());
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(billed.load(Relaxed) < 200_000, "rested, and worked on: {} us", billed.load(Relaxed));
+    run(&mut c, "SELECT 1").await.unwrap();
+    drop((db, c));
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let (_db, mut c, billed) = open().await;
     let parent = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|s| s.rsplit(')').next()?.split_whitespace().nth(1)?.parse::<u32>().ok());
