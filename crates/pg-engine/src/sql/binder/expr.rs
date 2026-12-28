@@ -5479,6 +5479,13 @@ impl Binder<'_, '_> {
                 } else {
                     cols[0].ty.clone()
                 };
+                // (exprType: a type without an array of it, void or a pseudo-type.)
+                if ct.array_oid() == 0 && ct.oid() < crate::catalog::FIRST_USER_OID && !ct.is_array() {
+                    return Err(Error::new(
+                        code::UNDEFINED_OBJECT,
+                        format!("could not find array type for data type {}", ct.display()),
+                    ));
+                }
                 // A domain over an array is one element. An array of a domain
                 // contributes a subarray and keeps its array type.
                 let mut nested = ct.is_array();

@@ -9406,6 +9406,7 @@ impl Binder<'_, '_> {
             *expand = Some(outs);
             return Ok((body, bcols));
         }
+        // (A SETOF one runs when called, and gives no rows.)
         if fdef.ret == DataType::Void {
             return Ok((void_rows(body, &bcols), vec![OutCol::new(name.clone(), DataType::Void)]));
         }

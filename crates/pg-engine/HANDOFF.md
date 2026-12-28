@@ -42472,7 +42472,7 @@ Golden a365_with_fails.
 
 - **A SQL function of several statements, with a SET clause, or calling itself, in a select list** gives its last statement's rows one by one (fmgr_sql's lazyEval), as one of a single statement did: it ran to its end, so that it wrote too much under a LIMIT or an EXISTS, and what runs between two rows saw the wrong state. `plpgsql::SqlSet`: the statements before run at the first row; the last one stays open (`LastStatement`), and its owner, SET clauses, snapshot and frame are put back for each row. One that writes still runs to its end.
 - **One that gives no set** stops at its last statement's first row; a void one runs to its end.
-- **RETURNS SETOF void** in a select list runs to its end and gives no rows. (In FROM it still doesn't run at all: the binder, `range_fn_body`; the next candidate.)
+- **RETURNS SETOF void** in a select list runs to its end and gives no rows. In FROM it does so too: no function of that kind, SQL or PL/pgSQL, ran there at all, and what it should have written was missing (`range_fn_body` had an empty relation for it). `ARRAY(SELECT f())` over void is refused as in 18.6 (42704).
 - **A function in FROM is called when its first row is asked for** (`CallNode`, `FunctionScanNode::start`), not when the plan is opened: `SELECT * FROM f() LIMIT 0` and DECLARE CURSOR ran it.
 - Open: a select list computes all its sets before its other columns, 18.6 in the list's order (`SELECT f(), g()`, f volatile and no set: f first); two equal volatile sets are one here (cured by cand/a365-47c).
 - **SET clauses from one row or call to the next** (`Sets`, `Settings::hold` / `enter_held` / `leave_held`): checked and set at the first, then put back with what is derived from the settings, as long as the settings around, the user, who sets them (a SECURITY DEFINER function's owner) and the catalogs are the same; else checked and set anew. Kept per function in the session for its next call too (`fn_sets`): only the settings, NEVER the function, of which altered copies come by under its oid (CREATE FUNCTION's check of the body runs one that isn't SECURITY DEFINER).
@@ -42482,6 +42482,7 @@ Goldens a365_sets_row_by_row, a365_set_clauses, a365_rows_one_by_one.
 - **A select list with set-returning calls is computed in its order** (`listed`, ExecProjectSRF): `SELECT f(), g()`, f volatile and no set, called g first. Where a call is inside an expression (`g() + 1`), the others are computed above it, after all the calls.
 - Open: under an ORDER BY the columns beside the sets are computed before the sort, in 18.6 after it when it doesn't read them (make_sort_input_target); two equal volatile sets are one here (cured by cand/a365-47c).
 Goldens a365_sets_row_by_row, a365_list_order.
+Goldens a365_sets_row_by_row, a365_sets_of_void.
 
 ## How far a SQL function's statement runs (agent 365, cand/a365-55, 2026-12-27)
 

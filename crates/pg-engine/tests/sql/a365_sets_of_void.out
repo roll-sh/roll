@@ -1,0 +1,369 @@
+> CREATE SCHEMA a365_sv
+-- CREATE SCHEMA
+
+> SET search_path = a365_sv
+-- SET
+
+> CREATE TABLE t(a int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT generate_series(1, 5)
+-- INSERT 0 5
+
+> CREATE TABLE log(id int)
+-- CREATE TABLE
+
+> ANALYZE t, log
+-- ANALYZE
+
+> CREATE FUNCTION wr(i int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (i); RETURN i; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v0() RETURNS SETOF void LANGUAGE sql AS $$ SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v1() RETURNS SETOF void LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v2() RETURNS SETOF void LANGUAGE plpgsql AS $$ BEGIN PERFORM wr(9); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v3() RETURNS void LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v4() RETURNS SETOF void LANGUAGE sql AS $$ INSERT INTO log SELECT a FROM t $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v5(i int) RETURNS SETOF void LANGUAGE sql STRICT AS $$ INSERT INTO log VALUES (i) $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v6() RETURNS SETOF void LANGUAGE sql STABLE AS $$ SELECT a FROM t $$
+-- CREATE FUNCTION
+
+> SELECT * FROM v0()
+v0:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v0()
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v1()
+v1:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v1()
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v2()
+v2:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v2()
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v3()
+v3:void
+NULL
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v3()
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v4()
+v4:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v4()
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v5(3)
+v5:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v5(3)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v5(NULL)
+v5:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v5(NULL)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v6()
+v6:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM v6()
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM t, v5(t.a)
+a:int4 | v5:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT t.a, x IS NULL FROM t LEFT JOIN LATERAL v5(t.a) x ON true ORDER BY 1
+a:int4 | ?column?:bool
+1 | t
+2 | t
+3 | t
+4 | t
+5 | t
+-- SELECT 5
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM v1() LIMIT 0
+v1:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> SELECT * FROM v1() WITH ORDINALITY
+v1:void | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM ROWS FROM (v4(), generate_series(1, 2)) x(v, g)
+v:void | g:int4
+NULL | 1
+NULL | 2
+-- SELECT 2
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> EXPLAIN (COSTS OFF) SELECT * FROM v1()
+QUERY PLAN:text
+Function Scan on v1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM v4()
+QUERY PLAN:text
+Function Scan on v4
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM v2()
+QUERY PLAN:text
+Function Scan on v2
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM t, v5(t.a)
+QUERY PLAN:text
+Nested Loop
+  ->  Seq Scan on t
+  ->  Function Scan on v5
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM v6()
+QUERY PLAN:text
+Function Scan on v6
+-- EXPLAIN
+
+> DO $$ BEGIN PERFORM * FROM v4(); RAISE NOTICE '%', FOUND; END $$
+NOTICE 00000: f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> SELECT ARRAY(SELECT v0())
+ERROR 42704: could not find array type for data type void
+
+> SELECT ARRAY(SELECT v3())
+ERROR 42704: could not find array type for data type void
+
+> SELECT ARRAY(SELECT * FROM v1())
+ERROR 42704: could not find array type for data type void
+
+> SELECT ARRAY(SELECT ROW(1))
+array:2287
+{(1)}
+-- SELECT 1
+
+> SELECT ARRAY(SELECT 'a'::text), ARRAY(SELECT ARRAY[1]), ARRAY(SELECT NULL)
+array:text[] | array:int4[] | array:text[]
+{a} | {{1}} | {NULL}
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_sv CASCADE
+-- DROP SCHEMA
+
