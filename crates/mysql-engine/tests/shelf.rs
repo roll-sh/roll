@@ -262,3 +262,33 @@ async fn an_older_snapshot_isnt_given_a_newer_table() {
         }
     }
 }
+
+/// Under LOCK TABLES a function is compiled while the statement that calls it is bound, which holds what its text became by
+/// then. None of those waits for the others with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_that_compile_dont_wait_for_each_other() {
+    let _alone = ALONE.lock().await;
+    let (s, _room) = node().await;
+    let mut c = s.connect(Some("test")).await;
+    ok(&mut c, "CREATE TABLE t (id INT); INSERT INTO t VALUES (7000)").await;
+    const MANY: usize = 6;
+    for i in 0..MANY {
+        ok(&mut c, &format!("CREATE FUNCTION f{i}(x INT) RETURNS INT DETERMINISTIC RETURN x IN ({})", list(i))).await;
+    }
+    let began = std::time::Instant::now();
+    let mut all = Vec::new();
+    for i in 0..MANY {
+        let mut c = s.connect(Some("test")).await;
+        all.push(tokio::spawn(async move {
+            ok(&mut c, "LOCK TABLES t READ").await;
+            let l = list(5000);
+            for n in 0..3 {
+                assert_eq!(c.run(&format!("SELECT f{}(id), id IN ({l}) FROM t", (i + n) % MANY)).await, "1|1");
+            }
+        }));
+    }
+    for a in all {
+        a.await.unwrap();
+    }
+    println!("{MANY} connections took {:.1} s", began.elapsed().as_secs_f64());
+}

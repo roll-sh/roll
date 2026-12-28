@@ -253,8 +253,9 @@ impl Session {
         let (steps, height, bytes) = loop {
             tries += 1;
             match compile(b, &source, &mut tree) {
-                // (A statement that this is a part of begins again itself.)
-                Err(e) if e.code == 1041 && tries <= 3 && self.waits_for_room(&mut tree, tries).await? => {}
+                // A statement that this is a part of doesn't wait here, holding what it has: it gives everything back, waits
+                // for a place for all of it, and begins again. (Binding one compiles a function when tables are locked.)
+                Err(e) if e.code == 1041 && tries <= 3 && !self.killer.place().is_taken() && self.waits_for_room(&mut tree, tries).await? => {}
                 out => break out?,
             }
         };

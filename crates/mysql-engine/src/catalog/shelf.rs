@@ -204,6 +204,17 @@ impl budget::Spares for Shelf {
     fn give_up(&self, n: usize) -> usize {
         thread_heap::aside(|| self.let_go(n))
     }
+
+    fn idle(&self) -> usize {
+        thread_heap::aside(|| {
+            let slots: Vec<Arc<Slot>> = self.bodies.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+            let body = |s: &Arc<Slot>| s.program.lock().unwrap().as_ref().filter(|p| Arc::strong_count(p) == 1).map_or(0, |p| p.bytes);
+            let bodies: usize = slots.iter().map(body).sum();
+            let routines: usize = self.routines.lock().unwrap().values().filter(|r| r.it.is_idle()).map(|r| r.bytes).sum();
+            let relations: usize = self.relations.lock().unwrap().values().flat_map(HashMap::values).filter(|r| r.it.is_idle()).map(|r| r.bytes).sum();
+            bodies + routines + relations
+        })
+    }
 }
 
 impl Shelf {

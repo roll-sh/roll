@@ -70,10 +70,15 @@ impl Measure {
 /// Runs `f` for somebody else: what it allocates and frees isn't this thread's to whoever measures around it. (Something
 /// that others allocated is dropped, say, where a measure may be at work.)
 pub fn aside<T>(f: impl FnOnce() -> T) -> T {
-    let before = ROOM.get();
-    let out = f();
-    ROOM.set(before);
-    out
+    /// (Also when `f` unwinds.)
+    struct Back(i64);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ROOM.set(self.0);
+        }
+    }
+    let _back = Back(ROOM.get());
+    f()
 }
 
 /// Whether the program's allocator counts at all.
@@ -184,7 +189,14 @@ mod tests {
         let (m, mine) = (Measure::begin(), vec![2u8; 700]);
         let theirs = aside(move || (drop(theirs), vec![3u8; 50]).1);
         assert_eq!(m.held(), 700);
-        drop((mine, theirs));
+        let kept = Cell::new(None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| aside(|| {
+            kept.set(Some(vec![4u8; 9000]));
+            std::panic::resume_unwind(Box::new(()));
+        })));
+        // (What the unwinding itself took is little, and is given back.)
+        assert!((700..1200).contains(&m.held()), "{}", m.held());
+        drop((mine, theirs, kept));
     }
 
     /// Until a thread's very end, when its own variables are dropped.

@@ -67,6 +67,9 @@ pub trait Spares: Send + Sync {
     /// Give up about `n` bytes, or as much as nobody is using: how many it were. It is called from wherever something is
     /// held, by whoever needs it, so it waits for nothing and takes nothing of a budget.
     fn give_up(&self, n: usize) -> usize;
+
+    /// How many bytes nobody is using now.
+    fn idle(&self) -> usize;
 }
 
 /// Bytes, by who holds them. Nothing is kept for who holds nothing.
@@ -206,35 +209,42 @@ impl Budget {
     /// Have so much given up that there is room for `n`, if there can be, without the lock: whether anything was.
     #[cold]
     fn make_room(&self, who: &Who, n: usize) -> bool {
-        let (over, mut keepers) = {
+        let sum = |held: usize| held.saturating_add(n);
+        let (its, owners) = self.bounds(who);
+        let (owner, database, node, mut keepers) = {
             let mut h = self.held.lock();
             if h.spare.node == 0 {
                 return false;
             }
-            let ((owner, database), (its, owners)) = (h.all.of(who), self.bounds(who));
-            let (spare_owner, spare_database) = h.spare.of(who);
-            let sum = |held: usize| held.saturating_add(n);
-            // Nothing goes for who won't fit without it either.
-            let without = sum(owner - spare_owner);
-            if sum(database - spare_database) > its || without > owners || sum(h.all.node - h.spare.node) > self.part(without) {
-                return false;
+            let (owner, database) = h.all.of(who);
+            // (Something may have gone meanwhile.)
+            let full = sum(h.all.node) > self.part(sum(owner));
+            if sum(database) <= its && sum(owner) <= owners && !full {
+                return true;
             }
-            // The first bound that `add` would go past, and by how much. (None: something has gone meanwhile.)
-            let bounds = [(sum(database), its), (sum(owner), owners), (sum(h.all.node), self.part(sum(owner)))];
-            let Some(which) = bounds.iter().position(|(sum, most)| sum > most) else { return true };
             h.keepers.retain(|k| k.1.strong_count() > 0);
-            let of = h.keepers.iter().filter(|(k, _)| match which {
-                0 => k.database == who.database,
-                1 => k.owner == who.owner,
-                _ => true,
-            });
-            let of: Vec<_> = of.filter_map(|(k, s)| Some((h.spare.databases.get(&k.database).copied()?, s.upgrade()?))).collect();
-            (bounds[which].0 - bounds[which].1, of)
+            // Whose can help: of the database, or of its owner, or everybody's.
+            let of = h.keepers.iter().filter(|(k, _)| full || k.database == who.database || sum(owner) > owners && k.owner == who.owner);
+            let of: Vec<_> = of.filter_map(|(k, s)| Some((h.spare.databases.get(&k.database).copied()?, k.clone(), s.upgrade()?))).collect();
+            (owner, database, h.all.node, of)
+        };
+        // Nothing goes for who won't fit all the same, with what is in use and stays.
+        let idle: Vec<usize> = keepers.iter().map(|k| k.2.idle()).collect();
+        let can = |of: &dyn Fn(&Who) -> bool| keepers.iter().zip(&idle).filter(|(k, _)| of(&k.1)).map(|(_, n)| n).sum::<usize>();
+        let (own, theirs, all) = (can(&|k| k.database == who.database), can(&|k| k.owner == who.owner), can(&|_| true));
+        if sum(database).saturating_sub(own) > its || sum(owner).saturating_sub(theirs) > owners || sum(node).saturating_sub(all) > self.part(sum(owner).saturating_sub(theirs)) {
+            return false;
+        }
+        // The first bound that `add` would go past, by how much, and whose go for it.
+        let (over, whose): (usize, &dyn Fn(&Who) -> bool) = match () {
+            _ if sum(database) > its => (sum(database) - its, &|k| k.database == who.database),
+            _ if sum(owner) > owners => (sum(owner) - owners, &|k| k.owner == who.owner),
+            _ => (sum(node).saturating_sub(self.part(sum(owner))), &|_| true),
         };
         // Whoever keeps most of it gives first.
         keepers.sort_by_key(|k| std::cmp::Reverse(k.0));
         let mut gone = 0;
-        for (_, spares) in &keepers {
+        for (_, _, spares) in keepers.iter().filter(|k| whose(&k.1)) {
             if gone >= over {
                 break;
             }
@@ -248,6 +258,8 @@ impl Budget {
         let waiting: Vec<(Who, usize)> = {
             let mut h = self.held.lock();
             let now = Instant::now();
+            // (Who waits asks again only as long as there are any.)
+            h.keepers.retain(|k| k.1.strong_count() > 0);
             if h.spare.node == 0 || h.looked.is_some_and(|at| now < at + LOOK) {
                 return;
             }
@@ -258,6 +270,8 @@ impl Budget {
         for (who, n) in &waiting {
             self.make_room(who, *n);
         }
+        // (That may have taken a while.)
+        self.held.lock().looked = Some(Instant::now());
         self.grant();
     }
 
@@ -609,6 +623,10 @@ mod tests {
     struct Shelf(Mutex<Vec<(u32, bool, Hold)>>);
 
     impl Spares for Shelf {
+        fn idle(&self) -> usize {
+            self.0.lock().iter().filter(|i| !i.1).count() * 10
+        }
+
         fn give_up(&self, n: usize) -> usize {
             let mut its = self.0.lock();
             let mut gone = vec![];
@@ -656,6 +674,11 @@ mod tests {
         // Nothing goes for who won't fit anyway.
         assert_eq!(hold.grow(36), Err(Full::Database));
         assert_eq!(first.has(), [4, 5, 6]);
+        // Nor when what could go is in use.
+        first.0.lock().iter_mut().take(2).for_each(|i| i.1 = true);
+        assert_eq!(hold.grow(16), Err(Full::Database));
+        assert_eq!(first.has(), [4, 5, 6]);
+        first.0.lock().iter_mut().for_each(|i| i.1 = false);
         // The other database's go when their owner has no more room: of 80 it holds 45 already.
         (11..=13).for_each(|n| second.put(&b, &two, n).unwrap());
         let other = b.take(&two, 20).unwrap();
