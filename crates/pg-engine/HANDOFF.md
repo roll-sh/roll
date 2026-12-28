@@ -50565,3 +50565,5 @@ the scan asks every condition of the rows again.
   calling query (`parse::void_query`) but runs as a function of several statements does. Any other SQL function still stops after its first row, as in 18.6.
 - **Rows were lost** through an index on an array column: `k::varchar(1)[] = '{a}'` over a `varchar[]` column was searched as `k = '{a}'`. `key_operand` and `costs::relabels` look at the element's modifier.
 - An index on `((k::varchar))` of a varchar column is an index on the column, as DefineIndex has it (`cast_column`: casts as written, not a function that comes down to a column).
+- A merge join's sort claimed more than it did where a class was equated with an expression over two tables (`z = coalesce(p.a, q.c)`): such an expression is no member of the class, no join below makes it equal to the others, so it has an order of
+  its own (`side_ec`) and is never the one a class is sorted by (`ec_expr_in`). Found by the farm's checked build (seedplan.py rebuilds a seed's tables).
