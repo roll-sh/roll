@@ -368,6 +368,11 @@ async fn large_rows_at_once(n: &Node) {
     let (said, mb, _) = cost(&mut s, "SELECT CAST(SUM(LENGTH(b)) AS UNSIGNED) FROM (SELECT b FROM docs ORDER BY LEFT(b, 4) DESC, id LIMIT 9) x").await;
     assert_eq!(said, "188743689\n");
     assert!(mb < SHARE as isize >> 20, "{mb} MB");
+    // In a transaction an UPDATE compares the row with its snapshot's: that is once more, and no more than that.
+    assert_eq!(run(&mut s, &format!("CREATE TABLE seen (id INT PRIMARY KEY, n INT, b LONGTEXT, KEY n (n)); INSERT INTO seen VALUES (0, 0, REPEAT('{some}', 30))")).await, "");
+    let (said, mb, _) = cost(&mut s, "START TRANSACTION; SELECT n FROM seen; UPDATE seen SET n = n + 1 WHERE id = 0; COMMIT; SELECT n, LENGTH(b) FROM seen").await;
+    assert_eq!(said, "0\n1\t31457280\n");
+    assert!(mb < SHARE as isize >> 20, "{mb} MB");
     // Whoever keeps a short text of each has the text, and not all of its row.
     run(&mut s, "CREATE TABLE named (id INT PRIMARY KEY, name VARCHAR(50), KEY name (name), b LONGTEXT)").await;
     for id in 0..40 {
