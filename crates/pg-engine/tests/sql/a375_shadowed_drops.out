@@ -1,0 +1,181 @@
+> create schema a375sd_app
+-- CREATE SCHEMA
+
+> create schema a375sd
+-- CREATE SCHEMA
+
+> create type a375sd.status as enum ('open', 'done')
+-- CREATE TYPE
+
+> create domain a375sd.amount as int check (value > 0)
+-- CREATE DOMAIN
+
+> create type a375sd.pair as (a int, b text)
+-- CREATE TYPE
+
+> create type a375sd.int4 as enum ('mine')
+-- CREATE TYPE
+
+> create type a375sd.pg_class as enum ('mine')
+-- CREATE TYPE
+
+> create type a375sd._tag as enum ('u')
+-- CREATE TYPE
+
+> create table a375sd.orders (id int, st a375sd.status, am a375sd.amount, p a375sd.pair, i a375sd.int4, c a375sd.pg_class, t a375sd._tag)
+-- CREATE TABLE
+
+> insert into a375sd.orders values (1, 'open', 5, row(1, 'kept'), 'mine', 'mine', 'u')
+-- INSERT 0 1
+
+> create table a375sd_app.status (z int)
+-- CREATE TABLE
+
+> create view a375sd_app.amount as select 1 as z
+-- CREATE VIEW
+
+> create type a375sd_app.tag as enum ('t')
+-- CREATE TYPE
+
+> create sequence a375sd_app.pair
+-- CREATE SEQUENCE
+
+> set search_path = a375sd_app, a375sd
+-- SET
+
+> drop type status cascade
+ERROR 2BP01: cannot drop type status because table status requires it
+HINT: You can drop table status instead.
+
+> drop type if exists status cascade
+ERROR 2BP01: cannot drop type status because table status requires it
+HINT: You can drop table status instead.
+
+> drop type status[] cascade
+ERROR 2BP01: cannot drop type status[] because type status requires it
+HINT: You can drop type status instead.
+
+> drop type if exists nosuch, status cascade
+NOTICE 00000: type "nosuch" does not exist, skipping
+ERROR 2BP01: cannot drop type status because table status requires it
+HINT: You can drop table status instead.
+
+> drop domain amount cascade
+ERROR 42809: "amount" is not a domain
+
+> drop domain if exists amount cascade
+ERROR 42809: "amount" is not a domain
+
+> drop type amount cascade
+ERROR 2BP01: cannot drop type amount because view amount requires it
+HINT: You can drop view amount instead.
+
+> drop type "int4" cascade
+ERROR 2BP01: cannot drop type integer because it is required by the database system
+
+> drop type if exists "int4"[] cascade
+ERROR 2BP01: cannot drop type integer[] because it is required by the database system
+
+> drop type if exists pg_class cascade
+ERROR 2BP01: cannot drop type pg_class because it is required by the database system
+
+> drop type _tag cascade
+ERROR 2BP01: cannot drop type tag[] because type tag requires it
+HINT: You can drop type tag instead.
+
+> do $$ begin alter type status add value 'more'; exception when others then raise notice 'refused'; end $$
+NOTICE 00000: refused
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ begin alter type status rename value 'open' to 'shut'; exception when others then raise notice 'refused'; end $$
+NOTICE 00000: refused
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select enum_range(null::a375sd.status)
+enum_range:user
+{open,done}
+-- SELECT 1
+
+> alter type pair drop attribute b
+ERROR 42809: "pair" is not a composite type
+
+> alter type pair add attribute c int
+ERROR 42809: "pair" is not a composite type
+
+> alter type pair alter attribute a type text
+ERROR 42809: "pair" is not a composite type
+
+> drop sequence a375sd_app.pair
+-- DROP SEQUENCE
+
+> create table a375sd_app.pair (b int)
+-- CREATE TABLE
+
+> alter type pair drop attribute b cascade
+ERROR 42809: "pair" is not a composite type
+
+> drop type pair cascade
+ERROR 2BP01: cannot drop type pair because table pair requires it
+HINT: You can drop table pair instead.
+
+> select * from a375sd.orders
+id:int4 | st:user | am:int4 | p:user | i:user | c:user | t:user
+1 | open | 5 | (1,kept) | mine | mine | u
+-- SELECT 1
+
+> create temp table level (q text)
+-- CREATE TABLE
+
+> create type a375sd.level as enum ('low')
+-- CREATE TYPE
+
+> create table a375sd.logs (l a375sd.level)
+-- CREATE TABLE
+
+> drop type level cascade
+ERROR 2BP01: cannot drop type level because table level requires it
+HINT: You can drop table level instead.
+
+> drop table level
+-- DROP TABLE
+
+> create sequence a375sd_app.colour
+-- CREATE SEQUENCE
+
+> create type a375sd.colour as enum ('red')
+-- CREATE TYPE
+
+> create table a375sd.paint (c a375sd.colour)
+-- CREATE TABLE
+
+> drop type colour cascade
+NOTICE 00000: drop cascades to column c of table paint
+-- DROP TYPE
+
+> drop type a375sd.level cascade
+NOTICE 00000: drop cascades to column l of table logs
+-- DROP TYPE
+
+> set search_path = a375sd, a375sd_app
+-- SET
+
+> drop type status cascade
+NOTICE 00000: drop cascades to column st of table orders
+-- DROP TYPE
+
+> alter type pair drop attribute b
+-- ALTER TYPE
+
+> select * from a375sd.orders
+id:int4 | am:int4 | p:user | i:user | c:user | t:user
+1 | 5 | (1) | mine | mine | u
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a375sd_app, a375sd cascade
+-- DROP SCHEMA
+

@@ -35,6 +35,10 @@ impl Ddl<'_, '_> {
             {
                 return Ok(c.clone());
             }
+            // (Found by its relation: any other of that name comes first.)
+            if self.cat.relation_in(s, &rv.relname).is_some() || crate::catalog::Catalog::system_relation_in(s, &rv.relname) {
+                break;
+            }
         }
         match self.lookup(rv)? {
             Some(_) => Err(Error::new(
