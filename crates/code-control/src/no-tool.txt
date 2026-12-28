@@ -91,6 +91,7 @@ GET /v1/code/ci/machines/{machine}/connect                                      
 GET /v1/code/ci/machines/{machine}/trees/{changeset}                            one of roll's own machines' (its token's): the tree of a job it runs
 POST /v1/code/ci/actions/machines/{machine}/task                                a GitHub job's machine's own call (its token's): which runner it is
 POST /v1/code/ci/actions/machines/{machine}/done                                a GitHub job's machine's own call (its token's): its runner ended
+GET /v1/code/ci/repos                                                           no tool yet: what ran on roll's machines this month, by repository
 GET /v1/code/github                                                             an admin's: GitHub installations span tenants
 GET /v1/code/github/installations                                               an admin's: GitHub installations span tenants
 GET /v1/code/github/me                                                          a person's GitHub authorization

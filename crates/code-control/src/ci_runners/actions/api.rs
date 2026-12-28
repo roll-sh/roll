@@ -183,9 +183,11 @@ async fn ran(State(code): S, caller: Caller) -> Result<Json<Value>> {
         return Err(Error::Unauthorized);
     }
     let owners: Vec<Owner> = code.db.owners()?.into_iter().filter(|o| bindings::may_import(&caller, &o.id)).collect();
-    let bound: Vec<String> = code.db.sql().query("SELECT DISTINCT owner_id FROM github_bindings ORDER BY owner_id", (), |r| r.get(0))?;
-    let bound: Vec<String> = bound.into_iter().filter(|id| owners.iter().any(|o| o.id == *id)).collect();
     let name = |id: &str| owners.iter().find(|o| o.id == id).map(|o| o.name.clone());
+    let mut accounts = store::accounts(code.db.sql())?;
+    accounts.retain(|a| name(&a.owner_id).is_some());
+    let mut bound: Vec<String> = accounts.iter().map(|a| a.owner_id.clone()).collect();
+    bound.dedup();
     let today = chrono::Utc::now().date_naive();
     let from = today.with_day(1).unwrap_or(today).and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis();
 
@@ -228,7 +230,8 @@ async fn ran(State(code): S, caller: Caller) -> Result<Json<Value>> {
             })
         })
         .collect();
-    Ok(Json(json!({ "available": code.actions_missing().is_none(), "repos": repos })))
+    let accounts: Vec<Value> = accounts.iter().map(|a| json!({ "account": a.account, "owner": name(&a.owner_id), "on": a.on })).collect();
+    Ok(Json(json!({ "available": code.actions_missing().is_none(), "accounts": accounts, "repos": repos })))
 }
 
 // ── a machine's own calls ──

@@ -340,6 +340,7 @@ async fn a_github_job_gets_a_machine_its_cache_and_a_bill() {
     assert_eq!(w.size("roll-4").await["running"], 1);
     let now = w.a.ok("GET", "/v1/code/ci/repos", None).await;
     assert_eq!((&now["available"], &now["repos"][0]["repo"], &now["repos"][0]["owner"], &now["repos"][0]["running"]), (&json!(true), &json!("acme/app"), &json!("acme"), &json!(1)), "{now}");
+    assert_eq!(now["accounts"], json!([{ "account": "acme", "owner": "acme", "on": true }]), "{now}");
     let (s, v) = cache("http://10.0.0.2:8000").await;
     assert_eq!((s, &v["ok"]), (StatusCode::OK, &json!(true)), "{v}");
     assert!(v["signed_upload_url"].as_str().unwrap().starts_with("http://10.0.0.2:8000/"), "its bytes go through its own machine: {v}");

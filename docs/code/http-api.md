@@ -1202,7 +1202,8 @@ RepoActions = {repo /* on GitHub */, account: string, private: bool, on: bool,
 What ran here this month, for Home and a project's CI cards. Nothing is asked of GitHub.
 
 ```
-GET /v1/code/ci/repos → {available: bool, repos: CiRepo[]}   of every owner the caller may write in; 401 anonymous
+GET /v1/code/ci/repos → {available: bool, accounts: {account /* on GitHub */, owner /* on roll */, on: bool /* its jobs run here */}[],
+                         repos: CiRepo[]}   of every owner the caller may write in; 401 anonymous
 
 CiRepo = {repo /* on GitHub */, owner /* on roll */, running: number /* jobs, now */,
           minutes: number /* this month (UTC), of 2 vCPU, as the plan counts them */,

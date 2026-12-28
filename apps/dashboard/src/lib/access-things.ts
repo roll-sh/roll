@@ -20,7 +20,8 @@ export const thingKind = (t: Thing) => `${t.product === "workspace" ? "Project" 
 export function thingsOf(views: Iterable<ResourceView>, projects: WorkspaceProject[], products: string[]): Thing[] {
   const where = new Map<string, string[]>();
   for (const p of projects) for (const r of p.resources) where.set(`${r.kind}:${r.ref}`, [...(where.get(`${r.kind}:${r.ref}`) ?? []), p.name]);
-  const out: Thing[] = [...views].map((v) => ({ product: KIND_PRODUCT[v.kind], id: v.ref, name: v.name, kind: v.kind, where: where.get(`${v.kind}:${v.ref}`)?.join(", ") }));
+  // A repository's CI goes by its name on GitHub, which access knows nothing of.
+  const out: Thing[] = [...views].filter((v) => v.kind !== "ci").map((v) => ({ product: KIND_PRODUCT[v.kind], id: v.ref, name: v.name, kind: v.kind, where: where.get(`${v.kind}:${v.ref}`)?.join(", ") }));
   for (const p of projects) out.push({ product: "workspace", id: p.id, name: p.name }, { product: "secrets", id: p.id, name: p.name });
   return out.filter((t) => products.includes(t.product)).sort((a, b) => a.name.localeCompare(b.name) || thingKind(a).localeCompare(thingKind(b)));
 }

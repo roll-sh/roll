@@ -33,7 +33,7 @@ export type Does =
   /** Its card is here already. */
   | { type: "show"; repo: Repo }
   /** The sheet for what isn't one line: other hosts, a repository of the starters'. */
-  | { type: "sheet"; sheet: "repo" | "starter" }
+  | { type: "sheet"; sheet: "repo" | "starter" | "ci" }
   | { type: "server"; server?: KnownServer; url?: string }
   | { type: "file"; file: ImportFile }
   | { type: "place"; view: ResourceView }
@@ -78,7 +78,7 @@ export function unique(name: string, taken: ReadonlySet<string>) {
 
 /** In the order they're reached for. */
 export type Tile = Exclude<ResourceKind, "service"> | "secrets" | "function";
-export const TILES: readonly Tile[] = ["postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "mcp_upstream"];
+export const TILES: readonly Tile[] = ["postgres", "redis", "sqlite", "mysql", "bucket", "queue", "stream", "search", "nosql", "tasks", "secrets", "function", "repo", "ci", "mcp_upstream"];
 const said: Record<Tile, [title: string, sub: string, words: string]> = {
   postgres: ["Postgres", "Database", "postgresql database sql pg db relational"],
   redis: ["Redis", "Cache", "valkey cache database db key value"],
@@ -93,6 +93,7 @@ const said: Record<Tile, [title: string, sub: string, words: string]> = {
   secrets: ["Secrets", "Keys and settings", "env environment variables config keys tokens passwords"],
   function: ["Function", "One file, edited here", "serverless lambda edge code service"],
   repo: ["Repository", "From GitHub, another host or new", "git github gitlab bitbucket code source import"],
+  ci: ["CI", "Your GitHub Actions on roll", "github actions ci tests test builds runners workflow"],
   mcp_upstream: ["MCP server", "Tools for your agents", "agents tools model context protocol"],
 };
 /** `asks`: they may not open the secrets themselves. */
@@ -107,8 +108,8 @@ export function tileItem(tile: Tile, asks: boolean): Item {
     title,
     sub: ask ? "An admin can let you in" : sub,
     words,
-    act: ask ? "Ask" : scope ? "Choose" : tile === "secrets" ? "Add" : "Create",
-    does: scope ? { type: "look", scope } : tile === "secrets" ? { type: "secret" } : tile === "function" ? { type: "function" } : { type: "make", kind: tile as ResourceKind },
+    act: ask ? "Ask" : scope ? "Choose" : tile === "ci" ? "Set up" : tile === "secrets" ? "Add" : "Create",
+    does: scope ? { type: "look", scope } : tile === "ci" ? { type: "sheet", sheet: "ci" } : tile === "secrets" ? { type: "secret" } : tile === "function" ? { type: "function" } : { type: "make", kind: tile as ResourceKind },
   };
 }
 

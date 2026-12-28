@@ -161,6 +161,23 @@ pub fn on_of_owner(db: &Db, owner_id: &str) -> code_sql::Result<Vec<On>> {
     db.query(&format!("{ON} WHERE a.owner_id = ?"), [owner_id], on_row)
 }
 
+/// A GitHub account an owner is connected to, and whether its jobs run here.
+pub struct Account {
+    pub owner_id: String,
+    pub account: String,
+    pub on: bool,
+}
+
+/// Every one there is, an owner's together.
+pub fn accounts(db: &Db) -> code_sql::Result<Vec<Account>> {
+    db.query(
+        "SELECT b.owner_id, b.account, a.owner_id IS NOT NULL FROM github_bindings b \
+         LEFT JOIN gh_actions a ON a.installation_id = b.installation_id AND a.owner_id = b.owner_id AND a.going = 0 ORDER BY b.owner_id, b.account",
+        (),
+        |r| Ok(Account { owner_id: r.get(0)?, account: r.get(1)?, on: r.get(2)? }),
+    )
+}
+
 /// In the caller's write.
 pub fn turn_on(c: &Conn<'_>, installation: u64, owner_id: &str, by: &str) -> code_sql::Result<()> {
     c.execute(
