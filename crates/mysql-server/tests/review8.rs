@@ -27,7 +27,7 @@ async fn one() -> (One, SocketAddr) {
         let rows = (1..=400).map(|n| format!("({n}, {n})")).collect::<Vec<_>>().join(", ");
         let wide = (0..600).map(|n| format!("column_{n} VARCHAR(20) DEFAULT 'something {n}'")).collect::<Vec<_>>().join(", ");
         for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, v INT)", &format!("INSERT INTO d.t VALUES {rows}"), &format!("CREATE TABLE d.wide ({wide}) ENGINE=InnoDB ROW_FORMAT=DYNAMIC")] {
-            c.query(sql).await.unwrap_or_else(|e| panic!("{}: {e:?}", &sql[..40]));
+            c.query(sql).await.unwrap_or_else(|e| panic!("{db}, {}: {e:?}", &sql[..sql.len().min(40)]));
         }
     }
     (One(Some(runtime)), addr)
@@ -39,8 +39,10 @@ const SUM: &str = "SELECT COUNT(*) FROM d.t a JOIN d.t b WHERE a.v + b.v = -1";
 async fn crowd(addr: SocketAddr, n: usize, body: &[u8], over: &Arc<AtomicBool>) -> Arc<AtomicUsize> {
     let read = Arc::new(AtomicUsize::new(0));
     let mut there = vec![];
-    for _ in 0..n {
-        there.push(Client::with(tokio::net::TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-1", Some("d")).await.unwrap());
+    for k in 0..n {
+        let began = Instant::now();
+        let c = Client::with(tokio::net::TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-1", Some("d")).await;
+        there.push(c.unwrap_or_else(|e| panic!("login {k} of {n} was refused after {:?}: {:?}", began.elapsed(), error(&e))));
     }
     for mut c in there {
         let (over, read) = (over.clone(), read.clone());
@@ -263,4 +265,124 @@ async fn who_waits_for_a_turn_hears_all_that_ends_it() {
         while looks.query("SELECT v FROM d.t WHERE id = 1 FOR UPDATE NOWAIT").await.is_err() && how != "KILL QUERY" && how != "its time" {}
     }
     assert!(late.is_empty(), "{late:?}");
+}
+
+/// The node of these tests, made again and again, and 300 logins on it one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_fresh_node_lets_everybody_in() {
+    let n = std::env::var("ROLL_TIMES").map_or(3, |n| n.parse().unwrap());
+    for _ in 0..n {
+        let (_node, addr) = one().await;
+        let over = Arc::new(AtomicBool::new(false));
+        crowd(addr, 300, b"\x03SELECT 1 + 1", &over).await;
+        over.store(true, SeqCst);
+    }
+}
+
+/// The only client of a database goes, and the next one comes while it is unloaded, at any moment of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_comes_while_a_database_is_unloaded_gets_in() {
+    let mut all = vec![];
+    let (began, lasts) = (Instant::now(), Duration::from_secs(std::env::var("ROLL_SECONDS").map_or(5, |n| n.parse().unwrap())));
+    for k in 0..6u64 {
+        let addr = two(quick()).await;
+        for db in ["app.my-1", "app.my-2"] {
+            all.push(tokio::spawn(async move {
+                let mut c = Client::connect(addr, db).await;
+                c.query("CREATE DATABASE d").await.unwrap();
+                c.query("CREATE TABLE d.t (a INT)").await.unwrap();
+                let (mut n, mut refused) = (0u64, vec![]);
+                while began.elapsed() < lasts {
+                    c.query("INSERT INTO d.t VALUES (1)").await.unwrap();
+                    drop(c);
+                    // (It is unloaded 40 ms after its last session, which ends a moment after its client.)
+                    tokio::time::sleep(Duration::from_micros(38_000 + (n * 997 + k * 311) % 12_000)).await;
+                    n += 1;
+                    let asked = Instant::now();
+                    c = loop {
+                        match Client::with(tokio::net::TcpStream::connect(addr).await.unwrap(), CAPS, db, Some("d")).await {
+                            Ok(c) => break c,
+                            Err(e) => refused.push((n, asked.elapsed(), error(&e))),
+                        }
+                    };
+                }
+                (n, refused)
+            }));
+        }
+    }
+    let (mut times, mut refused) = (0, vec![]);
+    for t in all {
+        let (n, r) = t.await.unwrap();
+        times += n;
+        refused.extend(r);
+    }
+    println!("{times} logins beside an unloading, {} refused: {:?}", refused.len(), &refused[..refused.len().min(4)]);
+    assert!(refused.is_empty());
+}
+
+/// Greeting, answer and check with ever new random numbers, without a server: all of them fit.
+#[test]
+fn every_nonce_and_number_lets_the_right_password_in() {
+    use mysql_proto::auth;
+    use mysql_proto::handshake::{Answer, Greeting};
+    let rounds: u64 = std::env::var("ROLL_ROUNDS").map_or(20_000, |n| n.parse().unwrap());
+    let all: Vec<_> = (0..4).map(|_| std::thread::spawn(move || {
+        let (verifier, mut wrong) = (auth::verifier(PASSWORD), vec![]);
+        let offered = mysql_proto::cap::SERVER;
+        for _ in 0..rounds {
+            let nonce = auth::nonce();
+            let id = u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1;
+            let mut w = mysql_proto::Writer::default();
+            w.packet(|o| Greeting { version: "8.4.13", connection_id: id, nonce: &nonce, capabilities: offered, charset: 255 }.encode(o));
+            let (its, seen) = greeting(&w.out[4..]);
+            let sent = login(CAPS, "app.my-1", &scramble(PASSWORD, &seen), Some("d"), "caching_sha2_password");
+            let fits = match Answer::decode(&sent, offered) {
+                Ok(Answer::Login(l)) => its == id && l.user == "app.my-1" && l.database.as_deref() == Some("d") && auth::check(&verifier, &nonce, &l.auth),
+                _ => false,
+            };
+            if !fits {
+                wrong.push((id, nonce, sent));
+            }
+        }
+        wrong
+    })).collect();
+    let wrong: Vec<_> = all.into_iter().flat_map(|t| t.join().unwrap()).collect();
+    println!("{} of {} didn't fit: {:?}", wrong.len(), 4 * rounds, wrong.first());
+    assert!(wrong.is_empty());
+}
+
+/// What somebody has just made is there for the next client, though the database is unloaded in between; on ever new nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_just_made_lets_the_next_client_in() {
+    let lasts = Duration::from_secs(std::env::var("ROLL_SECONDS").map_or(5, |n| n.parse().unwrap()));
+    let began = Instant::now();
+    let all: Vec<_> = (0..8u64).map(|k| tokio::spawn(async move {
+        let (mut n, mut refused) = (0u64, vec![]);
+        while began.elapsed() < lasts {
+            let addr = two(Config { cores: budget::cores::Cores::new(1), sleep_after: Duration::from_secs(600), ..quick() }).await;
+            let mut c = Client::connect(addr, "app.my-1").await;
+            let wide = (0..100).map(|n| format!("column_{n} VARCHAR(20) DEFAULT 'something {n}'")).collect::<Vec<_>>().join(", ");
+            for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, v INT)", "INSERT INTO d.t VALUES (1, 1), (2, 2)", &format!("CREATE TABLE d.wide ({wide})")] {
+                c.query(sql).await.unwrap();
+            }
+            drop(c);
+            tokio::time::sleep(Duration::from_micros((n * 7919 + k * 1009) % 120_000)).await;
+            for _ in 0..12 {
+                let asked = Instant::now();
+                if let Err(e) = Client::with(tokio::net::TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-1", Some("d")).await {
+                    refused.push((n, asked.elapsed(), error(&e)));
+                }
+            }
+            n += 1;
+        }
+        (n, refused)
+    })).collect();
+    let (mut nodes, mut refused) = (0, vec![]);
+    for t in all {
+        let (n, r) = t.await.unwrap();
+        nodes += n;
+        refused.extend(r);
+    }
+    println!("{nodes} new nodes with 12 logins each, {} refused: {:?}", refused.len(), &refused[..refused.len().min(4)]);
+    assert!(refused.is_empty());
 }
