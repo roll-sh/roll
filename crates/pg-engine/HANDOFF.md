@@ -51086,6 +51086,7 @@ pg_get_partkeydef and pg_get_indexdef show COLLATE only where it differs from wh
 **DROP TABLE t dropped the wrong table**: a command that waits for `s1.t` with `search_path = s1, s2` while its caller loses USAGE on s1 went on with `s1.t`, where 18.6 goes on with `s2.t` or says there is none; one that gets
 USAGE on s1 while it waits for `s2.t` goes on with `s1.t` there. GRANT and CREATE VIEW had it too, ALTER, LOCK, TRUNCATE, CREATE INDEX and the others found nothing (a371-65 had closed the schema, not looked further). A command's
 search path (`Ddl::path`, a `LivePath`) is worked out again whenever it takes in what others committed (`refresh_catalog`), so everything it looks up then goes by it, what `Ddl::binder` binds and what a stored definition is
+The check of a checked build that a view, a rule or a SQL-standard body is stored as it was written (`as_written`) binds what was written by the same new path (`Ddl::over`): with the statement's old one it called every view stored after such a wait wrong.
 
 EXECUTE of a prepared statement whose result column's collation was changed since goes `cached plan must not change result type`, as equalRowTypes has it (`ResultRow`). Golden a371_result_collation. **Open**: `SELECT * FROM f()` and
 `(c).*` say so too after a column of the row type is added, where 18.6 answers with the columns there were: its query tree isn't analyzed again for a function's row type. That goes with a kept statement keeping what its names meant.

@@ -2626,8 +2626,9 @@ impl Ddl<'_, '_> {
             return Err(crate::error::internal("definition not recorded"));
         };
         let def = crate::catalog::Def { sql, uses: Arc::new(d) };
+        // (By the command's own path, worked out again if it waited, as what is stored was bound.)
         crate::sql::binder::decisions::as_written(
-            self.ctx,
+            &self.over(self.ctx, &cat),
             &cat,
             &|| def.sql.clone(),
             &|b| b.shown_statement(q),
@@ -3064,8 +3065,9 @@ impl Ddl<'_, '_> {
             b.body_here = true;
             b.bind_written_body(&one, n, args).map(|(plan, _)| format!("{plan:?}"))
         };
+        let over = self.over(self.ctx, cat);
         for (w, s) in a.iter().zip(&b) {
-            decisions::as_written(self.ctx, cat, &|| f.body.clone(), &|b| shown(b, w), &|b| b.with_mode(decisions::Mode::of(&f.uses), |b| shown(b, s)).0)?;
+            decisions::as_written(&over, cat, &|| f.body.clone(), &|b| shown(b, w), &|b| b.with_mode(decisions::Mode::of(&f.uses), |b| shown(b, s)).0)?;
         }
         Ok(())
     }
@@ -3082,12 +3084,13 @@ impl Ddl<'_, '_> {
         stored: (Option<&pg_query::protobuf::Node>, Option<&pg_query::protobuf::Node>),
     ) -> Result<()> {
         use crate::sql::ruleutils::rule_part_text;
+        let over = self.over(self.ctx, cat);
         crate::sql::binder::decisions::as_written(
-            self.ctx,
+            &over,
             cat,
             &|| d.sql.clone(),
-            &|b| rule_part_text(b, self.ctx, table, event, written.0, written.1),
-            &|b| b.in_def(d, |b| rule_part_text(b, self.ctx, table, event, stored.0, stored.1)),
+            &|b| rule_part_text(b, &over, table, event, written.0, written.1),
+            &|b| b.in_def(d, |b| rule_part_text(b, &over, table, event, stored.0, stored.1)),
         )
     }
 
