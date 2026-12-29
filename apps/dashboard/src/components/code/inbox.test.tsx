@@ -3,6 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { InboxItem } from "@/lib/code-api";
 import { showNotice } from "@/lib/notice";
+import { enter, resetDesks } from "@/lib/desks";
+import { resetOrgs } from "@/lib/org-scope";
+import type { Org } from "@/lib/orgs-api";
 import { api, resetApi } from "@/test/api";
 import { CodeInbox } from "./inbox";
 
@@ -13,7 +16,7 @@ vi.mock("@/lib/home-waiting", async (orig) => ({
 }));
 // When the newest row moved, as the test sets it.
 let latestNow = 0;
-vi.mock("@/lib/inbox-count", () => ({ refreshInboxCount: vi.fn(), useInboxCount: () => 0, useInboxLatest: () => latestNow }));
+vi.mock("@/lib/inbox-count", () => ({ refreshInboxCount: vi.fn(), useInboxCount: () => 0, useInboxLatest: () => latestNow, useUnread: () => null }));
 
 const row = (id: string, over: Partial<InboxItem>): InboxItem => ({
   id,
@@ -32,6 +35,9 @@ const row = (id: string, over: Partial<InboxItem>): InboxItem => ({
 
 beforeEach(() => {
   resetApi();
+  localStorage.clear();
+  resetOrgs();
+  resetDesks();
   showNotice(null);
   api.inboxRead.mockResolvedValue(null);
   api.inboxDone.mockResolvedValue(null);
@@ -185,4 +191,34 @@ it("chooses what of the inbox reaches email", async () => {
   render(<CodeInbox />);
   await screen.findByText("Ana mentioned you");
   expect(screen.queryByRole("button", { name: "Email" })).toBeNull();
+});
+
+/** In an organisation's space the inbox is that organisation's (docs/desks.md): the rest is a press away,
+ *  and Mark all read never touches what isn't shown. */
+it("shows the space's own, says how much waits elsewhere, and marks only what it shows", async () => {
+  const northwind = { id: "org_1", name: "northwind", display_name: "Northwind", role: "owner", members: 2 } as Org;
+  vi.stubGlobal("fetch", async (url: string | URL | Request) => {
+    const at = String(url instanceof Request ? url.url : url);
+    return Response.json(/\/v1\/orgs$/.test(at) ? [northwind] : /spend/.test(at) ? { rows: [] } : []);
+  });
+  resetOrgs({ status: "ready", orgs: [northwind] });
+  resetDesks("usr_1");
+  enter("org_1");
+  api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { repo: "northwind/atlas", subject: { kind: "change", id: "chg_9", number: 31, title: "Tiles load twice", state: "open" } })]);
+  render(<CodeInbox />);
+  expect(await screen.findByRole("link", { name: /Tiles load twice/ })).toBeTruthy();
+  expect(screen.getByText("Only what’s in Northwind")).toBeTruthy();
+  expect(screen.queryByText("Fix the login")).toBeNull();
+  // The review of acme/web isn't here either: it's the one that's said to be elsewhere.
+  expect(screen.queryByText("Retry the upload")).toBeNull();
+  const everything = screen.getByRole("button", { name: "1 more in your other spaces" });
+
+  fireEvent.click(screen.getByRole("button", { name: "Mark all read" }));
+  expect(api.inboxRead).toHaveBeenCalledTimes(1);
+  expect(api.inboxRead).toHaveBeenCalledWith({ ids: ["ibx_2"] });
+
+  fireEvent.click(everything);
+  expect(await screen.findByText("Fix the login")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Only Northwind" }));
+  expect(screen.queryByText("Fix the login")).toBeNull();
 });

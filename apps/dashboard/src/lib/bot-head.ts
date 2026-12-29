@@ -33,6 +33,7 @@ import {
   type Rig,
   type Temperament,
 } from "./bot-motion";
+import { heads } from "./heads-held";
 
 interface Mover {
   el: Element;
@@ -63,9 +64,14 @@ const byEl = new Map<Element, Mover>();
 let listening = false;
 
 const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+heads.free = () => {
+  last = performance.now();
+  schedule();
+};
 
 function tick(now: number) {
   raf = 0;
+  if (heads.held) return;
   const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
   last = now;
   if (pointerMoved) {
@@ -83,7 +89,7 @@ function tick(now: number) {
 function schedule() {
   if (timer) clearTimeout(timer);
   timer = null;
-  if (hidden() || typeof requestAnimationFrame === "undefined") return;
+  if (heads.held || hidden() || typeof requestAnimationFrame === "undefined") return;
   if (moving.size || pointerMoved) {
     if (!raf) {
       if (!last) last = performance.now();
@@ -107,7 +113,7 @@ function schedule() {
 function wake(m: Mover) {
   if (!m.visible) return;
   moving.add(m);
-  if (!raf && !hidden() && typeof requestAnimationFrame !== "undefined") {
+  if (!raf && !heads.held && !hidden() && typeof requestAnimationFrame !== "undefined") {
     last = performance.now();
     raf = requestAnimationFrame(tick);
   }
@@ -158,7 +164,7 @@ function join(m: Mover) {
           const was = it.visible;
           it.visible = e.isIntersecting;
           if (it.visible && !was) {
-            it.show(now);
+            if (!heads.held) it.show(now);
             wake(it);
           } else if (!it.visible) moving.delete(it);
         }

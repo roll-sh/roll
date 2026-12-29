@@ -52,9 +52,9 @@ export function useWaiting(every = 5000) {
   const me = session.status === "signed_in" ? session.user : undefined;
   const person = !!me && !me.admin;
   const may = useMayManage();
-  const heard = useKnown<Approval[]>(may ? REQUESTS : null, { every, person: true, read: () => approvalsApi.approvals("pending") });
+  const heard = useKnown<Approval[]>(may ? REQUESTS : null, { every, read: () => approvalsApi.approvals("pending") });
   // An admin's requests have everybody's asks for a role in them.
-  const roles = useKnown<Elevation[]>(person ? ASKS : null, { every: 30_000, person: true, read: () => callQuiet(ASKS) });
+  const roles = useKnown<Elevation[]>(person ? ASKS : null, { every: 30_000, read: () => callQuiet(ASKS) });
   const asks = roles.value;
   const [requests, others] = useMemo(() => {
     const all = new Map([...(asks ?? []).map(asRequest), ...(heard.value ?? [])].map((a) => [a.id, a]));

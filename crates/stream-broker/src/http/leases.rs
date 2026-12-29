@@ -271,13 +271,13 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
 
     let (claimed, first_commit) = api.leases.claim(&stream.id, group, &consumer, &topic.name, topic.partition_count(), lease, mode);
     if !first_commit.is_empty() {
-        b.store.commit_offsets(&stream.id, group, &first_commit).map_err(KafkaError::internal)?;
+        b.store.commit_offsets(&stream.id, group, &first_commit).map_err(KafkaError::stored)?;
     }
     let parts: Vec<i32> = claimed.iter().map(|(p, _)| *p).collect();
     let result = async {
         let mut pos = BTreeMap::new();
         let stored: Option<HashMap<i32, i64>> = if claimed.iter().any(|(_, o)| o.is_none()) {
-            Some(b.store.offsets(&stream.id, group).map_err(KafkaError::internal)?.into_iter().filter(|r| r.topic == topic.name).map(|r| (r.partition, r.offset)).collect())
+            Some(b.store.offsets(&stream.id, group).map_err(KafkaError::stored)?.into_iter().filter(|r| r.topic == topic.name).map(|r| (r.partition, r.offset)).collect())
         } else {
             None
         };
@@ -315,7 +315,7 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
     };
     let now_commit = api.leases.finish(&stream.id, group, &consumer, &topic.name, &pos, lease, mode);
     if !now_commit.is_empty() {
-        b.store.commit_offsets(&stream.id, group, &now_commit).map_err(KafkaError::internal)?;
+        b.store.commit_offsets(&stream.id, group, &now_commit).map_err(KafkaError::stored)?;
     }
     let commit: Vec<Value> = pos.iter().map(|(p, o)| json!({ "topic": topic.name, "partition": p, "offset": o })).collect();
     Ok(json!({

@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::conn::{Accepted, Io};
-use crate::directory::{Directory, Lease, Loaded, Metrics, MetricsSnapshot, OpenError, ServerSettings, ct_eq};
+use crate::directory::{Directory, Lease, Loaded, Metrics, MetricsSnapshot, OpenError, Routed, ServerSettings, Unread, ct_eq};
 use crate::fleet::{Fleet, Located, Placement};
 use bytes::Bytes;
 use std::sync::{OnceLock, Weak};
@@ -132,7 +132,8 @@ impl DbSpec {
 }
 
 pub trait Catalog: Send + Sync + 'static {
-    fn lookup(&self, db: &str) -> BoxFuture<'_, Option<DbSpec>>;
+    /// `None`: there is no such database. An error: that can't be told just now.
+    fn lookup(&self, db: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>>;
 }
 
 /// A fixed set of databases (local development, tests, single-tenant deployments).
@@ -150,9 +151,9 @@ impl StaticCatalog {
 }
 
 impl Catalog for StaticCatalog {
-    fn lookup(&self, db: &str) -> BoxFuture<'_, Option<DbSpec>> {
+    fn lookup(&self, db: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
         let spec = self.0.lock().get(db).cloned();
-        Box::pin(async move { spec })
+        Box::pin(async move { Ok(spec) })
     }
 }
 
@@ -459,7 +460,7 @@ impl Node {
             return Ok(l);
         }
         // It may have been changed, or deleted, while this waited.
-        let Some(spec) = self.lookup(&id).await else { anyhow::bail!("database {id} doesn't exist") };
+        let Some(spec) = self.lookup(&id).await? else { anyhow::bail!("database {id} doesn't exist") };
         if let Some(why) = &spec.closed {
             anyhow::bail!("database {id} is closed: {why}");
         }
@@ -484,7 +485,13 @@ impl Node {
         // Opening takes a while. Whoever waits for it mustn't read a column that was hidden meanwhile,
         // nor write to what was made read-only; the rest of a change is given to the open database by
         // whoever makes it ([`Node::settled`]).
-        let now = self.lookup(&spec.id).await.unwrap_or_else(|| spec.clone());
+        let now = match self.lookup(&spec.id).await {
+            Ok(now) => now.unwrap_or_else(|| spec.clone()),
+            Err(e) => {
+                let _ = self.store.unload(&spec.id).await;
+                return Err(e.into());
+            }
+        };
         db.set_masking(now.config.masking.clone());
         db.set_read_only(now.read_only);
         self.set_idle_timeout(&spec.id, spec.idle_timeout);
@@ -580,14 +587,20 @@ impl Node {
         }
     }
 
-    async fn lookup(&self, id: &str) -> Option<Arc<DbSpec>> {
-        self.catalog.lookup(id).await.map(Arc::new)
+    async fn lookup(&self, id: &str) -> Routed<Arc<DbSpec>> {
+        match self.catalog.lookup(id).await {
+            Ok(spec) => Ok(spec.map(Arc::new)),
+            Err(e) => {
+                tracing::debug!(id, error = %format!("{e:#}"), "looking up a database");
+                Err(Unread)
+            }
+        }
     }
 
-    async fn default_spec(&self) -> Option<Arc<DbSpec>> {
+    async fn default_spec(&self) -> Routed<Arc<DbSpec>> {
         match &self.cfg.default_db {
             Some(d) => self.lookup(d).await,
-            None => None,
+            None => Ok(None),
         }
     }
 }
@@ -597,50 +610,50 @@ impl Directory for Node {
         &self.cfg.server
     }
 
-    fn route_sni<'a>(&'a self, sni: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>> {
+    fn route_sni<'a>(&'a self, sni: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>> {
         Box::pin(async move {
             if let Some(label) = sni.and_then(|s| sni_label(s, self.cfg.domain.as_deref()))
-                && let Some(spec) = self.lookup(label).await
+                && let Some(spec) = self.lookup(label).await?
             {
-                return Some(spec);
+                return Ok(Some(spec));
             }
             self.default_spec().await
         })
     }
 
-    fn route_user<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Option<(Arc<DbSpec>, String)>> {
+    fn route_user<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Routed<(Arc<DbSpec>, String)>> {
         Box::pin(async move {
             if let Some((role, db)) = user.rsplit_once('@')
-                && let Some(spec) = self.lookup(db).await
+                && let Some(spec) = self.lookup(db).await?
             {
-                return Some((spec, role.to_string()));
+                return Ok(Some((spec, role.to_string())));
             }
-            self.default_spec().await.map(|s| (s, user.to_string()))
+            Ok(self.default_spec().await?.map(|s| (s, user.to_string())))
         })
     }
 
-    fn route_token<'a>(&'a self, token: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>> {
+    fn route_token<'a>(&'a self, token: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>> {
         Box::pin(async move {
             let Some(token) = token else {
                 // Single mode without tokens: the default database is open.
-                return self.default_spec().await.filter(|s| s.tokens.is_empty());
+                return Ok(self.default_spec().await?.filter(|s| s.tokens.is_empty()));
             };
             if let Some((db, secret)) = token.rsplit_once('_')
-                && let Some(spec) = self.lookup(db).await
+                && let Some(spec) = self.lookup(db).await?
                 && spec.tokens.iter().any(|t| ct_eq(t.as_bytes(), secret.as_bytes()))
             {
-                return Some(spec);
+                return Ok(Some(spec));
             }
-            self.default_spec().await.filter(|s| s.tokens.iter().any(|t| ct_eq(t.as_bytes(), token.as_bytes())))
+            Ok(self.default_spec().await?.filter(|s| s.tokens.iter().any(|t| ct_eq(t.as_bytes(), token.as_bytes()))))
         })
     }
 
-    fn route_alternator<'a>(&'a self, host: Option<&'a str>, access_key: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>> {
+    fn route_alternator<'a>(&'a self, host: Option<&'a str>, access_key: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>> {
         Box::pin(async move {
             if let Some((_, db)) = access_key.and_then(|k| k.rsplit_once('@'))
-                && let Some(spec) = self.lookup(db).await
+                && let Some(spec) = self.lookup(db).await?
             {
-                return Some(spec);
+                return Ok(Some(spec));
             }
             // `Host` without its port.
             let host = host.map(|h| match h.rsplit_once(':') {
@@ -649,9 +662,9 @@ impl Directory for Node {
             });
             if let (Some(h), Some(domain)) = (host, self.cfg.alternator_domain.as_deref())
                 && let Some(label) = sni_label(h, Some(domain))
-                && let Some(spec) = self.lookup(label).await
+                && let Some(spec) = self.lookup(label).await?
             {
-                return Some(spec);
+                return Ok(Some(spec));
             }
             self.default_spec().await
         })

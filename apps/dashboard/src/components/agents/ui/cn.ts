@@ -9,16 +9,11 @@ export function mergeClass<S>(base: string, extra: string | ((state: S) => strin
   return cn(base, extra);
 }
 
-/**
- * The floating surface every popup shares (T3's `dropdown-glass` and popup shadow) in roll's
- * tokens (docs/code/agents-design.md): the popover layer a little see-through over a blur, the
- * outline hairline, the top highlight and the pop shadow.
- */
-export const glass = "border border-pop glass shadow-pop inset-shadow-highlight";
+/** The surface every dropdown shares (globals.css, `.pop`): no line around it, told from the page by its fill and its shadow. */
+export const glass = "pop";
 
-/** How popups grow out of their trigger and go (T3: scale 0.98 and a fade, about 150 ms). */
-export const popupMotion =
-  "origin-(--transform-origin) transition-[scale,opacity] duration-150 ease-out motion-safe:data-starting-style:scale-98 motion-safe:data-starting-style:opacity-0 data-ending-style:scale-98 data-ending-style:opacity-0 motion-reduce:transition-none";
+/** How they grow out of their trigger and go (globals.css). */
+export const popupMotion = "drop-motion";
 
 /** A row in a menu, select or list (T3's item: 28px, a neutral fill when highlighted). */
 export const itemRow =

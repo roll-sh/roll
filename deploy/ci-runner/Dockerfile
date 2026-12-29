@@ -19,9 +19,11 @@ FROM docker:29-dind AS docker
 
 FROM ubuntu:24.04 AS base
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+# Without Ubuntu's own user `ubuntu`: it has the id 1000, which is ours here.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates iptables git xz-utils pigz \
  && rm -rf /var/lib/apt/lists/* \
+ && userdel ubuntu && rm -rf /home/ubuntu \
  && groupadd --system docker
 # No containerd of its own: dockerd has it built in, and this image left the file out.
 COPY --from=docker /usr/local/bin/containerd-shim-runc-v2 /usr/local/bin/ctr \

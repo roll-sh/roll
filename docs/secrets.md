@@ -7350,7 +7350,8 @@ AWS access keys, GitHub, Slack, Stripe live, Google, Anthropic and OpenAI keys, 
   A credential its provider said is revoked or invalid (a fresh answer of the validity checks
   below, on the repo's own change) doesn't block: it stays a notice that says so. One not tried
   yet, not tried at all, or live blocks. Blocking fails closed: while roll secrets can't say which values it holds, every credential
-  counts as unstored (tried again at the next look), and a change whose diff can't be read is
+  counts as unstored and the change waits (`secret_unread`: it's asked again at the next look; the operator's `bypass` lands over it, audited as
+  `secret_unread_bypass`), and a change whose diff can't be read is
   blocked with "couldn't check this change for credentials".
 - **The placeholder rule** (`credentials::placeholder`). With the match's known prefix (`sk_live_`,
   `AKIA`, `ghp_`…) set aside, it's a placeholder when a part of it (split at `_` and `-`) starts or

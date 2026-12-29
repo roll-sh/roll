@@ -149,11 +149,12 @@ export interface AgentsConnection {
 let http: AgentsServices | null = null;
 
 /** The client for the agents surface and the header: the demo, `owner`, or whoever is signed in (again after a sign-in). */
-export function useAgentsConnection({ owner: param, demo: isDemo = false }: { owner?: string; demo?: boolean }): AgentsConnection {
+export function useAgentsConnection({ owner: param, demo: isDemo = false, wait = false }: { owner?: string; demo?: boolean; /** It isn't known yet whose to show. */ wait?: boolean }): AgentsConnection {
   const [conn, setConn] = useState<AgentsConnection>({ client: null, services: null, error: null });
   const token = useResolveVersion();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    if (wait && !isDemo) return;
     let live = true;
     let settled = false;
     const retry = () => {
@@ -201,7 +202,7 @@ export function useAgentsConnection({ owner: param, demo: isDemo = false }: { ow
       live = false;
       if (stuck) clearTimeout(stuck);
     };
-  }, [param, isDemo, token, attempt]);
+  }, [param, isDemo, wait, token, attempt]);
   return conn;
 }
 

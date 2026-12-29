@@ -78,6 +78,9 @@ pub(crate) fn conflict_json(c: &Conflict, ref_name: &str) -> Value {
     })
 }
 
+/// Where a repo's name would be ([`Code::bot_session_repo`]) when it can't be looked up.
+pub(crate) const UNREAD_REPO: &str = "a repo roll couldn't look up";
+
 impl Code {
     // ── names and owners ──
 
@@ -812,7 +815,8 @@ impl Code {
             )
             .await?;
         if let Some(b) = caller.bot() {
-            self.record_bot_write(&r.id, &cs_id(&id), &b.bot.id);
+            self.note_bot_write(&r.id, &cs_id(&id), &b.bot.id)?;
+            self.audit_bot_write(&r.id, &cs_id(&id), &b.bot.id);
         }
         Ok(id)
     }
@@ -941,9 +945,13 @@ impl Code {
     }
 
     /// A repo's default branch, for `owner/name` (a scoped token's push to it is `deploy`).
-    pub fn default_branch_of(&self, full_name: &str) -> Option<String> {
-        let (owner, name) = full_name.split_once('/')?;
-        self.find_repo(owner, name.trim_end_matches(".git")).ok().map(|r| r.default_branch)
+    pub fn default_branch_of(&self, full_name: &str) -> Result<Option<String>> {
+        let Some((owner, name)) = full_name.split_once('/') else { return Ok(None) };
+        match self.find_repo(owner, name.trim_end_matches(".git")) {
+            Ok(r) => Ok(Some(r.default_branch)),
+            Err(e @ (Error::Unavailable(_) | Error::Internal(_))) => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The git commit at the head of `full_name`'s default branch, when roll itself put it there
@@ -979,8 +987,16 @@ impl Code {
     /// roll code, in words, when it does ([`Code::sends_out`]): both flow guards count a write to
     /// it as sending data out (roll-access through rolld's `public-repo` resolver).
     pub fn repo_sends_out(&self, full_name: &str) -> Option<String> {
+        if full_name == UNREAD_REPO {
+            return Some(full_name.into());
+        }
         let (owner, name) = full_name.split_once('/')?;
-        self.find_repo(owner, name).ok().and_then(|r| self.sends_out(&r))
+        match self.find_repo(owner, name) {
+            Ok(r) => self.sends_out(&r),
+            Err(Error::NotFound(_) | Error::Moved(_)) => None,
+            // (What can't be checked counts, as it does for a bucket.)
+            Err(_) => Some(format!("{full_name}, which roll couldn't check")),
+        }
     }
 
     /// Where what's written to repo `r` goes beyond the people who may read it in roll code, for
@@ -1010,16 +1026,22 @@ impl Code {
     /// The repo (`owner/name`) of a bot session's change or issue: what's said in the session is
     /// anyone's to read when that repo is public (both flow guards count it as a write there).
     pub fn bot_session_repo(&self, id: &str) -> Option<String> {
-        let repo: Option<String> = code_sql::OptionalExtension::optional(self.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ? AND subject_kind != 'chat'", [id], |r| r.get(0))).ok()??;
-        self.db.repo_by_id(&repo?).ok()?.map(|r| r.full_name())
+        let found = || -> Result<Option<String>> {
+            let repo: Option<Option<String>> = code_sql::OptionalExtension::optional(self.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ? AND subject_kind != 'chat'", [id], |r| r.get(0)))?;
+            Ok(repo.flatten().map(|id| self.db.repo_by_id(&id)).transpose()?.flatten().map(|r| r.full_name()))
+        };
+        found().unwrap_or_else(|_| Some(UNREAD_REPO.into()))
     }
 
     /// Whether a bot (`owner/handle`) is public: what anyone reads of it
     /// (`roll_auth::mcp::PUBLIC_BOT_FIELDS`) is on public pages.
     pub fn bot_is_public(&self, full_name: &str) -> bool {
         let Some((owner, handle)) = full_name.split_once('/') else { return false };
-        let Ok(o) = self.owner_or_404(owner) else { return false };
-        crate::bots::bot_by_handle(self.db.sql(), &o.id, handle).ok().flatten().is_some_and(|b| b.visibility == "public")
+        // (One that can't be looked up counts.)
+        match self.owner_or_404(owner).and_then(|o| Ok(crate::bots::bot_by_handle(self.db.sql(), &o.id, handle)?)) {
+            Ok(b) => b.is_some_and(|b| b.visibility == "public"),
+            Err(e) => !matches!(e, Error::NotFound(_)),
+        }
     }
 
     pub fn change_or_404(&self, id: &str) -> Result<Change> {
@@ -1520,14 +1542,14 @@ impl Code {
             // Review rules still apply, unless an admin bypasses them (audited).
             let settings = self.settings(r).await;
             self.prepare_review(r, c).await;
-            self.prepare_leaks(r, c).await;
+            let looked = self.prepare_leaks(r, c).await;
             let blockers: Vec<Blocker> =
-                self.blockers(r, c, &settings).into_iter().filter(|b| b.kind != "untrusted" && b.kind != "checks").collect();
+                self.blockers_after(looked, r, c, &settings).into_iter().filter(|b| b.kind != "untrusted" && b.kind != "checks").collect();
             // An admin may land over reviews, over a `secret_leak` that's a false positive (a
             // value that only looks like a secret's), over a `secret_unstored` (a repo's
-            // `roll.toml` blocking credentials roll doesn't hold) and over the project's previews
+            // `roll.toml` blocking credentials roll doesn't hold), while roll secrets can't be asked, and over the project's previews
             // rules (a change with no preview a rule can't pass); each is audited.
-            const SECRET: [&str; 2] = ["secret_leak", "secret_unstored"];
+            const SECRET: [&str; 3] = ["secret_leak", "secret_unstored", crate::review::UNASKED];
             const STRICT: &str = crate::ci::strict::STRICT;
             let admin_only = |k: &str| k == STRICT || SECRET.contains(&k) || crate::model::PREVIEW_RULES.contains(&k);
             let bypassable = |k: &str| crate::review::REVIEW_BLOCKERS.contains(&k) || admin_only(k);
@@ -1549,7 +1571,7 @@ impl Code {
                 self.db.audit(&r.id, "admin", "preview_bypass", &json!({ "change": c.id, "changeset": cs_id(&head), "blockers": held }))?;
                 tracing::warn!(repo = %r.full_name(), change = %c.id, "landed over its project's previews rules (admin bypass)");
             }
-            for kind in [SECRET[0], SECRET[1], STRICT] {
+            for kind in SECRET.into_iter().chain([STRICT]) {
                 let found: Vec<&str> = review.iter().filter(|b| b.kind == kind).map(|b| b.message.as_str()).collect();
                 if !found.is_empty() {
                     self.db.audit(&r.id, "admin", &format!("{kind}_bypass"), &json!({ "change": c.id, "changeset": cs_id(&head), "blockers": found }))?;

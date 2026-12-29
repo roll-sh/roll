@@ -103,6 +103,10 @@ pub struct TxnConfig {
     pub id_expiration_ms: i64,
     /// Idempotent producer state on partitions expires after this long without writes.
     pub producer_id_expiration_ms: i64,
+    /// How long one that ends waits for its markers to be kept (`Config::fsync`, or object storage on the fleet).
+    pub markers_timeout: Duration,
+    /// One that was left halfway for this long is finished, whether its client asks or not.
+    pub finish_after_ms: i64,
 }
 
 /// AWS list prices for the cost estimate (us-east-1).
@@ -170,6 +174,8 @@ impl Config {
                 max_timeout_ms: 900_000,
                 id_expiration_ms: 7 * 86_400_000,
                 producer_id_expiration_ms: 86_400_000,
+                markers_timeout: Duration::from_secs(30),
+                finish_after_ms: 60_000,
             },
             max_request_bytes: 100 << 20,
             max_in_flight: 64,

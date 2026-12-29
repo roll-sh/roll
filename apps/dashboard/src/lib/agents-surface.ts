@@ -130,11 +130,11 @@ export const agentsSurface = {
   get: () => state,
 };
 
-/** In the desktop app's main window the canvas lives in a separate window. */
-export function showAgents(view: AgentsView = state.view) {
+/** In the desktop app's main window the canvas lives in a separate window, which shows the person's own: another owner's (`of`) open here. */
+export function showAgents(view: AgentsView = state.view, of?: string) {
   const target: AgentsTarget = view.kind === "thread" ? view : { kind: view.kind === "new" || view.kind === "settings" ? view.kind : "canvas" };
-  if (openAgentsWindow(target)) return;
-  setAgentsView(view);
+  if (!of && openAgentsWindow(target)) return;
+  setAgentsView(view, of);
 }
 
 export function hideAgents() {
@@ -143,15 +143,25 @@ export function hideAgents() {
   else history.push("/dashboard");
 }
 
-/** Only the agents' owner and demo options travel between views. */
-export function agentsHref(view: AgentsView, search = history.location.search) {
+/** Only the agents' owner (`of`: another one) and demo options travel between views. */
+export function agentsHref(view: AgentsView, search = history.location.search, of?: string) {
   const { demo, still, owner } = parseSearch(search);
-  return pathFor(view) + stringifySearch({ demo, still, owner });
+  return pathFor(view) + stringifySearch({ demo, still, owner: of ?? owner });
 }
 
-export function setAgentsView(view: AgentsView) {
+/** Show another owner's agents, from their first page (`null`: the person's own). */
+export const showOwner = (owner: string | null, replace = false) => {
+  if (replace) history.replace(history.location.pathname + stringifySearch({ ...parseSearch(history.location.search), owner: owner ?? undefined }), history.location.state);
+  else history.push(pathFor(CANVAS) + stringifySearch({ owner: owner ?? undefined }), { agentsView: CANVAS, agentsFrom: from });
+};
+
+/** Whether a view is about whoever's agents they are, not one thing of somebody's: a link to a thing that names no owner is to the person's own. */
+export const anyones = (v: AgentsView) =>
+  v.kind === "canvas" || v.kind === "needs" || v.kind === "running" || v.kind === "new" || (v.kind === "machines" && !v.machine) || (v.kind === "settings" && v.target === "owner") || (v.kind === "automations" && !v.open && !v.run);
+
+export function setAgentsView(view: AgentsView, of?: string) {
   if (state.open && sameView(view, state.view)) return;
-  history.push(agentsHref(view), state.open ? { agentsView: view, agentsFrom: from, agentsPage: state.page } : { agentsView: view, agentsFrom: history.location.state.__TSR_index });
+  history.push(agentsHref(view, undefined, of), state.open ? { agentsView: view, agentsFrom: from, agentsPage: state.page } : { agentsView: view, agentsFrom: history.location.state.__TSR_index });
 }
 
 /** Whether what's open was opened from one of the space's pages, not straight from elsewhere. */

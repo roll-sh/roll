@@ -175,6 +175,15 @@ pub fn compute_crc(batch: &[u8]) -> u32 {
 
 /// Parse and fully validate a batch as received from a producer.
 pub fn validate(batch: &[u8]) -> Result<Header, BatchError> {
+    let h = validate_stored(batch)?;
+    if h.records == 0 && !h.is_control() {
+        return Err(BatchError::Invalid("record count doesn't match the offset delta"));
+    }
+    Ok(h)
+}
+
+/// The same for one from a log, where there are [`empty`] ones.
+pub fn validate_stored(batch: &[u8]) -> Result<Header, BatchError> {
     let h = parse_header(batch)?;
     if h.size != batch.len() {
         return Err(BatchError::Invalid("trailing bytes after batch"));
@@ -185,7 +194,7 @@ pub fn validate(batch: &[u8]) -> Result<Header, BatchError> {
     }
     // Uncompressed batches store records inline, so their count must be the offset span. Compressed
     // or compacted batches may have fewer records than the span, never more.
-    if h.records > h.last_offset_delta + 1 || (h.records == 0 && !h.is_control()) {
+    if h.records > h.last_offset_delta + 1 {
         return Err(BatchError::Invalid("record count doesn't match the offset delta"));
     }
     if h.is_control() && !h.is_transactional() {
@@ -208,6 +217,25 @@ pub fn split(mut records: Bytes) -> Result<Vec<Bytes>, BatchError> {
         out.push(records.split_to(size));
     }
     Ok(out)
+}
+
+/// A batch without records from `first` to `last`, as Kafka's cleaner leaves one: it keeps offsets
+/// given out when compaction removes the records that had them. It has no timestamp.
+pub fn empty(first: i64, last: i64) -> Bytes {
+    let first = first.max(last - i32::MAX as i64);
+    let mut b = [0u8; HEADER_LEN];
+    b[BASE_OFFSET..BASE_OFFSET + 8].copy_from_slice(&first.to_be_bytes());
+    b[LAST_OFFSET_DELTA..LAST_OFFSET_DELTA + 4].copy_from_slice(&((last - first) as i32).to_be_bytes());
+    b[BATCH_LENGTH..BATCH_LENGTH + 4].copy_from_slice(&((HEADER_LEN - LOG_OVERHEAD) as i32).to_be_bytes());
+    b[MAGIC_AT] = MAGIC as u8;
+    for at in [BASE_TIMESTAMP, MAX_TIMESTAMP, PRODUCER_ID] {
+        b[at..at + 8].copy_from_slice(&(-1i64).to_be_bytes());
+    }
+    b[PRODUCER_EPOCH..PRODUCER_EPOCH + 2].copy_from_slice(&(-1i16).to_be_bytes());
+    b[BASE_SEQUENCE..BASE_SEQUENCE + 4].copy_from_slice(&NO_SEQUENCE.to_be_bytes());
+    let crc = compute_crc(&b);
+    b[CRC..CRC + 4].copy_from_slice(&crc.to_be_bytes());
+    Bytes::copy_from_slice(&b)
 }
 
 /// Set the base offset and leader epoch of a batch (fields outside the CRC).
