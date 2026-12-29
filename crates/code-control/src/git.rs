@@ -56,16 +56,25 @@ impl GitAdapter {
             Ok(r) => Ok(r),
             Err(Error::Moved(to)) => {
                 let (o, n) = to.split_once('/').unwrap_or((&to, ""));
-                self.code.find_repo(o, n).map_err(|_| GitError::NotFound(path.into()))
+                self.code.find_repo(o, n).map_err(|e| untold(&e).unwrap_or_else(|| GitError::NotFound(path.into())))
             }
             Err(Error::NotFound(_)) => Err(GitError::NotFound(path.into())),
-            Err(e) => Err(internal(e)),
+            Err(e) => Err(untold(&e).unwrap_or_else(|| internal(e))),
         }
     }
 
     /// Whether `path` is a name its repo was renamed or moved away from.
     fn moved(&self, path: &str) -> bool {
         path.split_once('/').is_some_and(|(owner, name)| matches!(self.code.find_repo(owner, name), Err(Error::Moved(_))))
+    }
+}
+
+/// `None`: `e` refuses whoever asked. Else that couldn't be told, which must never read as a refusal.
+fn untold(e: &Error) -> Option<GitError> {
+    match e {
+        Error::Unavailable(m) => Some(GitError::Unavailable(m.clone())),
+        Error::Internal(e) => Some(internal(format!("{e:#}"))),
+        _ => None,
     }
 }
 
@@ -82,7 +91,7 @@ fn grant_of(code: &Code, repo: &str, password: &str) -> GitResult<crate::agents:
         Ok(None) | Err(Error::Unauthorized) => Err(GitError::Unauthorized),
         Err(Error::NotFound(_)) => Err(GitError::NotFound(repo.into())),
         Err(e @ (Error::Forbidden(_) | Error::Coded(..))) => Err(GitError::Forbidden(e.to_string())),
-        Err(e) => Err(internal(e)),
+        Err(e) => Err(untold(&e).unwrap_or_else(|| internal(e))),
     }
 }
 
@@ -148,7 +157,7 @@ impl GitBackend for GitAdapter {
             self.repo(repo)?;
             return Ok(Some(c.username.clone()));
         }
-        let caller = self.code.caller(credentials.map(|c| c.password.as_str())).map_err(|_| GitError::Unauthorized)?;
+        let caller = self.code.caller(credentials.map(|c| c.password.as_str())).map_err(|e| untold(&e).unwrap_or(GitError::Unauthorized))?;
         let r = self.repo(repo)?;
         if !Code::can_read(&caller, &r) {
             return Err(if caller == Caller::Anonymous { GitError::Unauthorized } else { GitError::NotFound(repo.into()) });
@@ -157,7 +166,7 @@ impl GitBackend for GitAdapter {
             match self.code.check_write(&caller, &r) {
                 Ok(()) => {}
                 Err(Error::Unauthorized) => return Err(GitError::Unauthorized),
-                Err(e) => return Err(GitError::Forbidden(e.to_string())),
+                Err(e) => return Err(untold(&e).unwrap_or_else(|| GitError::Forbidden(e.to_string()))),
             }
         }
         // The pusher is the token's owner, or the username given with an admin token.

@@ -294,9 +294,8 @@ struct StoreCatalog {
 }
 
 impl Catalog for StoreCatalog {
-    fn lookup(&self, id: &str) -> BoxFuture<'_, Option<DbSpec>> {
-        let d = self.store.db(id).ok().flatten();
-        let spec = d.and_then(|d| spec_for(&self.cfg, &d).ok());
+    fn lookup(&self, id: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        let spec = self.store.db(id).map(|d| d.and_then(|d| spec_for(&self.cfg, &d).ok()));
         Box::pin(async move { spec })
     }
 }

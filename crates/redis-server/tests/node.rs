@@ -3,7 +3,7 @@
 use redis_engine::Reply;
 use redis_server::client::RespClient;
 use redis_server::directory::AuthRequest;
-use redis_server::node::{DbSpec, Node, NodeConfig, StaticCatalog, route};
+use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, StaticCatalog, route};
 use redis_server::persist::{Shipper, ShipperConfig};
 use redis_server::{Directory, serve_tcp};
 use std::net::SocketAddr;
@@ -31,6 +31,31 @@ async fn start(idle: Option<Duration>) -> (SocketAddr, Arc<Node>) {
     let dir: Arc<dyn Directory> = node.clone();
     tokio::spawn(serve_tcp(listener, dir));
     (addr, node)
+}
+
+/// A catalog that can't be asked just now.
+struct Unread;
+
+impl Catalog for Unread {
+    fn lookup(&self, _: &str) -> futures::future::BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        Box::pin(async { Err(anyhow::anyhow!("no answer")) })
+    }
+}
+
+/// Whether there is such a database can't be told: nobody is let in, and nobody hears that their password is wrong.
+#[tokio::test]
+async fn a_login_that_cant_be_looked_up_is_to_be_tried_again() {
+    let node = Node::new(Arc::new(Unread), None, NodeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir: Arc<dyn Directory> = node;
+    tokio::spawn(serve_tcp(listener, dir.clone()));
+    let mut c = RespClient::connect(addr).await.unwrap();
+    assert!(matches!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Error(e) if e.starts_with("LOADING ")));
+    assert!(matches!(c.cmd(["GET", "k"]).await.unwrap(), Reply::Error(e) if e.starts_with("NOAUTH ")));
+    let rest = redis_server::http::start(dir).await.unwrap();
+    let r = reqwest::Client::new().get(format!("http://{rest}/get/k")).bearer_auth("alpha_pa").send().await.unwrap();
+    assert_eq!(r.status(), 503);
 }
 
 /// DEBUG's crash and restart subcommands restart the database like SHUTDOWN: no reply, every

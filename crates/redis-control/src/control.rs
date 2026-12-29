@@ -176,8 +176,8 @@ fn valid_name(n: &str) -> bool {
 struct StoreCatalog(Arc<Store>);
 
 impl Catalog for StoreCatalog {
-    fn lookup(&self, id: &str) -> BoxFuture<'_, Option<DbSpec>> {
-        let spec = spec_for(&self.0, id).ok().flatten();
+    fn lookup(&self, id: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        let spec = spec_for(&self.0, id);
         Box::pin(async move { spec })
     }
 }

@@ -1164,7 +1164,7 @@ impl Code {
     /// A thread and its change and repo, if `caller` can read the repo.
     pub fn readable_thread(&self, caller: &Caller, id: &str) -> Result<(RepoRow, Change, Thread)> {
         let th = self.db.thread(id)?.ok_or_else(|| Error::NotFound(format!("thread {id}")))?;
-        let (r, c) = self.readable_change(caller, &th.change).map_err(|_| Error::NotFound(format!("thread {id}")))?;
+        let (r, c) = self.readable_change(caller, &th.change).map_err(|e| e.or_not_found(|| format!("thread {id}")))?;
         Ok((r, c, th))
     }
 

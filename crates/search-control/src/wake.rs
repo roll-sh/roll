@@ -127,26 +127,23 @@ pub struct SqlCatalog {
 
 #[async_trait]
 impl Catalog for SqlCatalog {
-    async fn lookup(&self, cluster: &str) -> Option<ClusterSpec> {
+    async fn lookup(&self, cluster: &str) -> anyhow::Result<Option<ClusterSpec>> {
         {
             let mut st = self.wakes.inner.lock();
             if st.deleting.contains_key(cluster) {
-                return None;
+                return Ok(None);
             }
             // Stamped before reading: a change made after the read is after the stamp.
             st.looked_up.insert(cluster.to_string(), Instant::now());
         }
         match self.store.by_name(cluster).await {
-            Ok(Some(c)) => Some(crate::control::spec_for(&c)),
+            Ok(Some(c)) => Ok(Some(crate::control::spec_for(&c))),
             Ok(None) => {
                 // Not a cluster: don't keep a stamp for every probed name.
                 self.wakes.inner.lock().looked_up.remove(cluster);
-                None
+                Ok(None)
             }
-            Err(e) => {
-                tracing::warn!(cluster, error = %e, "search catalog lookup failed");
-                None
-            }
+            Err(e) => Err(e.into()),
         }
     }
 }
