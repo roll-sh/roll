@@ -377,6 +377,8 @@ pub struct Portal {
     /// The settings it was bound under, kept once another statement runs before its Execute, which may change them.
     /// (`Session::hold_settings`)
     settings: Option<Arc<settings::Settings>>,
+    /// The catalog its plan was bound over: whether what the plan uses has changed since (`plandeps::runs_as_bound`).
+    catalog: Option<Arc<crate::catalog::Catalog>>,
     /// A SELECT not run yet, READ COMMITTED: the snapshot it reads by, its Bind's (`TxnState::bind_snapshot`).
     snapshot: Option<(u64, u64)>,
     /// A SELECT, whether it has run or not (`SessionState::portal_reads`).
@@ -615,6 +617,8 @@ pub struct Session {
     portal_plan: Option<BindPlan>,
     /// `Portal::settings` of the portal that runs.
     portal_settings: Option<Arc<settings::Settings>>,
+    /// Its `Portal::catalog`.
+    portal_catalog: Option<Arc<crate::catalog::Catalog>>,
     /// Its `Portal::snapshot`.
     portal_snapshot: Option<(u64, u64)>,
     /// What a chain gave the block's transaction (isolation, read-only, deferrable), set
@@ -816,6 +820,7 @@ impl Session {
             passed_over: 0,
             portal_plan: None,
             portal_settings: None,
+            portal_catalog: None,
             portal_snapshot: None,
             chain_base: None,
             top_aborted: false,
@@ -2910,6 +2915,7 @@ impl Session {
         let mut bind_took = None;
         // (None: as they were at its Bind.)
         let under = self.portal_settings.take().filter(|s| s.generation() != self.state.settings.borrow().generation());
+        let bound_over = self.portal_catalog.take();
         let (mut bq, mut lit_vals) = if let Some((bind, took)) = self.portal_plan.take() {
             bind_took = Some(took);
             (bind, Vec::new())
@@ -3005,19 +3011,30 @@ impl Session {
             let mut kept = keyed.map(|(v, g)| self.kept_tree(&bq.plan, v, g));
             let mut ran = None;
             let r = self.with_ctx(params, |ctx| {
+                let mut kept_over = None;
                 if fused {
-                    // Its own transaction changed the catalog since the Bind: it is bound again, or refused. And what writes finds
-                    // its relations as they are now, which 18.6 looks up as it starts, at the Execute: another session may have
-                    // attached a partition, for which the Bind's locks don't make it wait.
+                    // Its own transaction changed the catalog since the Bind: it is bound again, or refused, where something it uses
+                    // has changed. And what writes finds its relations as they are now, which 18.6 looks up as it starts, at the
+                    // Execute: another session may have attached a partition, for which the Bind's locks don't make it wait.
                     // The body of an SQL function that isn't inlined is read when it is called: the plan with one read at the Bind
-                    // doesn't do where the settings are others now. (Where another session changed the catalog too, only for a volatile
-                    // function in FROM: to bind again would work out what 18.6 has folded at the Bind anew.)
-                    let read_otherwise = bq.procs.bodies && under.is_some() || bq.procs.from_volatile && !bq.perms.over_this(ctx);
-                    if bind_took.is_some() && (read_otherwise || bq.perms.own_since(ctx) || !bq.perms.over_this(ctx) && bq.plan.writes()) {
+                    // doesn't do where the settings are others now. (Where the catalog has changed: `SessionState::bodies_anew`.)
+                    let read_otherwise = bq.procs.bodies && under.is_some();
+                    let own = bind_took.is_some() && bq.perms.own_since(ctx);
+                    let moved = own || bind_took.is_some() && !bq.perms.over_this(ctx);
+                    let stays = moved && !read_otherwise && bound_over.as_deref().is_some_and(|was| ctx.with_catalog(|now| plandeps::runs_as_bound(was, now, &bq, own)));
+                    if bind_took.is_some() && read_otherwise || moved && !stays && (own || bq.plan.writes()) {
                         return Ok(None);
                     }
+                    ctx.sess.bodies_anew.set(moved);
+                    ctx.sess.anew_writes.set(moved && bq.plan.writes());
+                    // (Over this catalog now: its own, for the plan may be a prepared statement's too, which looks its names up again.)
+                    kept_over = stays.then(|| {
+                        let p = (*bq.perms).clone();
+                        p.bound_over(ctx.bound(ctx.catalog_version()));
+                        p
+                    });
                     // (A portal's plan is locked since its Bind, and no lock since has let in another catalog.)
-                    if !(bind_took.is_some() && bq.perms.current(ctx)) && !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
+                    if !stays && !(bind_took.is_some() && bq.perms.current(ctx)) && !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
                         return Ok(None);
                     }
                     if timed {
@@ -3035,7 +3052,10 @@ impl Session {
                         }
                     }
                 }
-                bq.check_perms(ctx)?;
+                match &kept_over {
+                    Some(p) => crate::sql::binder::perms::check(p, ctx)?,
+                    None => bq.check_perms(ctx)?,
+                }
                 let ae_instr = ae.as_ref().filter(|a| a.opts.analyze).map(|_| {
                     let i = std::rc::Rc::new(crate::exec::Instr::default());
                     *ctx.instr.borrow_mut() = Some(i.clone());
@@ -3118,6 +3138,7 @@ impl Session {
                 }
                 Ok(Some(ctx.processed.get()))
             });
+            self.state.bodies_anew.set(false);
             if let Ok(None) = r {
                 // (Nothing ran: bound again over the catalog the locks found, then locked as
                 // that binding needs, as the loop above does.)
@@ -3985,6 +4006,7 @@ impl Session {
             }
             _ => (None, None),
         };
+        let catalog = planned.as_ref().and(self.txn.as_ref()).map(|t| t.borrow().with_catalog(|c| c.clone()));
         self.portals.insert(
             portal.to_string(),
             Portal {
@@ -3997,6 +4019,7 @@ impl Session {
                 lazy: None,
                 planned,
                 settings: None,
+                catalog,
                 snapshot,
                 reads,
                 subxact: self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth()),
@@ -4084,6 +4107,7 @@ impl Session {
         }
         self.portal_plan = pt.planned.take();
         self.portal_settings = pt.settings.take();
+        self.portal_catalog = pt.catalog.take();
         self.portal_snapshot = pt.snapshot.take();
         let ends = self.state.txn_ends.get();
         let out = self.execute_with(&stmt, &params, max_rows);
@@ -4108,6 +4132,7 @@ impl Session {
         pt.params = params;
         self.portal_plan = None;
         self.portal_settings = None;
+        self.portal_catalog = None;
         if self.portal_snapshot.take().is_some() {
             self.bound_gone();
         }
