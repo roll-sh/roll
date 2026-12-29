@@ -1,0 +1,973 @@
+>>> 47cd0587 s1 CREATE TABLE a (id INT PRIMARY KEY, s VARCHAR(30), h TIME, d DATE, z INT)
+  ok 0
+>>> a79c1170 s1 CREATE TABLE t0 LIKE a
+  ok 0
+>>> 2ff1df0a s1 INSERT INTO t0 VALUES (1,'x','10:00:00','2024-01-01',0)
+  ok 1
+>>> 5226f7fd s1 CREATE TABLE t1 LIKE a
+  ok 0
+>>> 702d790f s1 INSERT INTO t1 VALUES (1,'','10:00:00','2024-01-01',0)
+  ok 1
+>>> 5285e3c6 s1 CREATE TABLE t2 LIKE a
+  ok 0
+>>> c8a7be01 s1 INSERT INTO t2 VALUES (1,'2024-02-30','10:00:00','2024-01-01',0)
+  ok 1
+>>> 3683a52b s1 CREATE TABLE t3 LIKE a
+  ok 0
+>>> 99d73111 s1 INSERT INTO t3 VALUES (1,'2024-02-30 10:00:00','10:00:00','2024-01-01',0)
+  ok 1
+>>> 69069794 s1 CREATE TABLE t4 LIKE a
+  ok 0
+>>> 58baea39 s1 INSERT INTO t4 VALUES (1,'10:00:00abc','10:00:00','2024-01-01',0)
+  ok 1
+>>> 77ab4a81 s1 CREATE TABLE t5 LIKE a
+  ok 0
+>>> d446d857 s1 INSERT INTO t5 VALUES (1,'2024-01-01x','10:00:00','2024-01-01',0)
+  ok 1
+>>> f9afd2aa s1 CREATE TABLE t6 LIKE a
+  ok 0
+>>> cac7ab1e s1 INSERT INTO t6 VALUES (1,'2024-01-01','10:00:00','2024-01-01',0)
+  ok 1
+>>> e97b82af s1 CREATE TABLE t7 LIKE a
+  ok 0
+>>> f03fe8fc s1 INSERT INTO t7 VALUES (1,'2024-01-01 10:00:00','10:00:00','2024-01-01',0)
+  ok 1
+>>> dd239ed8 s1 CREATE TABLE t8 LIKE a
+  ok 0
+>>> cdc87759 s1 INSERT INTO t8 VALUES (1,'10:00:00','10:00:00','2024-01-01',0)
+  ok 1
+>>> 3f13e005 s1 CREATE TABLE t9 LIKE a
+  ok 0
+>>> 2f167ff5 s1 INSERT INTO t9 VALUES (1,'25:61:00','10:00:00','2024-01-01',0)
+  ok 1
+>>> b78341db s1 CREATE TABLE t10 LIKE a
+  ok 0
+>>> f66dc940 s1 INSERT INTO t10 VALUES (1,'900:00:00','10:00:00','2024-01-01',0)
+  ok 1
+>>> 6f3b90b6 s1 CREATE TABLE t11 LIKE a
+  ok 0
+>>> 8575cf7b s1 INSERT INTO t11 VALUES (1,'12','10:00:00','2024-01-01',0)
+  ok 1
+>>> 98bc606d s1 CREATE TABLE t12 LIKE a
+  ok 0
+>>> 3985b2b4 s1 INSERT INTO t12 VALUES (1,'2024-01-01 25:00:00','10:00:00','2024-01-01',0)
+  ok 1
+>>> 3c2348a3 s1 UPDATE t0 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> acf3f3a0 s1 UPDATE t1 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: ''
+>>> f459ec6d s1 UPDATE t2 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> ae6a992a s1 UPDATE t3 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> c348a517 s1 UPDATE t4 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 4ea11ee4 s1 UPDATE t5 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> ebf35951 s1 UPDATE t6 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> ab3f94be s1 UPDATE t7 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 57ed58bb s1 UPDATE t8 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3c1ab338 s1 UPDATE t9 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> c0d54870 s1 UPDATE t10 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 697574b3 s1 UPDATE t11 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8d372fba s1 UPDATE t12 SET z = z WHERE CAST(s AS TIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 2faa6306 s1 UPDATE t0 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 8594ea71 s1 UPDATE t1 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: ''
+>>> e5e9f674 s1 UPDATE t2 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> c66389d7 s1 UPDATE t3 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> a1ee1172 s1 UPDATE t4 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> a31686ed s1 UPDATE t5 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> bd6f6cf0 s1 UPDATE t6 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> a1ca9af3 s1 UPDATE t7 SET z = z WHERE TIME(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e30c6b1e s1 UPDATE t8 SET z = z WHERE TIME(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c63ff689 s1 UPDATE t9 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 0c903c61 s1 UPDATE t10 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 7de114f6 s1 UPDATE t11 SET z = z WHERE TIME(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6d137687 s1 UPDATE t12 SET z = z WHERE TIME(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 9da6dc54 s1 UPDATE t0 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> f5c3f211 s1 UPDATE t1 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 6ed85066 s1 UPDATE t2 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 738af41b s1 UPDATE t3 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> a9fcd230 s1 UPDATE t4 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> e5b9dafd s1 UPDATE t5 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 5f6c76b2 s1 UPDATE t6 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> a9a09657 s1 UPDATE t7 SET z = z WHERE TIME_TO_SEC(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 21ea7edc s1 UPDATE t8 SET z = z WHERE TIME_TO_SEC(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d25e00f9 s1 UPDATE t9 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 45262e81 s1 UPDATE t10 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> fbb95244 s1 UPDATE t11 SET z = z WHERE TIME_TO_SEC(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 60e6058b s1 UPDATE t12 SET z = z WHERE TIME_TO_SEC(s) > 0
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 33d9c582 s1 UPDATE t0 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 5172d8eb s1 UPDATE t1 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: ''
+>>> aa45d960 s1 UPDATE t2 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 07db2561 s1 UPDATE t3 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 36025626 s1 UPDATE t4 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 035e3e8f s1 UPDATE t5 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 16cdd5a4 s1 UPDATE t6 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 4f148845 s1 UPDATE t7 SET z = z WHERE HOUR(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 61f5576a s1 UPDATE t8 SET z = z WHERE HOUR(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 450da873 s1 UPDATE t9 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 738cfcdb s1 UPDATE t10 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> bebed0b2 s1 UPDATE t11 SET z = z WHERE HOUR(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d049cc91 s1 UPDATE t12 SET z = z WHERE HOUR(s) >= 0
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 959f539a s1 UPDATE t0 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 64418bb9 s1 UPDATE t1 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 580f0f28 s1 UPDATE t2 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 9e6e160f s1 UPDATE t3 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> b3fc773e s1 UPDATE t4 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 1f722b5d s1 UPDATE t5 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 5ecf1afc s1 UPDATE t6 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 568cf143 s1 UPDATE t7 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6246be62 s1 UPDATE t8 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 753dc321 s1 UPDATE t9 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> f4adbe49 s1 UPDATE t10 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 824b482a s1 UPDATE t11 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a47c1b9f s1 UPDATE t12 SET z = z WHERE ADDTIME(s, '1') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 141cacb4 s1 UPDATE t0 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 09ab17c5 s1 UPDATE t1 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 4056fdae s1 UPDATE t2 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 7680ca7f s1 UPDATE t3 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 7813a588 s1 UPDATE t4 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 067a5419 s1 UPDATE t5 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 810a4dc2 s1 UPDATE t6 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 5136bac3 s1 UPDATE t7 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 47d85d7c s1 UPDATE t8 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 670812ad s1 UPDATE t9 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> fe5f6af5 s1 UPDATE t10 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> c6a0c864 s1 UPDATE t11 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6a334f2f s1 UPDATE t12 SET z = z WHERE TIMEDIFF(s, '1:0:0') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> aac6783b s1 UPDATE t0 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> d824ac28 s1 UPDATE t1 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 415c3a89 s1 UPDATE t2 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> cbca1fa6 s1 UPDATE t3 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> e162625f s1 UPDATE t4 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 92b6ffec s1 UPDATE t5 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> cb387bbd s1 UPDATE t6 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> a0d53baa s1 UPDATE t7 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 276292b3 s1 UPDATE t8 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1388c1c0 s1 UPDATE t9 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> c2640ff8 s1 UPDATE t10 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> e06ea44b s1 UPDATE t11 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 078ee436 s1 UPDATE t12 SET z = z WHERE SEC_TO_TIME(TIME_TO_SEC(s)) = h
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> b060673c s1 UPDATE t0 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 58ac4727 s1 UPDATE t1 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> d0ed80c6 s1 UPDATE t2 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 11289251 s1 UPDATE t3 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> c9096820 s1 UPDATE t4 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> e8009cbb s1 UPDATE t5 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> 23ec932a s1 UPDATE t6 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 194a19b5 s1 UPDATE t7 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d1467074 s1 UPDATE t8 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> a663f0bf s1 UPDATE t9 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 43be0337 s1 UPDATE t10 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> bacfa60c s1 UPDATE t11 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 68fb2621 s1 UPDATE t12 SET z = z WHERE CAST(s AS DATE) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 253214bd s1 UPDATE t0 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> e28ca8da s1 UPDATE t1 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> 9f11e983 s1 UPDATE t2 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> db5ba1b8 s1 UPDATE t3 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> b3ff83f9 s1 UPDATE t4 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> eaa0adb6 s1 UPDATE t5 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> c02ee2df s1 UPDATE t6 SET z = z WHERE DATE(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 28ed4234 s1 UPDATE t7 SET z = z WHERE DATE(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3025a175 s1 UPDATE t8 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> 4a0c2e32 s1 UPDATE t9 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 2a922b0a s1 UPDATE t10 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> a48f57ad s1 UPDATE t11 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> c4e6ba68 s1 UPDATE t12 SET z = z WHERE DATE(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 2540f0c7 s1 UPDATE t0 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> e1a0fc54 s1 UPDATE t1 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> 7cf49fa9 s1 UPDATE t2 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> ac2eb69e s1 UPDATE t3 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> 23acd063 s1 UPDATE t4 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> 93386ec0 s1 UPDATE t5 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> c2fd6685 s1 UPDATE t6 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5c61bd9a s1 UPDATE t7 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d53ce23f s1 UPDATE t8 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> 3bbfb9ec s1 UPDATE t9 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 886f1544 s1 UPDATE t10 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> 51eae7b7 s1 UPDATE t11 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 8329ff4e s1 UPDATE t12 SET z = z WHERE CAST(s AS DATETIME) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> d60b183a s1 UPDATE t0 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 4b1081ed s1 UPDATE t1 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: ''
+>>> 6d6d0378 s1 UPDATE t2 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 7d869863 s1 UPDATE t3 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> eecd6a06 s1 UPDATE t4 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Truncated incorrect date value: '10:00:00abc'
+>>> 345c2cb9 s1 UPDATE t5 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> 997a44c4 s1 UPDATE t6 SET z = z WHERE YEAR(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d93a271f s1 UPDATE t7 SET z = z WHERE YEAR(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d334cdf2 s1 UPDATE t8 SET z = z WHERE YEAR(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> 58433b85 s1 UPDATE t9 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> aab123dd s1 UPDATE t10 SET z = z WHERE YEAR(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> 6e82deaa s1 UPDATE t11 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 6627abd3 s1 UPDATE t12 SET z = z WHERE YEAR(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> df952d7f s1 UPDATE t0 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 884068ae s1 UPDATE t1 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: ''
+>>> 43ad68f5 s1 UPDATE t2 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 279f046c s1 UPDATE t3 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> 0564852b s1 UPDATE t4 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Truncated incorrect date value: '10:00:00abc'
+>>> 9b96754a s1 UPDATE t5 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> 10dfd6c1 s1 UPDATE t6 SET z = z WHERE DAYOFMONTH(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d0a53858 s1 UPDATE t7 SET z = z WHERE DAYOFMONTH(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6e117f47 s1 UPDATE t8 SET z = z WHERE DAYOFMONTH(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> bd1b20b6 s1 UPDATE t9 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 9685435e s1 UPDATE t10 SET z = z WHERE DAYOFMONTH(s) >= 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> acac85af s1 UPDATE t11 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 971c0f9c s1 UPDATE t12 SET z = z WHERE DAYOFMONTH(s) >= 0
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 8821ec8a s1 UPDATE t0 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 23e4dd0d s1 UPDATE t1 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> 618244f0 s1 UPDATE t2 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 1cd21343 s1 UPDATE t3 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> 55a7853e s1 UPDATE t4 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '10:00:00abc'
+>>> ac3ec821 s1 UPDATE t5 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> 9ed42424 s1 UPDATE t6 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7a7d01f7 s1 UPDATE t7 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 886f06d2 s1 UPDATE t8 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2010-00-00'
+>>> 5f9c7975 s1 UPDATE t9 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> e314301d s1 UPDATE t10 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '0900-00-00'
+>>> 2304539a s1 UPDATE t11 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 3eb55d93 s1 UPDATE t12 SET z = z WHERE LAST_DAY(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> a4a5b231 s1 UPDATE t0 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 7a214216 s1 UPDATE t1 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> abc6e077 s1 UPDATE t2 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> f1c222c4 s1 UPDATE t3 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> ed2e2b8d s1 UPDATE t4 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> 15c2c5e2 s1 UPDATE t5 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> a481d9f3 s1 UPDATE t6 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 262d9660 s1 UPDATE t7 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c7fa2269 s1 UPDATE t8 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> e9a781ee s1 UPDATE t9 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 4d0c9706 s1 UPDATE t10 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> 1f36f461 s1 UPDATE t11 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 1652e9f4 s1 UPDATE t12 SET z = z WHERE DATE_ADD(s, INTERVAL 1 DAY) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 0908e22a s1 UPDATE t0 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 99915a25 s1 UPDATE t1 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> bdf25068 s1 UPDATE t2 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> fc57dec3 s1 UPDATE t3 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> 11e9f99e s1 UPDATE t4 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> 8a7385f9 s1 UPDATE t5 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> f3d90f4c s1 UPDATE t6 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 151039f7 s1 UPDATE t7 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 262ffb82 s1 UPDATE t8 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> 420968dd s1 UPDATE t9 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 0b937555 s1 UPDATE t10 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> 8e2d7fda s1 UPDATE t11 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 837194f3 s1 UPDATE t12 SET z = z WHERE DATEDIFF(s, '2024-01-01') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 1be85c4d s1 UPDATE t0 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 3f43e560 s1 UPDATE t1 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> eb9c451f s1 UPDATE t2 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> cfac682a s1 UPDATE t3 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> 226e5909 s1 UPDATE t4 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '10:00:00abc'
+>>> 5780b18c s1 UPDATE t5 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> e28b58ab s1 UPDATE t6 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fa022a66 s1 UPDATE t7 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7256f7e5 s1 UPDATE t8 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> e7ace678 s1 UPDATE t9 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> c67aa070 s1 UPDATE t10 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> 2ce5921d s1 UPDATE t11 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 5167133a s1 UPDATE t12 SET z = z WHERE DATE_FORMAT(s, '%Y') IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 5bebaa1f s1 UPDATE t0 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> 9bae67f6 s1 UPDATE t1 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: ''
+>>> 515ba475 s1 UPDATE t2 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 2273ca44 s1 UPDATE t3 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> ddd06343 s1 UPDATE t4 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> 44f9157a s1 UPDATE t5 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> c534c759 s1 UPDATE t6 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fad1b678 s1 UPDATE t7 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0aade557 s1 UPDATE t8 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> f55d80ae s1 UPDATE t9 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 4b663da6 s1 UPDATE t10 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> 94b1f3cf s1 UPDATE t11 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 8dd17fb4 s1 UPDATE t12 SET z = z WHERE TIMESTAMP(s) IS NOT NULL
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> e25c5f2a s1 UPDATE t0 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> ff3f4d49 s1 UPDATE t1 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: ''
+>>> 63d64878 s1 UPDATE t2 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> aca247c7 s1 UPDATE t3 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> e21cdb9e s1 UPDATE t4 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Truncated incorrect date value: '10:00:00abc'
+>>> 81a4454d s1 UPDATE t5 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> ead0ecac s1 UPDATE t6 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9f3cfb0b s1 UPDATE t7 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a66c7002 s1 UPDATE t8 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> bd753101 s1 UPDATE t9 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> 4e0e86d9 s1 UPDATE t10 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.
+>>> 12106a7a s1 UPDATE t11 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: '12'
+>>> e38ab917 s1 UPDATE t12 SET z = z WHERE UNIX_TIMESTAMP(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> f0609438 s1 UPDATE t0 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: 'x'
+>>> ecc7f37d s1 UPDATE t1 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: ''
+>>> 21da152a s1 UPDATE t2 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> f7b855c7 s1 UPDATE t3 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-02-30 10:00:00'
+>>> 72dd2884 s1 UPDATE t4 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '10:00:00abc'
+>>> 50fb62b9 s1 UPDATE t5 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Truncated incorrect date value: '2024-01-01x'
+>>> 4071c6c6 s1 UPDATE t6 SET z = z WHERE TO_DAYS(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 10049ef3 s1 UPDATE t7 SET z = z WHERE TO_DAYS(s) > 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 00268f60 s1 UPDATE t8 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '10:00:00'
+>>> bdb15685 s1 UPDATE t9 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '25:61:00'
+>>> f22d954d s1 UPDATE t10 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '900:00:00'
+>>> 06b80b48 s1 UPDATE t11 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '12'
+>>> 84d8d297 s1 UPDATE t12 SET z = z WHERE TO_DAYS(s) > 0
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00'
+>>> 2b6fa4c7 s1 UPDATE t0 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> e30c3e2e s1 UPDATE t1 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 82407b19 s1 UPDATE t2 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 38ebfbe8 s1 UPDATE t3 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 909e4673 s1 UPDATE t4 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> dec7eafa s1 UPDATE t5 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 7ab3da25 s1 UPDATE t6 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 1ab6e444 s1 UPDATE t7 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b1071a7f s1 UPDATE t8 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6b83c0c6 s1 UPDATE t9 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 173a221e s1 UPDATE t10 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 8295d737 s1 UPDATE t11 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0bf2d1d8 s1 UPDATE t12 SET z = z WHERE TIME_FORMAT(s, '%H') IS NOT NULL
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 7070edee s1 UPDATE t0 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 9c5174a5 s1 UPDATE t1 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> c2d6dc50 s1 UPDATE t2 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-02-30'
+>>> fbb5535f s1 UPDATE t3 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-02-30 10:00:00'
+>>> ce7e731a s1 UPDATE t4 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '10:00:00abc'
+>>> 5c3f3021 s1 UPDATE t5 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01x'
+>>> f5395afc s1 UPDATE t6 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01'
+>>> e2a8b49b s1 UPDATE t7 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01 10:00:00'
+>>> 566325c6 s1 UPDATE t8 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '10:00:00'
+>>> 810f2ddd s1 UPDATE t9 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '25:61:00'
+>>> 6ceacc15 s1 UPDATE t10 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '900:00:00'
+>>> ea21179e s1 UPDATE t11 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 35c6fbcf s1 UPDATE t12 SET z = z WHERE MAKETIME(s, 1, 1) IS NOT NULL
+  error 1292 22007 Truncated incorrect INTEGER value: '2024-01-01 25:00:00'
+>>> 480bcdc6 s1 UPDATE t0 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 8bf88775 s1 UPDATE t1 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: ''
+>>> dd7e5fa0 s1 UPDATE t2 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 1d49e28f s1 UPDATE t3 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 26e39cea s1 UPDATE t4 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 6436ed49 s1 UPDATE t5 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> dab65594 s1 UPDATE t6 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> cf7465f3 s1 UPDATE t7 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9e28476e s1 UPDATE t8 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 562af73d s1 UPDATE t9 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> d0bba125 s1 UPDATE t10 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> 5bbcb8f6 s1 UPDATE t11 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 458c493f s1 UPDATE t12 SET z = z WHERE CASE h WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 731d3e18 s1 UPDATE t0 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65b114df s1 UPDATE t1 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e794a532 s1 UPDATE t2 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 221dd441 s1 UPDATE t3 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3129502c s1 UPDATE t4 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 08576bb3 s1 UPDATE t5 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 23fbd846 s1 UPDATE t6 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fa945345 s1 UPDATE t7 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b4330800 s1 UPDATE t8 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b5fb0a7 s1 UPDATE t9 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3cb0ce4f s1 UPDATE t10 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6d57e988 s1 UPDATE t11 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 43579331 s1 UPDATE t12 SET z = z WHERE CASE s WHEN h THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ec93f7a s1 UPDATE t0 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> c0cfbdb9 s1 UPDATE t1 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 78e876bc s1 UPDATE t2 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> cebfeed3 s1 UPDATE t3 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '2024-02-30 10:00:00' for column 'd' at row 1
+>>> d0846e76 s1 UPDATE t4 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '10:00:00abc' for column 'd' at row 1
+>>> 7a3488c5 s1 UPDATE t5 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '2024-01-01x' for column 'd' at row 1
+>>> 91993fa8 s1 UPDATE t6 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f87cffaf s1 UPDATE t7 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e3a8d3d2 s1 UPDATE t8 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 1407f2b1 s1 UPDATE t9 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '25:61:00' for column 'd' at row 1
+>>> fef5c329 s1 UPDATE t10 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '900:00:00' for column 'd' at row 1
+>>> b21be76a s1 UPDATE t11 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '12' for column 'd' at row 1
+>>> 18ae58c3 s1 UPDATE t12 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END
+  error 1292 22007 Incorrect date value: '2024-01-01 25:00:00' for column 'd' at row 1
+>>> 5e5e399d s1 UPDATE t0 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 514295aa s1 UPDATE t1 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9a17b14b s1 UPDATE t2 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5fa8aef8 s1 UPDATE t3 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 59bd3761 s1 UPDATE t4 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> abe96e2e s1 UPDATE t5 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 153c8eff s1 UPDATE t6 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2e10498c s1 UPDATE t7 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5f3e02f5 s1 UPDATE t8 SET z = z WHERE h = s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1a7c6342 s1 UPDATE t9 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6be2eb7a s1 UPDATE t10 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c9ff482d s1 UPDATE t11 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b583b188 s1 UPDATE t12 SET z = z WHERE h = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bb1b0b1e s1 UPDATE t0 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 59b0ba7b s1 UPDATE t1 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f3a6fa04 s1 UPDATE t2 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9901a7b9 s1 UPDATE t3 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fd3bf1d2 s1 UPDATE t4 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 35651d8f s1 UPDATE t5 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cc5c5748 s1 UPDATE t6 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 37967f5d s1 UPDATE t7 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 82aaacb6 s1 UPDATE t8 SET z = z WHERE h <> s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7cf67053 s1 UPDATE t9 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> da3cb74b s1 UPDATE t10 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> be9b306e s1 UPDATE t11 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 81c4d3c9 s1 UPDATE t12 SET z = z WHERE h <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a060055d s1 UPDATE t0 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 89cb5e2a s1 UPDATE t1 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4101264b s1 UPDATE t2 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d95e31b8 s1 UPDATE t3 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2c8f6261 s1 UPDATE t4 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 474fe12e s1 UPDATE t5 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0beb067f s1 UPDATE t6 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 15e7560c s1 UPDATE t7 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7766f675 s1 UPDATE t8 SET z = z WHERE s = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 23cdebc2 s1 UPDATE t9 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 652505ba s1 UPDATE t10 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9263392d s1 UPDATE t11 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8f0da508 s1 UPDATE t12 SET z = z WHERE s = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 03e446ff s1 UPDATE t0 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> ad78978e s1 UPDATE t1 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 206aa515 s1 UPDATE t2 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> b1c8d4a4 s1 UPDATE t3 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 39ee36e3 s1 UPDATE t4 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 7ad06412 s1 UPDATE t5 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 3de8f829 s1 UPDATE t6 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> b86456c8 s1 UPDATE t7 SET z = z WHERE h IN (s, '09:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b2263977 s1 UPDATE t8 SET z = z WHERE h IN (s, '09:00:00')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d1e85ac6 s1 UPDATE t9 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 49f1dc1e s1 UPDATE t10 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> cda7390f s1 UPDATE t11 SET z = z WHERE h IN (s, '09:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3ea25bb4 s1 UPDATE t12 SET z = z WHERE h IN (s, '09:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 50365579 s1 UPDATE t0 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> d6745656 s1 UPDATE t1 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> fd1ec7bf s1 UPDATE t2 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> cf3082bc s1 UPDATE t3 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '2024-02-30 10:00:00' for column 'd' at row 1
+>>> 092721d5 s1 UPDATE t4 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '10:00:00abc' for column 'd' at row 1
+>>> 9a111ff2 s1 UPDATE t5 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '2024-01-01x' for column 'd' at row 1
+>>> 98e8c38b s1 UPDATE t6 SET z = z WHERE d = s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d7d52ac8 s1 UPDATE t7 SET z = z WHERE d = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> afd41881 s1 UPDATE t8 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 98a5e43e s1 UPDATE t9 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '25:61:00' for column 'd' at row 1
+>>> 67450c66 s1 UPDATE t10 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '900:00:00' for column 'd' at row 1
+>>> 0f7b4589 s1 UPDATE t11 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '12' for column 'd' at row 1
+>>> 250b854c s1 UPDATE t12 SET z = z WHERE d = s
+  error 1292 22007 Incorrect date value: '2024-01-01 25:00:00' for column 'd' at row 1
+>>> 37ae152a s1 UPDATE t0 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 635204b7 s1 UPDATE t1 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> f2b5ca88 s1 UPDATE t2 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> e6c4560d s1 UPDATE t3 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '2024-02-30 10:00:00' for column 'd' at row 1
+>>> d8ed0716 s1 UPDATE t4 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '10:00:00abc' for column 'd' at row 1
+>>> b8d21383 s1 UPDATE t5 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '2024-01-01x' for column 'd' at row 1
+>>> b400d1c4 s1 UPDATE t6 SET z = z WHERE d <> s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6acc9689 s1 UPDATE t7 SET z = z WHERE d <> s
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 614ffa72 s1 UPDATE t8 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '10:00:00' for column 'd' at row 1
+>>> 257d72df s1 UPDATE t9 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '25:61:00' for column 'd' at row 1
+>>> ed9eb607 s1 UPDATE t10 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '900:00:00' for column 'd' at row 1
+>>> e58b9cba s1 UPDATE t11 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '12' for column 'd' at row 1
+>>> 67db719d s1 UPDATE t12 SET z = z WHERE d <> s
+  error 1292 22007 Incorrect date value: '2024-01-01 25:00:00' for column 'd' at row 1
+>>> 784549e7 s1 UPDATE t0 SET z = z WHERE CASE h WHEN 'x' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 00f4de22 s1 UPDATE t1 SET z = z WHERE CASE h WHEN '' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 2ac45754 s1 UPDATE t2 SET z = z WHERE CASE h WHEN '2024-02-30' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 0ff005da s1 UPDATE t3 SET z = z WHERE CASE h WHEN '2024-02-30 10:00:00' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 543545da s1 UPDATE t4 SET z = z WHERE CASE h WHEN '10:00:00abc' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> b7ae3e10 s1 UPDATE t5 SET z = z WHERE CASE h WHEN '2024-01-01x' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> b9f61c2d s1 UPDATE t6 SET z = z WHERE CASE h WHEN '2024-01-01' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 14af447d s1 UPDATE t7 SET z = z WHERE CASE h WHEN '2024-01-01 10:00:00' THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0b947bd8 s1 UPDATE t8 SET z = z WHERE CASE h WHEN '10:00:00' THEN 1 ELSE 0 END
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5a793854 s1 UPDATE t9 SET z = z WHERE CASE h WHEN '25:61:00' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 4752f639 s1 UPDATE t10 SET z = z WHERE CASE h WHEN '900:00:00' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> dd4c9aaa s1 UPDATE t11 SET z = z WHERE CASE h WHEN '12' THEN 1 ELSE 0 END
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6f716f0d s1 UPDATE t12 SET z = z WHERE CASE h WHEN '2024-01-01 25:00:00' THEN 1 ELSE 0 END
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 3952ac0b s1 UPDATE t0 SET z = z WHERE h IN ('x', 2)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 8dc72fb0 s1 UPDATE t1 SET z = z WHERE h IN ('', 2)
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 0733d796 s1 UPDATE t2 SET z = z WHERE h IN ('2024-02-30', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> 76c6a1c2 s1 UPDATE t3 SET z = z WHERE h IN ('2024-02-30 10:00:00', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> bd688c0e s1 UPDATE t4 SET z = z WHERE h IN ('10:00:00abc', 2)
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 7fdda750 s1 UPDATE t5 SET z = z WHERE h IN ('2024-01-01x', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> 939379ff s1 UPDATE t6 SET z = z WHERE h IN ('2024-01-01', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 7c6b0761 s1 UPDATE t7 SET z = z WHERE h IN ('2024-01-01 10:00:00', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0ded691e s1 UPDATE t8 SET z = z WHERE h IN ('10:00:00', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4527fde6 s1 UPDATE t9 SET z = z WHERE h IN ('25:61:00', 2)
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 90e4aa15 s1 UPDATE t10 SET z = z WHERE h IN ('900:00:00', 2)
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> dcce7a08 s1 UPDATE t11 SET z = z WHERE h IN ('12', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8b84e799 s1 UPDATE t12 SET z = z WHERE h IN ('2024-01-01 25:00:00', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> 45fd945a s1 UPDATE t0 SET z = z WHERE h IN ('x', '10:00:00')
+  error 1292 22007 Incorrect time value: 'x' for column 'h' at row 1
+>>> 10bfde7f s1 UPDATE t1 SET z = z WHERE h IN ('', '10:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> df4294cd s1 UPDATE t2 SET z = z WHERE h IN ('2024-02-30', '10:00:00')
+  error 1292 22007 Incorrect time value: '2024-02-30' for column 'h' at row 1
+>>> b1575251 s1 UPDATE t3 SET z = z WHERE h IN ('2024-02-30 10:00:00', '10:00:00')
+  error 1292 22007 Incorrect time value: '2024-02-30 10:00:00' for column 'h' at row 1
+>>> 9e1099b5 s1 UPDATE t4 SET z = z WHERE h IN ('10:00:00abc', '10:00:00')
+  error 1292 22007 Incorrect time value: '10:00:00abc' for column 'h' at row 1
+>>> 7967f59f s1 UPDATE t5 SET z = z WHERE h IN ('2024-01-01x', '10:00:00')
+  error 1292 22007 Incorrect time value: '2024-01-01x' for column 'h' at row 1
+>>> 24fcdf86 s1 UPDATE t6 SET z = z WHERE h IN ('2024-01-01', '10:00:00')
+  error 1292 22007 Incorrect time value: '2024-01-01' for column 'h' at row 1
+>>> 680742a8 s1 UPDATE t7 SET z = z WHERE h IN ('2024-01-01 10:00:00', '10:00:00')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  note 1292 Incorrect time value: '2024-01-01 10:00:00' for column 'h' at row 1
+>>> 25a1cb05 s1 UPDATE t8 SET z = z WHERE h IN ('10:00:00', '10:00:00')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 67f07f1d s1 UPDATE t9 SET z = z WHERE h IN ('25:61:00', '10:00:00')
+  error 1292 22007 Incorrect time value: '25:61:00' for column 'h' at row 1
+>>> c0781eb4 s1 UPDATE t10 SET z = z WHERE h IN ('900:00:00', '10:00:00')
+  error 1292 22007 Incorrect time value: '900:00:00' for column 'h' at row 1
+>>> 2b9a0c67 s1 UPDATE t11 SET z = z WHERE h IN ('12', '10:00:00')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7e87c1d0 s1 UPDATE t12 SET z = z WHERE h IN ('2024-01-01 25:00:00', '10:00:00')
+  error 1292 22007 Incorrect time value: '2024-01-01 25:00:00' for column 'h' at row 1
+>>> 647e724f s1 UPDATE t0 SET z = z WHERE h IN (2, 'x')
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 19daf2a0 s1 UPDATE t1 SET z = z WHERE h IN (2, '')
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 8c8df4c0 s1 UPDATE t2 SET z = z WHERE h IN (2, '2024-02-30')
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> e6667722 s1 UPDATE t3 SET z = z WHERE h IN (2, '2024-02-30 10:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 53d4f6dc s1 UPDATE t4 SET z = z WHERE h IN (2, '10:00:00abc')
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 15a87560 s1 UPDATE t5 SET z = z WHERE h IN (2, '2024-01-01x')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> b4e11347 s1 UPDATE t6 SET z = z WHERE h IN (2, '2024-01-01')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> e0d18b77 s1 UPDATE t7 SET z = z WHERE h IN (2, '2024-01-01 10:00:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3aa48120 s1 UPDATE t8 SET z = z WHERE h IN (2, '10:00:00')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b5e77b7e s1 UPDATE t9 SET z = z WHERE h IN (2, '25:61:00')
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> 9503be3b s1 UPDATE t10 SET z = z WHERE h IN (2, '900:00:00')
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> c8b8289e s1 UPDATE t11 SET z = z WHERE h IN (2, '12')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6302fa37 s1 UPDATE t12 SET z = z WHERE h IN (2, '2024-01-01 25:00:00')
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'
+>>> a5e195ce s1 UPDATE t0 SET z = z WHERE h NOT IN ('x', 2)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> c200294b s1 UPDATE t1 SET z = z WHERE h NOT IN ('', 2)
+  error 1292 22007 Truncated incorrect time value: ''
+>>> bf763701 s1 UPDATE t2 SET z = z WHERE h NOT IN ('2024-02-30', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-02-30'
+>>> daca9f27 s1 UPDATE t3 SET z = z WHERE h NOT IN ('2024-02-30 10:00:00', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-02-30 10:00:00'
+>>> 76e46df3 s1 UPDATE t4 SET z = z WHERE h NOT IN ('10:00:00abc', 2)
+  error 1292 22007 Truncated incorrect time value: '10:00:00abc'
+>>> 188c8a31 s1 UPDATE t5 SET z = z WHERE h NOT IN ('2024-01-01x', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01x'
+>>> f7458d28 s1 UPDATE t6 SET z = z WHERE h NOT IN ('2024-01-01', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01'
+>>> 561450e0 s1 UPDATE t7 SET z = z WHERE h NOT IN ('2024-01-01 10:00:00', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2ab0fbb1 s1 UPDATE t8 SET z = z WHERE h NOT IN ('10:00:00', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b3e03c25 s1 UPDATE t9 SET z = z WHERE h NOT IN ('25:61:00', 2)
+  error 1292 22007 Truncated incorrect time value: '25:61:00'
+>>> c5f20310 s1 UPDATE t10 SET z = z WHERE h NOT IN ('900:00:00', 2)
+  error 1292 22007 Truncated incorrect time value: '900:00:00'
+>>> aa01e96b s1 UPDATE t11 SET z = z WHERE h NOT IN ('12', 2)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 32dcb440 s1 UPDATE t12 SET z = z WHERE h NOT IN ('2024-01-01 25:00:00', 2)
+  error 1292 22007 Truncated incorrect time value: '2024-01-01 25:00:00'

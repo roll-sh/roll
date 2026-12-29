@@ -218,6 +218,23 @@ impl Partition {
 }
 
 impl Stream {
+    /// What the catalog has of it now, if `still` holds once nobody else can change it. The partitions
+    /// it had are closed: nobody else does that later.
+    fn replace(&self, row: StreamRow, topics: TopicMap, still: impl FnOnce() -> bool) {
+        let old = {
+            // (Always in this order.)
+            let (mut now, mut list) = (self.row.write().unwrap(), self.topics.write().unwrap());
+            if !still() {
+                return;
+            }
+            *now = row;
+            std::mem::replace(&mut *list, topics)
+        };
+        for p in old.by_name.values().flat_map(|t| t.partitions()) {
+            p.close();
+        }
+    }
+
     pub fn topic(&self, name: &str) -> Option<Arc<Topic>> {
         self.topics.read().unwrap().by_name.get(name).cloned()
     }
@@ -423,24 +440,14 @@ impl Broker {
     }
 
     /// The fleet: the stream as the catalog has it now (taking it over), its topics fresh.
-    pub(crate) fn adopt(&self, row: StreamRow, topics: Vec<TopicRow>) -> Arc<Stream> {
-        let s = match self.stream_cached(&row.id) {
-            Some(s) => {
-                *s.row.write().unwrap() = row;
-                s
-            }
-            None => {
-                let s = Arc::new(self.stream_from(row));
-                self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone()
-            }
-        };
-        let topics = self.topic_map(topics);
-        let old = std::mem::replace(&mut *s.topics.write().unwrap(), topics);
-        for t in old.by_name.values() {
-            for p in t.partitions() {
-                p.close();
-            }
-        }
+    pub(crate) fn adopt(&self, row: StreamRow, topics: Vec<TopicRow>, lease: i64) -> Arc<Stream> {
+        let s = self.stream_cached(&row.id).unwrap_or_else(|| {
+            let s = Arc::new(self.stream_from(row.clone()));
+            self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone()
+        });
+        // (First: from here on nobody else replaces them.)
+        s.tenure.set(crate::fleet::Serving::Recovering { lease });
+        s.replace(row, self.topic_map(topics), || true);
         s
     }
 
@@ -479,11 +486,7 @@ impl Broker {
         for row in rows {
             let ts = topics.remove(&row.id).unwrap_or_default();
             match self.stream_cached(&row.id) {
-                Some(s) if self.serves(&s) => {}
-                Some(s) => {
-                    *s.row.write().unwrap() = row;
-                    *s.topics.write().unwrap() = self.topic_map(ts);
-                }
+                Some(s) => s.replace(row, self.topic_map(ts), || !self.serves(&s)),
                 None => {
                     let s = Arc::new(self.stream_from(row));
                     *s.topics.write().unwrap() = self.topic_map(ts);
@@ -686,6 +689,10 @@ impl Broker {
         self.store.insert_topic(&row).map_err(KafkaError::stored)?;
         let topic = self.topic_from(row);
         let mut m = stream.topics.write().unwrap();
+        // (A takeover may have read it already.)
+        if let Some(there) = m.by_id.get(&topic.id) {
+            return Ok(Some(there.clone()));
+        }
         m.by_id.insert(topic.id, topic.clone());
         m.by_name.insert(topic.name.clone(), topic.clone());
         debug!(stream = %stream.id, topic = name, partitions, "topic created");
@@ -775,8 +782,11 @@ impl Broker {
             return Ok(());
         }
         self.store.set_partitions(&stream.id, &topic.id, count).map_err(KafkaError::stored)?;
+        // (A takeover may have replaced it since.)
+        let now = stream.topic_by_id(&topic.id);
+        let topic = now.as_deref().unwrap_or(topic);
         let mut parts = topic.partitions.write().unwrap();
-        for i in current..count {
+        for i in parts.len() as i32..count {
             parts.push(Partition::new(topic, i));
         }
         Ok(())
@@ -791,6 +801,9 @@ impl Broker {
         self.store.set_configs(&topic.stream_id, &topic.id, &configs).map_err(KafkaError::stored)?;
         let effective = topic_config::effective(&configs, &self.config.topics);
         let log_config = self.log_config(&effective);
+        // (A takeover may have replaced it since.)
+        let now = self.stream_cached(&topic.stream_id).and_then(|s| s.topic_by_id(&topic.id));
+        let topic = now.as_deref().unwrap_or(topic);
         *topic.configs.write().unwrap() = configs;
         *topic.effective.write().unwrap() = effective;
         for p in topic.partitions() {
@@ -838,6 +851,16 @@ impl Broker {
         self.open(topic, p)
     }
 
+    /// [`Broker::log`], to append to it. On the fleet that's for whoever serves the stream, once
+    /// everything is replayed: a request from before this node lost it and had it again can come earlier.
+    pub fn log_to_write(&self, stream: &Stream, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {
+        let log = self.log(topic, p)?;
+        match self.fleet.is_none() || (log.tenure().is_some() && log.tenure() == stream.tenure.generation()) {
+            true => Ok(log),
+            false => Err(KafkaError::code(ResponseError::NotLeaderOrFollower)),
+        }
+    }
+
     fn open(&self, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {
         let mut slot = code_sql::lock(&p.log);
         if let Some(log) = &*slot {
@@ -847,10 +870,14 @@ impl Broker {
             return Err(KafkaError::code(ResponseError::UnknownTopicOrPartition));
         }
         // The fleet: only the stream's owner opens its partitions (another node's copy would be
-        // stale), and only while it serves it.
-        if self.fleet.is_some() && !self.stream_cached(&topic.stream_id).is_some_and(|s| self.serves(&s)) {
+        // stale), only while it serves it, and only as the stream has them now: one that a request
+        // kept while the stream was gone has the same files.
+        let served = || self.stream_cached(&topic.stream_id).filter(|s| self.serves(s));
+        let now = || served()?.topic_by_id(&topic.id)?.partition(p.index);
+        if self.fleet.is_some() && !now().is_some_and(|now| std::ptr::eq(&*now, p)) {
             return Err(KafkaError::code(ResponseError::NotLeaderOrFollower));
         }
+        let tenure = self.fleet.as_ref().and_then(|_| self.store.tenure(&topic.stream_id));
         let recovered = (|| -> anyhow::Result<Recovered> {
             Ok(Recovered {
                 log_start: self.store.log_start(&topic.id, p.index)?,
@@ -863,6 +890,7 @@ impl Broker {
         let cleaned_to = crate::compaction::cleaned_to(&recovered.chunks, recovered.log_start);
         let log = Log::open(dir, self.log_config(&topic.effective()), recovered, now_ms()).map_err(KafkaError::storage)?;
         log.set_cleaned_to(cleaned_to);
+        log.set_tenure(tenure);
         let log = Arc::new(log);
         *slot = Some(log.clone());
         Ok(log)
@@ -936,12 +964,12 @@ impl Broker {
         let policy = self.retention(&topic.effective());
         let cleaned = log.clean(now_ms(), policy, truncate_to);
         if cleaned.start_moved {
-            self.store.set_log_start(&stream.id, &topic.id, p.index, cleaned.log_start).map_err(KafkaError::storage)?;
+            self.store.set_log_start(&stream.id, log.tenure(), &topic.id, p.index, cleaned.log_start).map_err(KafkaError::storage)?;
         }
         if !cleaned.removed_chunks.is_empty() {
             let firsts: Vec<i64> = cleaned.removed_chunks.iter().map(|c| c.first).collect();
             // A branch may still read some of them: only the ones nobody references go.
-            let free = self.store.delete_chunks(&stream.id, &topic.id, p.index, &firsts).map_err(KafkaError::storage)?;
+            let free = self.store.delete_chunks(&stream.id, log.tenure(), &topic.id, p.index, &firsts).map_err(KafkaError::storage)?;
             for key in &free {
                 self.remote.remove(key);
                 if let Err(e) = self.objects.delete(key).await {
@@ -1057,17 +1085,27 @@ impl Broker {
         futures::stream::iter(futs).buffer_unordered(at_once.max(1)).collect::<Vec<_>>().await.into_iter().sum()
     }
 
+    /// The fleet: this node still has `s` under `tenure`, the one a partition's log was opened under.
+    /// What came of any other isn't recorded any more, so it needn't be stored.
+    pub(crate) fn under(&self, s: &Stream, tenure: Option<i64>) -> anyhow::Result<()> {
+        match self.fleet.is_none() || (tenure.is_some() && self.store.tenure(&s.id) == tenure) {
+            true => Ok(()),
+            false => Err(crate::store::Fenced(s.id.clone()).into()),
+        }
+    }
+
     /// `false`: its topic was deleted meanwhile, and nothing is kept of it.
     async fn upload(&self, s: &Stream, t: &Topic, p: &Partition, log: &Log, plan: &stream_log::UploadPlan) -> anyhow::Result<bool> {
         let plan_c = plan.clone();
         let data = tokio::task::spawn_blocking(move || Log::read_upload(&plan_c)).await??;
         let span = batch::summarize(&data).ok_or_else(|| anyhow::anyhow!("nothing to upload"))?;
-        let key = config::chunk_key(&s.id, &t.id, p.index, span.first, span.last, self.tenure_of(s)?);
+        let key = config::chunk_key(&s.id, &t.id, p.index, span.first, span.last, log.tenure());
         let chunk = Chunk { first: span.first, last: span.last, max_timestamp: span.max_timestamp, bytes: data.len() as u64, key };
+        self.under(s, log.tenure())?;
         self.objects.put(&chunk.key, data).await?;
         s.usage.puts.fetch_add(1, Ordering::Relaxed);
         // (Nothing waits from a chunk that is stored to `uploaded`: an upload may be dropped wherever one does, and is planned again.)
-        if t.deleted.load(Ordering::SeqCst) || !self.store.insert_chunk(&s.id, &t.id, p.index, &chunk, now())? {
+        if t.deleted.load(Ordering::SeqCst) || !self.store.insert_chunk(&s.id, log.tenure(), &t.id, p.index, &chunk, now())? {
             // Nor its object, unless something refers to it after all.
             let (store, key) = (self.store.clone(), chunk.key.clone());
             if crate::fleet::blocking(move || store.referenced(&[key])).await?.is_empty() {
@@ -1096,13 +1134,22 @@ impl Broker {
         let cutoff = now - self.config.idle_unload_ms;
         let producer_cutoff = now_ms() - self.config.txn.producer_id_expiration_ms;
         for s in self.served_streams() {
+            // (One that's being taken over isn't all there yet.)
+            let tenure = s.tenure.serving();
+            if self.fleet.is_some() && !matches!(tenure, crate::fleet::Serving::Yes { .. }) {
+                continue;
+            }
+            let ours = || self.fleet.is_none() || s.tenure.serving() == tenure;
             if self.fleet.is_some()
                 && let Err(e) = self.gc_wal(&s).await
             {
                 debug!(stream = %s.id, error = %e, "deleting write-ahead log objects");
             }
-            for t in s.topics() {
+            'stream: for t in s.topics() {
                 for p in t.partitions() {
+                    if !ours() {
+                        break 'stream;
+                    }
                     let had = p.loaded().is_some();
                     if !had && now < p.next_clean_ms.load(Ordering::Relaxed) {
                         continue;
@@ -1114,13 +1161,14 @@ impl Broker {
                     if let Err(e) = self.clean_partition(&s, &t, &p, None).await {
                         warn!(topic = %t.name, partition = p.index, error = %e.message(), "retention failed");
                     }
-                    if let Some(log) = p.loaded() {
+                    // (Asked once it's there: then it's this tenure's log, all replayed.)
+                    if let Some(log) = p.loaded().filter(|_| ours()) {
                         log.expire_producers(producer_cutoff);
                         if let Err(e) = self.compact_partition(&s, &t, &p, &log).await {
                             warn!(topic = %t.name, partition = p.index, error = %e, "compaction failed");
                         }
                     }
-                    if !had || p.last_used_ms.load(Ordering::Relaxed) < cutoff {
+                    if ours() && (!had || p.last_used_ms.load(Ordering::Relaxed) < cutoff) {
                         self.unload(&t, &p);
                     }
                 }
@@ -1240,15 +1288,6 @@ impl Broker {
             if let Err(e) = self.store.add_storage_sample(&s.id, &sample) {
                 warn!(error = %e, "recording storage");
             }
-        }
-    }
-
-    /// The fleet: this node's tenure of `s` (`None` on one node), for object keys an owner that
-    /// lost the stream can never write again.
-    pub(crate) fn tenure_of(&self, s: &Stream) -> anyhow::Result<Option<i64>> {
-        match self.fleet {
-            None => Ok(None),
-            Some(_) => self.store.tenure(&s.id).map(Some).ok_or_else(|| crate::store::Fenced(s.id.clone()).into()),
         }
     }
 

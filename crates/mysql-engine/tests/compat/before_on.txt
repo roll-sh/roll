@@ -2,4 +2,3 @@
 # `script, script | what`: STATUS.md counts what is still wrong in these scripts. An entry goes when it's right and
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
 types/json | an index over a JSON array (CAST ... AS UNSIGNED ARRAY): refused, with an error that says so
-types/hex_beside | a hexadecimal or bit literal beside a whole-number column (id = 0x32) is read as its text: wrong rows, also in UPDATE and DELETE

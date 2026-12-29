@@ -405,6 +405,8 @@ struct Inner {
     aborted: Vec<AbortedTxn>,
     /// Offsets below this have been compacted.
     cleaned_to: i64,
+    /// Under which tenure of its stream it was opened (the broker's; nothing here reads it).
+    tenure: Option<i64>,
     /// Remote durability: batches appended since the last [`Log::take_wal`], and their bytes.
     wal: Vec<Bytes>,
     wal_bytes: usize,
@@ -592,6 +594,7 @@ impl Log {
             producers,
             aborted,
             cleaned_to: 0,
+            tenure: None,
             wal: Vec::new(),
             wal_bytes: 0,
             wal_first: leo,
@@ -1409,6 +1412,16 @@ impl Log {
     pub fn set_cleaned_to(&self, offset: i64) {
         let mut g = self.lock();
         g.cleaned_to = g.cleaned_to.max(offset);
+    }
+
+    /// Note the tenure this log is opened under: what comes of it is recorded under that one, or
+    /// not at all.
+    pub fn set_tenure(&self, tenure: Option<i64>) {
+        self.lock().tenure = tenure;
+    }
+
+    pub fn tenure(&self) -> Option<i64> {
+        self.lock().tenure
     }
 
     pub fn cleaned_to(&self) -> i64 {

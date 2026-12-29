@@ -6,7 +6,8 @@
 //!   connections, HTTP requests, partitions, coordinators and background work all run there.
 //! - **Connections** are accepted by any node. The first request that needs the stream (after
 //!   SASL) picks where the connection runs: here if this node owns the stream, else the rest of
-//!   the connection is spliced to the owner ([`Splicer`]), with the bytes already read first.
+//!   the connection is spliced to the owner ([`Splicer`]), with the bytes already read first. An owner that
+//!   died is asked after again until there is another; a connection that is there already ends with its node.
 //!   While the stream moves, the connection waits (riding out the move) instead of failing.
 //! - **Acknowledgements** come from object storage, not the local disk ([`stream_log::LogConfig::remote`]):
 //!   the owner writes what its partitions appended to a write-ahead log object every
@@ -77,6 +78,7 @@ pub trait Io: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {}
 
 /// What the owner needs to carry on a connection another node accepted.
+#[derive(Clone)]
 pub struct Hop {
     /// The stream the connection authenticated as.
     pub stream: String,
@@ -86,14 +88,13 @@ pub struct Hop {
     pub peer: SocketAddr,
     /// The broker address the client was told (the tenant hostname it connected with).
     pub advertised: Option<(String, u16)>,
-    /// What the accepting node already read from the client: the owner reads it first.
-    pub first: Bytes,
 }
 
-/// Hands a client connection to another node (rolld: `roll_edge::splice`; tests: in process).
-/// The owner serves it with [`crate::server::serve_spliced`].
+/// Opens a connection to another node for a client's (rolld: `roll_edge::splice`; tests: in process), or fails within some
+/// seconds. The owner serves it with [`crate::server::serve_spliced`], and reads there first what the accepting node already
+/// read from the client.
 pub trait Splicer: Send + Sync + 'static {
-    fn splice(&self, to: &Node, io: Box<dyn Io>, hop: Hop) -> BoxFuture<'static, std::io::Result<()>>;
+    fn connect(&self, to: &Node, hop: Hop) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>>;
 }
 
 /// The broker's part in the fleet.
@@ -160,7 +161,7 @@ impl Tenure {
         self.serving.subscribe()
     }
 
-    fn set(&self, s: Serving) {
+    pub(crate) fn set(&self, s: Serving) {
         self.serving.send_replace(s);
         self.wake.notify_one();
     }
@@ -171,7 +172,15 @@ impl Tenure {
     }
 
     fn is(&self, generation: i64) -> bool {
-        matches!(self.serving(), Serving::Yes { generation: g, .. } if g == generation)
+        self.generation() == Some(generation)
+    }
+
+    /// Under which the stream is served here, everything replayed.
+    pub(crate) fn generation(&self) -> Option<i64> {
+        match self.serving() {
+            Serving::Yes { generation, .. } => Some(generation),
+            _ => None,
+        }
     }
 
     /// A partition appended: queue it for the next write-ahead log object.
@@ -242,6 +251,18 @@ pub enum Routed {
     Unavailable,
 }
 
+/// Where a client's connection for a stream goes on.
+pub enum Reached {
+    Here(Lease),
+    /// At its owner: the open connection there, on which nothing was sent yet.
+    Owner(Box<dyn Io>),
+    /// No owner took it within [`RIDE_OUT`].
+    Nowhere,
+}
+
+/// Who couldn't reach a stream's owner asks again after so long who that is.
+const ASK_AGAIN: Duration = Duration::from_millis(200);
+
 impl Broker {
     pub(crate) fn fleet(&self) -> &Fleet {
         self.fleet.as_ref().expect("on the fleet")
@@ -257,11 +278,37 @@ impl Broker {
         self.streams().into_iter().filter(|s| self.serves(s)).collect()
     }
 
+    /// The owner of `stream` for a client's connection, riding out a move for up to [`RIDE_OUT`]. When the owner died its lease
+    /// names it for some seconds more, and it doesn't answer: then this asks again until there is another.
+    pub async fn reach_owner(self: &Arc<Self>, stream: &Arc<Stream>, hop: Hop) -> Reached {
+        let cluster = &self.fleet().cluster;
+        let deadline = Instant::now() + RIDE_OUT;
+        loop {
+            let node = match self.route_stream_until(stream, deadline).await {
+                Routed::Local(lease) => return Reached::Here(lease),
+                Routed::Forward(node) => node,
+                Routed::Unavailable => return Reached::Nowhere,
+            };
+            match self.fleet().splicer.connect(&node, hop.clone()).await {
+                Ok(owner) => return Reached::Owner(Box::new(cluster.attach(&node.url, owner))),
+                Err(e) => debug!(stream = %stream.id, to = %node.id, error = %e, "the stream's owner didn't take a connection; asking again who it is"),
+            }
+            cluster.forget(&key(&stream.id));
+            if Instant::now() + ASK_AGAIN >= deadline {
+                return Reached::Nowhere;
+            }
+            tokio::time::sleep(ASK_AGAIN).await;
+        }
+    }
+
     /// Route `stream` to its owner, riding out a move for up to [`RIDE_OUT`].
     pub async fn route_stream(self: &Arc<Self>, stream: &Arc<Stream>) -> Routed {
+        self.route_stream_until(stream, Instant::now() + RIDE_OUT).await
+    }
+
+    async fn route_stream_until(self: &Arc<Self>, stream: &Arc<Stream>, deadline: Instant) -> Routed {
         let fleet = self.fleet();
         let key = key(&stream.id);
-        let deadline = Instant::now() + RIDE_OUT;
         loop {
             let wait = match fleet.cluster.route_async(&key).await {
                 Ok(Route::Local(guard)) => match self.wait_serving(stream, guard.epoch(), deadline).await {
@@ -378,8 +425,7 @@ impl Broker {
             self.fleet().cluster.retire(&k);
             return Ok(None);
         };
-        let s = self.adopt(row, topics);
-        s.tenure.set(Serving::Recovering { lease });
+        let s = self.adopt(row, topics, lease);
         self.wipe_local(&s).await;
         // What the previous owner acknowledged after its last chunks.
         let mut replayed = 0usize;
@@ -417,6 +463,8 @@ impl Broker {
         if self.fleet().cluster.epoch(&k) != Some(lease) {
             anyhow::bail!("the lease moved during the takeover");
         }
+        // (Requests from before may have asked for some meanwhile.)
+        self.groups.drop_stream(&s.id);
         s.tenure.set(Serving::Yes { lease, generation });
         debug!(stream = %s.id, objects, batches = replayed, "replayed the write-ahead log");
         Ok(Some((s, generation, unfinished)))
@@ -480,6 +528,11 @@ impl Broker {
         while s.tenure.is(generation) {
             let _ = tokio::time::timeout(Duration::from_secs(1), s.tenure.wake.notified()).await;
             if !s.tenure.is(generation) {
+                break;
+            }
+            // Whatever was refused in the catalog, it's lost: there needn't be anything to write here.
+            if self.store.tenure(&s.id) != Some(generation) {
+                self.fenced(&s).await;
                 break;
             }
             if s.tenure.dirty.lock().unwrap().is_empty() {
@@ -618,6 +671,11 @@ impl Broker {
     }
 
     async fn gc_wal_turn(self: &Arc<Self>, s: &Arc<Stream>) -> anyhow::Result<usize> {
+        // Only its owner knows what's open, and only once it has taken over.
+        let tenure = s.tenure.serving();
+        if !matches!(tenure, Serving::Yes { .. }) {
+            return Ok(0);
+        }
         let (b, id) = (self.clone(), s.id.clone());
         let rows = blocking(move || b.store.wal_after(&id, -1, GC_ROWS)).await?;
         let now = crate::ids::now_ms();
@@ -651,7 +709,7 @@ impl Broker {
             }
             done.push(r);
         }
-        if done.is_empty() {
+        if done.is_empty() || s.tenure.serving() != tenure {
             return Ok(0);
         }
         let (b, id, last) = (self.clone(), s.id.clone(), done[done.len() - 1].seq);

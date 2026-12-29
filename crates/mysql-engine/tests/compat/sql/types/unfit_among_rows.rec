@@ -1,0 +1,1293 @@
+>>> 09126f92 s1 CREATE TABLE o (id INT PRIMARY KEY, y YEAR, h TIME, i INT, b BIGINT, n DECIMAL(10,2), f DOUBLE, d DA
+  ok 0
+>>> 3718aeb9 s1 INSERT INTO o VALUES (1, 2002, '10:00', 2, 2, 2, 2, '2024-01-01', '2024-01-01', 2, '2', 0), (2, 2001
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d004d4a3 s1 CREATE TABLE e LIKE o
+  ok 0
+>>> 8405c684 s1 UPDATE o SET z = z + 1 WHERE (y, 1) IN (('x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> c662ad77 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) IN (('x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 484d90c2 s1 UPDATE e SET z = z + 1 WHERE (y, 1) IN (('x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 3b9ba5db s1 UPDATE o SET z = z + 1 WHERE (y, 1) NOT IN (('x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2d575344 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) NOT IN (('x', 1), (2002, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 78f32f91 s1 UPDATE e SET z = z + 1 WHERE (y, 1) NOT IN (('x', 1), (2002, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8dae4647 s1 UPDATE o SET z = z + 1 WHERE (y, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> cdf781ba s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3a35cfa5 s1 UPDATE e SET z = z + 1 WHERE (y, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4e0dae56 s1 UPDATE o SET z = z + 1 WHERE (y, 1) NOT IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4f0fac87 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f794b1bc s1 UPDATE e SET z = z + 1 WHERE (y, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 71df070d s1 UPDATE o SET z = z + 1 WHERE (z, y) IN ((1, 'x'), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 7d9566ce s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, y) IN ((1, 'x'), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> cb50e52f s1 UPDATE e SET z = z + 1 WHERE (z, y) IN ((1, 'x'), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> a41c0d0a s1 UPDATE o SET z = z + 1 WHERE NOT ((y, 1) IN ((2002, 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> d9be13c5 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((y, 1) IN ((2002, 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c3614a78 s1 UPDATE e SET z = z + 1 WHERE NOT ((y, 1) IN ((2002, 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 28be971c s1 SELECT id FROM o WHERE (y, 1) IN (('x', 1), (2002, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'x'
+>>> fceb87dd s1 UPDATE o SET z = z + 1 WHERE (y, 1) IN (('5x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 5a210174 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) IN (('5x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 2bc99c8f s1 UPDATE e SET z = z + 1 WHERE (y, 1) IN (('5x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> fc72d4b8 s1 UPDATE o SET z = z + 1 WHERE (y, 1) NOT IN (('5x', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> bf18b31d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) NOT IN (('5x', 1), (2002, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2eaaea7a s1 UPDATE e SET z = z + 1 WHERE (y, 1) NOT IN (('5x', 1), (2002, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b6260ee0 s1 UPDATE o SET z = z + 1 WHERE (y, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 800f89f7 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 7f80d5a2 s1 UPDATE e SET z = z + 1 WHERE (y, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> b2921653 s1 UPDATE o SET z = z + 1 WHERE (y, 1) NOT IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 01f8d0a0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0867cfed s1 UPDATE e SET z = z + 1 WHERE (y, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2e34eb92 s1 UPDATE o SET z = z + 1 WHERE (z, y) IN ((1, '5x'), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> b032275f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, y) IN ((1, '5x'), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> df927158 s1 UPDATE e SET z = z + 1 WHERE (z, y) IN ((1, '5x'), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 0d2a3209 s1 UPDATE o SET z = z + 1 WHERE NOT ((y, 1) IN ((2002, 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 6f2b1d54 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((y, 1) IN ((2002, 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b773279b s1 UPDATE e SET z = z + 1 WHERE NOT ((y, 1) IN ((2002, 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 113376cf s1 SELECT id FROM o WHERE (y, 1) IN (('5x', 1), (2002, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '5x'
+>>> 4463373a s1 UPDATE o SET z = z + 1 WHERE (y, 1) IN (('', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 59f89a47 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) IN (('', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> ec49e7b4 s1 UPDATE e SET z = z + 1 WHERE (y, 1) IN (('', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 6a60c413 s1 UPDATE o SET z = z + 1 WHERE (y, 1) NOT IN (('', 1), (2002, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 9b7474fa s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) NOT IN (('', 1), (2002, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bc5d6f55 s1 UPDATE e SET z = z + 1 WHERE (y, 1) NOT IN (('', 1), (2002, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 55bd762d s1 UPDATE o SET z = z + 1 WHERE (y, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6d27f64a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5b107cb7 s1 UPDATE e SET z = z + 1 WHERE (y, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8eee8ebe s1 UPDATE o SET z = z + 1 WHERE (y, 1) NOT IN (('', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 8a8eef6d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (y, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 35646748 s1 UPDATE e SET z = z + 1 WHERE (y, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b7f38c17 s1 UPDATE o SET z = z + 1 WHERE (z, y) IN ((1, ''), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 69a8d622 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, y) IN ((1, ''), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> c8a7d0ad s1 UPDATE e SET z = z + 1 WHERE (z, y) IN ((1, ''), (2, 2002))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> e6782eda s1 UPDATE o SET z = z + 1 WHERE NOT ((y, 1) IN ((2002, 1), ('', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 743236b3 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((y, 1) IN ((2002, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 57ca3484 s1 UPDATE e SET z = z + 1 WHERE NOT ((y, 1) IN ((2002, 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d2a3d6ac s1 SELECT id FROM o WHERE (y, 1) IN (('', 1), (2002, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 217a5edb s1 UPDATE o SET z = IF(id = 99, (y, 1) IN (('x', 1), (2002, 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 5f6aa2ea s1 UPDATE o SET z = z + 1 WHERE (h, 1) IN (('x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 2f583bc7 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) IN (('x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 4a247048 s1 UPDATE e SET z = z + 1 WHERE (h, 1) IN (('x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> bb1cf83b s1 UPDATE o SET z = z + 1 WHERE (h, 1) NOT IN (('x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 24bcd662 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) NOT IN (('x', 1), ('10:00', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3f1f6d51 s1 UPDATE e SET z = z + 1 WHERE (h, 1) NOT IN (('x', 1), ('10:00', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 564b75d8 s1 UPDATE o SET z = z + 1 WHERE (h, 1) IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b1126921 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8a805cce s1 UPDATE e SET z = z + 1 WHERE (h, 1) IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ebe21385 s1 UPDATE o SET z = z + 1 WHERE (h, 1) NOT IN (('x', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 760152a0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6b29aae3 s1 UPDATE e SET z = z + 1 WHERE (h, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4f35d649 s1 UPDATE o SET z = z + 1 WHERE (z, h) IN ((1, 'x'), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> c1820ed0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, h) IN ((1, 'x'), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> caa4742b s1 UPDATE e SET z = z + 1 WHERE (z, h) IN ((1, 'x'), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 367b9e2e s1 UPDATE o SET z = z + 1 WHERE NOT ((h, 1) IN (('10:00', 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 000bda33 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((h, 1) IN (('10:00', 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f5d783ec s1 UPDATE e SET z = z + 1 WHERE NOT ((h, 1) IN (('10:00', 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a6942aec s1 SELECT id FROM o WHERE (h, 1) IN (('x', 1), ('10:00', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect time value: 'x'
+>>> 3d6a155f s1 UPDATE o SET z = z + 1 WHERE (h, 1) IN (('5x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> f2f8afb8 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) IN (('5x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> 4cd528f9 s1 UPDATE e SET z = z + 1 WHERE (h, 1) IN (('5x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> 7a984f9c s1 UPDATE o SET z = z + 1 WHERE (h, 1) NOT IN (('5x', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> 994fcd07 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) NOT IN (('5x', 1), ('10:00', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5c64f68e s1 UPDATE e SET z = z + 1 WHERE (h, 1) NOT IN (('5x', 1), ('10:00', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 50f73849 s1 UPDATE o SET z = z + 1 WHERE (h, 1) IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fd56357e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4bd6eedb s1 UPDATE e SET z = z + 1 WHERE (h, 1) IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7dca3402 s1 UPDATE o SET z = z + 1 WHERE (h, 1) NOT IN (('5x', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 897e2c61 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ac6db61c s1 UPDATE e SET z = z + 1 WHERE (h, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 23d417e2 s1 UPDATE o SET z = z + 1 WHERE (z, h) IN ((1, '5x'), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> 140b025d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, h) IN ((1, '5x'), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> 3028e758 s1 UPDATE e SET z = z + 1 WHERE (z, h) IN ((1, '5x'), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> ec92025d s1 UPDATE o SET z = z + 1 WHERE NOT ((h, 1) IN (('10:00', 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect time value: '5x'
+>>> 1296b4de s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((h, 1) IN (('10:00', 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bf8a7f3f s1 UPDATE e SET z = z + 1 WHERE NOT ((h, 1) IN (('10:00', 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ad3ab7c3 s1 SELECT id FROM o WHERE (h, 1) IN (('5x', 1), ('10:00', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect time value: '5x'
+>>> a4e0ddbe s1 UPDATE o SET z = z + 1 WHERE (h, 1) IN (('', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 130dcce9 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) IN (('', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 289fe520 s1 UPDATE e SET z = z + 1 WHERE (h, 1) IN (('', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 5b7a9425 s1 UPDATE o SET z = z + 1 WHERE (h, 1) NOT IN (('', 1), ('10:00', 2))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 73c7cd76 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) NOT IN (('', 1), ('10:00', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 48b38a47 s1 UPDATE e SET z = z + 1 WHERE (h, 1) NOT IN (('', 1), ('10:00', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ce7b400c s1 UPDATE o SET z = z + 1 WHERE (h, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb13f7cb s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 05dd7176 s1 UPDATE e SET z = z + 1 WHERE (h, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 34065397 s1 UPDATE o SET z = z + 1 WHERE (h, 1) NOT IN (('', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 90724ab4 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (h, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2164fba1 s1 UPDATE e SET z = z + 1 WHERE (h, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 043e62cd s1 UPDATE o SET z = z + 1 WHERE (z, h) IN ((1, ''), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 97369faa s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, h) IN ((1, ''), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> fe8b8d03 s1 UPDATE e SET z = z + 1 WHERE (z, h) IN ((1, ''), (2, '10:00'))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 9c200836 s1 UPDATE o SET z = z + 1 WHERE NOT ((h, 1) IN (('10:00', 1), ('', 2)))
+  error 1292 22007 Truncated incorrect time value: ''
+>>> 64ebe70d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((h, 1) IN (('10:00', 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2eee2880 s1 UPDATE e SET z = z + 1 WHERE NOT ((h, 1) IN (('10:00', 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b99ebd42 s1 SELECT id FROM o WHERE (h, 1) IN (('', 1), ('10:00', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect time value: ''
+>>> 3dd380bd s1 UPDATE o SET z = IF(id = 99, (h, 1) IN (('x', 1), ('10:00', 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 01051e26 s1 UPDATE o SET z = z + 1 WHERE (i, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 46fa91d7 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> f0b57b9c s1 UPDATE e SET z = z + 1 WHERE (i, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> e4e0a503 s1 UPDATE o SET z = z + 1 WHERE (i, 1) NOT IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 196269a6 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) NOT IN (('x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ca79a239 s1 UPDATE e SET z = z + 1 WHERE (i, 1) NOT IN (('x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 166f6077 s1 UPDATE o SET z = z + 1 WHERE (i, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> beea2c4a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7224e595 s1 UPDATE e SET z = z + 1 WHERE (i, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bc3f1026 s1 UPDATE o SET z = z + 1 WHERE (i, 1) NOT IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 36acbbf7 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 26a0dfcc s1 UPDATE e SET z = z + 1 WHERE (i, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9c8613a5 s1 UPDATE o SET z = z + 1 WHERE (z, i) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 21c72660 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, i) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 25a29847 s1 UPDATE e SET z = z + 1 WHERE (z, i) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 0e2ff86a s1 UPDATE o SET z = z + 1 WHERE NOT ((i, 1) IN ((2, 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 70e9206b s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((i, 1) IN ((2, 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 00b2a0a8 s1 UPDATE e SET z = z + 1 WHERE NOT ((i, 1) IN ((2, 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a377eac s1 SELECT id FROM o WHERE (i, 1) IN (('x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'x'
+>>> 394bfe3d s1 UPDATE o SET z = z + 1 WHERE (i, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 84c242b6 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> e948e33f s1 UPDATE e SET z = z + 1 WHERE (i, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> a29637a2 s1 UPDATE o SET z = z + 1 WHERE (i, 1) NOT IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 1429d8bd s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) NOT IN (('5x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1205fd44 s1 UPDATE e SET z = z + 1 WHERE (i, 1) NOT IN (('5x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> db681590 s1 UPDATE o SET z = z + 1 WHERE (i, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 914f5447 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> aaa442d2 s1 UPDATE e SET z = z + 1 WHERE (i, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> edb602e3 s1 UPDATE o SET z = z + 1 WHERE (i, 1) NOT IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 1bff2010 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 08576afd s1 UPDATE e SET z = z + 1 WHERE (i, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 25d0f26c s1 UPDATE o SET z = z + 1 WHERE (z, i) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 89dd5fb7 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, i) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> e61afb6a s1 UPDATE e SET z = z + 1 WHERE (z, i) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 613d71e9 s1 UPDATE o SET z = z + 1 WHERE NOT ((i, 1) IN ((2, 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> a57d03e6 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((i, 1) IN ((2, 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 682c9d8b s1 UPDATE e SET z = z + 1 WHERE NOT ((i, 1) IN ((2, 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7d1c5905 s1 SELECT id FROM o WHERE (i, 1) IN (('5x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '5x'
+>>> 0c104e24 s1 UPDATE o SET z = z + 1 WHERE (i, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> fffd0667 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 18e40156 s1 UPDATE e SET z = z + 1 WHERE (i, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> c34b924b s1 UPDATE o SET z = z + 1 WHERE (i, 1) NOT IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 169b04a4 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) NOT IN (('', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 08607a25 s1 UPDATE e SET z = z + 1 WHERE (i, 1) NOT IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d137535d s1 UPDATE o SET z = z + 1 WHERE (i, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e85b29a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b7f0a767 s1 UPDATE e SET z = z + 1 WHERE (i, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0e6760e s1 UPDATE o SET z = z + 1 WHERE (i, 1) NOT IN (('', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e4abb9dd s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (i, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 51c03298 s1 UPDATE e SET z = z + 1 WHERE (i, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e6833adf s1 UPDATE o SET z = z + 1 WHERE (z, i) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> c4333dbc s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, i) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 77fe5d85 s1 UPDATE e SET z = z + 1 WHERE (z, i) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> c9d3f1ba s1 UPDATE o SET z = z + 1 WHERE NOT ((i, 1) IN ((2, 1), ('', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 6b0e4045 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((i, 1) IN ((2, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 56d25974 s1 UPDATE e SET z = z + 1 WHERE NOT ((i, 1) IN ((2, 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 124ad1bc s1 SELECT id FROM o WHERE (i, 1) IN (('', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 20ca7b49 s1 UPDATE o SET z = IF(id = 99, (i, 1) IN (('x', 1), (2, 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 9ec75e83 s1 UPDATE o SET z = z + 1 WHERE (b, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 5fbe713a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> af3e1c1d s1 UPDATE e SET z = z + 1 WHERE (b, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 4159631a s1 UPDATE o SET z = z + 1 WHERE (b, 1) NOT IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 2795883f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) NOT IN (('x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 943bc024 s1 UPDATE e SET z = z + 1 WHERE (b, 1) NOT IN (('x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 383e19a6 s1 UPDATE o SET z = z + 1 WHERE (b, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f089fe3b s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 88463f70 s1 UPDATE e SET z = z + 1 WHERE (b, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> fec1561b s1 UPDATE o SET z = z + 1 WHERE (b, 1) NOT IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 28f547d2 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f4ee855d s1 UPDATE e SET z = z + 1 WHERE (b, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fdf8f662 s1 UPDATE o SET z = z + 1 WHERE (z, b) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> b21d839f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, b) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> adb2b7b8 s1 UPDATE e SET z = z + 1 WHERE (z, b) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 60a40429 s1 UPDATE o SET z = z + 1 WHERE NOT ((b, 1) IN ((2, 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 48083e38 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((b, 1) IN ((2, 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f5f78adb s1 UPDATE e SET z = z + 1 WHERE NOT ((b, 1) IN ((2, 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 595ba039 s1 SELECT id FROM o WHERE (b, 1) IN (('x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'x'
+>>> c8cc3c22 s1 UPDATE o SET z = z + 1 WHERE (b, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 5e02f831 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 45fd2f08 s1 UPDATE e SET z = z + 1 WHERE (b, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 0bb6fa11 s1 UPDATE o SET z = z + 1 WHERE (b, 1) NOT IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 77a4140e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) NOT IN (('5x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 39d61b77 s1 UPDATE e SET z = z + 1 WHERE (b, 1) NOT IN (('5x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a031f763 s1 UPDATE o SET z = z + 1 WHERE (b, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 18346f64 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 4759e5b1 s1 UPDATE e SET z = z + 1 WHERE (b, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> cee096c4 s1 UPDATE o SET z = z + 1 WHERE (b, 1) NOT IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 8c6cfe7f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9467d36a s1 UPDATE e SET z = z + 1 WHERE (b, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 246c8ae5 s1 UPDATE o SET z = z + 1 WHERE (z, b) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> cd084192 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, b) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 9a5aff3f s1 UPDATE e SET z = z + 1 WHERE (z, b) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> f5025dd8 s1 UPDATE o SET z = z + 1 WHERE NOT ((b, 1) IN ((2, 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> adecc4db s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((b, 1) IN ((2, 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8221fad6 s1 UPDATE e SET z = z + 1 WHERE NOT ((b, 1) IN ((2, 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e14c8e6a s1 SELECT id FROM o WHERE (b, 1) IN (('5x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '5x'
+>>> 2543e2cb s1 UPDATE o SET z = z + 1 WHERE (b, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> b6c696f0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> b69642d1 s1 UPDATE e SET z = z + 1 WHERE (b, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 5265b6d0 s1 UPDATE o SET z = z + 1 WHERE (b, 1) NOT IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 4047cdef s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) NOT IN (('', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cc9e885e s1 UPDATE e SET z = z + 1 WHERE (b, 1) NOT IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ccd7368e s1 UPDATE o SET z = z + 1 WHERE (b, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 73c01bf9 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3f6a8784 s1 UPDATE e SET z = z + 1 WHERE (b, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d346bdd9 s1 UPDATE o SET z = z + 1 WHERE (b, 1) NOT IN (('', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> d9831b82 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (b, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2f9bef8f s1 UPDATE e SET z = z + 1 WHERE (b, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 06070a72 s1 UPDATE o SET z = z + 1 WHERE (z, b) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 30e9d7fd s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, b) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> b8e20c54 s1 UPDATE e SET z = z + 1 WHERE (z, b) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> a7c2953f s1 UPDATE o SET z = z + 1 WHERE NOT ((b, 1) IN ((2, 1), ('', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> a63e5044 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((b, 1) IN ((2, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 33dbcdb5 s1 UPDATE e SET z = z + 1 WHERE NOT ((b, 1) IN ((2, 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cde87e9b s1 SELECT id FROM o WHERE (b, 1) IN (('', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> e401c724 s1 UPDATE o SET z = IF(id = 99, (b, 1) IN (('x', 1), (2, 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b7c52127 s1 UPDATE o SET z = z + 1 WHERE (n, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 0d038116 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 4ccdda71 s1 UPDATE e SET z = z + 1 WHERE (n, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> ed0943d6 s1 UPDATE o SET z = z + 1 WHERE (n, 1) NOT IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 02066413 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) NOT IN (('x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 12cfe260 s1 UPDATE e SET z = z + 1 WHERE (n, 1) NOT IN (('x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f6b8355a s1 UPDATE o SET z = z + 1 WHERE (n, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 38e6ef27 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 6a8649a4 s1 UPDATE e SET z = z + 1 WHERE (n, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> f8ea19e7 s1 UPDATE o SET z = z + 1 WHERE (n, 1) NOT IN (('x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> a2fe89f6 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c7bb21a9 s1 UPDATE e SET z = z + 1 WHERE (n, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 474a9b6e s1 UPDATE o SET z = z + 1 WHERE (z, n) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 3cd9dff3 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, n) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> c496f85c s1 UPDATE e SET z = z + 1 WHERE (z, n) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> e86b9ce5 s1 UPDATE o SET z = z + 1 WHERE NOT ((n, 1) IN ((2, 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect DECIMAL value: 'x'
+>>> 100851c4 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((n, 1) IN ((2, 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6f59997 s1 UPDATE e SET z = z + 1 WHERE NOT ((n, 1) IN ((2, 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 46942535 s1 SELECT id FROM o WHERE (n, 1) IN (('x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: 'x'
+>>> 5f008fc6 s1 UPDATE o SET z = z + 1 WHERE (n, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 5920356d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> c5750e2c s1 UPDATE e SET z = z + 1 WHERE (n, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 49def4ad s1 UPDATE o SET z = z + 1 WHERE (n, 1) NOT IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 1cb378b2 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) NOT IN (('5x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9089c0d3 s1 UPDATE e SET z = z + 1 WHERE (n, 1) NOT IN (('5x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d1bae997 s1 UPDATE o SET z = z + 1 WHERE (n, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> ecbc64c0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 8a73c465 s1 UPDATE e SET z = z + 1 WHERE (n, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 91377c00 s1 UPDATE o SET z = z + 1 WHERE (n, 1) NOT IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> da1420f3 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 308e0eb6 s1 UPDATE e SET z = z + 1 WHERE (n, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 34431bc1 s1 UPDATE o SET z = z + 1 WHERE (z, n) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 42eb1806 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, n) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 64c2cd73 s1 UPDATE e SET z = z + 1 WHERE (z, n) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 56105674 s1 UPDATE o SET z = z + 1 WHERE NOT ((n, 1) IN ((2, 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect DECIMAL value: '5x'
+>>> 2e276267 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((n, 1) IN ((2, 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6f7c6bc2 s1 UPDATE e SET z = z + 1 WHERE NOT ((n, 1) IN ((2, 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 80db3466 s1 SELECT id FROM o WHERE (n, 1) IN (('5x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: '5x'
+>>> 6f614777 s1 UPDATE o SET z = z + 1 WHERE (n, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 5bfa93d4 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> b73494fd s1 UPDATE e SET z = z + 1 WHERE (n, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 21f39e94 s1 UPDATE o SET z = z + 1 WHERE (n, 1) NOT IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> a275ca1b s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) NOT IN (('', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 17c048f2 s1 UPDATE e SET z = z + 1 WHERE (n, 1) NOT IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ee97f6a s1 UPDATE o SET z = z + 1 WHERE (n, 1) IN (('', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 18bf260d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) IN (('', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> cc979450 s1 UPDATE e SET z = z + 1 WHERE (n, 1) IN (('', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> afb498cd s1 UPDATE o SET z = z + 1 WHERE (n, 1) NOT IN (('', 1))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> b15ca8de s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (n, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6502933 s1 UPDATE e SET z = z + 1 WHERE (n, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 55f17516 s1 UPDATE o SET z = z + 1 WHERE (z, n) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> f1530309 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, n) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> b27279c0 s1 UPDATE e SET z = z + 1 WHERE (z, n) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 206d27d3 s1 UPDATE o SET z = z + 1 WHERE NOT ((n, 1) IN ((2, 1), ('', 2)))
+  error 1292 22007 Truncated incorrect DECIMAL value: ''
+>>> 030de738 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((n, 1) IN ((2, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 34714e39 s1 UPDATE e SET z = z + 1 WHERE NOT ((n, 1) IN ((2, 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6463a14f s1 SELECT id FROM o WHERE (n, 1) IN (('', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DECIMAL value: ''
+>>> d2fd9a48 s1 UPDATE o SET z = IF(id = 99, (n, 1) IN (('x', 1), (2, 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 3e509a5f s1 UPDATE o SET z = z + 1 WHERE (f, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f3e9292e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bf365ac9 s1 UPDATE e SET z = z + 1 WHERE (f, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4287318e s1 UPDATE o SET z = z + 1 WHERE (f, 1) NOT IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3b3749cb s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) NOT IN (('x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 43286b38 s1 UPDATE e SET z = z + 1 WHERE (f, 1) NOT IN (('x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39ad5672 s1 UPDATE o SET z = z + 1 WHERE (f, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a7a01b1f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e5d12b9c s1 UPDATE e SET z = z + 1 WHERE (f, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 474febff s1 UPDATE o SET z = z + 1 WHERE (f, 1) NOT IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bd80bd8e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fe847161 s1 UPDATE e SET z = z + 1 WHERE (f, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eb4e7176 s1 UPDATE o SET z = z + 1 WHERE (z, f) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 95deb78b s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, f) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 32d4e7b4 s1 UPDATE e SET z = z + 1 WHERE (z, f) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4a4326ad s1 UPDATE o SET z = z + 1 WHERE NOT ((f, 1) IN ((2, 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 66c794ec s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((f, 1) IN ((2, 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 91be19af s1 UPDATE e SET z = z + 1 WHERE NOT ((f, 1) IN ((2, 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bd855b4d s1 SELECT id FROM o WHERE (f, 1) IN (('x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 0251082e s1 UPDATE o SET z = z + 1 WHERE (f, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 4adf6a95 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> a8519514 s1 UPDATE e SET z = z + 1 WHERE (f, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 82180a75 s1 UPDATE o SET z = z + 1 WHERE (f, 1) NOT IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 052a551a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) NOT IN (('5x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8c7c807b s1 UPDATE e SET z = z + 1 WHERE (f, 1) NOT IN (('5x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 21871a1f s1 UPDATE o SET z = z + 1 WHERE (f, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> aea9c188 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 3cd43f4d s1 UPDATE e SET z = z + 1 WHERE (f, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 7540fce8 s1 UPDATE o SET z = z + 1 WHERE (f, 1) NOT IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> f4ee081b s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c757fd3e s1 UPDATE e SET z = z + 1 WHERE (f, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1fe67bb9 s1 UPDATE o SET z = z + 1 WHERE (z, f) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 7eae022e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, f) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 92dee0fb s1 UPDATE e SET z = z + 1 WHERE (z, f) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 8a3d8cac s1 UPDATE o SET z = z + 1 WHERE NOT ((f, 1) IN ((2, 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 8975423f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((f, 1) IN ((2, 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d4f9560a s1 UPDATE e SET z = z + 1 WHERE NOT ((f, 1) IN ((2, 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 617b6e2e s1 SELECT id FROM o WHERE (f, 1) IN (('5x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '5x'
+>>> dd1a120f s1 UPDATE o SET z = z + 1 WHERE (f, 1) IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 905596cc s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) IN (('', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 202392b5 s1 UPDATE e SET z = z + 1 WHERE (f, 1) IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 826418ac s1 UPDATE o SET z = z + 1 WHERE (f, 1) NOT IN (('', 1), (2, 2))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 21cfb853 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) NOT IN (('', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> da6d320a s1 UPDATE e SET z = z + 1 WHERE (f, 1) NOT IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ad47b3a2 s1 UPDATE o SET z = z + 1 WHERE (f, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 81049685 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4f3cbd28 s1 UPDATE e SET z = z + 1 WHERE (f, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ae5fee5 s1 UPDATE o SET z = z + 1 WHERE (f, 1) NOT IN (('', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 667a9636 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (f, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f0ff870b s1 UPDATE e SET z = z + 1 WHERE (f, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 054d52de s1 UPDATE o SET z = z + 1 WHERE (z, f) IN ((1, ''), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 10cda0c1 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, f) IN ((1, ''), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6bfef818 s1 UPDATE e SET z = z + 1 WHERE (z, f) IN ((1, ''), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a51b731b s1 UPDATE o SET z = z + 1 WHERE NOT ((f, 1) IN ((2, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b0cc7380 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((f, 1) IN ((2, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 953881d1 s1 UPDATE e SET z = z + 1 WHERE NOT ((f, 1) IN ((2, 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b40a9307 s1 SELECT id FROM o WHERE (f, 1) IN (('', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+>>> 152d78a0 s1 UPDATE o SET z = IF(id = 99, (f, 1) IN (('x', 1), (2, 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 467b305b s1 UPDATE o SET z = z + 1 WHERE (d, 1) IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 1fb58c90 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 474750c1 s1 UPDATE e SET z = z + 1 WHERE (d, 1) IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 61441a44 s1 UPDATE o SET z = z + 1 WHERE (d, 1) NOT IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 5e159e83 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) NOT IN (('x', 1), ('2024-01-01', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 859f71a2 s1 UPDATE e SET z = z + 1 WHERE (d, 1) NOT IN (('x', 1), ('2024-01-01', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2e723cfc s1 UPDATE o SET z = z + 1 WHERE (d, 1) IN (('x', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 090e1add s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) IN (('x', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> c6977592 s1 UPDATE e SET z = z + 1 WHERE (d, 1) IN (('x', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7d996981 s1 UPDATE o SET z = z + 1 WHERE (d, 1) NOT IN (('x', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 68a3e234 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) NOT IN (('x', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 6d5c0d5f s1 UPDATE e SET z = z + 1 WHERE (d, 1) NOT IN (('x', 1))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 55002694 s1 UPDATE o SET z = z + 1 WHERE (z, d) IN ((1, 'x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 1de5768f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, d) IN ((1, 'x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7abfb6d6 s1 UPDATE e SET z = z + 1 WHERE (z, d) IN ((1, 'x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 3f95c433 s1 UPDATE o SET z = z + 1 WHERE NOT ((d, 1) IN (('2024-01-01', 1), ('x', 2)))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> 96cf53f4 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((d, 1) IN (('2024-01-01', 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d4b23899 s1 UPDATE e SET z = z + 1 WHERE NOT ((d, 1) IN (('2024-01-01', 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ba91010b s1 SELECT id FROM o WHERE (d, 1) IN (('x', 1), ('2024-01-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 75de11e0 s1 UPDATE o SET z = z + 1 WHERE (d, 1) IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 6a768ae9 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 7ebccc82 s1 UPDATE e SET z = z + 1 WHERE (d, 1) IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> d689f07d s1 UPDATE o SET z = z + 1 WHERE (d, 1) NOT IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> ef89c498 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) NOT IN (('5x', 1), ('2024-01-01', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1146a577 s1 UPDATE e SET z = z + 1 WHERE (d, 1) NOT IN (('5x', 1), ('2024-01-01', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> beea47ad s1 UPDATE o SET z = z + 1 WHERE (d, 1) IN (('5x', 1))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> c2202bea s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) IN (('5x', 1))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 1239cebf s1 UPDATE e SET z = z + 1 WHERE (d, 1) IN (('5x', 1))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 4051f65e s1 UPDATE o SET z = z + 1 WHERE (d, 1) NOT IN (('5x', 1))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 1088d1b5 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) NOT IN (('5x', 1))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 96095148 s1 UPDATE e SET z = z + 1 WHERE (d, 1) NOT IN (('5x', 1))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> fcae7341 s1 UPDATE o SET z = z + 1 WHERE (z, d) IN ((1, '5x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> abbf67d0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, d) IN ((1, '5x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 944fa607 s1 UPDATE e SET z = z + 1 WHERE (z, d) IN ((1, '5x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 1
+>>> 18b212de s1 UPDATE o SET z = z + 1 WHERE NOT ((d, 1) IN (('2024-01-01', 1), ('5x', 2)))
+  error 1292 22007 Incorrect date value: '5x' for column 'd' at row 2
+>>> 76515e17 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((d, 1) IN (('2024-01-01', 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6edbc388 s1 UPDATE e SET z = z + 1 WHERE NOT ((d, 1) IN (('2024-01-01', 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e0e45e2 s1 SELECT id FROM o WHERE (d, 1) IN (('5x', 1), ('2024-01-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: '5x' for column 'd' at row 1
+>>> 27fbcf37 s1 UPDATE o SET z = z + 1 WHERE (d, 1) IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 15377f92 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 2e2aa131 s1 UPDATE e SET z = z + 1 WHERE (d, 1) IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> a352ae5e s1 UPDATE o SET z = z + 1 WHERE (d, 1) NOT IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 5450b29f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) NOT IN (('', 1), ('2024-01-01', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4943eb28 s1 UPDATE e SET z = z + 1 WHERE (d, 1) NOT IN (('', 1), ('2024-01-01', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0d52688 s1 UPDATE o SET z = z + 1 WHERE (d, 1) IN (('', 1))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 5c71740f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) IN (('', 1))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> b08b5f42 s1 UPDATE e SET z = z + 1 WHERE (d, 1) IN (('', 1))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 08bdbf2b s1 UPDATE o SET z = z + 1 WHERE (d, 1) NOT IN (('', 1))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> b86d4360 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (d, 1) NOT IN (('', 1))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 5479b2c5 s1 UPDATE e SET z = z + 1 WHERE (d, 1) NOT IN (('', 1))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> b0d22fe0 s1 UPDATE o SET z = z + 1 WHERE (z, d) IN ((1, ''), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 4ac552d9 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, d) IN ((1, ''), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> d5c5a746 s1 UPDATE e SET z = z + 1 WHERE (z, d) IN ((1, ''), (2, '2024-01-01'))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 1794950d s1 UPDATE o SET z = z + 1 WHERE NOT ((d, 1) IN (('2024-01-01', 1), ('', 2)))
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 2
+>>> 41079028 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((d, 1) IN (('2024-01-01', 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c39972af s1 UPDATE e SET z = z + 1 WHERE NOT ((d, 1) IN (('2024-01-01', 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a5d859b1 s1 SELECT id FROM o WHERE (d, 1) IN (('', 1), ('2024-01-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 3524def8 s1 UPDATE o SET z = IF(id = 99, (d, 1) IN (('x', 1), ('2024-01-01', 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e94db86b s1 UPDATE o SET z = z + 1 WHERE (t, 1) IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 9babc600 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 763942d1 s1 UPDATE e SET z = z + 1 WHERE (t, 1) IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> cd36f474 s1 UPDATE o SET z = z + 1 WHERE (t, 1) NOT IN (('x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> c1bb7853 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) NOT IN (('x', 1), ('2024-01-01', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> abe10592 s1 UPDATE e SET z = z + 1 WHERE (t, 1) NOT IN (('x', 1), ('2024-01-01', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0d7868c s1 UPDATE o SET z = z + 1 WHERE (t, 1) IN (('x', 1))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> c273c44d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) IN (('x', 1))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 9ae4fd62 s1 UPDATE e SET z = z + 1 WHERE (t, 1) IN (('x', 1))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> f507dfb1 s1 UPDATE o SET z = z + 1 WHERE (t, 1) NOT IN (('x', 1))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 9dbaba44 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) NOT IN (('x', 1))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 793bc60f s1 UPDATE e SET z = z + 1 WHERE (t, 1) NOT IN (('x', 1))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 3aab7e44 s1 UPDATE o SET z = z + 1 WHERE (z, t) IN ((1, 'x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 8a59ddbf s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, t) IN ((1, 'x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 23cc8a86 s1 UPDATE e SET z = z + 1 WHERE (z, t) IN ((1, 'x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 769c3363 s1 UPDATE o SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('x', 2)))
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 2
+>>> 0239cfe4 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((t, 1) IN (('2024-01-01', 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e54f45e9 s1 UPDATE e SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 20023abb s1 SELECT id FROM o WHERE (t, 1) IN (('x', 1), ('2024-01-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 8f4b72f0 s1 UPDATE o SET z = z + 1 WHERE (t, 1) IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> b514e619 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 8300ce92 s1 UPDATE e SET z = z + 1 WHERE (t, 1) IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> fbb0cded s1 UPDATE o SET z = z + 1 WHERE (t, 1) NOT IN (('5x', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> afd97b68 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) NOT IN (('5x', 1), ('2024-01-01', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 86d562e7 s1 UPDATE e SET z = z + 1 WHERE (t, 1) NOT IN (('5x', 1), ('2024-01-01', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2bdeb63d s1 UPDATE o SET z = z + 1 WHERE (t, 1) IN (('5x', 1))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 0f9b225a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) IN (('5x', 1))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 2f3fc10f s1 UPDATE e SET z = z + 1 WHERE (t, 1) IN (('5x', 1))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 5205324e s1 UPDATE o SET z = z + 1 WHERE (t, 1) NOT IN (('5x', 1))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 21284b85 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) NOT IN (('5x', 1))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 98cbaaf8 s1 UPDATE e SET z = z + 1 WHERE (t, 1) NOT IN (('5x', 1))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 6cd811f1 s1 UPDATE o SET z = z + 1 WHERE (z, t) IN ((1, '5x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 1e6bd100 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, t) IN ((1, '5x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 52f00ff7 s1 UPDATE e SET z = z + 1 WHERE (z, t) IN ((1, '5x'), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 1
+>>> 92a8fb0e s1 UPDATE o SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('5x', 2)))
+  error 1292 22007 Incorrect datetime value: '5x' for column 't' at row 2
+>>> 22aeda87 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((t, 1) IN (('2024-01-01', 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a3347018 s1 UPDATE e SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a75c9e52 s1 SELECT id FROM o WHERE (t, 1) IN (('5x', 1), ('2024-01-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: '5x' for column 't' at row 1
+>>> b42b2cc7 s1 UPDATE o SET z = z + 1 WHERE (t, 1) IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 48f65402 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> c2ed6b01 s1 UPDATE e SET z = z + 1 WHERE (t, 1) IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 1ccac9ce s1 UPDATE o SET z = z + 1 WHERE (t, 1) NOT IN (('', 1), ('2024-01-01', 2))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> c7a4acaf s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) NOT IN (('', 1), ('2024-01-01', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e094e9d8 s1 UPDATE e SET z = z + 1 WHERE (t, 1) NOT IN (('', 1), ('2024-01-01', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 42d1b958 s1 UPDATE o SET z = z + 1 WHERE (t, 1) IN (('', 1))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> c3cb953f s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) IN (('', 1))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> b4e3ec52 s1 UPDATE e SET z = z + 1 WHERE (t, 1) IN (('', 1))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> ba3e261b s1 UPDATE o SET z = z + 1 WHERE (t, 1) NOT IN (('', 1))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> d5094bf0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (t, 1) NOT IN (('', 1))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 49d04975 s1 UPDATE e SET z = z + 1 WHERE (t, 1) NOT IN (('', 1))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 227d8150 s1 UPDATE o SET z = z + 1 WHERE (z, t) IN ((1, ''), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 01c31a89 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, t) IN ((1, ''), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 570a93b6 s1 UPDATE e SET z = z + 1 WHERE (z, t) IN ((1, ''), (2, '2024-01-01'))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 1
+>>> 41f1df3d s1 UPDATE o SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('', 2)))
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 2
+>>> ae0394d8 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((t, 1) IN (('2024-01-01', 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ee4addff s1 UPDATE e SET z = z + 1 WHERE NOT ((t, 1) IN (('2024-01-01', 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39c2d2e1 s1 SELECT id FROM o WHERE (t, 1) IN (('', 1), ('2024-01-01', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+>>> 9ba26048 s1 UPDATE o SET z = IF(id = 99, (t, 1) IN (('x', 1), ('2024-01-01', 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 63863bb5 s1 UPDATE o SET z = z + 1 WHERE (x, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 289f61a8 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> a9fd061b s1 UPDATE e SET z = z + 1 WHERE (x, 1) IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 591cacfc s1 UPDATE o SET z = z + 1 WHERE (x, 1) NOT IN (('x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 35e1829d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) NOT IN (('x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c4f0abd2 s1 UPDATE e SET z = z + 1 WHERE (x, 1) NOT IN (('x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a9774628 s1 UPDATE o SET z = z + 1 WHERE (x, 1) IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e7af2751 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 78a864de s1 UPDATE e SET z = z + 1 WHERE (x, 1) IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b965e475 s1 UPDATE o SET z = z + 1 WHERE (x, 1) NOT IN (('x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0a2d55f0 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 261f1e13 s1 UPDATE e SET z = z + 1 WHERE (x, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c3ac02a4 s1 UPDATE o SET z = z + 1 WHERE (z, x) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> fa57ebb1 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, x) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> 19fc5e66 s1 UPDATE e SET z = z + 1 WHERE (z, x) IN ((1, 'x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> fd8e341b s1 UPDATE o SET z = z + 1 WHERE NOT ((x, 1) IN ((2, 1), ('x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+>>> d87b761a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((x, 1) IN ((2, 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1bf6bbe9 s1 UPDATE e SET z = z + 1 WHERE NOT ((x, 1) IN ((2, 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4c29acb3 s1 SELECT id FROM o WHERE (x, 1) IN (('x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'x'
+>>> 9bc26f90 s1 UPDATE o SET z = z + 1 WHERE (x, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 6131b6ab s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 0391852a s1 UPDATE e SET z = z + 1 WHERE (x, 1) IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 728d8b1f s1 UPDATE o SET z = z + 1 WHERE (x, 1) NOT IN (('5x', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> b9378a88 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) NOT IN (('5x', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 91d8f239 s1 UPDATE e SET z = z + 1 WHERE (x, 1) NOT IN (('5x', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 27d01e99 s1 UPDATE o SET z = z + 1 WHERE (x, 1) IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> ee699aee s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f52c43ab s1 UPDATE e SET z = z + 1 WHERE (x, 1) IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9f27ef32 s1 UPDATE o SET z = z + 1 WHERE (x, 1) NOT IN (('5x', 1))
+  error 1292 22007 Truncated incorrect DOUBLE value: '5x'
+>>> 46225131 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e4a62fcc s1 UPDATE e SET z = z + 1 WHERE (x, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5678d6b s1 UPDATE o SET z = z + 1 WHERE (z, x) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 8e082398 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, x) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 103762e9 s1 UPDATE e SET z = z + 1 WHERE (z, x) IN ((1, '5x'), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 9fb4d996 s1 UPDATE o SET z = z + 1 WHERE NOT ((x, 1) IN ((2, 1), ('5x', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: '5x'
+>>> 774a8f59 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((x, 1) IN ((2, 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> acd33218 s1 UPDATE e SET z = z + 1 WHERE NOT ((x, 1) IN ((2, 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 76803640 s1 SELECT id FROM o WHERE (x, 1) IN (('5x', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '5x'
+>>> 9af1f949 s1 UPDATE o SET z = z + 1 WHERE (x, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 6116b1ba s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> be752f63 s1 UPDATE e SET z = z + 1 WHERE (x, 1) IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> a0b96336 s1 UPDATE o SET z = z + 1 WHERE (x, 1) NOT IN (('', 1), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 98bf5251 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) NOT IN (('', 1), (2, 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b60ceca8 s1 UPDATE e SET z = z + 1 WHERE (x, 1) NOT IN (('', 1), (2, 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b3e17a1c s1 UPDATE o SET z = z + 1 WHERE (x, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 718caebb s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 92ccb586 s1 UPDATE e SET z = z + 1 WHERE (x, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b774e4c7 s1 UPDATE o SET z = z + 1 WHERE (x, 1) NOT IN (('', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7e4f2704 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (x, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> aac25251 s1 UPDATE e SET z = z + 1 WHERE (x, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2cbfa788 s1 UPDATE o SET z = z + 1 WHERE (z, x) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 5f6e81a3 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, x) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 37b0b3ce s1 UPDATE e SET z = z + 1 WHERE (z, x) IN ((1, ''), (2, 2))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> 8fa8cdf5 s1 UPDATE o SET z = z + 1 WHERE NOT ((x, 1) IN ((2, 1), ('', 2)))
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> dd03de6a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((x, 1) IN ((2, 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 69074fff s1 UPDATE e SET z = z + 1 WHERE NOT ((x, 1) IN ((2, 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9558a6c9 s1 SELECT id FROM o WHERE (x, 1) IN (('', 1), (2, 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: ''
+>>> 1553d9a6 s1 UPDATE o SET z = IF(id = 99, (x, 1) IN (('x', 1), (2, 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b425f9e4 s1 UPDATE o SET z = z + 1 WHERE (s, 1) IN (('x', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d9f0fbdd s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) IN (('x', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> dc0401ce s1 UPDATE e SET z = z + 1 WHERE (s, 1) IN (('x', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5e187e95 s1 UPDATE o SET z = z + 1 WHERE (s, 1) NOT IN (('x', 1), ('2', 2))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 24df89d8 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) NOT IN (('x', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 46ec0917 s1 UPDATE e SET z = z + 1 WHERE (s, 1) NOT IN (('x', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5bcfd77d s1 UPDATE o SET z = z + 1 WHERE (s, 1) IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7fe529dc s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 80ea35df s1 UPDATE e SET z = z + 1 WHERE (s, 1) IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c731d594 s1 UPDATE o SET z = z + 1 WHERE (s, 1) NOT IN (('x', 1))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> da6c9221 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) NOT IN (('x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b6fb76ce s1 UPDATE e SET z = z + 1 WHERE (s, 1) NOT IN (('x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b7f512af s1 UPDATE o SET z = z + 1 WHERE (z, s) IN ((1, 'x'), (2, '2'))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ea4fd97e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, s) IN ((1, 'x'), (2, '2'))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3e08d33d s1 UPDATE e SET z = z + 1 WHERE (z, s) IN ((1, 'x'), (2, '2'))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5282d4cc s1 UPDATE o SET z = z + 1 WHERE NOT ((s, 1) IN (('2', 1), ('x', 2)))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 38b391d9 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((s, 1) IN (('2', 1), ('x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 612ba5a6 s1 UPDATE e SET z = z + 1 WHERE NOT ((s, 1) IN (('2', 1), ('x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5a286d76 s1 SELECT id FROM o WHERE (s, 1) IN (('x', 1), ('2', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  3
+  rows 2
+>>> e07b7153 s1 UPDATE o SET z = z + 1 WHERE (s, 1) IN (('5x', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 644a2174 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) IN (('5x', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 205cfbd9 s1 UPDATE e SET z = z + 1 WHERE (s, 1) IN (('5x', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5b587cdc s1 UPDATE o SET z = z + 1 WHERE (s, 1) NOT IN (('5x', 1), ('2', 2))
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 9cf436c7 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) NOT IN (('5x', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> db24ee7a s1 UPDATE e SET z = z + 1 WHERE (s, 1) NOT IN (('5x', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6eb0fe8a s1 UPDATE o SET z = z + 1 WHERE (s, 1) IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f28d3c0d s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ded312c8 s1 UPDATE e SET z = z + 1 WHERE (s, 1) IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 94adf715 s1 UPDATE o SET z = z + 1 WHERE (s, 1) NOT IN (('5x', 1))
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1644c07e s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) NOT IN (('5x', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 51a0dcdb s1 UPDATE e SET z = z + 1 WHERE (s, 1) NOT IN (('5x', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a31f1dd6 s1 UPDATE o SET z = z + 1 WHERE (z, s) IN ((1, '5x'), (2, '2'))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ff151e25 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, s) IN ((1, '5x'), (2, '2'))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f94bfce0 s1 UPDATE e SET z = z + 1 WHERE (z, s) IN ((1, '5x'), (2, '2'))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 21c78a1f s1 UPDATE o SET z = z + 1 WHERE NOT ((s, 1) IN (('2', 1), ('5x', 2)))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3194d448 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((s, 1) IN (('2', 1), ('5x', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d7261985 s1 UPDATE e SET z = z + 1 WHERE NOT ((s, 1) IN (('2', 1), ('5x', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c495b20f s1 SELECT id FROM o WHERE (s, 1) IN (('5x', 1), ('2', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+>>> 0eaa045e s1 UPDATE o SET z = z + 1 WHERE (s, 1) IN (('', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b283a979 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) IN (('', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1c65eccc s1 UPDATE e SET z = z + 1 WHERE (s, 1) IN (('', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 322d0991 s1 UPDATE o SET z = z + 1 WHERE (s, 1) NOT IN (('', 1), ('2', 2))
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b4935f6a s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) NOT IN (('', 1), ('2', 2))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e9979f5f s1 UPDATE e SET z = z + 1 WHERE (s, 1) NOT IN (('', 1), ('2', 2))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 19816baf s1 UPDATE o SET z = z + 1 WHERE (s, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c8903e68 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1c4e3845 s1 UPDATE e SET z = z + 1 WHERE (s, 1) IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> adeb0240 s1 UPDATE o SET z = z + 1 WHERE (s, 1) NOT IN (('', 1))
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> c38ecacb s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (s, 1) NOT IN (('', 1))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7f4e2f76 s1 UPDATE e SET z = z + 1 WHERE (s, 1) NOT IN (('', 1))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ca7c8f2d s1 UPDATE o SET z = z + 1 WHERE (z, s) IN ((1, ''), (2, '2'))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9e9c72a6 s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND (z, s) IN ((1, ''), (2, '2'))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eb93cf07 s1 UPDATE e SET z = z + 1 WHERE (z, s) IN ((1, ''), (2, '2'))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> df6fe8e0 s1 UPDATE o SET z = z + 1 WHERE NOT ((s, 1) IN (('2', 1), ('', 2)))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f37ff5ef s1 UPDATE o SET z = z + 1 WHERE id = 1 OR id = 99 AND NOT ((s, 1) IN (('2', 1), ('', 2)))
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8f9f660e s1 UPDATE e SET z = z + 1 WHERE NOT ((s, 1) IN (('2', 1), ('', 2)))
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> deedd1b2 s1 SELECT id FROM o WHERE (s, 1) IN (('', 1), ('2', 1)) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  rows 1
+>>> b8bdbff7 s1 UPDATE o SET z = IF(id = 99, (s, 1) IN (('x', 1), ('2', 2)), z)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 33f271bc s1 SELECT id, z FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# z long(11) charset 63 from test.o
+  = id | z
+  1 | 120
+  2 | 19
+  3 | 9
+  rows 3
+>>> 28498183 s1 DROP TABLE o, e
+  ok 0

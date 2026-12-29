@@ -1,0 +1,34 @@
+>>> a26fcc2a s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, y YEAR, z INT DEFAULT 0)
+  ok 0
+>>> 1503326b s1 INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', 2024, 0), (2, '1999-12-31', '1999-12-3
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ce827d19 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 94eaea90 s1 INSERT INTO a (id) VALUES (3)
+  ok 1
+>>> cd827b86 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 1b4f84a4 s1 UPDATE a SET z = z + 1 WHERE IFNULL(d, '') IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 79307651 s1 UPDATE a SET z = z + 1 WHERE COALESCE(t, 0) IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '0' for column 't' at row 3
+>>> 1e500cc2 s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5044ba9f s1 UPDATE a SET z = z + 1 WHERE d IN (COALESCE(d, 'x'), '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 827908ea s1 UPDATE a SET z = z + 1 WHERE COALESCE(d, 'x') BETWEEN d AND '2030-01-01'
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 0964af9c s1 UPDATE a SET z = z + 1 WHERE id < 3 AND COALESCE(d, 'x') IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e39ead23 s1 UPDATE a SET z = z + 1 WHERE (COALESCE(d, 'x'), id) = (d, id)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 2
+  2 | 2
+  3 | 0
+  rows 3
+>>> 18fea8da s1 DROP TABLE a
+  ok 0

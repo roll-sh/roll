@@ -185,7 +185,7 @@ pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Bytes> {
         Value::Real(r) => real_text(*r),
         // A quotient carries more digits than its type shows.
         Value::Decimal(d) => {
-            let d = if d.scale() > ty.scale { d.round(ty.scale).unwrap_or(*d) } else { *d }.to_string();
+            let d = if d.scale() > ty.scale && ty.scale != NOT_FIXED { d.round(ty.scale).unwrap_or(*d) } else { *d }.to_string();
             let w = if ty.zerofill { ty.length as usize + (ty.scale > 0) as usize } else { 0 };
             format!("{d:0>w$}")
         }

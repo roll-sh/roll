@@ -1,0 +1,982 @@
+>>> 09126f92 s1 CREATE TABLE o (id INT PRIMARY KEY, y YEAR, h TIME, i INT, b BIGINT, n DECIMAL(10,2), f DOUBLE, d DA
+  ok 0
+>>> 3718aeb9 s1 INSERT INTO o VALUES (1, 2002, '10:00', 2, 2, 2, 2, '2024-01-01', '2024-01-01', 2, '2', 0), (2, 2001
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bc4003a3 s1 SELECT id FROM o WHERE s IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> b750deec s1 UPDATE o SET z = z + 1 WHERE s IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 030c502f s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> a9515e11 s1 SELECT id FROM o WHERE s IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 1227abae s1 UPDATE o SET z = z + 1 WHERE s IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 6f1cc815 s1 UPDATE o SET z = z + 1 WHERE s NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 2ce41d64 s1 SELECT id FROM o WHERE s IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  3
+  rows 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+>>> 8d4a2561 s1 UPDATE o SET z = z + 1 WHERE s IN (d, 'x')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 3d14793c s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 3f68700d s1 SELECT id FROM o WHERE s IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> e830caf8 s1 UPDATE o SET z = z + 1 WHERE s IN (d, 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> c4b02b35 s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d, 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> b75430c8 s1 SELECT id FROM o WHERE s IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 82aa592d s1 UPDATE o SET z = z + 1 WHERE s IN (d, t)
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 3e32d760 s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 2dbba57b s1 SELECT id FROM o WHERE s IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> a3cc7fba s1 UPDATE o SET z = z + 1 WHERE s IN (d, s)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 327f77e7 s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d, s)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> c485e54a s1 SELECT id FROM o WHERE s IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: 'x'
+>>> 2f844589 s1 UPDATE o SET z = z + 1 WHERE s IN (d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 070f1bce s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 3cf368f3 s1 SELECT id FROM o WHERE s IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> c54fcf7c s1 UPDATE o SET z = z + 1 WHERE s IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 33e1d4df s1 UPDATE o SET z = z + 1 WHERE s NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 105a22b9 s1 SELECT id FROM o WHERE s IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: '2'
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 7b41acc2 s1 UPDATE o SET z = z + 1 WHERE s IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: '2'
+>>> d8ff71a5 s1 UPDATE o SET z = z + 1 WHERE s NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: '2'
+>>> b2fb7849 s1 SELECT id FROM o WHERE s IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> d3d83498 s1 UPDATE o SET z = z + 1 WHERE s IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d59acae5 s1 UPDATE o SET z = z + 1 WHERE s NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> be352769 s1 SELECT id FROM o WHERE s IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> e9f5e562 s1 UPDATE o SET z = z + 1 WHERE s IN (d, NULL)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 82547661 s1 UPDATE o SET z = z + 1 WHERE s NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 15fd9a17 s1 UPDATE o SET z = z + 1 WHERE id < 3 AND s IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 7e0af976 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 26b7e573 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 85a939bc s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 067d6f00 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> cd21b769 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> df4bdfbe s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 7eeaf57b s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 766bf2e8 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> a9ae4771 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 68835b52 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> aa616249 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, 5)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> a44ca648 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ddfc27d7 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 11afdf64 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 31813fbd s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 7478215c s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> be4823a3 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 52a3664a s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> b06f1543 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x'
+>>> b50228ca s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> f145a659 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> a9220966 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> c7ec32c3 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 77aa492c s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 42fc35f4 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 4e7831d1 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 9e2042f2 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 030dd9b2 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> d5da64c9 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 36e98668 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 50108ed4 s1 SELECT id FROM o WHERE COALESCE(d, 'x') IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 42026d65 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 12a47752 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, 'x') NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> d500ffea s1 UPDATE o SET z = z + 1 WHERE id < 3 AND COALESCE(d, 'x') IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> dd044d8c s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 2037b18d s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 7d06396e s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 700782ce s1 SELECT id FROM o WHERE IFNULL(d, s) IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> cb1d8f53 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 3a708ef8 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> e5079d7d s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> f5fc0bbe s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5744b807 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 6129387c s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> 9d3fb76f s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d, 5)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ce109b4e s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d, 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c4359491 s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> be3b074a s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> e6c154b3 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 027d5072 s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 9d18e0bd s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> ba29d9f4 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 897feda1 s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x'
+>>> 106de1dc s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> b126f30b s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 25b81a1c s1 SELECT id FROM o WHERE IFNULL(d, s) IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> be03db9d s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 0f0acf1e s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 329313aa s1 SELECT id FROM o WHERE IFNULL(d, s) IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 91e53143 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 3bd3b8ac s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 4708f098 s1 SELECT id FROM o WHERE IFNULL(d, s) IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> 1f70b12b s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ec4d27ba s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> d27d82de s1 SELECT id FROM o WHERE IFNULL(d, s) IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> fffadafb s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> afa90d68 s1 UPDATE o SET z = z + 1 WHERE IFNULL(d, s) NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 837e0ce4 s1 UPDATE o SET z = z + 1 WHERE id < 3 AND IFNULL(d, s) IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 00afcded s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 8ea3cca8 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 4a7b42b3 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5793288b s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 96d0f9da s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> cc1237a9 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 3149c32a s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 9432d2b5 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> e6245228 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 683482eb s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> ea994c64 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d, 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 0e28ba09 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d, 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> aa00d9c6 s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 834acf49 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 8b96bfa4 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> e7f12b7d s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5af2c37e s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 382f03e3 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5274d454 s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x'
+>>> d35c4ced s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 84f9980a s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 202c48bd s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> baf1b958 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> ebaf9003 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 4ac59123 s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 3b8946d6 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 3ea88791 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> e63ef2eb s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> c071e414 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5b28fe89 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> d609b327 s1 SELECT id FROM o WHERE IF(id = 3, 'x', d) IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 262f20be s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 4e6a83a5 s1 UPDATE o SET z = z + 1 WHERE IF(id = 3, 'x', d) NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 38a23091 s1 UPDATE o SET z = z + 1 WHERE id < 3 AND IF(id = 3, 'x', d) IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 0b9e4595 s1 SELECT id FROM o WHERE CONCAT(d) IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> d3497b0e s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 5de4cc61 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d, '1999-12-31')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3bbd8113 s1 SELECT id FROM o WHERE CONCAT(d) IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> b971cb18 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN ('1999-12-31', d)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b2ea6b57 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN ('1999-12-31', d)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1b159522 s1 SELECT id FROM o WHERE CONCAT(d) IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 80a371a7 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> fdc8052a s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 7bcfb033 s1 SELECT id FROM o WHERE CONCAT(d) IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> 7b44dfee s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d, 5)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 016420c3 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d, 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0901164e s1 SELECT id FROM o WHERE CONCAT(d) IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> 93f59953 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d, t)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b87fc29e s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d, t)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6ab58b25 s1 SELECT id FROM o WHERE CONCAT(d) IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 675e1e94 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> ed7d5f69 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> fcb71c1c s1 SELECT id FROM o WHERE CONCAT(d) IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> d0cb57ab s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 0e1b4f38 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bbf81a85 s1 SELECT id FROM o WHERE CONCAT(d) IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> 59118a3e s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (t, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> d4723d91 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (t, '1999-12-31')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7ee9f56b s1 SELECT id FROM o WHERE CONCAT(d) IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> 502b604c s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (DATE '2024-01-01', '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 480b38ef s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (DATE '2024-01-01', '1999-12-31')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eeaffc33 s1 SELECT id FROM o WHERE CONCAT(d) IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> 77dc535a s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a53799f s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 699fd46f s1 SELECT id FROM o WHERE CONCAT(d) IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> dffa1508 s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) IN (d, NULL)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ace0137f s1 UPDATE o SET z = z + 1 WHERE CONCAT(d) NOT IN (d, NULL)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a42975d s1 UPDATE o SET z = z + 1 WHERE id < 3 AND CONCAT(d) IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7b4bcb50 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+>>> 499b14d7 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 21d2bcf8 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> ad1e0582 s1 SELECT id FROM o WHERE COALESCE(d, '') IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+>>> 7f56687d s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 279f06aa s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> ee881bc9 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> b22f5114 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d, 'x')
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 92a58605 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> c1641b30 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+>>> 7bf6371d s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d, 5)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 03312734 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d, 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2b6de455 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 3
+>>> cabf4fa8 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d, t)
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 3
+>>> d58eb359 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 3
+>>> 5e6ec1be s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> d9572acf s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d, s)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 2d37710e s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d, s)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> a134131d s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: ''
+>>> 97c948d6 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 40881a3d s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 7c8453a0 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 3
+>>> f08c94a7 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 3
+>>> 536f8ac8 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '' for column 't' at row 3
+>>> 4aa5e3c6 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect date value: ''
+>>> f557d68d s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: ''
+>>> c54faac6 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: ''
+>>> d9118fcc s1 SELECT id FROM o WHERE COALESCE(d, '') IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> 5f96be2d s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 59862ca4 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 1b4771d2 s1 SELECT id FROM o WHERE COALESCE(d, '') IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+>>> 0e5fae49 s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') IN (d, NULL)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> 1d71b0ae s1 UPDATE o SET z = z + 1 WHERE COALESCE(d, '') NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 3
+>>> a2df1208 s1 UPDATE o SET z = z + 1 WHERE id < 3 AND COALESCE(d, '') IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> aaa4abe6 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 66f7aa03 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 4a1c6e2c s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 48165070 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 65ae67b9 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 80205dee s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 27ee2aeb s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> e90f06f8 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 2dce47a1 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 38db4d42 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> fe3d23d9 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d, 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fe42b8b8 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d, 5)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b6b89f07 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 2bdf97b4 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> aedbcf6d s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 1d2a5fcc s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 58771273 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> cffdf5fa s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d, s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 53f69db3 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x'
+>>> 6a6d025a s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> bba7b6c9 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 7f8d9bf6 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 3
+>>> c5c35cb3 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 581b5ebc s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 3
+>>> 96ac18c4 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 04284a81 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 36ad5082 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: 'x'
+>>> 90b106a2 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> a80c66d9 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 886cb458 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 4b9659a4 s1 SELECT id FROM o WHERE COALESCE(t, 'x') IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 5566a095 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 9ae2e3a2 s1 UPDATE o SET z = z + 1 WHERE COALESCE(t, 'x') NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 05dadefa s1 UPDATE o SET z = z + 1 WHERE id < 3 AND COALESCE(t, 'x') IN (d, '1999-12-31')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e0b9210c s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7d809ddb s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> d16f2d04 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 73bc564e s1 SELECT id FROM o WHERE LEFT(s, 10) IN ('1999-12-31', d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 60d34151 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 5578e4c6 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN ('1999-12-31', d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 0c685bfd s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  3
+  rows 2
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+>>> 1913f3c0 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d, 'x')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 640f7c89 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d, 'x')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> b9db32fc s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d, 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 95382231 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d, 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 280558d0 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d, 5)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 1ce78f11 s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d, t) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 72a6beec s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d, t)
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> dff385e5 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d, t)
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 5b2f4af2 s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d, s) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 3
+>>> 3fdd064b s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d, s)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> e3a10d92 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d, s)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 32becd21 s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: 'x'
+>>> 075be212 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 15de1de1 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 296ced9c s1 SELECT id FROM o WHERE LEFT(s, 10) IN (t, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 12c993eb s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> f6147f94 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (t, '1999-12-31')
+  error 1292 22007 Incorrect datetime value: '2' for column 't' at row 1
+>>> 2563c72a s1 SELECT id FROM o WHERE LEFT(s, 10) IN (DATE '2024-01-01', '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect date value: '2'
+  warning 1292 Truncated incorrect date value: 'x'
+>>> 689c8e99 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: '2'
+>>> e3d0de3a s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (DATE '2024-01-01', '1999-12-31')
+  error 1292 22007 Truncated incorrect date value: '2'
+>>> 71571718 s1 SELECT id FROM o WHERE LEFT(s, 10) IN (h, '10:00') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+>>> 9b7fafb1 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (h, '10:00')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3e9d9bf0 s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (h, '10:00')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 4fc9665e s1 SELECT id FROM o WHERE LEFT(s, 10) IN (d, NULL) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> b87609ed s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) IN (d, NULL)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 37937e5a s1 UPDATE o SET z = z + 1 WHERE LEFT(s, 10) NOT IN (d, NULL)
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 9fa4c16c s1 UPDATE o SET z = z + 1 WHERE id < 3 AND LEFT(s, 10) IN (d, '1999-12-31')
+  error 1292 22007 Incorrect date value: '2' for column 'd' at row 1
+>>> 33f271bc s1 SELECT id, z FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# z long(11) charset 63 from test.o
+  = id | z
+  1 | 26
+  2 | 26
+  3 | 0
+  rows 3
+>>> 8860a860 s1 DROP TABLE o
+  ok 0

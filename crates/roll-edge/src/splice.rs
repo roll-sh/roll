@@ -28,7 +28,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -40,6 +40,11 @@ const TIME_HEADER: &str = "x-roll-hop-time";
 const SIGNATURE_HEADER: &str = "x-roll-hop-signature";
 /// How far the two nodes' clocks (and the hop's age) may differ.
 const MAX_SKEW_S: u64 = 60;
+/// How long the owner may take to answer a connection attempt. The nodes are in one region, where that is
+/// milliseconds, and a machine that is gone doesn't answer at all.
+const CONNECT_WITHIN: Duration = Duration::from_secs(1);
+/// And to take the hop, from the connection attempt on.
+const OPEN_WITHIN: Duration = Duration::from_secs(5);
 
 /// What the owner learns about a spliced connection.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,19 +65,12 @@ pub struct Hop {
     pub hops: u8,
 }
 
-impl Hop {
-    /// Its connections stay for days without a byte and hold something at the owner meanwhile (locks,
-    /// a transaction): neither end may miss that the other node is gone.
-    fn stays(&self) -> bool {
-        self.product == "mysql"
-    }
-}
-
-/// Notice within two minutes that the other end vanished without a word. (Not by `TCP_USER_TIMEOUT` when
-/// something is on its way: that also ends a connection whose client reads slowly, for whom the owner's
-/// answers wait here. The product has to look whether the other node still is.)
+/// Notice within half a minute that the other end vanished without a word, if nothing is on its way to it. (Not by
+/// `TCP_USER_TIMEOUT` when something is: that also ends a connection whose client reads slowly, for whom the owner's
+/// answers wait here. Whoever passes a connection on asks the cluster whether the owner's node still is:
+/// `roll_cluster::Cluster::attach`.)
 fn keep_alive(tcp: &TcpStream) {
-    let often = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
+    let often = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15)).with_interval(Duration::from_secs(5)).with_retries(3);
     if let Err(e) = socket2::SockRef::from(tcp).set_tcp_keepalive(&often) {
         debug!(error = %e, "splice: a hop has no keepalive");
     }
@@ -213,14 +211,20 @@ impl Signer {
 
 /// Open a hop to `node` (its advertise URL, `http://10.0.1.7:7070`). The stream that comes back
 /// is the owner's product handler's.
-pub async fn connect(node: &str, signer: &Signer, hop: &Hop) -> io::Result<TokioIo<hyper::upgrade::Upgraded>> {
+///
+/// An error comes within [`OPEN_WITHIN`], and nothing of the client's was sent by then: whoever has the
+/// client may ask who the owner is and try again.
+pub async fn connect(node: &str, signer: &Signer, hop: &Hop) -> io::Result<TokioIo<Upgraded>> {
+    let late = |what: &str| io::Error::new(io::ErrorKind::TimedOut, format!("splice to {node}: {what}"));
+    tokio::time::timeout(OPEN_WITHIN, open(node, signer, hop, late)).await.unwrap_or_else(|_| Err(late("it didn't take the hop in time")))
+}
+
+async fn open(node: &str, signer: &Signer, hop: &Hop, late: impl Fn(&str) -> io::Error) -> io::Result<TokioIo<Upgraded>> {
     let other = |e: &dyn std::fmt::Display| io::Error::other(format!("splice to {node}: {e}"));
     let authority = node.strip_prefix("http://").unwrap_or(node).split('/').next().unwrap_or_default().to_string();
-    let tcp = TcpStream::connect(&authority).await?;
+    let tcp = tokio::time::timeout(CONNECT_WITHIN, TcpStream::connect(&authority)).await.map_err(|_| late("no answer to the connection attempt"))??;
     let _ = tcp.set_nodelay(true);
-    if hop.stays() {
-        keep_alive(&tcp);
-    }
+    keep_alive(&tcp);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await.map_err(|e| other(&e))?;
     tokio::spawn(async move {
         if let Err(e) = conn.with_upgrades().await {
@@ -245,20 +249,10 @@ pub async fn connect(node: &str, signer: &Signer, hop: &Hop) -> io::Result<Tokio
     Ok(TokioIo::new(hyper::upgrade::on(resp).await.map_err(|e| other(&e))?))
 }
 
-/// Splice `client` to `node`: open the hop, send `first` (what this node already read from the
-/// client), then copy both ways until either side closes. Returns the bytes copied each way
-/// after `first` (client to owner, owner to client).
-pub async fn splice<C: AsyncRead + AsyncWrite + Unpin>(mut client: C, node: &str, signer: &Signer, hop: &Hop, first: &[u8]) -> io::Result<(u64, u64)> {
-    let mut owner = connect(node, signer, hop).await?;
-    owner.write_all(first).await?;
-    owner.flush().await?;
-    tokio::io::copy_bidirectional(&mut client, &mut owner).await
-}
-
 /// A product's side of a hop: serve the stream as if the client had connected here.
 pub type Handler = Arc<dyn Fn(Box<dyn Io>, Hop) -> BoxFuture<'static, ()> + Send + Sync>;
-/// The same for a product whose connections stay ([`Hop::stays`]): it gets the socket under the stream too, if that was
-/// found.
+/// The same for a product whose connections stay for days and hold something meanwhile (locks, a transaction): it gets
+/// the socket under the stream too, if that was found, to ask after the other end.
 pub type StayingHandler = Arc<dyn Fn(Box<dyn Io>, Hop, Option<Under>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
@@ -303,7 +297,7 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
     tokio::spawn(async move {
         match on.await {
             Ok(up) => {
-                let (io, under) = if hop.stays() { watched(up) } else { (Box::new(TokioIo::new(up)) as Box<dyn Io>, None) };
+                let (io, under) = watched(up);
                 match handler {
                     Kind::Usual(handler) => handler(io, hop).await,
                     Kind::Staying(handler) => handler(io, hop, under).await,
@@ -321,7 +315,7 @@ async fn accept(State(st): State<Arc<(Signer, Handlers)>>, mut req: Request) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use std::future::IntoFuture;
     use tokio::net::TcpListener;
 
