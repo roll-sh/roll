@@ -11,9 +11,9 @@ import { Asleep } from "./asleep";
 import { BranchMenu } from "./branch-menu";
 import { branchPath, isProtected, useDb } from "./data";
 import { postgres } from "./dialect";
-import { useCompute, useReach } from "./read";
+import { tablesAt, useCompute, useReach } from "./read";
 import { counted, look, run, sleeping, stop } from "./run";
-import { shortType, tablesOf } from "./tables";
+import { shortType } from "./tables";
 import { span } from "./words";
 
 /** A branch's compute, for the console and the table browser. */
@@ -40,7 +40,13 @@ function Here({ children }: { children: ReactNode }) {
       menu: <BranchMenu />,
       Asleep,
       sleeping,
-      tables: (name) => asked(api.schema(id, name)).then(({ tables, total }) => ({ tables: tablesOf(tables), total })),
+      kept: true,
+      tables: (name) =>
+        asked(tablesAt(id, name)).then((all) => {
+          // Kept from before it fell asleep, which wasn't known here yet.
+          if (all.asOf !== undefined && branch.endpoint?.state === "running") slept(branch);
+          return all;
+        }),
       parts: (t, words) => {
         const read = api.schemaTable(id, t.id, words);
         return (words ? read : asked(read)).then((p) => ({ ...p, columns: p.columns.map((c) => ({ ...c, type: shortType(c.type) })) }));

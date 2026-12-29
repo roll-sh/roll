@@ -121,6 +121,8 @@ GET /v1/previews/{id}/drafts/{draft}                                           t
 GET /v1/previews/{id}/sessions/{session}                                       the dashboard's (a kept session's replay: a page's DOM for its sandboxed player, megabytes of a page's own words)
 GET /v1/previews/{id}/sessions/{session}/pictures/{n}                          the dashboard's (a session replay's picture, for its sandboxed player)
 GET /v1/previews/{id}/sessions/{session}/fonts/{n}                             the dashboard's (a session replay's font, for its sandboxed player)
+GET /v1/endpoints/{id}/schema                                                  the dashboard's (its table browser, asleep or not); an agent reads tables and columns with postgres_describe_schema
+GET /v1/endpoints/{id}/schema/{table}                                          the dashboard's (one table's columns, indexes and links); an agent reads them with postgres_describe_schema
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
 POST /v1/projects/{id}/branches/{branch}/evict                                 the operator's (health, migrations, process control)
 POST /v1/projects/{id}/decoy-roles                                             a person's call: decoys are planted by a person (#432)

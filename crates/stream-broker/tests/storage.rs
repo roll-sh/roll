@@ -450,3 +450,22 @@ async fn a_branch_outlives_what_happens_to_its_parent() {
     objects_become(&tb, &stream_broker::config::stream_prefix(&src.id), &[]).await;
     objects_become(&tb, &stream_broker::config::stream_prefix(&keep.id), &[]).await;
 }
+
+/// A topic is deleted while a chunk of it is on its way: the upload ends there, and nothing is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_ends_with_its_topic() {
+    let tb = TestBroker::start_with("upload-deleted", |c| c.upload.interval_ms = 3_600_000).await;
+    let b = tb.broker.clone();
+    let (s, _, _) = b.create_stream("src", Default::default()).unwrap();
+    for round in 0..10 {
+        let name = format!("t{round}");
+        let topic = b.create_topic(&s, &name, 1, -1, Default::default(), false).unwrap().unwrap();
+        http_produce(&tb.http, &s.id, &name, 0..50).await;
+        let puts = || s.usage.puts.load(std::sync::atomic::Ordering::Relaxed);
+        let before = puts();
+        let both = async { tokio::join!(b.upload_once(true), b.delete_topic(&s, &topic)).1.unwrap() };
+        tokio::time::timeout(Duration::from_secs(10), both).await.expect("the upload goes on without its topic");
+        assert!(puts() - before <= 1 && b.store.chunks(&topic.id, 0).unwrap().is_empty(), "round {round}");
+    }
+    objects_become(&tb, &stream_broker::config::stream_prefix(&s.id), &[]).await;
+}

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
 import { formatCount } from "@/lib/format-count";
+import { useSession } from "@/lib/accounts-session";
 import { codeApi, cloneCommand, type CodeInfo, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";
@@ -13,7 +14,6 @@ import { mainLanguage } from "@/lib/owner-page";
 import { CodeShell } from "./shell";
 import { ago, Connecting, CopyButton, ErrorNote, Offline, useCopy } from "../ui";
 import { useDismiss, walkArrows } from "../menu-keys";
-import { useShownOwner } from "../agents/use-connection";
 import { KindTile } from "../workspace/kind";
 import { openNewProject } from "../workspace/new-project-open";
 import { ProjectIcon } from "../workspace/project-icon";
@@ -62,17 +62,17 @@ export function CodeRepos() {
   const orgs = useOrgs();
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
-  // An admin sees every owner's repositories; the owner they picked (the crumb's) shows first,
-  // and "All owners" shows the rest.
-  const shown = useShownOwner();
+  const session = useSession();
   // The desk's (lib/desks.ts): whose it holds everything of, and the ones in its projects.
   const desk = useDesk();
   const onIt = new Set(ws.projects.filter((p) => projectOn(desk, p, orgs)).flatMap((p) => p.resources.flatMap((r) => (r.kind === "repo" ? [r.ref] : []))));
   const every = listed ? listed.filter((r) => onIt.has(r.full_name) || desk.all.includes(scopeOfName(r.owner, orgs.orgs))) : listed;
   const [allOwners, setAllOwners] = useState(false);
-  const scope = shown?.admin && shown.owner ? shown.owner : null;
-  const outside = every && scope ? every.filter((r) => r.owner !== scope).length : 0;
-  const scoped = every && scope && !allOwners ? every.filter((r) => r.owner === scope) : every;
+  // An admin is sent everybody's: other people's, which count as personal here, wait behind "All owners".
+  const admin = session.status === "signed_in" && session.user.admin ? session.user.handle : null;
+  const others = (r: Repo) => admin !== null && !onIt.has(r.full_name) && r.owner !== admin && scopeOfName(r.owner, orgs.orgs) === "personal";
+  const outside = every ? every.filter(others).length : 0;
+  const scoped = every && !allOwners ? every.filter((r) => !others(r)) : every;
   const home = new Map<string, WorkspaceProject>();
   for (const p of ws.projects) for (const r of p.resources) if (r.kind === "repo") home.set(r.ref, p);
   const needle = q.trim().toLowerCase();
@@ -108,11 +108,11 @@ export function CodeRepos() {
               <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter repositories" aria-label="Filter repositories" spellCheck={false} className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-subtle" />
             </label>
           )}
-          {scope && outside > 0 && (
+          {outside > 0 && (
             <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Owners">
               {[
-                [scope, false],
-                [`All owners`, true],
+                ["Yours", false],
+                ["All owners", true],
               ].map(([label, all]) => (
                 <button
                   key={String(all)}
@@ -140,13 +140,13 @@ export function CodeRepos() {
         <section className={`${sheet} arrive mt-6`}>
           <div className="mx-auto flex max-w-[440px] flex-col items-center px-6 py-14 text-center">
             <KindTile kind="repo" size={36} />
-            <h2 className="mt-4 text-[15px] font-semibold tracking-[-0.03em]">{scope && outside > 0 ? `${scope} has no repositories yet` : "No repositories yet"}</h2>
+            <h2 className="mt-4 text-[15px] font-semibold tracking-[-0.03em]">{outside > 0 ? "You have no repositories yet" : "No repositories yet"}</h2>
             <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
               A repository belongs to a project. Connect one from GitHub or start one on roll, and its pull requests, checks and agents show up on the project&apos;s canvas.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
               <AddRepository projects={ws.projects} className={solid} />
-              {scope && outside > 0 && (
+              {outside > 0 && (
                 <button onClick={() => setAllOwners(true)} className={small}>
                   Show all owners ({outside})
                 </button>
