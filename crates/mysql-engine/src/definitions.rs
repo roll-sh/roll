@@ -367,7 +367,10 @@ impl Session {
         }
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
-        table.id = change.new_table_id().await?;
+        table.id = match &plan {
+            Some(_) => engine.catalog.new_table_id(&self.killer).await?,
+            None => change.new_table_id(&self.killer).await?,
+        };
         let rows = match &plan {
             Some(plan) => apart(|| self.fill_table(&change.tx, &table, plan)).await?,
             None => 0,
@@ -519,7 +522,7 @@ impl Session {
         }
         let mut c = self.engine.catalog.change()?;
         c.drop_rows(&old).await?;
-        let id = c.new_table_id().await?;
+        let id = c.new_table_id(&self.killer).await?;
         c.put_table(Table { id, version: old.version + 1, stats: None, ..old.clone() }, Some(&old)).await?;
         c.commit().await?;
         Ok(0)
@@ -709,7 +712,7 @@ impl Session {
     pub(crate) async fn make_alone<'c>(&self, engine: &'c Engine, old: &Table, x: &mut Altered, rules: &Rules, env: &mut Env) -> Result<(Change<'c>, u64)> {
         let change = engine.catalog.change()?;
         if x.copy {
-            x.table.id = change.new_table_id().await?;
+            x.table.id = engine.catalog.new_table_id(&self.killer).await?;
         }
         change.tx.reads_with(crate::exec::work::Budget::reads(engine, &self.killer));
         let m = Maker::new(engine, old, x, rules).await?;

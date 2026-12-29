@@ -257,3 +257,34 @@ async fn a_time_limit_is_for_queries() {
     assert_eq!(rows(&mut has, "SELECT id, v FROM timed.t").await, ["1|0", "5|0"]);
     has.query_drop("DROP DATABASE timed").await.unwrap();
 }
+
+/// A table that takes long to fill holds up nobody else's definitions. (With `ROLL_COMPAT_URL` as above.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_copy_holds_up_no_other_definition() {
+    let own = ours::Server::start().await;
+    let url = std::env::var("ROLL_COMPAT_URL").unwrap_or_else(|_| own.url.clone());
+    let connect = async || Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+    let (mut has, mut fills, mut other) = (connect().await, connect().await, connect().await);
+    for sql in [
+        "DROP DATABASE IF EXISTS copies", "CREATE DATABASE copies", "CREATE TABLE copies.s (id INT PRIMARY KEY)", "INSERT INTO copies.s VALUES (1), (5)",
+        "CREATE TABLE copies.u (id INT PRIMARY KEY, v INT)", "INSERT INTO copies.u VALUES (7, 7)", "BEGIN", "SELECT id FROM copies.s WHERE id = 5 FOR UPDATE",
+    ] {
+        has.query_drop(sql).await.unwrap();
+    }
+    let filled = tokio::spawn(async move { fills.query_drop("CREATE TABLE copies.made SELECT id FROM copies.s").await });
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    for sql in [
+        "CREATE TABLE copies.one (id INT PRIMARY KEY)", "INSERT INTO copies.one VALUES (11)", "CREATE TEMPORARY TABLE copies.two (id INT PRIMARY KEY)", "INSERT INTO copies.two VALUES (12)",
+        "ALTER TABLE copies.u MODIFY v BIGINT, ALGORITHM=COPY", "CREATE TABLE copies.three SELECT 13 AS id", "TRUNCATE copies.one", "INSERT INTO copies.one VALUES (14)",
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), other.query_drop(sql)).await.unwrap_or_else(|_| panic!("it waits: {sql}")).unwrap();
+    }
+    assert!(!filled.is_finished(), "nothing was being filled");
+    has.query_drop("COMMIT").await.unwrap();
+    filled.await.unwrap().unwrap();
+    // Each has its own rows.
+    for (table, its) in [("made", &["1", "5"][..]), ("one", &["14"]), ("two", &["12"]), ("three", &["13"]), ("u", &["7"])] {
+        assert_eq!(rows(&mut other, &format!("SELECT id FROM copies.{table} ORDER BY id")).await, its, "{table}");
+    }
+    has.query_drop("DROP DATABASE copies").await.unwrap();
+}
