@@ -371,7 +371,12 @@ Known, and left as they are (whoever finds them again needn't report them):
     here its time of day).
   - A quotient that a cursor fetches into a variable: 7.3333 there, 7.333333333 here, as with SELECT ... INTO on both.
   - A quotient in a text variable, parameter or result of a stored program (DECLARE x VARCHAR(60); SET x = i / 3), and in a trigger's NEW.x of a
-    text column: 7.3333 here, 7.333333333 there. What goes on calculating with it (x * 3) has the shorter one. Number variables have all digits.
+    text column: 7.3333 here, 7.333333333 there. What goes on calculating with it (x * 3) has the shorter one, and so has what is stored of it.
+    Number variables have all digits. To be repaired before anyone but roll's admins uses roll mysql.
+  - SELECT ... ORDER BY born, id LIMIT 1 FOR SHARE with KEY (born DESC) locks every row here, so another connection's SKIP LOCKED finds none; there
+    5 are left. To be repaired before anyone but roll's admins uses roll mysql.
+  - An UPDATE of a row whose BEFORE UPDATE trigger deletes the row's parent, with ON DELETE CASCADE: 1452 here, done there, and the row is still
+    shown afterwards though its parent is gone.
   - The result of a stored function weighs like a column in collations here, like a constant there: with another collation on the connection
     f() = 'a' is 1267 there and works here, and f() = c, with a column of a third collation, the other way round. So does c LIKE @x: 1267 there.
   - The average of a table that is asked for each row of a derived table (SELECT x FROM (SELECT (SELECT AVG(n) FROM k) x FROM k) s) into a text
