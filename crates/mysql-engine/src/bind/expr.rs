@@ -778,10 +778,17 @@ impl Binder<'_> {
         }
         let as_text = is_found && !its.shown && !joins;
         let both = its.shown && itself && !crate::digits::is_from_apart(&its.query) && reads_only;
+        // `? / ? IN (…)` that is a join is compared as `column = ? / ?` is, and so are `> ALL` and its like in a condition. Everywhere else it
+        // is calculated with what was sent, a text as a double.
+        let by_column = match op {
+            Compare::Eq | Compare::Ne => is_found && itself && !is_union && !row_by_row,
+            _ => self.block().clause != "field list",
+        };
         let mut types = columns.iter().map(|c| &c.ty);
         let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
-            (None, Some(ty)) => self.expr_as(w, ty),
+            (None, Some(ty)) if by_column => self.expr_as(w, ty),
+            (None, Some(ty)) => self.expr_as_sent(w, ty),
             (None, None) => self.expr(w),
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {

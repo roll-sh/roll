@@ -337,6 +337,14 @@ impl Binder<'_> {
         }
     }
 
+    /// [`Binder::expr_as`], but what is calculated is calculated with the parameters as they were sent.
+    pub(super) fn expr_as_sent(&mut self, e: &ast::Expr, want: &Type) -> Bound<Expr> {
+        self.as_sent = true;
+        let bound = self.expr_as(e, want);
+        self.as_sent = false;
+        bound
+    }
+
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let e = self.expr_as(e, &whole(false))?;
@@ -347,9 +355,9 @@ impl Binder<'_> {
     pub(super) fn open_operands(&mut self, list: &[&ast::Expr], wanted: Option<Type>, default: Type, by: By) -> Bound<Vec<Expr>> {
         let sits = std::mem::take(&mut self.sits);
         if let Some(ty) = wanted {
-            let calculates = ty.is_string() && default.is_numeric();
+            let calculates = self.as_sent || ty.is_string() && default.is_numeric();
             return list.iter().map(|e| {
-                let ty = if calculates { self.as_sent(e) } else { None }.unwrap_or_else(|| ty.clone());
+                let ty = if calculates { self.sent_as(e) } else { None }.unwrap_or_else(|| ty.clone());
                 self.settle(e, ty, sits)
             }).collect();
         }
@@ -380,7 +388,7 @@ impl Binder<'_> {
     }
 
     /// What a parameter is that is calculated with where a text is wanted: what it was sent as, and a text a double.
-    fn as_sent(&self, e: &ast::Expr) -> Option<Type> {
+    fn sent_as(&self, e: &ast::Expr) -> Option<Type> {
         let ast::ExprKind::Param(n) = e.kind else { return None };
         let (v, ty) = self.params.get(n as usize)?;
         match v {
