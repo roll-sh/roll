@@ -498,6 +498,15 @@ fn depends_scoped(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> V
     rows
 }
 
+/// What the objects of `scope` depend on, and those of the kinds a `Scope` doesn't name for which `made` (class, oid) holds: class and oid.
+pub fn references(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: &Scope, made: impl Fn(u32, u32) -> bool) -> BTreeSet<(u32, u32)> {
+    let of = |d: &Depend| match entity_of(cat, d.obj) {
+        Some(e) if e != Entity::Always => scope.has(e),
+        _ => made(d.obj.0, d.obj.1),
+    };
+    depends_in(ctx, cat, scope).iter().filter(|d| of(d)).map(|d| (d.refobj.0, d.refobj.1)).collect()
+}
+
 /// The objects whose dependencies `derived_depends` derives, of the kinds whose derivation
 /// grows with the catalog (relations, functions, domains, and what hangs off tables: binding
 /// their stored expressions, or one per relation). Objects of other kinds (types other than
@@ -546,6 +555,23 @@ enum Entity {
 }
 
 impl Scope {
+    fn has(&self, e: Entity) -> bool {
+        match e {
+            Entity::Table(o) => self.tables.contains(&o),
+            Entity::Index(o) => self.indexes.contains(&o),
+            Entity::Sequence(o) => self.sequences.contains(&o),
+            Entity::View(o) => self.views.contains(&o),
+            Entity::Function(o) => self.functions.contains(&o),
+            Entity::Domain(o) => self.domains.contains(&o),
+            Entity::Trigger(o) => self.triggers.contains(&o),
+            Entity::Rule(o) => self.rules.contains(&o),
+            Entity::Policy(o) => self.policies.contains(&o),
+            Entity::Statistics(o) => self.statistics.contains(&o),
+            Entity::PubRel(o) => self.pubrels.contains(&o),
+            Entity::Always => false,
+        }
+    }
+
     /// Add `e`; whether it is new.
     fn add(&mut self, e: Entity) -> bool {
         match e {
