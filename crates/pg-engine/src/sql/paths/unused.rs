@@ -81,9 +81,20 @@ impl Planner<'_, '_> {
                 self.null_unused_level_outputs(take(input), &n);
             }
             Plan::Project { input, exprs } => {
-                // (Over an aggregation its group keys are sort / group clauses' outputs; over a
-                // set-returning projection the calls' outputs stay.)
-                let keys = match &**input {
+                // (Over an aggregation, its HAVING between them or not, its group keys are sort / group
+                // clauses' outputs; over a set-returning projection the calls' outputs stay.)
+                let input: &Arc<Plan> = input;
+                let mut below = input;
+                while let Plan::Filter { input: b, .. } | Plan::Project { input: b, .. } = &**below {
+                    // (A projection of the aggregation's own row, `drop_unused_outputs`.)
+                    let own = |e: &[Expr]| matches!(&**b, Plan::Agg { groups, .. } if groups.len() <= e.len() && e.iter().take(groups.len()).enumerate().all(|(i, x)| matches!(x, Expr::Col(j, _) if *j == i)));
+                    if matches!(&**below, Plan::Project { exprs, .. } if !own(exprs)) {
+                        break;
+                    }
+                    below = b;
+                }
+                let below = if matches!(&**below, Plan::Agg { .. }) { below } else { input };
+                let keys = match &**below {
                     Plan::Agg { groups, .. } => groups.len(),
                     Plan::ProjectSet { .. } | Plan::Window { .. } | Plan::Distinct { .. } => return,
                     _ => 0,

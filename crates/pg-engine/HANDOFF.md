@@ -50780,3 +50780,12 @@ Also: a scroll cursor that takes a scan's conditions off to ask them above it ch
 
 `WHEN (new.tableoid = 'p1'::regclass)`: the condition was bound over OLD's and NEW's columns only, and tableoid became the number of the table named when it was bound. pg_get_triggerdef gave `'20699'::oid`, so a restored trigger fired always or never; and a partitioned table's trigger compared its own number, not the partition's, in every partition.
 `bind_trigger_when` (sql/binder/place.rs) puts both rows' system columns after NEW's; `when_ok` fills in the table the trigger is fired on. Golden `a368_trigger_when_tableoid`. **Open**: ctid, xmin and the others in a WHEN are 42703 as before (18.6 has them after the row is written); pg_trigger.tgqual still shows the number.
+
+## An EXISTS over a grouped sub-select, a UNION or an EXCEPT in its FROM is a join (agent 368, cand/a368-65, 2026-12-29)
+
+`EXISTS (SELECT 1 FROM (SELECT w FROM u GROUP BY w) q WHERE q.w = t.w)` made the groups for every row of t: 2.7 s for 6 ms at 1,500 rows (found by agent 370). 18.6 joins q, whose rows are made once. The outer row's condition goes into such a sub-select as it is bound (`push_into_level`); `barrier_corr` takes it out again for the join, which it did for a DISTINCT only. It does now
+- below and above a grouping (`over_keys`: over its keys; HAVING's own conditions and what reads aggregates stay above it), and over a join there, whose equality with a key had become the outer row's value on both sides (`a.k = $1 AND b.k = $1`) and is an equality of the two again;
+- where an aggregate that only such a condition read was a NULL by then (`unread_back`). A grouping's keys stay outputs of it with a HAVING too, as in 18.6 (`null_unused_level_outputs`);
+- around function calls and a policy's sub-selects, which stay with their table (`takes_apart`).
+A FROM sub-select that reads nothing of the queries around joins as it is, whatever is in it (`own_level`): set operations, and for IN too. What reads the outer row inside the sub-select itself is no join, as in 18.6.
+Golden `a368_exists_grouped`. **Open**, same rows, slower than 18.6: a UNION ALL one arm of which is another set operation; a materialized WITH query inside the EXISTS (18.6 hashes it); a key that is an expression (`upper(w)`).

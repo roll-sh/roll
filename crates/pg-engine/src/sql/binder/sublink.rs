@@ -7,6 +7,7 @@
 use super::optimize::{conjuncts, width};
 use crate::catalog::Catalog;
 use crate::sql::expr::{Expr, Joined, Subquery, SubqueryKind};
+use crate::sql::func::FuncDef;
 use crate::sql::plan::{Access, JoinKind, Plan, ScanPlan};
 use crate::types::Value;
 use std::sync::Arc;
@@ -251,29 +252,31 @@ fn has_aggregates(e: &Expr) -> bool {
     found
 }
 
+/// Whether a sub-select's plan reads nothing past its own parameters.
+fn reads_params_only(p: &Plan) -> bool {
+    let mut exprs = Vec::new();
+    crate::sql::explain::node_exprs(p, &mut exprs);
+    exprs.iter().all(|x| {
+        let mut ok = true;
+        x.walk(&mut |y| {
+            if let Expr::Outer(d, ..) = y
+                && *d >= 2
+            {
+                ok = false;
+            }
+        });
+        ok
+    }) && crate::sql::explain::plan_children(p).iter().all(|c| reads_params_only(c))
+}
+
 /// Its sub-selects read nothing past their own parameters (no reference two levels up from
 /// their own rows).
 fn shallow_sublinks(e: &Expr) -> bool {
-    fn plan_ok(p: &Plan) -> bool {
-        let mut exprs = Vec::new();
-        crate::sql::explain::node_exprs(p, &mut exprs);
-        exprs.iter().all(|x| {
-            let mut ok = true;
-            x.walk(&mut |y| {
-                if let Expr::Outer(d, ..) = y
-                    && *d >= 2
-                {
-                    ok = false;
-                }
-            });
-            ok
-        }) && crate::sql::explain::plan_children(p).iter().all(|c| plan_ok(c))
-    }
     let mut ok = true;
     e.walk(&mut |x| {
         if let Expr::Subquery(s) = x {
             // (A user function's call is no sub-select, only run as one.)
-            ok &= s.func != Some('v') && plan_ok(&s.plan);
+            ok &= s.func != Some('v') && reads_params_only(&s.plan);
         }
     });
     ok
@@ -357,7 +360,7 @@ fn rhs_scan(s: &ScanPlan, filter: Option<Expr>) -> Option<Plan> {
 /// Its quals that read the outer query (over its row: the same for every member), the
 /// right side with its own quals only, its column types, and whether a member scan has a
 /// LIMIT pushed into it.
-fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::DataType>, bool)> {
+fn sub_rel(cat: &Catalog, p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::DataType>, bool)> {
     let split = |s: &ScanPlan| {
         let mut parts = Vec::new();
         if let Some(f) = &s.filter {
@@ -404,7 +407,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
     // (convert_EXISTS_sublink_to_join keeps the subquery an RTE, its WHERE the join's).
     if let Plan::Barrier { input, secure: false, .. } = p
         && EXISTS_SUBLINKS.with(|c| c.get())
-        && let Some((corr, inner)) = barrier_corr(input)
+        && let Some((corr, inner)) = barrier_corr(cat, input)
         && !corr.is_empty()
     {
         let Plan::Barrier { alias, cols, secure, sorted, rti, .. } = p else { unreachable!() };
@@ -522,57 +525,163 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
     ))
 }
 
-/// A subquery level's correlated clauses pushed into its scan (through a DISTINCT, sorts and
-/// projections of columns): the clauses over the level's outputs, and the level without
-/// them. None when something else in it reads the outer query, or a clause reads a column
-/// the level doesn't return.
-fn barrier_corr(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
+/// Whether clause `e` in a sub-select of its own can stay in it, or be taken out of it: its own sub-selects and function calls
+/// (a policy's, too) stay, one that reads the row around has none.
+fn takes_apart(e: &Expr) -> bool {
+    let mut shallow = true;
+    e.walk(&mut |x| {
+        if let Expr::Subquery(s) = x {
+            shallow = shallow && reads_params_only(&s.plan);
+        }
+    });
+    shallow && !deep_outer(e) && !has_aggregates(e) && !(has_sublink(e) && reads_outer(e))
+}
+
+/// Clauses `c` over a row, over the outputs `out` made of it, each of whose columns they read is one as it is. None: they
+/// read another one.
+fn over_outputs(c: Vec<Expr>, out: &[Expr]) -> Option<Vec<Expr>> {
+    c.into_iter()
+        .map(|e| {
+            let mut ok = true;
+            let e = e
+                .transform(&mut |x| {
+                    Ok(match x {
+                        Expr::Col(j, t) => match out.iter().position(|y| matches!(y, Expr::Col(k, _) if *k == j)) {
+                            Some(pos) => Expr::Col(pos, t),
+                            None => {
+                                ok = false;
+                                Expr::Col(j, t)
+                            }
+                        },
+                        x => x,
+                    })
+                })
+                .ok()?;
+            ok.then_some(e)
+        })
+        .collect()
+}
+
+/// The select list `exprs` over `p`, a grouping or what is above one, with the aggregates that clauses `c` read back in it:
+/// nothing read them any more once the clauses were pushed below it, so a NULL took the place of each
+/// (`null_unused_level_outputs`). They stand in the order they were numbered in.
+fn unread_back(p: &Plan, exprs: &[Expr], c: &[Expr]) -> Vec<Expr> {
+    // (Its row, whatever of it is a NULL by now: its keys, then its aggregates.)
+    let mut agg = p;
+    let groups = loop {
+        match agg {
+            Plan::Filter { input, .. } | Plan::Project { input, .. } => agg = input,
+            Plan::Agg { groups, .. } if groups.len() <= width(p) => break groups.len(),
+            _ => return exprs.to_vec(),
+        }
+    };
+    let mut exprs = exprs.to_vec();
+    let mut from = 0;
+    for (j, ty) in crate::sql::paths::analyzejoins::col_types(p).into_iter().enumerate().skip(groups) {
+        if exprs.iter().any(|e| matches!(e, Expr::Col(k, _) if *k == j)) {
+            continue;
+        }
+        if let Some(at) = exprs[from..].iter().position(|e| matches!(e, Expr::Const(Value::Null, t) if *t == ty)) {
+            from += at + 1;
+            if c.iter().any(|e| e.columns().contains(&j)) {
+                exprs[from - 1] = Expr::Col(j, ty);
+            }
+        }
+    }
+    exprs
+}
+
+/// Of clauses `c` over the row of `input`, those over its columns `keys`, over them, and the input with what is left: a class
+/// of equalities gave each column that is equal to a key the value of the row around (`a.k = $1 AND b.k = $1` for
+/// `a.k = b.k`), which is an equality of the two again. None: another one is no key's.
+fn over_keys(cat: &Catalog, c: Vec<Expr>, keys: &[Expr], input: Plan) -> Option<(Vec<Expr>, Plan)> {
+    /// `column = value of the row around`, the operator with it.
+    fn given(e: &Expr) -> Option<(&Arc<FuncDef>, &Expr, usize)> {
+        let Expr::Call(d, args, _) = e else { return None };
+        match &args[..] {
+            [x @ Expr::Col(..), Expr::Outer(1, k, t)] | [Expr::Outer(1, k, t), x @ Expr::Col(..)] if d.name == "=" && x.ty() == *t => Some((d, x, *k)),
+            _ => None,
+        }
+    }
+    let is_key = |e: &Expr| over_outputs(vec![e.clone()], keys).is_some();
+    let (over, rest): (Vec<&Expr>, Vec<&Expr>) = c.iter().partition(|e| is_key(e));
+    let same_op = |f: &Arc<FuncDef>, d: &Arc<FuncDef>| f.oid == d.oid && f.coll.as_ref().map(|c| &c.name) == d.coll.as_ref().map(|c| &c.name);
+    let local = rest
+        .into_iter()
+        .map(|e| {
+            let (d, y, k) = given(e)?;
+            let x = over.iter().filter_map(|e| given(e)).find(|(f, _, j)| *j == k && same_op(f, d))?.1;
+            Some(Expr::Call(d.clone(), vec![y.clone(), x.clone()], crate::types::DataType::Bool))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let input = match and_all(local) {
+        Some(l) => super::optimize::add_filter(cat, input, l),
+        None => input,
+    };
+    Some((over_outputs(over.into_iter().cloned().collect(), keys)?, input))
+}
+
+/// A subquery level's correlated clauses pushed into its scan (through a DISTINCT, a grouping,
+/// sorts and projections of columns): the clauses over the level's outputs, and the level without them. None when something else in it reads the outer query, or a
+/// clause reads a column the level doesn't return.
+fn barrier_corr(cat: &Catalog, p: &Plan) -> Option<(Vec<Expr>, Plan)> {
     match p {
+        // (They were pushed below it over its keys: the groups they leave are whole.)
+        Plan::Agg { input, groups, sets: None, aggs } if !groups.is_empty() => {
+            let mut outer = false;
+            crate::sql::nodeexprs::each_expr(p, crate::sql::nodeexprs::Held::Run, &mut |e| outer |= reads_outer(e) || deep_outer(e));
+            if outer {
+                return None;
+            }
+            let (c, i) = barrier_corr(cat, input)?;
+            let (c, i) = over_keys(cat, c, groups, i)?;
+            Some((c, Plan::Agg { input: Arc::new(i), groups: groups.clone(), sets: None, aggs: aggs.clone() }))
+        }
+        // (HAVING, what reads the grouping's other outputs or no column at all.)
+        Plan::Filter { input, pred } if !matches!(&**input, Plan::Scan(_) | Plan::Join { .. } | Plan::Filter { .. }) => {
+            let mut parts = Vec::new();
+            conjuncts(pred.clone(), &mut parts);
+            if !parts.iter().all(takes_apart) {
+                return None;
+            }
+            let (above, local): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(reads_outer);
+            if above.iter().any(crate::sql::explain::expr_volatile_deep) {
+                return None;
+            }
+            let (mut c, i) = barrier_corr(cat, input)?;
+            c.extend(above);
+            Some((c, match and_all(local) {
+                Some(pred) => Plan::Filter { input: Arc::new(i), pred },
+                None => i,
+            }))
+        }
         Plan::Distinct { input, on: None, order, .. } => {
-            let (c, i) = barrier_corr(input)?;
+            let (c, i) = barrier_corr(cat, input)?;
             Some((c, Plan::Distinct { input: Arc::new(i), on: None, order: *order, hashed: false, nondet: Vec::new() }))
         }
         Plan::Sort { input, keys } if keys.iter().all(|k| !reads_outer(&k.expr)) => {
-            let (c, i) = barrier_corr(input)?;
+            let (c, i) = barrier_corr(cat, input)?;
             Some((c, Plan::Sort { input: Arc::new(i), keys: keys.clone() }))
         }
         Plan::Project { input, exprs } if !exprs.iter().any(reads_outer) => {
-            let (c, i) = barrier_corr(input)?;
+            let (c, i) = barrier_corr(cat, input)?;
             // (Over the projection's outputs: a column it returns as it is.)
-            let up: Option<Vec<Expr>> = c
-                .into_iter()
-                .map(|e| {
-                    let mut ok = true;
-                    let e = e
-                        .transform(&mut |x| {
-                            Ok(match x {
-                                Expr::Col(j, t) => match exprs.iter().position(|y| matches!(y, Expr::Col(k, _) if *k == j)) {
-                                    Some(pos) => Expr::Col(pos, t),
-                                    None => {
-                                        ok = false;
-                                        Expr::Col(j, t)
-                                    }
-                                },
-                                x => x,
-                            })
-                        })
-                        .ok()?;
-                    ok.then_some(e)
-                })
-                .collect();
-            Some((up?, Plan::Project { input: Arc::new(i), exprs: exprs.clone() }))
+            let exprs = unread_back(input, exprs, &c);
+            let (c, i) = over_keys(cat, c, &exprs, i)?;
+            Some((c, Plan::Project { input: Arc::new(i), exprs }))
         }
         Plan::Scan(s) if s.sample.is_none() && s.current_of.is_none() => {
             let mut parts = Vec::new();
             if let Some(f) = &s.filter {
                 conjuncts(f.clone(), &mut parts);
             }
-            if parts.iter().any(|e| has_sublink(e) || deep_outer(e)) {
+            if !parts.iter().all(takes_apart) {
                 return None;
             }
             let (corr, local): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(reads_outer);
             Some((corr, rhs_scan(s, and_all(local))?))
         }
+        Plan::Join { .. } | Plan::Filter { .. } => sub_join(cat, p),
         _ => None,
     }
 }
@@ -582,7 +691,7 @@ fn barrier_corr(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
 /// joins and outer joins' preserved sides; over the subquery's row), and the rest of it.
 /// None when something else in it reads the outer query (PG keeps such a sublink), or it
 /// has nodes other than scans, filters and joins.
-fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
+fn sub_join(cat: &Catalog, p: &Plan) -> Option<(Vec<Expr>, Plan)> {
     fn clean(e: &Expr) -> bool {
         let mut ok = true;
         e.walk(&mut |x| {
@@ -621,7 +730,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
     }
     // `pull`: whether the clauses here can move up to the semi join (else nothing here
     // may read the outer query).
-    fn go(p: &Plan, off: usize, pull: bool, out: &mut Vec<Expr>) -> Option<Plan> {
+    fn go(cat: &Catalog, p: &Plan, off: usize, pull: bool, out: &mut Vec<Expr>) -> Option<Plan> {
         match p {
             Plan::Scan(_) => {
                 let s = plain_scan(p).filter(|s| s.limit.is_none())?;
@@ -659,7 +768,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
                 } else {
                     clean(pred).then(|| Some(pred.clone()))?
                 };
-                let input = go(input, off, pull, out)?;
+                let input = go(cat, input, off, pull, out)?;
                 Some(match local {
                     Some(pred) => Plan::Filter {
                         input: Arc::new(input),
@@ -672,7 +781,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
             // row's values): the plain join it was planned from, its clauses back in its
             // condition, as pull_up_sublinks sees the subquery before any planning.
             Plan::Join { params, .. } if !params.is_empty() && let Some(j) = unparameterized(p) => {
-                go(&j, off, pull, out)
+                go(cat, &j, off, pull, out)
             }
             // (A LATERAL join inside: its right side reads its own parameters, values of
             // its left side, and nothing of the outer query; it goes as it is.)
@@ -710,8 +819,8 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
                     JoinKind::Right => (false, pull),
                     _ => (false, false),
                 };
-                let l = go(left, off, lp, out)?;
-                let r = if lateral { (**right).clone() } else { go(right, off + nleft, rp, out)? };
+                let l = go(cat, left, off, lp, out)?;
+                let r = if lateral { (**right).clone() } else { go(cat, right, off + nleft, rp, out)? };
                 Some(Plan::Join {
                     kind: *kind,
                     left: Arc::new(l),
@@ -727,21 +836,27 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
             // An inheritance / partition tree's member scans (`sub_rel`): its clauses
             // reading the outer query move up with the rest.
             Plan::Append { inh: Some(_), .. } => {
-                let (c, rhs, _, limited) = sub_rel(p, false)?;
+                let (c, rhs, _, limited) = sub_rel(cat, p, false)?;
                 if limited || (!c.is_empty() && !pull) {
                     return None;
                 }
                 out.extend(c.into_iter().map(|e| e.shift_cols(off as isize)));
                 Some(rhs)
             }
+            // A FROM subquery that is a level of its own (`sub_rel`): the same.
+            Plan::Barrier { secure: false, .. } if pull && !own_level(p) => {
+                let (c, rhs, ..) = sub_rel(cat, p, false)?;
+                out.extend(c.into_iter().map(|e| e.shift_cols(off as isize)));
+                Some(rhs)
+            }
             // A merge join input's sort (the subquery planned already): the pulled-up
             // tree is planned again as one group, and an EXISTS needs no order.
-            Plan::Sort { input, .. } if pull => go(input, off, pull, out),
+            Plan::Sort { input, .. } if pull => go(cat, input, off, pull, out),
             // A FROM subquery's projection reading nothing of the outer query (on a side
             // the outer query's clauses can't come from).
             Plan::Project { input, exprs } if !pull && exprs.iter().all(clean) => {
                 let mut none = Vec::new();
-                let input = go(input, off, false, &mut none)?;
+                let input = go(cat, input, off, false, &mut none)?;
                 Some(Plan::Project {
                     input: Arc::new(input),
                     exprs: exprs.clone(),
@@ -749,7 +864,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
             }
             // Anything else (a FROM subquery planned already): as it is, when it reads
             // nothing of the outer query.
-            _ if plan_clean(p) => Some(p.clone()),
+            _ if plan_clean(p) || own_level(p) => Some(p.clone()),
             _ => None,
         }
     }
@@ -757,7 +872,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
         return None;
     }
     let mut out = Vec::new();
-    let rest = go(p, 0, true, &mut out)?;
+    let rest = go(cat, p, 0, true, &mut out)?;
     Some((out, rest))
 }
 
@@ -1068,6 +1183,14 @@ fn plan_clean_with(p: &Plan, srf: bool) -> bool {
     clean && crate::sql::explain::plan_inputs(p).iter().all(|c| plan_clean_with(c, srf))
 }
 
+/// A FROM subquery that is a level of its own and reads nothing of the queries around, not of a WITH there either: whatever
+/// is in it, it joins as it is.
+fn own_level(p: &Plan) -> bool {
+    matches!(p, Plan::Barrier { secure: false, .. } | Plan::SetOp { sub: Some(_), .. } | Plan::Append { inh: None, .. })
+        && !crate::exec::reads_enclosing(p, 0)
+        && !crate::exec::reads_cte(p)
+}
+
 /// A VALUES list reading nothing of an outer query: its sub-selects (SubPlans of its
 /// own) uncorrelated too.
 fn values_clean(p: &Plan) -> bool {
@@ -1245,14 +1368,14 @@ fn exists_join(
     }
     let rel = {
         let _g = crate::scoped::set(&EXISTS_SUBLINKS, true, "sublink::EXISTS_SUBLINKS");
-        sub_rel(p, anti)
+        sub_rel(cat, p, anti)
     };
     let (corr, rhs, _, scan_limited) = match rel {
         Some(x) => x,
         None => {
             // (A join's WHERE holds such an EXISTS too, on one of its scans.)
             let _g = crate::scoped::set(&EXISTS_SUBLINKS, true, "sublink::EXISTS_SUBLINKS");
-            let (corr, rhs) = sub_join(p)?;
+            let (corr, rhs) = sub_join(cat, p)?;
             (corr, rhs, Vec::new(), false)
         }
     };
@@ -1804,11 +1927,11 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
     let tree = || {
         if let Some(u) = unplanned.get(&sub.id)
             && let Some((ex, up)) = select_list(u)
-            && let Some((corr, rhs)) = sub_join(up)
+            && let Some((corr, rhs)) = sub_join(cat, up)
         {
             return Some((ex, corr, rhs));
         }
-        let (corr, rhs) = sub_join(p)?;
+        let (corr, rhs) = sub_join(cat, p)?;
         Some((None, corr, rhs))
     };
     // (Its WHERE's own sub-selects go along: convert_ANY_sublink_to_join makes the
@@ -1820,7 +1943,7 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
     };
     let rel = {
         let _g = crate::scoped::set(&EXISTS_SUBLINKS, true, "sublink::EXISTS_SUBLINKS");
-        sub_rel(p, false)
+        sub_rel(cat, p, false)
     };
     let (corr, rhs, types, scan_limited) = match rel {
         Some(x) => x,
@@ -1837,7 +1960,7 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
         // that FROM subquery, the select list over its outputs.
         None if sub.params.is_empty()
             && matches!(p, Plan::Barrier { secure: false, .. } | Plan::SetOp { sub: Some(_), .. })
-            && crate::sql::explain::plan_inputs(p).iter().all(|c| plan_clean_with(c, true)) =>
+            && (own_level(p) || crate::sql::explain::plan_inputs(p).iter().all(|c| plan_clean_with(c, true))) =>
         {
             (Vec::new(), p.clone(), vec![crate::types::DataType::Unknown; width(p)], false)
         }

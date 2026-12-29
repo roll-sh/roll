@@ -1,0 +1,493 @@
+> CREATE TABLE a368g_t (id int PRIMARY KEY, w text, n int)
+-- CREATE TABLE
+
+> CREATE TABLE a368g_u (w text, n int, k int)
+-- CREATE TABLE
+
+> CREATE TABLE a368g_v (w text, n int)
+-- CREATE TABLE
+
+> INSERT INTO a368g_t SELECT g, CASE WHEN g % 7 > 0 THEN 'w' || g % 40 END, nullif(g % 11, 5) FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> INSERT INTO a368g_u SELECT CASE WHEN g % 9 > 0 THEN 'w' || g % 25 END, nullif(g % 6, 2), g % 4 FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> INSERT INTO a368g_v SELECT 'w' || g, g FROM generate_series(10, 60) g
+-- INSERT 0 51
+
+> ANALYZE a368g_t, a368g_u, a368g_v
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (t.w = a368g_u.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: a368g_u.w
+                    ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w)
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Anti Join
+        Hash Cond: (t.w = a368g_u.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: a368g_u.w
+                    ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w)
+count:int8 | sum:int8
+92 | 10010
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, count(*) AS c FROM a368g_u GROUP BY w) q WHERE q.w = t.w AND q.c > 11)
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w, count(*) AS c FROM a368g_u GROUP BY w) q WHERE q.w = t.w AND q.c > 11)
+count:int8 | sum:int8
+200 | 20100
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS c, w FROM a368g_u GROUP BY w) q WHERE q.w = t.w AND q.c > t.n)
+count:int8 | sum:int8
+96 | 8805
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, max(n) AS m FROM a368g_u WHERE k < 3 GROUP BY w HAVING min(n) = 0) q WHERE q.w = t.w AND q.m >= t.n)
+count:int8 | sum:int8
+52 | 4810
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT n, w FROM a368g_u GROUP BY w, n) q WHERE q.w = t.w AND q.n = t.n)
+count:int8 | sum:int8
+40 | 3675
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT n, w FROM a368g_u GROUP BY w, n) q WHERE q.w = t.w AND q.n = t.n)
+count:int8 | sum:int8
+160 | 16425
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, sum(n) AS s FROM a368g_u GROUP BY w) q WHERE q.w = t.w AND q.w > 'w1' AND q.s <> t.n)
+count:int8 | sum:int8
+90 | 8398
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w > t.w)
+count:int8 | sum:int8
+168 | 16862
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w IS NOT DISTINCT FROM t.w)
+count:int8 | sum:int8
+136 | 12932
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT u.w, count(*) AS c FROM a368g_u u JOIN a368g_v v ON v.w = u.w GROUP BY u.w) q WHERE q.w = t.w AND q.c > 1)
+count:int8 | sum:int8
+65 | 6302
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q JOIN a368g_v v ON v.w = q.w WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (t.w = v.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (v.w = a368g_u.w)
+                    ->  Seq Scan on a368g_v v
+                    ->  Hash
+                          ->  HashAggregate
+                                Group Key: a368g_u.w
+                                ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q JOIN a368g_v v ON v.w = q.w WHERE q.w = t.w)
+count:int8 | sum:int8
+65 | 6302
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q LEFT JOIN a368g_v v ON v.w = q.w WHERE q.w = t.w AND v.w IS NULL)
+count:int8 | sum:int8
+157 | 16312
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT upper(w) AS b FROM a368g_u GROUP BY upper(w)) q WHERE q.b = upper(t.w))
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, n FROM a368g_u GROUP BY ROLLUP (w, n)) q WHERE q.w = t.w AND q.n IS NULL)
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS c FROM a368g_u) q WHERE q.c > t.id)
+count:int8 | sum:int8
+200 | 20100
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w HAVING min(k) = 0) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (t.w = a368g_u.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: a368g_u.w
+                    Filter: (min(a368g_u.k) = 0)
+                    ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w HAVING min(k) = 0) q WHERE q.w = t.w)
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT max(n) AS m, w FROM a368g_u GROUP BY w) q WHERE q.m = t.n)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (t.n = q.m)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  HashAggregate
+                          Group Key: a368g_u.w
+                          ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT max(n) AS m, w FROM a368g_u GROUP BY w) q WHERE q.m = t.n)
+count:int8 | sum:int8
+18 | 1737
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT count(*) AS c, w, count(n) AS d FROM a368g_u GROUP BY w) q WHERE q.d = t.id)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Anti Join
+        Hash Cond: (t.id = q.d)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  Subquery Scan on q
+                    ->  HashAggregate
+                          Group Key: a368g_u.w
+                          ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT count(*) AS c, w, count(n) AS d FROM a368g_u GROUP BY w) q WHERE q.d = t.id)
+count:int8 | sum:int8
+197 | 20050
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT min(k) AS a, max(k) AS b, w FROM a368g_u GROUP BY w HAVING sum(k) > 3) q WHERE q.b > t.n AND q.a < t.n)
+count:int8 | sum:int8
+38 | 3819
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT w FROM a368g_u) q WHERE q.w = t.w AND t.n > 2)
+count:int8 | sum:int8
+66 | 6172
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w AND t.n > 2)
+count:int8 | sum:int8
+134 | 13928
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u u JOIN a368g_v v USING (w) GROUP BY w) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (t.w = u.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: u.w
+                    ->  Hash Join
+                          Hash Cond: (u.w = v.w)
+                          ->  Seq Scan on a368g_u u
+                          ->  Hash
+                                ->  Seq Scan on a368g_v v
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u u JOIN a368g_v v USING (w) GROUP BY w) q WHERE q.w = t.w)
+count:int8 | sum:int8
+65 | 6302
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT v.w, count(*) AS c FROM a368g_u u, a368g_v v, a368g_u x WHERE u.w = v.w AND x.w = u.w AND x.k = 1 GROUP BY v.w) q WHERE q.w = t.w AND q.c > 20)
+count:int8 | sum:int8
+147 | 14850
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT u.w FROM a368g_u u LEFT JOIN a368g_v v USING (w) WHERE v.n IS NULL GROUP BY u.w) q WHERE q.w = t.w)
+count:int8 | sum:int8
+43 | 3788
+-- SELECT 1
+
+> CREATE FUNCTION a368g_f(int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN $1 > 1; END'
+-- CREATE FUNCTION
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u WHERE a368g_f(k) GROUP BY w) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (t.w = a368g_u.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: a368g_u.w
+                    ->  Seq Scan on a368g_u
+                          Filter: a368g_f(k)
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u WHERE a368g_f(k) GROUP BY w) q WHERE q.w = t.w)
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> CREATE ROLE a368g_r
+-- CREATE ROLE
+
+> GRANT ALL ON a368g_t, a368g_u, a368g_v TO a368g_r
+-- GRANT
+
+> ALTER TABLE a368g_u ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON a368g_u USING (n IN (SELECT v.n % 3 FROM a368g_v v WHERE v.n < 40))
+-- CREATE POLICY
+
+> CREATE FUNCTION a368g_see(int, int) RETURNS bool LANGUAGE plpgsql COST 0.0001 AS 'BEGIN IF $1 > 2 THEN RAISE EXCEPTION ''saw a hidden row''; END IF; RETURN $2 < 3; END'
+-- CREATE FUNCTION
+
+> SET ROLE a368g_r
+-- SET
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w)
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w, max(n) AS m FROM a368g_u WHERE a368g_see(n, k) GROUP BY w) q WHERE q.w = t.w AND q.m = t.n)
+count:int8 | sum:int8
+190 | 19221
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT n FROM a368g_u WHERE a368g_see(n, k) GROUP BY n) q WHERE q.n = t.n)
+count:int8 | sum:int8
+37 | 3781
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u WHERE a368g_see(n, k) UNION SELECT w FROM a368g_v WHERE n > 50) q WHERE q.w = t.w)
+count:int8 | sum:int8
+108 | 10090
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> DROP POLICY p ON a368g_u
+-- DROP POLICY
+
+> ALTER TABLE a368g_u DISABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u UNION SELECT w FROM a368g_v) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (t.w = a368g_u.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: a368g_u.w
+                    ->  Append
+                          ->  Seq Scan on a368g_u
+                          ->  Seq Scan on a368g_v
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u UNION SELECT w FROM a368g_v) q WHERE q.w = t.w)
+count:int8 | sum:int8
+172 | 17258
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u UNION SELECT w FROM a368g_v) q WHERE q.w = t.w)
+count:int8 | sum:int8
+28 | 2842
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_v EXCEPT SELECT w FROM a368g_u) q WHERE q.w = t.w)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (t.w = a368g_v.w)
+        ->  Seq Scan on a368g_t t
+        ->  Hash
+              ->  HashSetOp Except
+                    ->  Seq Scan on a368g_v
+                    ->  Seq Scan on a368g_u
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_v EXCEPT SELECT w FROM a368g_u) q WHERE q.w = t.w)
+count:int8 | sum:int8
+64 | 7168
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_v EXCEPT ALL SELECT w FROM a368g_u) q WHERE q.w = t.w)
+count:int8 | sum:int8
+136 | 12932
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, n FROM a368g_u INTERSECT SELECT w, n % 6 FROM a368g_v) q WHERE q.w = t.w)
+count:int8 | sum:int8
+57 | 5486
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u UNION SELECT 'w33') q WHERE q.w = t.w)
+count:int8 | sum:int8
+113 | 10655
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM ((SELECT w FROM a368g_u EXCEPT SELECT w FROM a368g_v) UNION ALL SELECT w FROM a368g_v WHERE n > 30) q WHERE q.w = t.w)
+count:int8 | sum:int8
+82 | 8270
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u UNION SELECT w::varchar FROM a368g_v) q WHERE q.w = t.w AND q.w <> 'w' || t.n)
+count:int8 | sum:int8
+148 | 15617
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, count(*) AS c FROM a368g_u u WHERE u.n = t.n GROUP BY w) q WHERE q.w = t.w AND q.c > 1)
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on a368g_t t
+        Filter: EXISTS(SubPlan 1)
+        SubPlan 1
+          ->  Subquery Scan on q
+                ->  GroupAggregate
+                      Filter: (count(*) > 1)
+                      ->  Seq Scan on a368g_u u
+                            Filter: ((n = t.n) AND (w = t.w))
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, count(*) AS c FROM a368g_u u WHERE u.n = t.n GROUP BY w) q WHERE q.w = t.w AND q.c > 1)
+count:int8 | sum:int8
+23 | 2205
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w, count(*) AS c FROM a368g_u u WHERE u.w = t.w GROUP BY w) q WHERE q.c > 11)
+count:int8 | sum:int8
+200 | 20100
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u u WHERE u.n = t.n EXCEPT SELECT w FROM a368g_v v WHERE v.n = t.n) q WHERE q.w = t.w)
+count:int8 | sum:int8
+40 | 3675
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, count(*) AS c FROM a368g_u GROUP BY w HAVING count(*) > t.id) q WHERE q.w = t.w)
+count:int8 | sum:int8
+9 | 48
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w, count(*) FILTER (WHERE n < t.n) AS c FROM a368g_u GROUP BY w) q WHERE q.w = t.w AND q.c > 1)
+count:int8 | sum:int8
+81 | 7794
+-- SELECT 1
+
+> CREATE COLLATION a368g_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a368g_c (w text COLLATE a368g_ci, n int)
+-- CREATE TABLE
+
+> INSERT INTO a368g_c VALUES ('a', 1), ('A', 2), ('b', 3), ('B', 3), ('c', 4)
+-- INSERT 0 5
+
+> CREATE TABLE a368g_d (id int, w text COLLATE a368g_ci, x text)
+-- CREATE TABLE
+
+> INSERT INTO a368g_d VALUES (1, 'A', 'A'), (2, 'B', 'b'), (3, 'C', 'C'), (4, 'd', 'd')
+-- INSERT 0 4
+
+> SELECT id FROM a368g_d d WHERE EXISTS (SELECT 1 FROM (SELECT w, sum(n) AS s FROM a368g_c GROUP BY w) q WHERE q.w = d.w AND q.s = 3) ORDER BY id
+id:int4
+1
+-- SELECT 1
+
+> SELECT id FROM a368g_d d WHERE NOT EXISTS (SELECT 1 FROM (SELECT w, sum(n) AS s FROM a368g_c GROUP BY w) q WHERE q.w = d.w AND q.s = 3) ORDER BY id
+id:int4
+2
+3
+4
+-- SELECT 3
+
+> SELECT id FROM a368g_d d WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_c UNION SELECT 'D') q WHERE q.w = d.w) ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a368g_t t WHERE NOT EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w) AND id < 40
+-- DELETE 18
+
+> UPDATE a368g_t t SET n = -1 WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_v EXCEPT SELECT w FROM a368g_u) q WHERE q.w = t.w)
+-- UPDATE 51
+
+> SELECT count(*), sum(n) FROM a368g_t
+count:int8 | sum:int8
+182 | 533
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(id) FROM a368g_t t WHERE EXISTS (SELECT 1 FROM (SELECT w FROM a368g_u GROUP BY w) q WHERE q.w = t.w) AND NOT EXISTS (SELECT 1 FROM (SELECT n FROM a368g_v GROUP BY n) q WHERE q.n = t.id)
+count:int8 | sum:int8
+77 | 8967
+-- SELECT 1
+
+> DROP TABLE a368g_t, a368g_u, a368g_v, a368g_c, a368g_d
+-- DROP TABLE
+
+> DROP COLLATION a368g_ci
+-- DROP COLLATION
+
+> DROP FUNCTION a368g_f, a368g_see
+-- DROP FUNCTION
+
+> DROP ROLE a368g_r
+-- DROP ROLE
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+

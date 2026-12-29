@@ -1392,7 +1392,7 @@ fn exact_param(e: &Expr) -> bool {
 }
 
 /// Whether `p` reads a CTE of a WITH above it.
-fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
+pub(crate) fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
     use crate::sql::plan::Plan;
     let (read, own) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
     anywhere(
