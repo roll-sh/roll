@@ -146,7 +146,8 @@ impl Binder<'_> {
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable, weight) = (func.ty.clone(), func.nullable, func.coercibility);
         let made = Aggregate { func: Some(Collect(Arc::new(func))), grouping: vec![], distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
-        Ok(typing::weighing(self.over(WindowKind::Aggregate(made), ty, nullable, over)?, weight))
+        let found = self.over(WindowKind::Aggregate(made), ty, nullable, over)?;
+        Ok(typing::weighing(self.types.of_aggregate(found)?, weight))
     }
 
     /// LAG(value, how far, what else) and its like: how far is an integer, and what else of the value's type.

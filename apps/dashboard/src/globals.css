@@ -386,6 +386,12 @@
   }
 }
 
+/* An owner's picture (components/repo/avatar.tsx): their colour on a ground of the same, solid so that overlapping ones cover each other. */
+[data-portrait] {
+  color: var(--who);
+  background: color-mix(in oklab, var(--who) 18%, var(--panel));
+}
+
 /*
  * What each kind of resource looks like (components/resource/face.tsx): its card's ground, edge and
  * drawing, its page's charts, and a step stronger in its mark (`-mark`). An app has its own logo's
@@ -876,11 +882,6 @@ body {
 [data-repo-page="inside"] {
   --bg: var(--canvas);
   background: none;
-}
-[data-repo-page] [data-portrait="person"] {
-  color: var(--who);
-  border-color: color-mix(in oklab, var(--who) 34%, var(--panel));
-  background: color-mix(in oklab, var(--who) 16%, var(--panel));
 }
 [data-family="data"] { --family: var(--family-data); }
 [data-family="build"] { --family: var(--family-build); }

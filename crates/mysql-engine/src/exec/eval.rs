@@ -207,7 +207,10 @@ impl Scope<'_> {
                 }
                 if let Some(v) = values {
                     let mut key = Vec::new();
-                    super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?;
+                    match v.by.0.by == mysql_types::compare::As::Decimal {
+                        true => super::exact_part(&x, &mut key),
+                        false => super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?,
+                    }
                     let found = v.keys.contains(&key);
                     return Ok(truth(if !found && v.null { None } else { Some(found) }));
                 }
@@ -407,7 +410,7 @@ impl Scope<'_> {
                     return Ok(Value::Null);
                 }
                 let mut key = Vec::new();
-                match by.0.by == mysql_types::compare::As::Decimal && !self.subqueries[*query].shown {
+                match by.0.by == mysql_types::compare::As::Decimal {
                     true => super::exact_part(&v, &mut key),
                     false => key_part(&v, &a.ty, by, self.env, &mut key)?,
                 }
@@ -427,7 +430,9 @@ impl Scope<'_> {
                 let mut key = Vec::new();
                 key_part(&Value::Real(mysql_types::cast::parse_real(text).0), &Type::double(), by, self.env, &mut key)?;
                 let found = set.keys.contains(&key);
-                if !self.env.writing || !self.env.mode.strict || *words == Words::Compared || found && *words == Words::Found {
+                // (Nothing is said of an ENUM's text.)
+                let is_member = matches!(&a.kind, ExprKind::Cast(e) if matches!(e.ty.kind, mysql_types::Kind::Enum | mysql_types::Kind::Set));
+                if !is_member && (!self.env.writing || !self.env.mode.strict) || *words == Words::Compared || found && *words == Words::Found {
                     mysql_types::cast::to_f64(&v, &a.ty, self.env)?;
                 }
                 truth(if found { Some(true) } else if set.null { None } else { Some(false) })

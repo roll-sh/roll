@@ -478,6 +478,7 @@ impl Control {
         self.store.set_pending_recovery(&branch.id, recover)?;
         // Its old history is another timeline's: the receiver starts again with a base backup.
         self.store.forget_history(&branch.id)?;
+        self.store.forget_schema(&branch.id)?;
         self.objects.delete_prefix(&pg_storage::objects::branch_prefix(&branch.id)).await?;
         let _ = std::fs::remove_dir_all(&old);
         let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
@@ -486,6 +487,9 @@ impl Control {
         // `app_connection_uri` keeps working.
         if branch.app_password.is_some() {
             return self.ensure_app_role(project_id, &branch.id).await;
+        }
+        if !schema_only {
+            self.hand_down_schema(&parent.id, &branch.id).await;
         }
         self.branch_in(project_id, &branch.id)
     }
@@ -545,6 +549,7 @@ impl Control {
                 let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
             }
         }
+        self.store.forget_schema(&branch.id)?;
         drop(held);
         // Finish recovery now rather than on the first connection.
         self.ensure_running(&ep.id).await?;

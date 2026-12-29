@@ -2,7 +2,7 @@
  * Whose agents and settings show, and another's in their place: the shared picker over the person's own and the
  * organisations they run, or every owner on the server for an admin. In an organisation's space a pick is in the
  * address (`?owner=`), so the space's own stays what it opens on; an admin's elsewhere shows that owner everywhere
- * at once (`chooseOwner`: the agents, the header's crumb, the sidebar). With nobody else to show it only says whose.
+ * at once (`chooseOwner`: the agents and what follows them). With nobody else to show it only says whose.
  */
 
 import { useEffect, useState } from "react";

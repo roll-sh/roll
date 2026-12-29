@@ -73,6 +73,9 @@ export const TEMPLATES: BotTemplate[] = [
   },
 ];
 
+/** The job someone wrote for it, ahead of how its role works: the bot reads both at every turn. */
+export const withJob = (job: string, instructions: string) => (job.trim() ? `## Your job\n\n${job.trim()}\n\n${instructions}` : instructions);
+
 /** A role someone wrote in their own words: it opens the instructions. */
 export const roleInstructions = (role: string) => (role.trim() ? `${role.trim()}\n\n${BLANK}` : BLANK);
 

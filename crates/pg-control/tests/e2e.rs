@@ -814,6 +814,93 @@ async fn slow_queries_and_activity_are_the_databases_own_roles() {
     a.batch_execute("COMMIT").await.unwrap();
 }
 
+/// `GET …/schema` and `…/schema/{table}`: a compute that's awake says it live. One that sleeps
+/// isn't woken by `wake=false`: what was kept as it fell asleep is answered, without what an
+/// author wrote. A branch starts with its parent's, and a reset forgets what the branch had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_is_read_while_its_compute_sleeps() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('fine', 'label-s3cret');
+         CREATE TABLE people (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text NOT NULL DEFAULT 'default-s3cret', feels mood);
+         CREATE UNIQUE INDEX people_email ON people (lower(email)) WHERE email <> 'index-s3cret';
+         CREATE TABLE orders (id int PRIMARY KEY, person bigint NOT NULL REFERENCES people (id));
+         COMMENT ON COLUMN people.email IS 'comment-s3cret';
+         CREATE SCHEMA audit; CREATE TABLE audit.log (day date, note text) PARTITION BY RANGE (day);
+         CREATE TABLE audit.log_2026 PARTITION OF audit.log FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+         CREATE VIEW grown AS SELECT id FROM people",
+    )
+    .await
+    .unwrap();
+    let list = |ep: &str, more: &str| format!("/v1/endpoints/{ep}/schema?wake=false{more}");
+    let names = |v: &Value| {
+        let mut all: Vec<String> = v["tables"].as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|t| format!("{}.{}", t["schema"].as_str().unwrap(), t["name"].as_str().unwrap())).collect();
+        all.sort();
+        all
+    };
+    let all = ["audit.log", "public.grown", "public.orders", "public.people"];
+
+    let (status, live) = h.get(&list(&db.ep.id, "")).await;
+    assert_eq!((status, names(&live)), (200, all.map(String::from).to_vec()), "{live}");
+    assert_eq!((&live["as_of"], &live["total"], &live["more"]), (&Value::Null, &json!(4), &json!(false)));
+    let people = live["tables"].as_array().unwrap().iter().find(|t| t["name"] == "people").unwrap().clone();
+    assert_eq!(people["columns"][2], json!({ "name": "feels", "type": "public.mood", "nullable": true }));
+    assert_eq!((&people["key"], &people["kind"]), (&json!(["id"]), &json!("table")));
+    let id = people["id"].as_str().unwrap();
+    let one = |ep: &str, more: &str| format!("/v1/endpoints/{ep}/schema/{id}?wake=false{more}");
+    let (_, whole) = h.get(&one(&db.ep.id, "&definitions=true")).await;
+    assert_eq!((&whole["columns"][2]["labels"], &whole["columns"][1]["comment"]), (&json!(["fine", "label-s3cret"]), &json!("comment-s3cret")), "{whole}");
+    let (_, parts) = h.get(&one(&db.ep.id, "")).await;
+    // A name is only ever a value, whatever is in it.
+    assert_eq!(h.get(&list(&db.ep.id, "&name=x%27%29%3B%20DROP%20TABLE%20orders%3B--")).await.1["total"], json!(0));
+    // Something holds a table: its size isn't waited for.
+    c.batch_execute("BEGIN; LOCK TABLE orders").await.unwrap();
+    let (status, held) = h.get(&list(&db.ep.id, "&name=orders")).await;
+    assert_eq!((status, &held["tables"][0]["bytes"]), (200, &Value::Null), "{held}");
+    // Made after it was last asked, right before it sleeps.
+    c.batch_execute("COMMIT; CREATE TABLE late (id int)").await.unwrap();
+    drop(c);
+
+    h.control.suspend(&db.ep.id).await.unwrap();
+    let still = |ep: &str| assert_eq!(h.control.endpoint_or_404(ep).unwrap().state, EndpointState::Suspended, "it was woken");
+    let (status, kept) = h.get(&list(&db.ep.id, "")).await;
+    assert_eq!((status, names(&kept).len(), kept["as_of"].is_i64()), (200, 5, true), "{kept}");
+    assert_eq!(names(&h.get(&list(&db.ep.id, "&name=LAT")).await.1), ["public.late"]);
+    let (status, mut asleep) = h.get(&one(&db.ep.id, "")).await;
+    assert_eq!((status, asleep["as_of"].is_i64()), (200, true), "{asleep}");
+    asleep["as_of"] = Value::Null;
+    assert_eq!(asleep, parts, "asleep it's made of what it was awake");
+    assert_eq!(asleep["referenced_by"][0]["table"], json!("orders"), "{asleep}");
+    let stored = h.control.store.kept_schema(&db.branch.id).unwrap().unwrap();
+    assert!(!(stored.tables + &stored.parts.unwrap()).contains("s3cret"), "what an author wrote was kept");
+    let (status, no) = h.get(&one(&db.ep.id, "&definitions=true")).await;
+    assert_eq!((status, &no["code"]), (409, &json!("asleep")), "{no}");
+    still(&db.ep.id);
+
+    // A branch nobody woke yet has its parent's.
+    let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    let dev_ep = h.primary(&dev).id;
+    assert_eq!(names(&h.get(&list(&dev_ep, "")).await.1), names(&kept));
+    // What it had goes with a reset.
+    h.sql(&dev_ep, "CREATE TABLE dev_only (id int)").await;
+    h.control.suspend(&dev_ep).await.unwrap();
+    assert!(names(&h.get(&list(&dev_ep, "")).await.1).contains(&"public.dev_only".to_string()));
+    h.control.reset_branch(&db.project.id, &dev.id, false, None).await.unwrap();
+    assert_eq!(names(&h.get(&list(&dev_ep, "")).await.1), names(&kept));
+    still(&dev_ep);
+    still(&db.ep.id);
+
+    // Nothing was kept (it fell asleep before roll kept any): it says that it sleeps.
+    h.control.store.forget_schema(&db.branch.id).unwrap();
+    let (status, no) = h.get(&list(&db.ep.id, "")).await;
+    assert_eq!((status, &no["code"]), (409, &json!("asleep")), "{no}");
+    still(&db.ep.id);
+    let (status, woken) = h.get(&format!("/v1/endpoints/{}/schema", db.ep.id)).await;
+    assert_eq!((status, &woken["as_of"]), (200, &Value::Null), "{woken}");
+}
+
 /// The drop guard as databases made before the fix hold it: `pg_has_role` alone, which answers
 /// true for a superuser and any role, so it refused the project's superuser too.
 const OLD_DROP_GUARD: &str = r#"

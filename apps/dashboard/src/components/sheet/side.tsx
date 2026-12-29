@@ -25,13 +25,16 @@ export function Side({ children }: { children: ReactNode }) {
   const spent = useRef(false);
   useEffect(() => () => clearTimeout(timer.current), []);
   /** Whether it moves to where it's going, or is just there: a page that's loading, and a change that shows nothing new. */
-  const [moves, setMoves] = useState(false);
+  const [still, setStill] = useState(1);
+  const moves = still === 0;
+  // Each time it's held still is a number of its own: held again just as the last one ends, it's let go again too.
+  const holds = useRef(1);
   useEffect(() => {
-    if (moves) return;
+    if (!still) return;
     // Two frames: the first draws it where it is now.
-    let frame = requestAnimationFrame(() => (frame = requestAnimationFrame(() => setMoves(true))));
+    let frame = requestAnimationFrame(() => (frame = requestAnimationFrame(() => setStill(0))));
     return () => cancelAnimationFrame(frame);
-  }, [moves]);
+  }, [still]);
   /** It folds the way it closes: the page takes its full width under the names at once, then slides over them. */
   const [folding, setFolding] = useState(false);
   useEffect(() => {
@@ -44,7 +47,7 @@ export function Side({ children }: { children: ReactNode }) {
     spent.current = true;
     const fold = !slimNow();
     // Opened already, it's kept as it stands.
-    if (fold || el.current?.hasAttribute("data-open")) setMoves(false);
+    if (fold || el.current?.hasAttribute("data-open")) setStill(++holds.current);
     setFolding(fold);
     setOpen(fold);
     setSlim(fold);

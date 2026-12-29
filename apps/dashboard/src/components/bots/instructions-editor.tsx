@@ -11,7 +11,7 @@ import { errorText } from "@/lib/error-text";
 import { useNow } from "./clock";
 
 /**
- * A bot's instructions (docs/code/bots.md §7.8): the text, edited in place across the whole width
+ * A bot's job description, its instructions in the API (docs/code/bots.md §7.8): the text, edited in place across the whole width
  * and saved as a new version (a save that raced someone else's says so and keeps both). Its
  * versions fold under the line that says which one this is; picking one shows what changed between
  * it and the one before, line by line, and can put it back in the editor to save again.
@@ -19,8 +19,8 @@ import { useNow } from "./clock";
 export function InstructionsEditor({ owner, handle, onSaved }: { owner: string; handle: string; onSaved: (rev: number) => void }) {
   const cur = useLoad(() => viewerBots.instructions(owner, handle), [owner, handle]);
   if (cur.status === "loading") return <Rows n={3} />;
-  if (cur.status === "absent") return <p className="text-[13px] text-muted">Instructions aren&apos;t readable on this roll yet.</p>;
-  if (cur.status === "error") return <Failed what="its instructions" error={cur.error} onRetry={() => void cur.reload()} />;
+  if (cur.status === "absent") return <p className="text-[13px] text-muted">Its job description isn&apos;t readable on this roll yet.</p>;
+  if (cur.status === "error") return <Failed what="its job description" error={cur.error} onRetry={() => void cur.reload()} />;
   return (
     <Editor
       key={cur.data.rev}
@@ -104,7 +104,7 @@ function Editor({ owner, handle, current, onSaved }: { owner: string; handle: st
           {picked !== null && <VersionDiff key={picked} owner={owner} handle={handle} rev={picked} onRestore={(t) => setText(t)} />}
         </Collapse>
         <textarea
-          aria-label="Instructions"
+          aria-label="Job description"
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
