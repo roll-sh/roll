@@ -952,22 +952,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 if *sorted {
                     super::widths::still_sorted(input, ctx);
                 }
-                // (A grouping right below runs in the form the LIMIT's plan has of it.)
-                {
-                    let mut q = input;
-                    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
-                        q = i;
-                    }
-                    match &**q {
-                        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(plan, q, ctx),
-                        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(plan, q, ctx),
-                        // The Limit can favor a sorted SetOp even without ORDER BY.
-                        Plan::Sort { .. } | Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, .. } => {
-                            super::pghash::note_order_grouping(plan, q, ctx)
-                        }
-                        _ => {}
-                    }
-                }
+                note_below_limit(plan, input, ctx);
                 // ExecSetTupleBound: a sort right below needs only LIMIT + OFFSET rows; a
                 // scan right below is read for them (its choice of workers).
                 ctx.sort_bound.set(tuple_bound(input, limit, offset, with_ties, ctx));
@@ -10027,16 +10012,40 @@ fn own_order(p: &Plan, e: &Expr, merged: bool, ctx: &ExecCtx) -> Option<By> {
     }
 }
 
-/// Whether no DISTINCT that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
+/// A grouping right below the LIMIT `limit`, over `input`, runs in the form the LIMIT's plan has of it.
+fn note_below_limit(limit: &Arc<Plan>, input: &Arc<Plan>, ctx: &ExecCtx) {
+    let mut q = input;
+    while let Plan::Project { input: i, .. } | Plan::Filter { input: i, .. } = &**q {
+        q = i;
+    }
+    match &**q {
+        Plan::Agg { sets: None, .. } => super::pghash::note_limit_grouping(limit, q, ctx),
+        Plan::Distinct { on: None, .. } => super::pghash::note_limit_distinct(limit, q, ctx),
+        // The Limit can favor a sorted SetOp even without ORDER BY.
+        Plan::Sort { .. } | Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, .. } => super::pghash::note_order_grouping(limit, q, ctx),
+        _ => {}
+    }
+}
+
+/// Whether no DISTINCT or GROUP BY that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
 /// be (with sorts and hashed grouping both disabled, sorted there and hashed here).
 fn runs_sorted(p: &Arc<Plan>, ctx: &ExecCtx) -> bool {
     match &**p {
         Plan::Distinct { on: None, .. } => super::pghash::distinct_order(p, ctx).is_some(),
+        // (With a DISTINCT or ordered aggregate it sorts its groups in any case: `AggNode::group_order`.)
+        Plan::Agg { groups, sets: None, aggs, .. } => {
+            groups.is_empty() || aggs.iter().any(|a| a.distinct || !a.order_by.is_empty()) || super::pghash::agg_estimate(p, ctx).sorted.is_some()
+        }
+        Plan::Agg { sets: Some(_), .. } => false,
+        // (Asked before the LIMIT's node is opened, which says so then: the first estimate asked for is the one it runs by.)
+        Plan::Limit { input, .. } => {
+            note_below_limit(p, input, ctx);
+            runs_sorted(input, ctx)
+        }
         Plan::Project { input, .. }
         | Plan::Filter { input, .. }
         | Plan::Barrier { input, .. }
         | Plan::Context { input, .. }
-        | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
         | Plan::Join { left: input, .. } => runs_sorted(input, ctx),
         _ => true,
