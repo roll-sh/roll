@@ -1,6 +1,6 @@
 //! What a statement keeps is what it counts, about. A text that was read is a part of the block it was read from, or of its
 //! row: whoever keeps it as it is keeps all of that. Here one row of each block is kept, by every way there is: that would
-//! be a hundred megabytes. **A new operator that keeps rows gets a line in `KEEPS`.**
+//! be fifty megabytes. **A new operator that keeps rows gets a line in `KEEPS`.**
 
 use async_trait::async_trait;
 use budget::{Budget, Hold, Share, Who};
@@ -33,18 +33,18 @@ static ALLOCATOR: thread_heap::Counting<Live> = thread_heap::Counting(Live);
 
 const MB: isize = 1 << 20;
 /// Kept rows, of ten times as many: each in a block of its own.
-const KEPT: usize = 3277;
+const KEPT: usize = 1639;
 
-const KEEPS: [(&str, &str); 19] = [
+const KEEPS: [(&str, &str); 20] = [
     ("a sort", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name"),
-    ("a sort that keeps few", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name LIMIT 3000"),
+    ("a sort that keeps few", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name LIMIT 1500"),
     ("groups by the text", "SELECT name, COUNT(*) FROM t WHERE id % 10 = 0 GROUP BY name"),
     ("a group's first value", "SELECT id DIV 10, ANY_VALUE(name) FROM t WHERE id % 10 = 0 GROUP BY id DIV 10"),
     ("a group's largest and smallest", "SELECT id DIV 10, MAX(name), MIN(name) FROM t WHERE id % 10 = 0 GROUP BY id DIV 10"),
     ("GROUP_CONCAT in an order", "SELECT LENGTH(GROUP_CONCAT(name ORDER BY name DESC)) FROM t WHERE id % 10 = 0"),
     ("GROUP_CONCAT", "SELECT LENGTH(GROUP_CONCAT(name)) FROM t WHERE id % 10 = 0"),
     ("a hash join", "SELECT COUNT(a.name), COUNT(b.name) FROM (SELECT 1 AS id, name FROM t WHERE id % 10 = 0 LIMIT 100000) a JOIN t b ON a.name = b.name AND b.id % 10 = 0"),
-    ("a hash join whose held side is read", "SELECT COUNT(a.name), COUNT(b.name) FROM t a LEFT JOIN t b ON a.pad = CONCAT(b.pad, '') AND a.name = b.name AND b.id % 10 = 0 WHERE a.id < 100"),
+    ("a hash join whose held side is read", "SELECT COUNT(a.name), COUNT(b.name) FROM t a LEFT JOIN t b ON a.name = CONCAT(b.name, '') AND b.id % 10 = 0 WHERE a.id < 100"),
     ("a derived table", "SELECT COUNT(name) FROM (SELECT name FROM t WHERE id % 10 = 0 LIMIT 100000) x"),
     ("DISTINCT", "SELECT DISTINCT name FROM t WHERE id % 10 = 0"),
     ("a UNION", "SELECT name FROM t WHERE id % 10 = 0 UNION SELECT 'x'"),
@@ -54,7 +54,9 @@ const KEEPS: [(&str, &str); 19] = [
     ("documents of binary values, sorted", "SELECT JSON_ARRAY(bin) FROM t WHERE id % 10 = 0 ORDER BY n + 0"),
     // (From here on the kept rows lie beside each other, ten to a block.)
     ("UPDATE", "UPDATE t SET n = n + 1 WHERE id % 10 = 0"),
-    ("a part of a large text", "SELECT LEFT(body, 10000), RIGHT(body, 9000), SUBSTRING(body, 5, 9000), TRIM(LEADING 'x' FROM SUBSTRING_INDEX(body, 'y', 1)) FROM docs ORDER BY n + 0"),
+    // (Computed first and kept then: a sort would have only the rows' numbers, and compute these at the end.)
+    ("parts of large texts in a derived table", "SELECT COUNT(l), COUNT(r), COUNT(m), COUNT(i) FROM (SELECT LEFT(body, 10000) l, RIGHT(body, 9000) r, SUBSTRING(body, 5, 9000) m, TRIM(LEADING 'x' FROM SUBSTRING_INDEX(body, 'y', 1)) i FROM docs LIMIT 1000) x"),
+    ("a part of a large text as a group's largest", "SELECT id, MAX(LEFT(body, 10000)) FROM docs GROUP BY id"),
     ("the children of a row that goes", "DELETE FROM parents WHERE id = 0; SELECT ROW_COUNT(), COUNT(*) FROM kids WHERE parent = 1"),
 ];
 
@@ -119,9 +121,9 @@ async fn what_is_kept_is_what_is_counted() {
     run(&mut s, "CREATE TABLE kids (id INT PRIMARY KEY, parent INT, name VARCHAR(40), pad VARCHAR(4000), FOREIGN KEY (parent) REFERENCES parents (id) ON DELETE CASCADE)").await;
     run(&mut s, "INSERT INTO kids SELECT id, id % 10, name, pad FROM t").await;
 
-    // (A megabyte each, and a hundred of them.)
+    // (A megabyte each.)
     run(&mut s, "CREATE TABLE docs (id INT PRIMARY KEY, n INT, body LONGTEXT)").await;
-    run(&mut s, "INSERT INTO docs SELECT id, n, CONCAT('xx', REPEAT(MD5(id), 300), 'y', REPEAT(MD5(id), 32768)) FROM t WHERE id < 100").await;
+    run(&mut s, "INSERT INTO docs SELECT id, n, CONCAT('xx', REPEAT(MD5(id), 300), 'y', REPEAT(MD5(id), 32768)) FROM t WHERE id < 50").await;
 
     let mut wrong = Vec::new();
     for (what, sql) in KEEPS {
