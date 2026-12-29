@@ -1,0 +1,114 @@
+> CREATE TABLE pr (a int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO pr VALUES (1)
+-- INSERT 0 1
+
+> CREATE TABLE pp (a int, d int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE pp0 PARTITION OF pp FOR VALUES FROM (-10) TO (0)
+-- CREATE TABLE
+
+> INSERT INTO pp VALUES (-1, 77)
+-- INSERT 0 1
+
+> ALTER TABLE pp ADD CONSTRAINT k FOREIGN KEY (d) REFERENCES pr NOT VALID
+-- ALTER TABLE
+
+> CREATE TABLE pp1 (a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO pp1 VALUES (1, 77)
+-- INSERT 0 1
+
+> ALTER TABLE pp ATTACH PARTITION pp1 FOR VALUES FROM (0) TO (10)
+ERROR 23503: insert or update on table "pp1" violates foreign key constraint "k"
+DETAIL: Key (d)=(77) is not present in table "pr".
+OBJECTS: schema=public table=pp1 constraint=k
+
+> SELECT tableoid::regclass, * FROM pp ORDER BY a
+tableoid:regclass | a:int4 | d:int4
+pp0 | -1 | 77
+-- SELECT 1
+
+> ALTER TABLE pp1 ADD CONSTRAINT kk FOREIGN KEY (d) REFERENCES pr NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE pp ATTACH PARTITION pp1 FOR VALUES FROM (0) TO (10)
+-- ALTER TABLE
+
+> CREATE TABLE pp2 (a int, d int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE pp21 PARTITION OF pp2 FOR VALUES FROM (10) TO (15)
+-- CREATE TABLE
+
+> INSERT INTO pp2 VALUES (11, 77)
+-- INSERT 0 1
+
+> ALTER TABLE pp ATTACH PARTITION pp2 FOR VALUES FROM (10) TO (20)
+ERROR 23503: insert or update on table "pp21" violates foreign key constraint "k"
+DETAIL: Key (d)=(77) is not present in table "pr".
+OBJECTS: schema=public table=pp21 constraint=k
+
+> UPDATE pp2 SET d = 1
+-- UPDATE 1
+
+> ALTER TABLE pp ATTACH PARTITION pp2 FOR VALUES FROM (10) TO (20)
+-- ALTER TABLE
+
+> INSERT INTO pp VALUES (12, 77)
+ERROR 23503: insert or update on table "pp21" violates foreign key constraint "k"
+DETAIL: Key (d)=(77) is not present in table "pr".
+OBJECTS: schema=public table=pp21 constraint=k
+
+> SELECT conrelid::regclass, conname, convalidated FROM pg_constraint WHERE confrelid = 'pr'::regclass ORDER BY conrelid::regclass::text
+conrelid:regclass | conname:name | convalidated:bool
+pp | k | f
+pp0 | k | f
+pp1 | kk | f
+pp2 | k | f
+pp21 | k | f
+-- SELECT 5
+
+> CREATE TABLE pp22 (a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO pp22 VALUES (16, 77), (17, NULL)
+-- INSERT 0 2
+
+> ALTER TABLE pp2 ATTACH PARTITION pp22 FOR VALUES FROM (15) TO (20)
+ERROR 23503: insert or update on table "pp22" violates foreign key constraint "k"
+DETAIL: Key (d)=(77) is not present in table "pr".
+OBJECTS: schema=public table=pp22 constraint=k
+
+> DELETE FROM pp22 WHERE d = 77
+-- DELETE 1
+
+> ALTER TABLE pp2 ATTACH PARTITION pp22 FOR VALUES FROM (15) TO (20)
+-- ALTER TABLE
+
+> CREATE TABLE pn (a int, d int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> ALTER TABLE pn ADD CONSTRAINT k FOREIGN KEY (d) REFERENCES pr NOT ENFORCED
+-- ALTER TABLE
+
+> CREATE TABLE pn1 (a int, d int)
+-- CREATE TABLE
+
+> INSERT INTO pn1 VALUES (1, 77)
+-- INSERT 0 1
+
+> ALTER TABLE pn ATTACH PARTITION pn1 FOR VALUES FROM (0) TO (10)
+-- ALTER TABLE
+
+> SELECT tableoid::regclass, * FROM pn
+tableoid:regclass | a:int4 | d:int4
+pn1 | 1 | 77
+-- SELECT 1
+
+> DROP TABLE pp, pn, pr
+-- DROP TABLE
+
