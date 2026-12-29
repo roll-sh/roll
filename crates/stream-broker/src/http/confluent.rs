@@ -62,7 +62,11 @@ fn base(api: &Api) -> String {
 
 /// The stream behind a cluster id (its Kafka cluster id, stream id or name).
 fn cluster_stream(api: &Api, headers: &Caller, c: &str) -> ApiResult<Arc<Stream>> {
-    let Some(s) = api.b.streams().into_iter().find(|s| s.cluster_id == c).or_else(|| api.b.find_stream(c)) else {
+    let s = match api.b.streams().into_iter().find(|s| s.cluster_id == c) {
+        Some(s) => Some(s),
+        None => api.b.look_up_stream(c).map_err(crate::error::KafkaError::stored)?,
+    };
+    let Some(s) = s else {
         // Which clusters exist is for callers that may call at all.
         if super::principal(api, headers)?.is_none() && api.b.config.http_require_auth && !headers.operator {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "an API key is required"));

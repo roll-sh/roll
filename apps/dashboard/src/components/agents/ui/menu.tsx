@@ -12,6 +12,23 @@ export const MenuGroup = MenuPrimitive.Group;
 export const MenuRadioGroup = MenuPrimitive.RadioGroup;
 export const MenuSub = MenuPrimitive.SubmenuRoot;
 
+/** Names the row that's lit, for the ground that glides to it (globals.css, `.drop-rows`): it keeps the name until another is, so there's always somewhere to glide from. */
+function glide(rows: HTMLDivElement | null) {
+  if (!rows) return;
+  let last: HTMLElement | null = null;
+  const light = () => {
+    const now = rows.querySelector<HTMLElement>("[data-highlighted]");
+    if (!now || now === last) return;
+    last?.style.removeProperty("anchor-name");
+    now.style.setProperty("anchor-name", "--lit");
+    last = now;
+  };
+  light();
+  const seen = new MutationObserver(light);
+  seen.observe(rows, { subtree: true, childList: true, attributeFilter: ["data-highlighted"] });
+  return () => seen.disconnect();
+}
+
 export function MenuPopup({
   children,
   className,
@@ -33,10 +50,10 @@ export function MenuPopup({
     <MenuPrimitive.Portal {...layer}>
       <MenuPrimitive.Positioner className="z-[130]" side={side} align={align} sideOffset={sideOffset} alignOffset={alignOffset} anchor={anchor}>
         <MenuPrimitive.Popup
-          className={mergeClass(cn("relative flex min-w-[min(10rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] rounded-lg outline-none [-webkit-app-region:no-drag]", glass, popupMotion), className)}
+          className={mergeClass(cn("relative flex min-w-[min(10rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] rounded-[13px] outline-none [-webkit-app-region:no-drag]", glass, popupMotion), className)}
           {...props}
         >
-          <div className="max-h-(--available-height) w-full overflow-y-auto p-1">{children}</div>
+          <div ref={glide} className="drop-rows max-h-(--available-height) w-full overflow-y-auto rounded-[inherit] p-[5px]">{children}</div>
         </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
@@ -64,10 +81,10 @@ export function MenuCheckboxItem({ className, children, ...props }: MenuPrimitiv
   );
 }
 
-/** A radio row: the picked one has a soft fill and a check (T3's `MenuRadioItem` with its indicator). */
+/** A radio row: the picked one has a check (T3's `MenuRadioItem` with its indicator). */
 export function MenuRadioItem({ className, children, ...props }: MenuPrimitive.RadioItem.Props) {
   return (
-    <MenuPrimitive.RadioItem className={mergeClass(cn(itemRow, "data-checked:bg-fg/[0.06]"), className)} {...props}>
+    <MenuPrimitive.RadioItem className={mergeClass(itemRow, className)} {...props}>
       <span className="min-w-0 flex-1">{children}</span>
       <MenuPrimitive.RadioItemIndicator aria-hidden className="flex shrink-0 text-fg">
         <Check className="size-3.5" />

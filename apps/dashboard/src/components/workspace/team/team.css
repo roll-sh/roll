@@ -7,7 +7,7 @@
 
 .tw-over { position: fixed; inset: 0; z-index: 65; color: var(--fg); font-size: 13px; line-height: 1.4; font-variant-numeric: tabular-nums; -webkit-app-region: no-drag; }
 .tw-back { position: absolute; inset: 0; }
-.tw-pop { position: absolute; max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow: hidden auto; scrollbar-width: thin; border-radius: 12px; outline: none; animation: pop-in 0.16s ease-out; }
+.tw-pop { position: absolute; max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow: hidden auto; scrollbar-width: thin; border-radius: 12px; outline: none; animation: pop-in 0.24s cubic-bezier(0.16, 1, 0.3, 1); }
 .tw-pop:not([data-at]) { left: 50%; top: 17vh; max-height: calc(83dvh - 12px); translate: -50% 0; }
 .tw-pop button { cursor: pointer; }
 .tw-pop button:disabled { cursor: default; }

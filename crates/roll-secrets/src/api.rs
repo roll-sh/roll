@@ -267,6 +267,7 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::Link(_) | Error::Throttled(..) => (StatusCode::BAD_GATEWAY, Some("link")),
         // A read region's replica asked to write: rolld's region layer asks the home instead.
         Error::Db(code_sql::Error::ReadOnly(_)) => (StatusCode::SERVICE_UNAVAILABLE, Some("region_read_only")),
+        Error::Db(e) if e.is_unavailable() => (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
         Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
     }
 }

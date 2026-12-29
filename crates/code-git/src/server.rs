@@ -164,6 +164,7 @@ fn error_response(e: GitError) -> Response {
         }
         GitError::Forbidden(m) => (StatusCode::FORBIDDEN, format!("{m}\n")).into_response(),
         GitError::Invalid(m) => (StatusCode::BAD_REQUEST, format!("{m}\n")).into_response(),
+        GitError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "3")], format!("{m}\n")).into_response(),
         GitError::Internal(e) => {
             tracing::error!(error = %e, "git request failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response()

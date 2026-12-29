@@ -11,6 +11,8 @@
 //! - A drain hands the stream off: an idempotent producer and a consumer see nothing but a
 //!   reconnect, and nothing is lost or written twice.
 //! - The owner dies between a transaction's offsets and its end: the next one commits it with them.
+//! - The write-ahead log stays short while a stream is written to, a takeover reads only what it
+//!   needs of it, and a transaction that's open longer than that is still there.
 //! - Two nodes believing they own a stream: the one that claimed it last is the only writer.
 //! - A branch of records acknowledged only in the write-ahead log has every one of them.
 
@@ -31,11 +33,11 @@ use roll_cluster::{Cluster, ClusterConfig, DynamoDb, DynamoDbConfig, Memory, Mem
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use stream_broker::fleet::{self, Hop, Io, Splicer};
-use stream_broker::store::Settings;
+use stream_broker::store::{Settings, WalRow};
 use stream_broker::{Broker, server};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -60,23 +62,37 @@ on_every_backend!(
     connections_and_requests_reach_the_owner,
     a_deleted_key_ends_what_it_opened,
     the_owner_dies_and_no_acknowledged_record_is_lost,
+    who_comes_while_the_owner_is_silent_is_served_by_the_next,
     a_drain_hands_off_with_only_a_reconnect,
     a_transactions_offsets_are_there_after_a_takeover,
     a_stream_claimed_elsewhere_has_one_writer,
+    the_write_ahead_log_stays_short_under_steady_writes,
+    a_takeover_reads_what_it_needs,
+    a_transaction_outlasts_the_write_ahead_log,
 );
 
 type Registry = Arc<RwLock<HashMap<String, Arc<Broker>>>>;
 
-/// The edge's splice, in process: the owner serves the connection as if it had accepted it.
-struct InProcess(Registry);
+/// The edge's splice, in process: the owner serves the connection as if it had accepted it. A node that isn't there says
+/// nothing, and is given up after a moment.
+struct InProcess {
+    nodes: Registry,
+    /// How often one was tried that isn't there.
+    unanswered: Arc<AtomicUsize>,
+}
 
 impl Splicer for InProcess {
-    fn splice(&self, to: &Node, io: Box<dyn Io>, hop: Hop) -> BoxFuture<'static, std::io::Result<()>> {
-        let owner = self.0.read().unwrap().get(&to.id).cloned();
+    fn connect(&self, to: &Node, hop: Hop) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>> {
+        let (owner, unanswered) = (self.nodes.read().unwrap().get(&to.id).cloned(), self.unanswered.clone());
         Box::pin(async move {
-            let owner = owner.ok_or_else(|| std::io::Error::other(format!("node {} is gone", hop.stream)))?;
-            server::serve_spliced(owner, io, hop).await;
-            Ok(())
+            let Some(owner) = owner else {
+                unanswered.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            };
+            let (here, there) = tokio::io::duplex(64 << 10);
+            tokio::spawn(server::serve_spliced(owner, there, hop));
+            Ok(Box::new(here) as Box<dyn Io>)
         })
     }
 }
@@ -94,9 +110,13 @@ struct Fleet {
     dir: PathBuf,
     storage: pg_storage::StorageConfig,
     registry: Registry,
+    unanswered: Arc<AtomicUsize>,
     /// Upload chunks only after a long while: acknowledged records are in the write-ahead log
     /// alone.
     lazy_uploads: bool,
+    /// How long the write-ahead log is kept, and how often it's looked at.
+    retain: Duration,
+    clean_interval_ms: u64,
 }
 
 struct TestNode {
@@ -127,7 +147,7 @@ impl Fleet {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("catalog.db")), "streams").unwrap();
         // One object store for every node (S3 under one prefix with ROLL_E2E_S3_BUCKET).
         let storage = test_config(&dir).storage;
-        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), lazy_uploads: false })
+        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200 })
     }
 
     fn timings(&self, id: &str, url: &str) -> ClusterConfig {
@@ -162,12 +182,14 @@ impl Fleet {
         config.advertised_port = kafka_addr.port();
         config.http_url = http_url.clone();
         config.default_stream = Some("test".into());
+        config.clean_interval_ms = self.clean_interval_ms;
         if self.lazy_uploads {
             config.upload.min_bytes = 64 << 20;
             config.upload.max_age_ms = 600_000;
         }
-        let mut f = fleet::Fleet::new(cluster.clone(), Arc::new(InProcess(self.registry.clone())));
+        let mut f = fleet::Fleet::new(cluster.clone(), Arc::new(InProcess { nodes: self.registry.clone(), unanswered: self.unanswered.clone() }));
         f.linger = Duration::from_millis(5);
+        f.retain = self.retain;
         let broker = Broker::on_fleet(config, self.db.clone(), f).await.unwrap();
         self.registry.write().unwrap().insert(id.to_string(), broker.clone());
         let mut tasks = vec![];
@@ -450,6 +472,48 @@ async fn the_owner_dies_and_no_acknowledged_record_is_lost(kind: Kind) {
     .await;
 }
 
+/// The owner doesn't answer, as a machine that just died: its lease names it for a while yet. A client that comes then waits on the
+/// connection it has, until the owner answers again or there is another; one that leaves isn't passed on any more.
+async fn who_comes_while_the_owner_is_silent_is_served_by_the_next(kind: Kind) {
+    let Some(f) = Fleet::new(kind, "silent") else { return };
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, _) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    assert!(http_produce(&owner.http, "orders", "0").await.status().is_success());
+    assert!(http_produce(&owner.http, "orders", "1").await.status().is_success());
+    let (key, secret) = owner.broker.create_key(&owner.broker.find_stream("test").unwrap(), "app").unwrap();
+    // One that won't own the stream next: it passes the connection on, before and after.
+    let next = placement::rendezvous(&fleet::key(&id), nodes.iter().map(|n| n.id.as_str()).filter(|n| *n != owner.id)).unwrap();
+    let via = nodes.iter().find(|n| n.id != owner.id && n.id != next).unwrap();
+
+    // The owner has its lease, and doesn't answer. A client that leaves meanwhile isn't passed on any more.
+    let there = f.registry.write().unwrap().remove(&owner.id).unwrap();
+    let tried = || f.unanswered.load(Ordering::SeqCst);
+    let before = tried();
+    let leaves = waiting(&via.kafka, &key.username, &secret).await;
+    eventually("the owner is tried again", T, || tried() >= before + 3).await;
+    drop(leaves);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after = tried();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(tried() <= after + 1, "a client that is gone is still passed on");
+
+    // It answers again: whoever waited goes on there.
+    let mut stays = waiting(&via.kafka, &key.username, &secret).await;
+    eventually("the owner is tried", T, || tried() > after + 1).await;
+    f.registry.write().unwrap().insert(owner.id.clone(), there);
+    assert!(tokio::time::timeout(T, stays.recv_frame()).await.expect("an answer").is_some());
+
+    // It dies: who comes at once waits for the next owner, on the same connection.
+    owner.broker.halt().await;
+    f.kill(owner);
+    let before = tried();
+    let mut comes = waiting(&via.kafka, &key.username, &secret).await;
+    assert!(tokio::time::timeout(T, comes.recv_frame()).await.expect("an answer").is_some(), "it was closed");
+    assert!(tried() > before, "nothing was asked of the one that died");
+    assert!(nodes.iter().any(|n| n.id == next && serving(n, &id)));
+}
+
 /// Draining the owner hands the stream to another node while an idempotent producer and a
 /// consumer keep going: they reconnect, nothing fails, nothing is lost or written twice.
 async fn a_drain_hands_off_with_only_a_reconnect(kind: Kind) {
@@ -526,6 +590,111 @@ async fn a_transactions_offsets_are_there_after_a_takeover(kind: Kind) {
         let committed = c.committed_offsets(input, T).unwrap();
         assert_eq!(committed.find_partition("in", 0).unwrap().offset(), rdkafka::Offset::Offset(10), "the input isn't read again");
         assert_eq!(read_all(&c, "out", 10).len(), 10);
+    })
+    .await;
+}
+
+async fn logged(n: &TestNode, stream: &str) -> Vec<WalRow> {
+    let (b, id) = (n.broker.clone(), stream.to_string());
+    blocking(move || b.store.wal(&id).unwrap()).await
+}
+
+/// While a stream is written to all the time there's always something that waits for an upload. Its
+/// write-ahead log goes all the same once chunks have it.
+async fn the_write_ahead_log_stays_short_under_steady_writes(kind: Kind) {
+    let Some(mut f) = Fleet::new(kind, "short") else { return };
+    f.retain = Duration::from_secs(1);
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, _) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    assert!(http_produce(&owner.http, "events", "0").await.status().is_success());
+    let addr = owner.kafka.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let p = producer(&addr);
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) {
+                send(&p, "events", n);
+                n += 1;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            p.flush(T).unwrap();
+            (n, p.context().ok.load(Ordering::Relaxed))
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let rows = logged(owner, &id).await;
+    stop.store(true, Ordering::Relaxed);
+    let (sent, ok) = blocking(move || writer.join().unwrap()).await;
+    assert_eq!(sent, ok);
+    let (first, last) = (rows.first().unwrap(), rows.last().unwrap());
+    assert!(first.seq > last.seq / 2, "{} to {} are left", first.seq, last.seq);
+    assert!(last.created_at - first.created_at >= 700, "what's younger stays: {} ms are left", last.created_at - first.created_at);
+}
+
+/// A new owner reads the write-ahead log from where chunks or a producer's last tries need it, however
+/// much of it there is, and nothing before that.
+async fn a_takeover_reads_what_it_needs(kind: Kind) {
+    let Some(mut f) = Fleet::new(kind, "needs") else { return };
+    f.retain = Duration::from_millis(600);
+    // Nobody deletes any.
+    f.clean_interval_ms = 3_600_000;
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    for i in 0..10 {
+        assert!(http_produce(&owner.http, "events", &i.to_string()).await.status().is_success());
+    }
+    let old = logged(owner, &id).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    for i in 10..15 {
+        assert!(http_produce(&owner.http, "events", &i.to_string()).await.status().is_success());
+    }
+    assert!(logged(owner, &id).await.len() > old.len());
+    // So nobody can have read them.
+    for r in &old {
+        owner.broker.objects.delete(&r.key).await.unwrap();
+    }
+    owner.broker.halt().await;
+    f.kill(owner);
+    eventually("a takeover", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    assert_eq!(http_read(&via.http, "events").await, (0..15).map(|i| i.to_string()).collect::<Vec<_>>());
+}
+
+/// A transaction is open for longer than the write-ahead log is kept, others write meanwhile, and the
+/// owner is killed. Its records are there once it's committed, and not before.
+async fn a_transaction_outlasts_the_write_ahead_log(kind: Kind) {
+    let Some(mut f) = Fleet::new(kind, "outlasts") else { return };
+    f.retain = Duration::from_millis(300);
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    let addr = via.kafka.clone();
+    let tx = blocking(move || {
+        let tx: BaseProducer = client(&addr).set("transactional.id", "long").create().unwrap();
+        tx.init_transactions(T).unwrap();
+        tx.begin_transaction().unwrap();
+        for i in 0..3 {
+            tx.send(BaseRecord::to("out").key("k").payload(&i.to_string())).map_err(|(e, _)| e).unwrap();
+        }
+        tx.flush(T).unwrap();
+        tx
+    })
+    .await;
+    let until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < until {
+        assert!(http_produce(&via.http, "events", "x").await.status().is_success());
+    }
+    owner.broker.halt().await;
+    f.kill(owner);
+    eventually("a takeover", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    let addr = via.kafka.clone();
+    blocking(move || {
+        assert_eq!(read_all(&consumer(&addr), "out", 0).len(), 0);
+        tx.commit_transaction(T).unwrap();
+        assert_eq!(read_all(&consumer(&addr), "out", 3).iter().map(|(_, v)| *v).collect::<Vec<_>>(), [0, 1, 2]);
     })
     .await;
 }

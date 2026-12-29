@@ -214,12 +214,12 @@ struct Known {
 
 /// Check the maker's current role on every request. Look up guest status with the key, in
 /// the same read, so this check costs no extra round trip to the control database.
-fn known(code: &Code, key: &str) -> Option<Known> {
+fn known(code: &Code, key: &str) -> crate::Result<Option<Known>> {
     if !roll_auth::credentials::checksum_ok(key) || !key.starts_with(roll_auth::credentials::GATEWAY_KEY_PREFIX) {
-        return None;
+        return Ok(None);
     }
     let hash = super::gateway::model_hash(key);
-    let (known, maker, guest) = code
+    let found = code
         .db
         .sql()
         .query_row(
@@ -229,21 +229,27 @@ fn known(code: &Code, key: &str) -> Option<Known> {
             [&hash],
             |r| Ok((Known { owner_id: r.get(0)?, name: r.get(1)? }, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?.is_some())),
         )
-        .optional()
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "looking a gateway key up");
-            None
-        })?;
-    super::gateway_people::maker_in(code, &known.owner_id, maker.as_deref(), guest).then_some(known)
+        .optional()?;
+    let Some((known, maker, guest)) = found else { return Ok(None) };
+    Ok(super::gateway_people::maker_in(code, &known.owner_id, maker.as_deref(), guest)?.then_some(known))
+}
+
+/// Neither a wrong key nor a gateway that isn't there: that can't be told just now.
+fn unread(pattern: &str, e: &crate::Error, started: Instant) -> Response {
+    tracing::warn!(error = %e, "looking a gateway or its key up");
+    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "roll can't look this up just now: try again in a moment");
+    r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from_static("3"));
+    log(pattern, r.status(), started);
+    r
 }
 
 /// The owner whose gateway `slug` is, and its plan.
-fn gateway_of(code: &Code, slug: &str) -> Option<(String, GatewayPlan)> {
-    let db = code.db.sql();
-    let owner: Option<String> = db.query_row("SELECT owner_id FROM agent_gateway_slugs WHERE slug = ?", [slug], |r| r.get(0)).optional().ok().flatten();
-    let owner = owner?;
-    let p = super::gateway::plan(db, &owner).ok().flatten()?;
-    Some((owner, p))
+fn gateway_of(code: &Code, slug: &str) -> crate::Result<Option<(String, GatewayPlan)>> {
+    let owner: Option<String> = code.db.sql().query_row("SELECT owner_id FROM agent_gateway_slugs WHERE slug = ?", [slug], |r| r.get(0)).optional()?;
+    match owner {
+        Some(owner) => gateway_of_owner(code, &owner),
+        None => Ok(None),
+    }
 }
 
 fn log(pattern: &str, status: StatusCode, started: Instant) {
@@ -267,12 +273,15 @@ fn connect(code: &Code, ip: Option<IpAddr>, req: &Request, started: Instant) -> 
         log("unknown", r.status(), started);
         return r;
     }
-    let found = key_of(req.headers()).and_then(|k| known(code, &k));
-    let answer = found.and_then(|k| {
-        let (_, p) = gateway_of_owner(code, &k.owner_id)?;
-        let url = code.gateway_url(&p.public?.slug)?;
-        Some(GatewayConnect { url, name: k.name })
-    });
+    let found = || -> crate::Result<Option<GatewayConnect>> {
+        let Some(k) = key_of(req.headers()).map(|k| known(code, &k)).transpose()?.flatten() else { return Ok(None) };
+        let Some((_, p)) = gateway_of_owner(code, &k.owner_id)? else { return Ok(None) };
+        Ok(p.public.and_then(|p| code.gateway_url(&p.slug)).map(|url| GatewayConnect { url, name: k.name }))
+    };
+    let answer = match found() {
+        Ok(answer) => answer,
+        Err(e) => return unread(pattern, &e, started),
+    };
     let r = match answer {
         Some(c) => axum::Json(c).into_response(),
         None => code.agents.public_failures.refuse(ip),
@@ -281,9 +290,8 @@ fn connect(code: &Code, ip: Option<IpAddr>, req: &Request, started: Instant) -> 
     r
 }
 
-fn gateway_of_owner(code: &Code, owner_id: &str) -> Option<(String, GatewayPlan)> {
-    let p = super::gateway::plan(code.db.sql(), owner_id).ok().flatten()?;
-    Some((owner_id.to_string(), p))
+fn gateway_of_owner(code: &Code, owner_id: &str) -> crate::Result<Option<(String, GatewayPlan)>> {
+    Ok(super::gateway::plan(code.db.sql(), owner_id)?.map(|p| (owner_id.to_string(), p)))
 }
 
 async fn gateway(code: Arc<Code>, slug: String, ip: Option<IpAddr>, req: Request, started: Instant) -> Response {
@@ -292,7 +300,11 @@ async fn gateway(code: Arc<Code>, slug: String, ip: Option<IpAddr>, req: Request
         log("unknown", r.status(), started);
         return r;
     };
-    let Some((owner_id, p)) = gateway_of(&code, &slug) else {
+    let found = match gateway_of(&code, &slug) {
+        Ok(found) => found,
+        Err(e) => return unread(pattern, &e, started),
+    };
+    let Some((owner_id, p)) = found else {
         let r = error(StatusCode::NOT_FOUND, "not_found_error", "no gateway is at this address");
         log(pattern, r.status(), started);
         return r;
@@ -303,7 +315,12 @@ async fn gateway(code: Arc<Code>, slug: String, ip: Option<IpAddr>, req: Request
         return r;
     }
     // The key first: a live one is served whatever else its source sent.
-    let Some(key) = key_of(req.headers()).filter(|k| known(&code, k).is_some_and(|k| k.owner_id == owner_id)) else {
+    let key = key_of(req.headers());
+    let opens = match key.as_deref().map(|k| known(&code, k)).transpose() {
+        Ok(k) => k.flatten().is_some_and(|k| k.owner_id == owner_id),
+        Err(e) => return unread(pattern, &e, started),
+    };
+    let Some(key) = key.filter(|_| opens) else {
         let r = code.agents.public_failures.refuse(ip);
         log(pattern, r.status(), started);
         return r;

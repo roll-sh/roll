@@ -336,3 +336,93 @@ fn leaving_releases_everything() {
     assert!(t.elapsed() < b.config().lease_ttl, "released keys were taken before they'd have expired: {:?}", t.elapsed());
     assert_eq!(b.nodes().len(), 1);
 }
+
+/// Connections passed on to a node that dies without a word: they end once the cluster has given it up, though nothing is
+/// said on them and nothing closes them. Those to a node that is there go on, also if it left the cluster in order: it
+/// carries what it has until it ends.
+#[test]
+fn a_connection_to_a_node_that_is_gone_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new(Kind::Memory, "attached").unwrap();
+    let at = |id: &str| format!("http://{id}.test:7070");
+    let join = |id: &str| {
+        let mut c = env.config(id);
+        c.advertise_url = at(id);
+        env.join_with(c)
+    };
+    let (a, b, c) = (join("a"), join("b"), join("c"));
+    // One that answers at its address.
+    let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let left_at = format!("http://{}", door.local_addr().unwrap());
+    let left = {
+        let mut c = env.config("left");
+        c.advertise_url = left_at.clone();
+        env.join_with(c)
+    };
+    std::thread::spawn(move || {
+        for s in door.incoming() {
+            use std::io::{Read, Write};
+            let mut s = s.unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    assert!(eventually(Duration::from_secs(20), || a.nodes().len() == 4), "they never saw each other");
+    rt().block_on(async {
+        // (Their other ends stay open.)
+        let ((to_b, mut b_end), (to_b_too, _b_end_too), (to_c, mut c_end)) = (tokio::io::duplex(64), tokio::io::duplex(64), tokio::io::duplex(64));
+        let (mut to_b, mut to_b_too, mut to_c) = (a.attach(&at("b"), to_b), a.attach(&at("b"), to_b_too), a.attach(&at("c"), to_c));
+        // Longer than it takes to give one up.
+        let cfg = a.config();
+        let given_up = cfg.lease_ttl + cfg.heartbeat * 3;
+        let mut one = [0];
+        assert!(tokio::time::timeout(given_up, to_b.read(&mut one)).await.is_err(), "b is there");
+        to_b.write_all(b"x").await.unwrap();
+        b_end.read_exact(&mut one).await.unwrap();
+
+        b.fault_kill();
+        b_end.write_all(b"y").await.unwrap();
+        to_b.read_exact(&mut one).await.expect("what came before is read");
+        let began = Instant::now();
+        let ends = async { tokio::join!(to_b.read(&mut one), to_b_too.read_u8()) };
+        let (first, second) = tokio::time::timeout(given_up * 3, ends).await.expect("they end");
+        assert!(first.is_err() && second.is_err());
+        assert!(began.elapsed() >= cfg.node_ttl / 2, "a node that was just there isn't given up at once");
+        assert!(to_b.write_all(b"x").await.is_err());
+
+        let (to_left, mut left_end) = tokio::io::duplex(64);
+        let mut to_left = a.attach(&left_at, to_left);
+        left.leave();
+        assert!(tokio::time::timeout(given_up * 2, to_left.read(&mut one)).await.is_err(), "it left, and still answers");
+        assert!(!a.is_alive(&left_at));
+        left_end.write_all(b"z").await.unwrap();
+        to_left.read_exact(&mut one).await.unwrap();
+
+        c_end.write_all(b"z").await.unwrap();
+        to_c.read_exact(&mut one).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), to_c.read(&mut one)).await.is_err(), "c is there");
+        drop(c);
+    });
+}
+
+/// While an owner is looked for: what the client says meanwhile is kept, and when it leaves nobody looks any more.
+#[test]
+fn a_client_that_leaves_ends_the_search() {
+    use tokio::io::AsyncWriteExt;
+    rt().block_on(async {
+        let (mut client, mut here) = tokio::io::duplex(64);
+        let mut read = bytes::BytesMut::from(&b"first"[..]);
+        let found = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            7
+        };
+        client.write_all(b" then").await.unwrap();
+        assert_eq!(roll_cluster::while_client_is_there(&mut here, &mut read, found).await, Some(7));
+        assert_eq!(&read[..], b"first then");
+
+        drop(client);
+        let began = Instant::now();
+        assert_eq!(roll_cluster::while_client_is_there(&mut here, &mut read, std::future::pending::<()>()).await, None);
+        assert!(began.elapsed() < Duration::from_secs(5));
+    });
+}

@@ -1,4 +1,4 @@
-import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
+import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Owner } from "@/lib/code-api";
@@ -6,6 +6,9 @@ import { codeShell } from "@/lib/code-shell";
 import { useSession } from "@/lib/accounts-session";
 import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
+import { useOrgs } from "@/lib/org-scope";
+import { openNewOrg, openOrg } from "../orgs/org-sheet-open";
+import { Portrait } from "../repo/avatar";
 import { useSigninHref } from "@/lib/signin-href";
 import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
@@ -43,6 +46,7 @@ export function AccountMenu() {
   const user = session.status === "signed_in" ? session.user : null;
   const operator = useOperatorToken();
   const billing = useContextBilling();
+  const { orgs } = useOrgs();
   const [open, setOpen] = useState(false);
   const [owners, setOwners] = useState<readonly Owner[] | null>(null);
   const [q, setQ] = useState("");
@@ -98,9 +102,7 @@ export function AccountMenu() {
       </button>
 
       <div
-        className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-xl border border-pop bg-popover p-1 shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
-          open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
-        }`}
+        className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-[13px] bg-popover [--pop-from:8px] p-1 shadow-pop inset-shadow-highlight pop-fold`}
         inert={!open}
       >
         {admin && (
@@ -145,6 +147,23 @@ export function AccountMenu() {
           <Link href="/dashboard/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <UserRound className="size-3.5" /> Account
           </Link>
+        )}
+        {user && (
+          <>
+            <div className="max-h-40 overflow-y-auto [scrollbar-width:none]">
+              {orgs.map((o) => (
+                <button key={o.id} onClick={() => (setOpen(false), openOrg(o.id))} className={`${item} text-muted hover:text-fg`}>
+                  <Portrait name={o.name} size={14} org />
+                  <span className="min-w-0 flex-1 truncate">{o.display_name || o.name}</span>
+                  <span className="text-[10.5px] text-subtle">{o.role ?? ""}</span>
+                </button>
+              ))}
+            </div>
+            <button onClick={() => (setOpen(false), openNewOrg())} className={`${item} text-muted hover:text-fg`}>
+              <Plus className="size-3.5" /> New organisation
+            </button>
+            <div className="my-1 h-px bg-line" />
+          </>
         )}
         {!user && operator && (
           // The admin token isn't a person: become the one who holds this owner (docs/accounts.md, "Claiming an owner").

@@ -120,7 +120,7 @@ fn bearer(h: &HeaderMap) -> Option<String> {
 #[allow(clippy::result_large_err)] // the error is the response to send
 async fn authorize(st: &HttpState, headers: &HeaderMap, query_token: Option<&str>) -> Result<Lease, Response> {
     let token = bearer(headers).or_else(|| query_token.map(str::to_string));
-    let Some(spec) = st.dir.route_token(token.as_deref()).await else {
+    let Some(spec) = st.dir.route_token(token.as_deref()).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))? else {
         return Err(error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
     st.dir.open(&spec).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))

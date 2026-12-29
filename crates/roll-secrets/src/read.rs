@@ -2531,7 +2531,7 @@ impl Secrets {
                 params![env.id, path, key, owner, version],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
             )
-            .map_err(|_| Error::NotFound(format!("no version {version} of {key}")))
+            .map_err(|e| Error::from(e).or_missing(|| format!("no version {version} of {key}")))
         })?;
         // Written while the key was sensitive, or before it was tagged: tagging one keeps its value,
         // so an older version holds it too, whatever became of the key since.

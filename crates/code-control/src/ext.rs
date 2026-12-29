@@ -316,8 +316,8 @@ pub trait Platform: Send + Sync {
     fn set_rules(&self, grant: &str, rules: &serde_json::Value) -> Result<(), String>;
     /// The flow guard's marks on the grant: `untrusted` and `private`, each by what.
     fn mark(&self, grant: &str, untrusted: Option<&str>, private: Option<&str>);
-    /// Its live marks (`untrusted`, `private`).
-    fn marks(&self, grant: &str) -> (Marked, Marked);
+    /// Its live marks (`untrusted`, `private`). An error: they can't be read just now.
+    fn marks(&self, grant: &str) -> Result<(Marked, Marked), String>;
     /// Decide approval `id` as the person `by` (`usr_…`, or `operator`). The approval as roll-access
     /// answers it, or (status, code, message).
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<serde_json::Value, (u16, String, String)>;

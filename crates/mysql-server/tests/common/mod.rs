@@ -559,7 +559,8 @@ tokio::task_local! {
     /// So long this task's clients wait for a packet, if it isn't [`IN_TIME`].
     pub static PATIENCE: Duration;
 }
-const IN_TIME: Duration = Duration::from_secs(20);
+/// (Only so that no test waits for ever: among eighty that compute the last one has its answer after 20 s in a debug build.)
+const IN_TIME: Duration = Duration::from_secs(60);
 
 /// A client by hand.
 pub struct Client<S = TcpStream> {

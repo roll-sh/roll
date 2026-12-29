@@ -11,6 +11,8 @@ import { releaseHref } from "@/components/repo/paths";
 import { ago } from "@/components/ui";
 import type { Change, InboxItem, WorkItem } from "@/lib/code-api";
 import type { ReviewAsk } from "@/lib/home-waiting";
+import type { Whose } from "@/lib/org-scope";
+import { OwnerMark } from "../workspace/owner-mark";
 
 type Subject = { repo: string; title: string; number: number; tag?: string | null };
 const suffix = ({ number, tag }: Pick<Subject, "number" | "tag">) => number ? `#${number}` : ` ${tag ?? ""}`;
@@ -55,7 +57,7 @@ function why({ actor, reason, subject }: InboxItem) {
 /** Keep the same columns across sections. When the panel narrows, the repository moves
  * next to the reason and the time sits above the action menu. */
 function Row({
-  icon: Icon, subject, link, updated, detail, status, item, index, selected, onOpen, children,
+  icon: Icon, subject, link, updated, detail, status, item, index, selected, onOpen, whose, children,
 }: {
   icon: LucideIcon;
   subject: Subject;
@@ -67,6 +69,8 @@ function Row({
   index?: number;
   selected?: boolean;
   onOpen?: () => void;
+  /** Whose repository it is, where the list has several owners'. */
+  whose?: Whose;
   children?: ReactNode;
 }) {
   const date = new Date(updated * 1000);
@@ -93,7 +97,8 @@ function Row({
             {detail && <span className="block truncate">{detail}</span>}
           </span>
           {status && <span className="shrink-0 rounded-[5px] border border-line-2 px-1.5 text-[11px]">{status}</span>}
-          <span className="flex max-w-full font-mono text-[11.5px] text-subtle @2xl:max-w-[35%]" title={subject.repo + suffix(subject)}>
+          <span className="flex max-w-full items-center font-mono text-[11.5px] text-subtle @2xl:max-w-[35%]" title={subject.repo + suffix(subject)}>
+            {whose && <span className="mr-1.5 flex shrink-0"><OwnerMark whose={whose} size={14} /></span>}
             <span className="truncate">{subject.repo}</span>
             <span className="max-w-[65%] shrink-0 truncate whitespace-pre">{suffix(subject)}</span>
           </span>
@@ -112,7 +117,7 @@ function Row({
   );
 }
 
-export function ReviewRow({ ask }: { ask: ReviewAsk }) {
+export function ReviewRow({ ask, whose }: { ask: ReviewAsk; whose?: Whose }) {
   return (
     <Row
       icon={GitPullRequest}
@@ -121,11 +126,12 @@ export function ReviewRow({ ask }: { ask: ReviewAsk }) {
       detail="Review requested"
       status={ask.required ? "Required" : undefined}
       updated={ask.requested_at}
+      whose={whose}
     />
   );
 }
 
-export function WorkRow({ row, kind }: { row: Change | WorkItem; kind: "changes" | "work" }) {
+export function WorkRow({ row, kind, whose }: { row: Change | WorkItem; kind: "changes" | "work"; whose?: Whose }) {
   const draft = "draft" in row && row.draft;
   return (
     <Row
@@ -134,17 +140,19 @@ export function WorkRow({ row, kind }: { row: Change | WorkItem; kind: "changes"
       subject={row}
       status={draft ? "draft" : row.state}
       updated={row.updated_at}
+      whose={whose}
     />
   );
 }
 
 export function NotificationRow({
-  item, index, selected, required, onRead, onMute, onDone,
+  item, index, selected, required, whose, onRead, onMute, onDone,
 }: {
   item: InboxItem;
   index: number;
   selected: boolean;
   required?: boolean;
+  whose?: Whose;
   onRead: () => void;
   onMute: () => void;
   onDone: () => void;
@@ -167,6 +175,7 @@ export function NotificationRow({
       item={item}
       index={index}
       selected={selected}
+      whose={whose}
     >
       <div className="pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 items-center opacity-0 transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 motion-reduce:transition-none @xl:pointer-fine:flex">
         {actions.map(({ key, label, icon: Icon, run, pressed }) => (

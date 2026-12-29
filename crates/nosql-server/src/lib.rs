@@ -25,7 +25,7 @@ pub mod net;
 pub mod node;
 pub mod rest;
 
-pub use directory::{Directory, Lease, Loaded, Metrics, MetricsSnapshot, ServerSettings, Single};
+pub use directory::{Directory, Lease, Loaded, Metrics, MetricsSnapshot, Routed, ServerSettings, Single, Unread};
 pub use fleet::{Fleet, Located, Placement, Residence};
 pub use net::ListenOptions;
 pub use node::{Catalog, Credential, DbSpec, Node, NodeConfig, StaticCatalog};

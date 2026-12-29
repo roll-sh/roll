@@ -33,7 +33,7 @@ export function blockerCopy(b: Blocker): BlockerCopy {
     case "needs_codeowner":
       return { title: "Needs a code owner's approval", detail: b.message, action: "review" };
     case "rules_unread":
-      return { title: "Review rules couldn't be read", detail: b.message, action: null };
+      return { title: "A landing rule couldn't be read", detail: b.message, action: null };
     case "paths_unknown":
       return { title: "Too far from the default branch", detail: b.message, action: null };
     case "changes_requested":
@@ -52,6 +52,8 @@ export function blockerCopy(b: Blocker): BlockerCopy {
       return { title: "Adds a secret's value", detail: b.message, action: null };
     case "secret_unstored":
       return { title: "Adds a credential roll secrets doesn't hold", detail: b.message, action: null };
+    case "secret_unread":
+      return { title: "roll secrets couldn't be asked", detail: b.message, action: null };
     case "strict":
       return { title: "Protected paths: every check must pass first", detail: b.message, action: null };
     default:
