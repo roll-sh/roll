@@ -438,7 +438,7 @@ mod tests {
         others.iter().for_each(|o| o.abort());
         // (Behind the ninety-six who wait it would be 100 ms each time and more.)
         println!("without a turn for {longest:?} at most");
-        assert!(longest.is_ok_and(|l| l < Duration::from_secs(1)), "{longest:?}");
+        assert!(longest.as_ref().is_ok_and(|l| *l < Duration::from_secs(1)), "{longest:?}");
     }
 
     /// A turn goes back whenever its statement waits. Who has had one waits for the next as long as it takes. Who has waited for the
