@@ -381,7 +381,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     - after it, every one is refused at once, while a public URL and base image pulls still
       work.
 
-    It isn't checked against CodeBuild itself yet.
+    On CodeBuild itself it was checked on 2026-12-29: the same addresses are refused there.
   - **The project must have no VPC configuration.** In AWS's own network it can't reach the
     fleet's subnets. In a VPC it could, and ECR's interface endpoints there are private
     addresses, which the lock refuses.
@@ -1106,8 +1106,11 @@ whole. The environment's log
     registry's anonymous token), through a client that refuses private addresses.
   - Fargate can't freeze a task, so there the states are running → stopped (`can_suspend` is
     false, and `settle` does nothing: no CPU boost, the size is the task's). A cold start is a
-    task launch (tens of seconds for a large image; SOCI indexes cut the pull), so services that
-    must answer instantly set `min_instances: 1`. A warm window (a task kept up a few minutes past
+    task launch, so services that must answer instantly set `min_instances: 1`. Measured on
+    2026-12-29 with a small Node app (80 MB image): 21 to 26 s from the request to its answer, of
+    which 4 to 7 s are the task's network interface, 6 to 13 s its machine, 4 s the pull and under
+    1 s the app. So a deploy's health-checked task isn't stopped after the switch, as it is where
+    an instance can be frozen: it serves until `sleep_after`. A warm window (a task kept up a few minutes past
     `suspend_after`, unbilled) isn't built: an idle task stops at `sleep_after`. The fast path on
     the fleet is in `## Next`: Firecracker microVM hosts with snapshot restore (what Fly and
     Lambda SnapStart do), behind the same `Runtime` trait.
@@ -8634,7 +8637,13 @@ else it's a product that's off). With it on:
   dashboard doesn't offer the templates that need one, nor those that need Postgres to people who
   don't have it.
 
-The account's Fargate vCPU quota is shared by every service, check and preview.
+**On since 2026-12-29, for everyone** (`Apps=true`, `AppsTrial=false`). Checked on it that day: an
+uploaded Node app was live in 50 s; `FROM` another service's image is a 403 from ECR; from a running
+app, no node's port and no AWS credentials can be reached; from a build step, neither can the
+metadata and credentials addresses.
+
+The account's Fargate vCPU quota is shared by every service, check and preview (30; 200 was asked
+for on 2026-12-29).
 `AppsServiceVcpus` (`ROLL_APPS_SERVICE_VCPUS`, 4) is the most one service may ask for: `cpu` times
 `max_instances`.
 

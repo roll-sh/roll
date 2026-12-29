@@ -10,6 +10,14 @@
     api.roll.sh (a token with Cache Rules Edit and Cache Purge, or an AWS sign-in for the fleet's);
   - room in the system database for a swap plus one more node: `SystemDbConnections=6` (a stack
     update) or a larger `max_connections` at PlanetScale.
+- **roll apps is on, for everyone** (stack update of 2026-12-29, 17:48 to 17:57 UTC, UPDATE_COMPLETE;
+  the site answered every check meanwhile): the live template with the apps lines alone, so the
+  entry below still holds. Two traps on the way:
+  - `deploy.sh current` named an image whose `fetch-<tag>` had expired: only the stack's own
+    `fetch-<ImageTag>` was kept. The stack would have pointed every check and preview at an image
+    that isn't there. `protect_images` keeps the running tag's too since.
+  - `get-template` through the CLI turns every non-ASCII character into `?`, which then shows as
+    changes. Start from the template as it was uploaded (`s3://roll-cloud-templates-<account>/roll-cloud/`).
 - **The live stack's template is behind main's: don't update from main unknowingly** (read on
   2026-12-28). The update of 2026-12-27 was made from the live template with Postgres added, so what
   main's has had since the middle of December isn't live, and the first update from main's brings all
@@ -235,8 +243,6 @@
   b1d81992d. Now the node list leaves out a task without an instance, and a deploy waits before
   it starts until the service runs as many nodes as it wants (a scale-out finishing first, within
   `ALARM_WAIT`), since a swap holds scaling and counts the nodes until its watch ends (#2268).
-- **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
-  fleet").
 - **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
   minutes, then 16.5 on rolld's link, thin LTO over the whole 1.7M-line binary, then 2.5 exporting
   the image and its cache. Now the `fleet` profile has no LTO, and `deploy.sh build` compiles rolld
