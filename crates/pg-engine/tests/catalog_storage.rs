@@ -375,6 +375,37 @@ fn maintenance_beside_a_drop() {
     }
 }
 
+/// REFRESH MATERIALIZED VIEW is held before it locks the view's index, and another session commits DDL: the lock takes that
+/// catalog in, and the view's query, bound before, counted as bound before its relations were locked (an internal error where
+/// assertions are on).
+#[test]
+fn a_refresh_beside_others_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut b = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    run(&mut b, "CREATE TABLE src (id int);\nCREATE MATERIALIZED VIEW mv AS SELECT id FROM src;\nCREATE UNIQUE INDEX mv_id ON mv (id)");
+    for (n, (sql, mode)) in [("REFRESH MATERIALIZED VIEW mv", "AccessExclusiveLock"), ("REFRESH MATERIALIZED VIEW CONCURRENTLY mv", "RowExclusiveLock")].into_iter().enumerate() {
+        let _one = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        run(&mut b, &format!("INSERT INTO src VALUES ({n})"));
+        pg_engine::engine::hold_for_test(Some(&format!("relation lock mv_id {mode}")));
+        let first = {
+            let engine = engine.clone();
+            std::thread::spawn(move || engine.connect(1, "postgres", "postgres", "t").unwrap().query(sql).map(|_| ()).map_err(|e| format!("{e:?}")))
+        };
+        let waited = std::time::Instant::now();
+        while pg_engine::engine::held_for_test() == 0 && waited.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pg_engine::engine::held_for_test(), 1, "{sql}: held before its lock of the index");
+        run(&mut b, &format!("CREATE TABLE other_{n} (x int)"));
+        pg_engine::engine::hold_for_test(None);
+        first.join().unwrap().unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows(&mut b, "SELECT id FROM mv").len(), n + 1, "{sql}");
+    }
+    drop(b);
+    engine.shutdown();
+}
+
 /// DDL commits racing with the WAL fsynced (`Store::commit_grouped`: each appends under the
 /// commit lock, the next one merges onto its catalog before it is published, and one fsync
 /// covers several): every session's tables, indexes and comments are in the catalog every
