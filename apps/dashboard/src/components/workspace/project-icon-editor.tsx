@@ -1,6 +1,7 @@
 import { ImageUp, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { monogram, seedColor } from "@/lib/agents-identity";
+import { shrink } from "@/lib/shrink-picture";
 import { ICON_IMAGE_MAX, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { ColorPicker } from "../agents/identity";
 import { ProjectIcon } from "./project-icon";
@@ -99,7 +100,7 @@ export function IconEditor({
             e.target.value = "";
             if (!f) return;
             try {
-              set({ kind: "image", url: await shrink(f) });
+              set({ kind: "image", url: await shrink(f, 256, ICON_IMAGE_MAX) });
             } catch (err) {
               setError(err instanceof Error ? err.message : String(err));
             }
@@ -108,24 +109,4 @@ export function IconEditor({
       </div>
     </div>
   );
-}
-
-/** A picture as a square WebP `data:` URL no bigger than the API takes (256px is plenty for an icon). */
-async function shrink(f: File): Promise<string> {
-  if (!/^image\/(png|jpeg|webp)$/.test(f.type)) throw new Error("A PNG, JPEG or WebP picture");
-  const bitmap = await createImageBitmap(f);
-  const side = Math.min(bitmap.width, bitmap.height);
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = Math.min(256, side);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("This browser can't read the picture");
-  // The middle square, scaled down.
-  ctx.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, canvas.width, canvas.height);
-  for (const q of [0.9, 0.75, 0.6]) {
-    const url = canvas.toDataURL("image/webp", q);
-    if (url.startsWith("data:image/webp") && url.length <= ICON_IMAGE_MAX) return url;
-  }
-  const png = canvas.toDataURL("image/png");
-  if (png.length <= ICON_IMAGE_MAX) return png;
-  throw new Error("That picture is too big even made small");
 }

@@ -63,6 +63,7 @@ function Document({ children }: { children: ReactNode }) {
           {children}
           <DesktopControls />
           <Teammate />
+          <Desks />
         </MarkStateProvider>
         <Scripts />
       </body>
@@ -97,6 +98,22 @@ function Teammate() {
   return seen ? (
     <Suspense fallback={null}>
       <TeammateHost />
+    </Suspense>
+  ) : null;
+}
+
+/** The desks' host (components/desks/desk-host.tsx), as the teammate panel's: what a swipe between two draws outlives both their pages. */
+const DeskHost = lazy(() => import("@/components/desks/desk-host").then((m) => ({ default: m.DeskHost })));
+
+function Desks() {
+  const present = useSyncExternalStore(shellPresence.subscribe, shellPresence.get, () => false);
+  const [seen, setSeen] = useState(false);
+  useEffect(() => {
+    if (present) setSeen(true);
+  }, [present]);
+  return seen ? (
+    <Suspense fallback={null}>
+      <DeskHost />
     </Suspense>
   ) : null;
 }

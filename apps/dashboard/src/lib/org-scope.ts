@@ -1,16 +1,15 @@
 /**
- * The app's context (docs/orgs.md): the person's own namespace or one of their orgs. The switcher
- * atop the sidebar picks it, and `/dashboard`'s lists (projects in the sidebar and on Home, repositories
- * on Code) show what's in it. One store for the orgs the person is in, read once and again after
+ * The app's context (docs/orgs.md): the person's own namespace or one of their orgs, for what belongs
+ * to one of them (whose billing shows, where a new project goes). It goes with the desk they're on
+ * (`lib/desks.ts`), which says what the lists show. One store for the orgs the person is in, read once and again after
  * anything changes them (making an org, accepting an invite, leaving).
  *
  * The context is a per-browser convenience (localStorage): it chooses what to show, never what
  * anyone may do, which the API decides on every request.
  */
 
-import { useEffect, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { Repo } from "./code-api";
-import { forgetScope } from "./known";
 import { orgsApi, type Org } from "./orgs-api";
 import type { WorkspaceProject } from "./workspace-api";
 import { placedIn, resourceKey } from "./resource-key";
@@ -72,7 +71,6 @@ export function setScope(scope: Scope) {
   } catch {
     // No storage (a private window): the context lasts until the page closes.
   }
-  forgetScope();
   set({ scope });
 }
 
@@ -98,8 +96,14 @@ const subscribe = (l: () => void) => {
   listeners.add(l);
   return () => listeners.delete(l);
 };
+/** Each time the orgs or the context change (the desks follow: `lib/desks.ts`). */
+export const subscribeOrgs = subscribe;
+
+/** The context of a part that's drawn for another desk than the one they're on (components/desks/ahead.tsx). */
+export const ScopeOf = createContext<Scope | null>(null);
 
 export function useOrgs(): OrgsState {
+  const of = useContext(ScopeOf);
   const s = useSyncExternalStore(subscribe, () => state, () => serverState);
   useEffect(() => {
     if (started) return;
@@ -111,7 +115,7 @@ export function useOrgs(): OrgsState {
     }
     void loadOrgs();
   }, []);
-  return s;
+  return useMemo(() => (of && of !== s.scope ? { ...s, scope: of } : s), [s, of]);
 }
 
 /** The org the context names, if it's one the person is in. */
@@ -140,7 +144,7 @@ export interface Whose {
  * isn't in too, for a project they were invited to), themselves while they're in an org, or
  * another person. `null` for the context's own, which needs no saying.
  */
-export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: Pick<OrgsState, "orgs" | "scope">, me: { id: string; handle: string } | null): Whose | null {
+export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: { orgs: readonly Org[]; scope: Scope | null }, me: { id: string; handle: string } | null): Whose | null {
   const owner = p.owner ?? "";
   if (owner.startsWith("org_")) {
     if (owner === s.scope) return null;
@@ -151,6 +155,14 @@ export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: Pick
   if (!owner || !me) return null;
   if (owner !== me.id) return { kind: "person", name: null, label: "Shared with you" };
   return s.scope === "personal" ? null : { kind: "me", name: me.handle, label: me.handle };
+}
+
+/** The same for a bot, which knows its owner by name. */
+export function whoseBot(owner: string, s: { orgs: readonly Org[]; scope: Scope | null }, me: string | null): Whose | null {
+  const same = (name: string) => name.toLowerCase() === owner.toLowerCase();
+  const org = s.orgs.find((o) => same(o.name));
+  if (org) return org.id === s.scope ? null : { kind: "org", name: org.name, label: org.display_name || org.name };
+  return me && same(me) && s.scope !== "personal" ? { kind: "me", name: me, label: me } : null;
 }
 
 /** Whether a repository is in the context: under the org's name, or anyone's in the person's own. */
@@ -165,8 +177,12 @@ export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org
  * of a person's own, and theirs nothing of an org's.
  */
 export function inContext(all: WorkspaceProject[], inventory: Map<string, ResourceView>, scope: Scope) {
-  const personal = scope === "personal";
-  const projects = all.filter((p) => projectInScope(p, scope));
+  return among(all, inventory, (p) => projectInScope(p, scope), scope === "personal");
+}
+
+/** The same for any of the projects (a desk's); `personal`: with what's the person's own and on no project. */
+export function among(all: WorkspaceProject[], inventory: Map<string, ResourceView>, own: (p: WorkspaceProject) => boolean, personal: boolean) {
+  const projects = all.filter(own);
   const placed = placedIn(all);
   const ours = placedIn(projects);
   const known = new Set(all.map((p) => p.id));

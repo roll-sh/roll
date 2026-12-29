@@ -55,7 +55,15 @@ const ROLE_SELECT = "h-8 w-32";
 const ROLE_HINT: Record<OrgRole, string> = { owner: "everything", admin: "manages", member: "base permissions" };
 const roleOptions = (roles: OrgRole[]) => roles.map((r) => ({ value: r, label: r, hint: ROLE_HINT[r] }));
 
-function Section({ id, title, lead, children }: { id: string; title: string; lead: string; children: React.ReactNode }) {
+/** `brief`: in the organisation's sheet, where the title says enough. */
+function Section({ id, title, lead, brief = false, children }: { id: string; title: string; lead: string; brief?: boolean; children: React.ReactNode }) {
+  if (brief)
+    return (
+      <section aria-label={title}>
+        <h3 className="mb-2.5 text-[13px] font-medium">{title}</h3>
+        {children}
+      </section>
+    );
   return (
     <section id={id} className="scroll-mt-36">
       <h2 className="text-[15px] font-semibold tracking-[-0.02em]">{title}</h2>
@@ -103,7 +111,7 @@ export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => voi
 }
 
 /** Members with their roles: a role changes up to the viewer's own, and nobody past it is touched. */
-export function Members({ org, members, reload }: { org: Org; members: OrgMember[] | null; reload: () => Promise<void> }) {
+export function Members({ org, members, reload, brief }: { org: Org; members: OrgMember[] | null; reload: () => Promise<void>; brief?: boolean }) {
   const session = useSession();
   const me = session.status === "signed_in" ? session.user.id : null;
   const { busy, error, run } = useAction(reload);
@@ -114,7 +122,7 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
   const q = find.trim().toLowerCase().replace(/^@/, "");
   const shown = members && q ? members.filter((m) => m.handle.toLowerCase().includes(q) || (m.email ?? "").toLowerCase().includes(q) || m.role === q) : members;
   return (
-    <Section id="members" title="Members" lead={`Owners and admins manage ${org.name}; members get the base permissions below.`}>
+    <Section brief={brief} id="members" title={brief ? "People" : "Members"} lead={`Owners and admins manage ${org.name}; members get the base permissions below.`}>
       {members !== null && members.length > 8 && (
         <input
           type="search"
@@ -246,7 +254,7 @@ export function LeaveButton({ org, onlyOwner }: { org: Org; onlyOwner: boolean }
 }
 
 /** Inviting by handle or email, and the invites still waiting: resend (a fresh link) or revoke. */
-function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] | null; reload: () => Promise<void> }) {
+export function Invitations({ org, invites, reload, brief }: { org: Org; invites: OrgInvite[] | null; reload: () => Promise<void>; brief?: boolean }) {
   const grantable = grantableOrgRoles(org.role);
   const [who, setWho] = useState("");
   const [role, setRole] = useState<OrgRole>("member");
@@ -260,7 +268,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
     setLink({ to: w, url: made.url, mailed: made.mailed });
   };
   return (
-    <Section id="invites" title="Invitations" lead="Invite someone by their handle or email address. The link works once, for them only, for 7 days.">
+    <Section brief={brief} id="invites" title={brief ? "Invite people" : "Invitations"} lead="Invite someone by their handle or email address. The link works once, for them only, for 7 days.">
       <form
         className="flex flex-wrap items-end gap-2 rounded-xl border border-line bg-panel p-4"
         onSubmit={(e) => {

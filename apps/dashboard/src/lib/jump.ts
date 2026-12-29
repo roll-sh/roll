@@ -48,34 +48,38 @@ export interface Act extends JumpRow {
 export interface BotJump extends JumpRow {
   bot: { owner: string; handle: string; display_name: string; avatar: Avatar; display: DisplayState; state: Bot["state"]; estop: boolean };
 }
-/** A context to switch to (Linear's Switch workspace, Vercel's Switch team): Enter makes it the app's. */
-export interface ScopeJump extends JumpRow {
-  scope: "personal" | `org_${string}`;
+/** A desk to go to (lib/desks.ts). */
+export interface DeskJump extends JumpRow {
+  desk: string;
 }
 /** What the open page or the project offers (lib/opened.ts): one of its places, or something it does. */
 export interface Offered extends JumpRow {
   run: () => void;
 }
-export type Jump = Place | KindJump | Act | BotJump | ScopeJump | Offered;
+export type Jump = Place | KindJump | Act | BotJump | DeskJump | Offered;
 
 /** What's open has its own places and actions, which come before everywhere else. */
 export const offeredJumps = ({ name, offers }: Opened): Offered[] =>
   offers.filter((o) => !o.here).map((o) => ({ id: `here:${name}:${o.id}`, label: o.name, hint: name, also: `${name} ${o.also ?? ""}`, run: o.run }));
 
-/** An organisation's places in ⌘K (its page, settings, members, billing) and switching to it; and back to your own. */
-export function orgJumps(orgs: readonly { id: string; name: string; display_name?: string | null }[], scope: string): Jump[] {
+/** An organisation's places in ⌘K (its page, settings, members, billing). */
+export function orgJumps(orgs: readonly { id: string; name: string; display_name?: string | null }[]): Jump[] {
   const out: Jump[] = [];
   for (const o of orgs) {
     const name = o.display_name || o.name;
-    if (scope !== o.id) out.push({ id: `scope:${o.id}`, label: `Switch to ${name}`, hint: "Organisation", scope: o.id as `org_${string}`, also: `${o.name} org team workspace` });
     out.push({ id: `org:${o.id}`, label: name, hint: "Organisation", href: `/${o.name}`, also: `${o.name} org` });
     out.push({ id: `org-settings:${o.id}`, label: `${name} settings`, hint: "Organisation · Settings", href: `/${o.name}?tab=settings`, also: `${o.name} org` });
     out.push({ id: `org-members:${o.id}`, label: `${name} members`, hint: "Organisation · Members", href: `/${o.name}?tab=settings#members`, also: `${o.name} org people invite` });
     out.push({ id: `org-billing:${o.id}`, label: `${name} billing`, hint: "Organisation · Billing", href: `/dashboard/orgs/${encodeURIComponent(o.name)}/billing`, also: `${o.name} org plan spend` });
   }
-  if (scope !== "personal" && orgs.length) out.unshift({ id: "scope:personal", label: "Switch to your own", hint: "Personal", scope: "personal", also: "personal me switch workspace" });
   return out;
 }
+
+/** The other desks in ⌘K, and making one. */
+export const deskJumps = (desks: readonly { id: string; name: string }[], current: string): Jump[] => [
+  ...desks.filter((d) => d.id !== current).map((d) => ({ id: `desk:${d.id}`, label: `Switch to ${d.name}`, hint: "Space", desk: d.id, also: `${d.name} space desk switch workspace organisation team` })),
+  { id: "page:/dashboard/spaces/new", label: "New space", hint: "Spaces", href: "/dashboard/spaces/new", also: "desk workspace environment temporary make" },
+];
 
 /** The bots the viewer can ask, as ⌘K rows; with the bots' own pages ("New bot", "Needs you (2)"). */
 export function botJumps(bots: BotJump["bot"][], waiting: number): Jump[] {

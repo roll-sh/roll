@@ -41,7 +41,7 @@ function useAvailability(key: string, valid: boolean, invalidMessage: string, ch
 
 /** Owner names share one global namespace with roll's own routes. */
 export function useOwnerName(name: string) {
-  return useAvailability(name, validOwnerName(name), "a–z, 0–9 and single hyphens, up to 39", async () => {
+  return useAvailability(name, validOwnerName(name), "only a–z, 0–9 and single hyphens, up to 39", async () => {
     const r = await codeApi.checkName(name);
     if (r.available) return { state: "available", message: null };
     const state = r.reason ?? "taken";
@@ -57,7 +57,7 @@ export function useRepoName(owner: string, name: string) {
   return useAvailability(
     owner ? `${owner}/${name}` : "",
     !!name && validRepoName(name),
-    "letters, digits, ., - and _ (not ending in .git)",
+    "only letters, digits, ., - and _ (not ending in .git)",
     async () => {
       try {
         const r = await codeApi.repo(`${owner}/${name}`);
@@ -90,8 +90,7 @@ export function NameHint({ status, available = "available" }: { status: NameStat
   return (
     <span className="flex h-4 items-center gap-1 text-[11px] text-danger">
       <X className="size-3.5" />
-      <span className="font-medium">{state}</span>
-      {message && <span className="truncate text-muted">— {message}</span>}
+      <span className="truncate">{message ?? state}</span>
     </span>
   );
 }

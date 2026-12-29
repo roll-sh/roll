@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { findJumps, jumpTargets, orgJumps } from "./jump";
+import { deskJumps, findJumps, jumpTargets, orgJumps } from "./jump";
 import type { WorkspaceProject } from "./workspace-api";
 import type { ResourceView } from "./workspace-resources";
 
@@ -100,14 +100,10 @@ it("⌘K has no page of what this rolld doesn't run, and none about apps for a p
   expect(paths(project, everything)).toEqual(["", "?card=secrets", "/previews", "/members", "?place=settings"]);
 });
 
-/** ⌘K reaches an organisation (Linear's Switch workspace): its page, settings, members and billing
- *  by name, a switch to it, and back to your own from inside it. */
-it("finds an organisation's places and switches context", () => {
-  const orgs = [{ id: "org_1", name: "acme", display_name: "Acme" }];
-  const mine = orgJumps(orgs, "personal");
-  expect(findJumps(mine, "acme").map((j) => j.label)).toEqual(["Acme", "Acme settings", "Acme members", "Acme billing", "Switch to Acme"]);
-  expect(findJumps(mine, "switch")[0]).toMatchObject({ scope: "org_1" });
-  const inside = orgJumps(orgs, "org_1");
-  expect(inside.some((j) => j.label === "Switch to Acme")).toBe(false);
-  expect(findJumps(inside, "switch")[0]).toMatchObject({ label: "Switch to your own", scope: "personal" });
+/** ⌘K reaches an organisation's page, settings, members and billing by name, and the other desks. */
+it("finds an organisation's places and the desks to go to", () => {
+  const jumps = [...orgJumps([{ id: "org_1", name: "acme", display_name: "Acme" }]), ...deskJumps([{ id: "personal", name: "Personal" }, { id: "org_1", name: "Acme" }, { id: "dsk_1", name: "Launch week" }], "personal")];
+  expect(findJumps(jumps, "acme").map((j) => j.label)).toEqual(["Acme", "Acme settings", "Acme members", "Acme billing", "Switch to Acme"]);
+  expect(findJumps(jumps, "launch")[0]).toMatchObject({ label: "Switch to Launch week", desk: "dsk_1" });
+  expect(jumps.some((j) => j.label === "Switch to Personal")).toBe(false);
 });

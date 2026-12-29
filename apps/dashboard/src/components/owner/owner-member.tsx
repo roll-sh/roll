@@ -176,7 +176,7 @@ function Profile({ owner, org }: { owner: Owner; org: Org | null }) {
           e.preventDefault();
           void run("profile", async () => {
             await codeApi.updateOwner(owner.name, form);
-            // The org's own name for itself (menus, the switcher) follows the page's.
+            // The org's own name for itself (menus, its desk) follows the page's.
             if (org && form.display_name.trim() && form.display_name !== org.display_name) await orgsApi.update(org.id, { display_name: form.display_name.trim() });
           });
         }}

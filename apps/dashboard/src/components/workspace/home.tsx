@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
 import { type Attention, changePills, firstOf, headline, KIND_ORDER, nextSteps, urgentFirst } from "@/lib/home-overview";
@@ -8,19 +8,23 @@ import type { ProjectFindings } from "@roll/secrets/types";
 import { toFix } from "@/lib/secrets-health";
 import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { useInPlace, useLinesPlace } from "@/lib/kept-place";
-import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
+import { onDesk, projectsWith, useDesk } from "@/lib/desks";
+import { useAgentsOwner, useHere } from "@/lib/on-space";
+import { useOrgs } from "@/lib/org-scope";
 import { productName } from "@/lib/access-approvals";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
 import { useContextBilling } from "@/lib/billing-summary";
 import { useWaiting } from "../access/use-waiting";
 import { askHref } from "../access/waiting";
 import { AppShell } from "../app-shell";
+import { Showing } from "../desks/showing";
 import { onDemand } from "../on-demand";
 import { cardHref } from "../resource/address";
 import { fixPills, useFindings, useToFix } from "./to-fix";
 import { LoadFailed } from "../loading";
 import { threadsOf, useAgentsSaid } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
+import { HomeWhose } from "./home-whose";
 import { Later, NextSteps, NOTES, NotesPlace, NumbersComing, StepsLine } from "./home-parts";
 import { openNewProject } from "./new-project-open";
 import { resetAt } from "@/lib/secrets-issues";
@@ -54,12 +58,17 @@ function useAskLine(waits: boolean) {
 /**
  * `/dashboard`: what wants the viewer, then how things are going: what was spent and what the agents
  * did a day at a time, beside the month's plan and the models, then each bot's days, what each project runs and
- * costs, and the resources by product. In the person's own view it's everything they reach, in an
- * org's the org's. It's to read: bots, projects and agents are opened in the sidebar. A panel with
+ * costs, and the resources by product, of what's on the desk (docs/desks.md). It's to read: bots, projects and agents are opened in the sidebar. A panel with
  * nothing in it isn't there. The page lays itself out by its own width, which a bot's panel beside
  * it narrows.
  */
-export function Home() {
+export const Home = () => (
+  <Showing page="home">
+    <Overview />
+  </Showing>
+);
+
+function Overview() {
   // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
   // address the provider's return couldn't carry: back to it, which takes the address as it opens.
   useEffect(() => {
@@ -68,46 +77,61 @@ export function Home() {
   }, []);
   const ws = useWorkspace();
   const orgs = useOrgs();
-  const personal = orgs.scope === "personal";
-  // The switcher's context (lib/org-scope.ts): an org's Home reads the org's alone. What a person
-  // pays for is still their own projects', not their orgs'.
-  const context = inContext(ws.projects, ws.inventory, orgs.scope);
-  const listed = useProjectList().projects.filter((r) => personal || projectInScope(r.project, orgs.scope));
+  // The desk's own (lib/desks.ts): nothing here is about what isn't on it.
+  const desk = useDesk();
+  const personal = desk.all.includes("personal");
+  const context = useMemo(() => onDesk(desk, ws.projects, ws.inventory, { orgs: orgs.orgs, status: orgs.status }), [desk, ws.projects, ws.inventory, orgs.orgs, orgs.status]);
+  const listed = useProjectList().projects;
   const projects = listed.map((r) => r.project);
-  const inventory = personal ? ws.inventory : context.inventory;
+  const { inventory } = context;
+  // What was spent on the desk's projects, and on no project by who's on it.
+  const spending = useMemo(() => {
+    const known = new Set(ws.projects.map((p) => p.id));
+    const here = new Set(context.projects.map((p) => p.id));
+    const mine = (account: string) => (account.startsWith("org_") ? (desk.all as string[]).includes(account) : personal);
+    return { ...ws, inventory, days: ws.days && { ...ws.days, rows: ws.days.rows.filter((r) => (r.project && known.has(r.project) ? here.has(r.project) : mine(r.account))) } };
+  }, [ws, context, inventory, desk, personal]);
   const billing = useContextBilling();
   const { data: agents, said: agentsSaid } = useAgentsSaid();
   const viewer = useViewer();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
-  const org = personal ? null : (orgs.orgs.find((o) => o.id === orgs.scope)?.name ?? null);
-  // Everyone whose agents and spend count here: the org, or the viewer and every org they're in.
-  const owners = personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [];
-  const numbers = useNumbers(owners, me);
+  // Everyone all of whose agents count here: the viewer and the orgs the desk holds everything of.
+  const owners = orgs.status === "loading" ? [] : [...(me && personal ? [me] : []), ...orgs.orgs.filter((o) => (desk.all as string[]).includes(o.id)).map((o) => o.name)];
+  const asked = useNumbers(owners, me);
+  // Single projects and bots only: whose they are has more agents than theirs.
+  const numbers = !owners.length && orgs.status !== "loading" && me ? { ...asked, value: null } : asked;
   /** An open daemon has no one whose agents ran. */
   const nobody = !owners.length && orgs.status !== "loading" && viewer.status !== "checking";
   const models = numbers.value ? numbers.value.models : numbers.error ? null : numbers.value === null || nobody ? [] : undefined;
-  const money = useMoney({ ws, projects, scope: orgs.scope, account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
+  const money = useMoney({ ws: spending, projects, scope: desk.all.length === 1 && !desk.projects.length ? desk.all[0] : "personal", account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
   const roster = useRoster();
-  const bots = useBotDays(personal ? roster.bots : roster.bots.filter((r) => r.bot.owner === org), roster.read, orgs.scope);
+  const bots = useBotDays(roster.bots, roster.read, desk.id);
   const known = ws.status === "ready";
   /** The products in these projects that haven't answered yet, and those that couldn't be read: nothing here speaks for them. */
   const silent = (late: boolean) => (known ? [...new Set(KIND_ORDER.flatMap((k) => (ws.unread?.has(k) && !!ws.coming?.has(k) === late && projects.some((p) => p.resources.some((r) => r.kind === k)) ? [productName(KIND_PRODUCT[k])] : [])))] : []);
   const [late, lost] = [silent(true), silent(false)];
+  const here = useHere();
+  const { owner: agentsOf } = useAgentsOwner();
   const needs = useNeedsYou();
   const told = useNeedsSaid();
   const reviews = useReviews();
   const { invites, said: invitesSaid } = useInviteAsks();
-  // The same ones the top bar's button counts, so its number is a part of the headline's.
-  const { requests: asks, said: asksSaid } = useWaiting();
+  // The same ones the top bar's button counts, but those about a project that's only on another desk (its mark has a dot).
+  const { requests, said: asksSaid } = useWaiting();
+  const asks = requests.filter((a) => {
+    const about = projectsWith(a.resource, ws.projects);
+    return !about.length || about.some((p) => context.shows(p.id));
+  });
   const line = useAskLine(asks.length > 0);
   const found = useFindings(0);
-  const secrets = secretsToFix(found.value ?? [], (project) => personal || context.shows(project));
+  const secrets = secretsToFix(found.value ?? [], context.shows);
   // The same ones a project's header and its row in the sidebar count.
   const fixes = useToFix();
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   // What's broken, then what waits for a yes, then the rest, and what's broken where they only look after all of it: a stable sort keeps each project's order.
   const wants = useInPlace(
+    desk.id,
     !known
       ? []
       : [
@@ -117,7 +141,7 @@ export function Home() {
           ...changePills(projects, inventory),
           ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
           ...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)),
-          ...reviewPills(reviews.value ?? []),
+          ...reviewPills((reviews.value ?? []).filter((a) => here.repo(a.repo))),
           ...invitePills(invites),
         ].sort(urgentFirst),
   );
@@ -134,31 +158,32 @@ export function Home() {
   // Said once, it isn't taken back while something is heard anew.
   const [sure, setSure] = useState<string>();
   const all = whole || reads.every(([, said]) => said === "here");
-  if (known && !whole && all && sure !== orgs.scope) setSure(orgs.scope);
-  const checking = sure !== orgs.scope && reads.some(([, said]) => said === "coming");
+  if (known && !whole && all && sure !== desk.id) setSure(desk.id);
+  const checking = sure !== desk.id && reads.some(([, said]) => said === "coming");
   // Only looking at somebody's project is no start of their own, and what's broken there is nothing they can mend.
   const theirs = projects.filter((p) => p.role !== "viewer");
   const theirWants = wants.filter((w) => !w.watched);
   const needed = theirWants.length > 0;
-  const lines = useLinesPlace<HTMLUListElement>(`${orgs.scope}/wants`, wants.map((w) => w.text).join("\n"), known && !ws.coming && (all || sure === orgs.scope), fresh ? 0 : NOTES);
+  const lines = useLinesPlace<HTMLUListElement>(`${desk.id}/wants`, wants.map((w) => w.text).join("\n"), known && !ws.coming && (all || sure === desk.id), fresh ? 0 : NOTES);
   const counted = needed ? theirWants : wants;
-  const steps = nextSteps(projects, inventory, worked || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
+  const steps = nextSteps(projects, inventory, worked || (!owners.length && !!me && !desk.all.length) || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
   const [code, ran] = [steps.some((s) => s.key === "repo" && s.done) || !(ws.coming?.has("repo") || ws.coming?.has("service")), numbers.value !== undefined || fresh || worked || nobody];
   const done = known && code && ran ? steps.every((s) => s.done) : undefined;
-  const setUp = useSetUp(orgs.scope, done);
+  const setUp = useSetUp(desk.id, done);
   // An empty project is where the next thing goes.
   const emptiest = theirs.find((p) => !p.resources.length) ?? theirs[0];
   const act = {
     project: { label: "New project", run: openNewProject },
     repo: emptiest ? { label: `Add it to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=${ws.kinds.has("service") ? "service" : "repo"}` } : { label: "New project", run: openNewProject },
-    agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
+    agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }, agentsOf) },
   };
 
   return (
     <AppShell wide crumb={<HomeCrumb />} crumbOnPhone={orgs.scope === "personal"} actions={<HomeActions connected={!known || !projects.length || steps.some((s) => s.key === "agent" && s.done)} />}>
       <div className="@container flex flex-col gap-7">
         <div>
+          <HomeWhose />
           <h1 className="mt-2 min-h-[35px] text-[28px] leading-tight font-semibold tracking-[-0.045em] text-balance">
             {!known ? (
               <span className="sr-only">Home</span>
@@ -171,7 +196,7 @@ export function Home() {
           </h1>
           {/* As high as the last time until everything has answered, so nothing under it moves when it has. */}
           <ul ref={lines} suppressHydrationWarning className="flex flex-wrap content-start gap-2 not-empty:pt-7 not-empty:pb-1">
-            <Wants all={first} />
+            <Wants all={first} agentsOf={agentsOf} />
             {rest.length > 0 && (
               <li className="arrive">
                 <button type="button" aria-expanded={open} aria-controls="home-rest" onClick={() => setOpen(!open)} className={`${PILL} border-line-2 text-muted hover:text-fg`}>
@@ -184,20 +209,20 @@ export function Home() {
           {/* A list of its own: how high it is says nothing of the next visit, which starts without it. */}
           {open && rest.length > 0 && (
             <ul id="home-rest" className="flex flex-wrap gap-2 py-1">
-              <Wants all={rest} />
+              <Wants all={rest} agentsOf={agentsOf} />
             </ul>
           )}
         </div>
 
         {/* An open daemon has nobody whose numbers these would be. */}
-        {(me || org || viewer.status === "checking") && (
-          <Suspense fallback={!fresh && <NumbersComing scope={orgs.scope} />}>
-            <NumbersPanel numbers={numbers} money={money} known={known} fresh={fresh} scope={orgs.scope} />
+        {(me || viewer.status === "checking") && (
+          <Suspense fallback={!fresh && <NumbersComing scope={desk.id} />}>
+            <NumbersPanel numbers={numbers} money={money} known={known} fresh={fresh} scope={desk.id} />
           </Suspense>
         )}
 
         {known && !whole && (
-          <StepsLine key={orgs.scope} part={`${orgs.scope}/steps`} over={setUp} waits={done === undefined} sure={steps.some((s) => !s.done && { project: true, repo: code, agent: ran }[s.key])} lost={code && !!numbers.error && numbers.value === undefined} steps={steps} act={act} />
+          <StepsLine key={desk.id} part={`${desk.id}/steps`} over={setUp} waits={done === undefined} sure={steps.some((s) => !s.done && { project: true, repo: code, agent: ran }[s.key])} lost={code && !!numbers.error && numbers.value === undefined} steps={steps} act={act} />
         )}
 
         {ws.status === "error" && <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />}
@@ -206,20 +231,20 @@ export function Home() {
           <div data-read={(money.lost || money.value !== undefined) && (numbers.value !== undefined || numbers.error) && billing.status !== "loading" ? "" : undefined} className="grid gap-x-14 gap-y-10 border-t border-line pt-7 empty:hidden @4xl:grid-cols-[minmax(0,1fr)_minmax(0,340px)] @4xl:data-read:has-[>:last-child:empty]:grid-cols-1">
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:@container @4xl:flex">
               {whole && done === false && !setUp && <NextSteps steps={steps} act={act} whole />}
-              {known && <ProjectsPanel key={orgs.scope} listed={listed} needs={needs} ws={ws} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} expects={money.expects} scope={orgs.scope} />}
+              {known && <ProjectsPanel key={desk.id} listed={listed} needs={needs} ws={ws} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} expects={money.expects} scope={desk.id} />}
               {ws.status !== "loading" && (
-                <Later key={`bots ${orgs.scope}`} part={`${orgs.scope}/bots`} title="Your bots" n={bots && bots.length} row="h-13 border-t border-line">
+                <Later key={`bots ${desk.id}`} part={`${desk.id}/bots`} title="Your bots" n={bots && bots.length} row="h-13 border-t border-line">
                   <BotsPanel bots={bots ?? []} />
                 </Later>
               )}
-              {known && <FleetPanel key={`all ${orgs.scope}`} ws={ws} projects={projects} inventory={inventory} branches={ws.coming ? 0 : context.branches} scope={orgs.scope} />}
-              {known && <LoosePanel key={`loose ${orgs.scope}`} loose={context.loose} coming={!!ws.coming} scope={orgs.scope} />}
+              {known && <FleetPanel key={`all ${desk.id}`} ws={ws} projects={projects} inventory={inventory} branches={ws.coming ? 0 : context.branches} scope={desk.id} />}
+              {known && <LoosePanel key={`loose ${desk.id}`} loose={context.loose} coming={!!ws.coming} scope={desk.id} />}
             </div>
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:flex">
               {/* With the projects, which stand above it where there's one column. */}
-              {known && <MonthPanel key={orgs.scope} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} again={money.again} expects={money.expects} asked={ws.days !== undefined} billing={billing} scope={orgs.scope} bills={billable(projects)} closed={ws.refused} />}
+              {known && <MonthPanel key={desk.id} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} again={money.again} expects={money.expects} asked={ws.days !== undefined} billing={billing} scope={desk.id} bills={billable(projects)} closed={ws.refused} />}
               {ws.status !== "loading" && (
-                <Later key={`models ${orgs.scope}`} part={`${orgs.scope}/models`} title="Models" n={models && Math.min(models.length, MODELS)} row="h-[31px] pb-3">
+                <Later key={`models ${desk.id}`} part={`${desk.id}/models`} title="Models" n={models && Math.min(models.length, MODELS)} row="h-[31px] pb-3">
                   <ModelsPanel models={models ?? []} />
                 </Later>
               )}
@@ -231,7 +256,7 @@ export function Home() {
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
       <Suspense>{secrets.length > 0 && <SecretsToFix projects={secrets} to={putRight} />}</Suspense>
       <Suspense>
-        <RecentlyDeleted scope={orgs.scope} />
+        <RecentlyDeleted desk={desk} />
       </Suspense>
     </AppShell>
   );
@@ -267,11 +292,11 @@ const TONE = { danger: ["border-danger/35 text-danger", "bg-danger"], accent: ["
 const PILL = "flex min-h-8 items-center gap-2 rounded-[16px] border px-3.5 py-1 text-[13px] leading-[18px] wrap-anywhere transition-colors duration-150 hover:bg-fg/[0.04]";
 
 /** What needs somebody, a line each, straight to where it's done. */
-const Wants = ({ all }: { all: readonly Attention[] }) =>
+const Wants = ({ all, agentsOf }: { all: readonly Attention[]; agentsOf?: string }) =>
   all.map((w) => (
     <li key={w.key} className="arrive min-w-0">
       {w.key === AGENTS ? (
-        <button type="button" onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} ${TONE.accent[0]}`}>
+        <button type="button" onClick={() => showAgents({ kind: "canvas" }, agentsOf)} className={`${PILL} ${TONE.accent[0]}`}>
           <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
           {w.text}
         </button>

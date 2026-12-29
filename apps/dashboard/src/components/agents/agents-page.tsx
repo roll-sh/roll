@@ -65,6 +65,8 @@ import { pageTitle, PlaceBar, placeOf, up, usePlace } from "./space-place";
 import { SidebarToggle, ThreadsSidebar, useSidebarOpen } from "./threads-sidebar";
 import { whereWords } from "./where";
 import { AgentsContext, useAgents, useAgentsSnapshot, useHold, useMarkDriver, type AgentsCtx } from "./use-agents";
+import { useSession } from "@/lib/accounts-session";
+import { Here } from "../desks/here";
 import { useAgentsConnection } from "./use-connection";
 import { apiHost, STUCK_MS } from "@/lib/agents-load";
 import { ADD_MACHINE_EVENT } from "./settings-ui";
@@ -117,17 +119,22 @@ export function usePhone(): boolean {
 export function AgentsPage({
   demo = false,
   owner,
+  wait = false,
   focus,
   integrations,
   standalone = false,
 }: {
   demo?: boolean;
   owner?: string;
+  /** It isn't known yet whose the space's are. */
+  wait?: boolean;
   focus?: string;
   integrations?: IntegrationsLink | null;
   standalone?: boolean;
 }) {
-  const { client, services, error, need, admin, retry } = useAgentsConnection({ owner, demo });
+  const { client, services, error, need, admin, retry } = useAgentsConnection({ owner, demo, wait });
+  const session = useSession();
+  const all = admin || (!!owner && session.status === "signed_in" && !!session.user.admin);
   useLayoutEffect(() => {
     if (!integrations) return;
     openIntegrations(integrations);
@@ -140,7 +147,7 @@ export function AgentsPage({
   return (
     <div className={`relative isolate ${standalone ? "h-dvh" : "h-full"} bg-bg text-fg`} data-agents data-desktop={mac ? "agents-mac" : undefined}>
       {client && services ? (
-        <AgentsSurface client={client} services={services} demo={demo} admin={admin} chrome={standalone ? "window" : "dashboard"} onClose={standalone ? undefined : hideAgents} focus={focus} />
+        <AgentsSurface client={client} services={services} demo={demo} admin={all} chrome={standalone ? "window" : "dashboard"} onClose={standalone ? undefined : hideAgents} focus={focus} />
       ) : (
         <>
           {!standalone && (
@@ -684,9 +691,9 @@ export function AgentsSurface({
               {!dashboard && <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />}
               {!dashboard && <WindowHome />}
               <h2 className="min-w-0 truncate text-[14px] font-[590] tracking-[-0.02em]">{page.kind === "canvas" && !dashboard ? SPACE : pageTitle(page, data)}</h2>
-              {admin && (
+              {!demo && (
                 <span data-nodrag>
-                  <OwnerSwitcher owner={client.owner} className="w-36 @max-[1010px]/agents-header:w-auto" />
+                  <OwnerSwitcher owner={client.owner} admin={admin} className="w-36 @max-[1010px]/agents-header:w-auto" />
                 </span>
               )}
             </span>
@@ -759,6 +766,7 @@ export function AgentsSurface({
             >
               {quiet && (
                 <header className="@container/agents-header relative z-10 flex min-h-[43px] shrink-0 items-start border-b border-line" data-drag-region data-titlebar>
+                  {!demo && <span className="flex h-[43px] shrink-0 items-center gap-2 pl-4 max-sm:hidden" data-nodrag><Here /></span>}
                   <div ref={setBar} className="flex min-w-0 flex-1" />
                   <span className="flex h-[43px] shrink-0 items-center gap-0.5 pr-2 pl-1 text-muted" data-nodrag>
                     {snap.conn !== "live" && (
@@ -767,7 +775,7 @@ export function AgentsSurface({
                         <span className="truncate">{status[1]}</span>
                       </span>
                     )}
-                    {admin && <OwnerSwitcher owner={client.owner} className="mr-1 w-36 @max-[1010px]/agents-header:w-auto" />}
+                    {!demo && <OwnerSwitcher owner={client.owner} admin={admin} className="mr-1 w-36 @max-[1010px]/agents-header:w-auto" />}
                     <IconButton label="Command palette" title="Search, run an action, or say what to do (⌘K)" onClick={() => openPalette()}>
                       <Search className="size-4" strokeWidth={1.75} />
                     </IconButton>

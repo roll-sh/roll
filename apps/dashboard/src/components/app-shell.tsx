@@ -1,10 +1,10 @@
 import { LucideProvider, Menu } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { useModal } from "./use-modal";
-import { CloseShellMenu, InShell, ShellMenu } from "./shell-context";
+import { CloseShellMenu, InShell, Pictured, ShellMenu } from "./shell-context";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./nav-progress";
@@ -19,7 +19,11 @@ import { ROLL_API } from "@/lib/roll-api";
 import { ConfirmHost } from "./confirm-dialog";
 import { useFocusRescue } from "./agents/focus-rescue";
 import { NoticeHost } from "./notice-host";
+import { OrgSheetHost } from "./orgs/org-sheet-open";
 import { NewProjectHost } from "./workspace/new-project-open";
+import { Here } from "./desks/here";
+import { WholeSpace } from "./desks/showing";
+import { DesksOverviewHost } from "./desks/overview-open";
 import { NewBotHost } from "./bots/new-bot-open";
 import { PaletteHost } from "./palette";
 import { Sidebar } from "./workspace/sidebar";
@@ -27,24 +31,17 @@ import { Sidebar } from "./workspace/sidebar";
 /**
  * Every dashboard page's frame, Linear's inverted L on the agents surface's ladder
  * (docs/code/agents-design.md): the sidebar (projects, the month's spend) flush on the base, the
- * page an inset panel with its top bar (the crumb, the page's buttons, the agents, sign-in), and
+ * page an inset panel with its top bar (the space they're in, the crumb, the page's buttons, the agents, sign-in), and
  * the ⌘K "Ask roll" palette (palette.tsx). `bleed` gives the page the whole panel under the top bar (the
  * project canvas) instead of the centred column; `wide` gives the column the room a page of
  * side-by-side panels needs (Home); `full` gives it the panel's whole width, gutters kept
  * (repositories: file lists, READMEs and diffs read better with the room).
  */
-export function AppShell({
-  crumb,
-  actions,
-  bleed = false,
-  ownHeader = false,
-  wide = false,
-  full = false,
-  crumbOnPhone = false,
-  flush = false,
-  sidebar = <Sidebar />,
-  children,
-}: {
+export function AppShell(props: Shell) {
+  return useContext(Pictured) ? <Panel {...props} menu={null} /> : <Frame {...props} />;
+}
+
+interface Shell {
   crumb: ReactNode;
   actions?: ReactNode;
   bleed?: boolean;
@@ -59,7 +56,10 @@ export function AppShell({
   /** The sidebar with the places of what's opened in it (resource/side.tsx). */
   sidebar?: ReactNode;
   children: ReactNode;
-}) {
+}
+
+function Frame({ sidebar = <Sidebar />, ...page }: Shell) {
+  const { bleed } = page;
   // A row deleted from the keyboard (its Remove asked first, then the row went): focus goes to its
   // neighbour, never to the page's body (the agents page's rule, for every page).
   const content = useRef<HTMLDivElement>(null);
@@ -70,9 +70,6 @@ export function AppShell({
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
   const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   useEffect(() => rememberPlace(place), [place]);
-  // The page's column: its top bar and its content share it.
-  const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
-
   useEffect(() => setDrawer(false), [pathname]);
   // The teammate panel docks beside the page (components/bots/teammate-host.tsx, at the document's
   // root so pages come and go under it): the frame makes room for it from 1400 px
@@ -104,62 +101,11 @@ export function AppShell({
           Skip to content
         </a>
         <aside data-shell-sidebar className="sticky top-0 hidden h-svh w-60 shrink-0 md:block print:hidden">
-          {sidebar}
+          <WholeSpace>{sidebar}</WholeSpace>
         </aside>
 
         <div className={`flex min-w-0 flex-1 flex-col md:py-2 md:pr-2 desktop:h-svh sidebar-hidden:pl-2 ${bleed ? "h-svh" : ""}`}>
-          <div
-            ref={content}
-            // In the desktop app the page scrolls in its panel: the window's frame never moves.
-            data-scroll-restoration-id="page"
-            className={`relative flex min-w-0 flex-1 flex-col bg-canvas md:rounded-xl md:border md:border-line-2 md:inset-shadow-highlight ${
-              bleed ? "overflow-hidden" : "desktop:overflow-y-auto"
-            }`}
-          >
-            <AgentsControl pill={false} />
-            {!ownHeader && (
-              <header data-titlebar className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl print:hidden">
-                {/* The bar's contents sit on the page's own column (the same width and gutters as
-                    `main` below), so the crumb starts where the content starts and the buttons end
-                    where it ends; a page that bleeds has the whole bar. */}
-                <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
-                  {menu}
-                  <span className={crumbOnPhone ? "md:hidden max-sm:hidden" : "md:hidden"}>
-                    <MarkLogo size={15} />
-                  </span>
-                  <span className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${crumbOnPhone ? "" : "max-sm:hidden"}`}>{crumb}</span>
-                  <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
-                    {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
-                    {actions}
-                  </span>
-                  <WaitingApprovals />
-                </div>
-                <NavProgress />
-              </header>
-            )}
-            <SecondFactorNotice />
-            {!ownHeader && <UnreachableNotice />}
-
-            {bleed ? (
-              <main id="main" tabIndex={-1} className="relative min-h-0 flex-1 outline-none">
-                <ShellMenu.Provider value={menu}>
-                  <CloseShellMenu.Provider value={closeDrawer}>
-                    <ContentBoundary>{children}</ContentBoundary>
-                  </CloseShellMenu.Provider>
-                </ShellMenu.Provider>
-              </main>
-            ) : flush ? (
-              <div id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
-                <ShellMenu.Provider value={menu}>
-                  <ContentBoundary>{children}</ContentBoundary>
-                </ShellMenu.Provider>
-              </div>
-            ) : (
-              <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 print:pb-0 ${column}`}>
-                <ContentBoundary>{children}</ContentBoundary>
-              </main>
-            )}
-          </div>
+          <Panel {...page} ref={content} menu={menu} closeMenu={closeDrawer} />
         </div>
         {/* Room for the docked teammate panel: it grows with the panel's slide (the same 260 ms), so the page narrows in step. */}
         <div
@@ -168,20 +114,87 @@ export function AppShell({
           style={{ width: docked ? ROOM : 0 }}
         />
 
-        {drawer && <PhoneNav onClose={() => setDrawer(false)}>{sidebar}</PhoneNav>}
+        {drawer && <PhoneNav onClose={() => setDrawer(false)}><WholeSpace>{sidebar}</WholeSpace></PhoneNav>}
 
+        <WholeSpace>
         <NewProjectHost />
         <NewBotHost />
+        <DesksOverviewHost />
+        <OrgSheetHost />
         <ConfirmHost />
         <NoticeHost />
         <ReauthDialog />
         <GoKeys />
 
         <PaletteHost />
+        </WholeSpace>
       </div>
       </PanelLinks.Provider>
     </LucideProvider>
     </InShell.Provider>
+  );
+}
+
+/** The page itself, in its panel: the top bar and what's under it. */
+function Panel({ ref, crumb, actions, bleed = false, ownHeader = false, wide = false, full = false, crumbOnPhone = false, flush = false, menu, closeMenu = () => {}, children }: Shell & { ref?: Ref<HTMLDivElement>; menu: ReactNode; closeMenu?: () => void }) {
+  const pictured = useContext(Pictured) !== null;
+  // The page's column: its top bar and its content share it.
+  const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
+  return (
+    <div
+      ref={ref}
+      // In the desktop app the page scrolls in its panel: the window's frame never moves.
+      data-scroll-restoration-id={pictured ? undefined : "page"}
+      data-pictured={pictured || undefined}
+      className={`relative flex min-w-0 flex-1 flex-col bg-canvas md:rounded-xl md:border md:border-line-2 md:inset-shadow-highlight ${
+        bleed ? "overflow-hidden" : "desktop:overflow-y-auto"
+      }`}
+    >
+      {!pictured && <AgentsControl pill={false} />}
+      {!ownHeader && (
+        <header data-titlebar className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl print:hidden">
+          {/* The bar's contents sit on the page's own column (the same width and gutters as
+              `main` below), so the crumb starts where the content starts and the buttons end
+              where it ends; a page that bleeds has the whole bar. */}
+          <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
+            {menu}
+            <span className={crumbOnPhone ? "md:hidden max-sm:hidden" : "md:hidden"}>
+              <MarkLogo size={15} />
+            </span>
+            <Here tight={crumbOnPhone} />
+            <span className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${crumbOnPhone ? "" : "max-sm:hidden"}`}>{crumb}</span>
+            <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
+              {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
+              {actions}
+            </span>
+            <WaitingApprovals />
+          </div>
+          <NavProgress />
+        </header>
+      )}
+      <SecondFactorNotice />
+      {!ownHeader && <UnreachableNotice />}
+
+      {bleed ? (
+        <main id="main" tabIndex={-1} className="relative min-h-0 flex-1 outline-none">
+          <ShellMenu.Provider value={menu}>
+            <CloseShellMenu.Provider value={closeMenu}>
+              <ContentBoundary>{children}</ContentBoundary>
+            </CloseShellMenu.Provider>
+          </ShellMenu.Provider>
+        </main>
+      ) : flush ? (
+        <div id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
+          <ShellMenu.Provider value={menu}>
+            <ContentBoundary>{children}</ContentBoundary>
+          </ShellMenu.Provider>
+        </div>
+      ) : (
+        <main id={pictured ? undefined : "main"} tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 print:pb-0 ${column}`}>
+          <ContentBoundary>{children}</ContentBoundary>
+        </main>
+      )}
+    </div>
   );
 }
 

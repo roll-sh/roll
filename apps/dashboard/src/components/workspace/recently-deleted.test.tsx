@@ -1,3 +1,4 @@
+import { desksState } from "@/lib/desks";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { forgetKnown } from "@/lib/known";
@@ -36,7 +37,7 @@ it("brings a deleted project back, under a new name when another one has its own
     "GET /v1/secrets/deleted": () => ({ body: [{ project: "prj_1", name: "shop", deleted_at: gone.deleted_at, deleted_by: "usr_2", purge_at: gone.until }] }),
     "POST /v1/workspace/projects/prj_1/restore": () => (taken ? { status: 409, body: { error: "a project named shop is there already", code: "name_taken" } } : { body: { project: { id: "prj_1", name: "shop-old" }, rotation_failed: [] } }),
   });
-  render(<RecentlyDeleted scope="personal" />);
+  render(<RecentlyDeleted desk={desksState().desks[0]} />);
   expect(await screen.findByText(/Deleted by iris 3 hours ago\. Gone for good in 4 days\. Comes back with its 2 people, its Secrets \(3 secrets\) and an empty canvas\./)).toHaveTextContent("3 access tokens open it again: ci and 2 more.");
   expect(screen.getByRole("link", { name: "ci" })).toHaveAttribute("href", "/dashboard/access/tokens/tok_1");
 
@@ -55,7 +56,7 @@ it("still brings one back on a server that doesn't know /v1/workspace/deleted, t
     "GET /v1/secrets/deleted": () => ({ body: left }),
     "POST /v1/secrets/projects/prj_1/recover": () => ((left = []), { body: { project: "prj_1", name: "shop", recovered_at: Date.now(), rotated: 0, rotation_failed: [] } }),
   });
-  render(<RecentlyDeleted scope="personal" />);
+  render(<RecentlyDeleted desk={desksState().desks[0]} />);
   expect(await screen.findByText(/Gone for good in 4 days\. Comes back with its people, its Secrets and the cards that were still on its canvas\./)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Bring it back" }));
   await waitFor(() => expect(screen.queryByText("Recently deleted")).toBeNull());
