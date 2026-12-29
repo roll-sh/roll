@@ -136,11 +136,16 @@ impl Aggregate {
             Kinds::BitAnd | Kinds::BitOr | Kinds::BitXor if self.ty.is_string() => State::Bytes(None),
             Kinds::BitAnd => State::Bits(u64::MAX),
             Kinds::BitOr | Kinds::BitXor => State::Bits(0),
-            Kinds::GroupConcat => State::Text { text: None, cut: false },
+            Kinds::GroupConcat => State::Text { text: Vec::new(), any: false, cut: false },
             Kinds::JsonArray => State::Array(Vec::new()),
             Kinds::JsonObject => State::Object(Vec::new()),
             _ => State::One(Value::Null),
         }
+    }
+
+    /// What a row adds to a text, about: a number takes some digits, and another character set may take more.
+    pub fn adds(&self, args: &[Value]) -> usize {
+        self.separator.len() + args.iter().map(|v| v.heap_size().max(24)).sum::<usize>()
     }
 }
 
@@ -154,7 +159,8 @@ pub enum State {
     Spread { n: u64, mean: f64, squares: f64 },
     Bits(u64),
     Bytes(Option<Vec<u8>>),
-    Text { text: Option<Vec<u8>>, cut: bool },
+    /// `any`: there was a row, so it isn't NULL.
+    Text { text: Vec<u8>, any: bool, cut: bool },
     One(Value),
     Array(Vec<Json>),
     Object(Vec<(Box<str>, Json)>),
@@ -209,14 +215,10 @@ impl State {
                 }
             }
             State::Text { cut: true, .. } => {}
-            State::Text { text, cut } => {
-                let t = match text {
-                    Some(t) => {
-                        t.extend_from_slice(&f.separator);
-                        t
-                    }
-                    None => text.insert(Vec::new()),
-                };
+            State::Text { text: t, any, cut } => {
+                if std::mem::replace(any, true) {
+                    t.extend_from_slice(&f.separator);
+                }
                 for (v, ty) in args.iter().zip(&f.args) {
                     t.extend_from_slice(&cast::to_collation(v, ty, f.ty.collation, env)?);
                 }
@@ -287,14 +289,10 @@ impl State {
             },
             (State::Array(a), State::Array(b)) => a.extend(b),
             (State::Object(a), State::Object(b)) => a.extend(b),
-            (State::Text { text, cut }, State::Text { text: Some(b), cut: c }) if !*cut => {
-                let t = match text {
-                    Some(t) => {
-                        t.extend_from_slice(&f.separator);
-                        t
-                    }
-                    None => text.insert(Vec::new()),
-                };
+            (State::Text { text: t, any, cut }, State::Text { text: b, any: true, cut: c }) if !*cut => {
+                if std::mem::replace(any, true) {
+                    t.extend_from_slice(&f.separator);
+                }
                 t.extend_from_slice(&b);
                 *cut = c;
                 if t.len() > env.group_concat_max_len {
@@ -342,8 +340,8 @@ impl State {
             State::Bits(b) => Value::UInt(*b),
             State::Bytes(Some(b)) => Value::bytes(b.clone()),
             State::Bytes(None) => Value::bytes(vec![if f.kind == Kinds::BitAnd { 0xff } else { 0 }; f.ty.length.min(511) as usize]),
-            State::Text { text: None, .. } => Value::Null,
-            State::Text { text: Some(t), .. } => {
+            State::Text { any: false, .. } => Value::Null,
+            State::Text { text: t, .. } => {
                 let held = env.work.take(t.len())?;
                 Value::Bytes(env.work.keep(t.clone().into(), held)?)
             }
@@ -353,6 +351,36 @@ impl State {
             State::Object(m) if m.is_empty() => Value::Null,
             State::Object(m) => self.document(|| Json::object(m.clone()), env)?,
         })
+    }
+
+    /// The same of a group that is over: a text isn't there twice.
+    pub fn into_value(self, f: &Aggregate, env: &mut Env) -> Result<Value> {
+        match self {
+            State::Text { text, any: true, .. } => {
+                let held = env.work.take(text.capacity())?;
+                Ok(Value::Bytes(env.work.keep(text.into(), held)?))
+            }
+            s => s.finish(f, env),
+        }
+    }
+
+    /// A text that has no room for the next row: what its buffer has, and what it's to have.
+    pub fn grows(&self, f: &Aggregate, args: &[Value], env: &Env) -> Option<(usize, usize)> {
+        let State::Text { text, cut: false, .. } = self else { return None };
+        let need = text.len() + f.adds(args);
+        (need > text.capacity()).then(|| (text.capacity(), need.max((2 * text.capacity()).min(env.group_concat_max_len))))
+    }
+
+    /// Give a text's buffer room for `bytes` in all.
+    pub fn room(&mut self, bytes: usize) {
+        if let State::Text { text, .. } = self {
+            text.reserve_exact(bytes.saturating_sub(text.len()));
+        }
+    }
+
+    /// The bytes of a text's buffer.
+    pub fn buffer(&self) -> usize {
+        if let State::Text { text, .. } = self { text.capacity() } else { 0 }
     }
 
     fn document(&self, make: impl FnOnce() -> Json, env: &mut Env) -> Result<Value> {
@@ -368,7 +396,7 @@ impl State {
     /// Bytes it holds, about: what a query's memory limit counts.
     pub fn heap_size(&self) -> usize {
         match self {
-            State::Text { text: Some(t), .. } | State::Bytes(Some(t)) => t.len(),
+            State::Text { text: t, .. } | State::Bytes(Some(t)) => t.len(),
             State::One(v) => v.heap_size(),
             State::Array(a) => a.iter().map(|j| j.heap_size() + size_of::<Json>()).sum(),
             State::Object(m) => m.iter().map(|(k, j)| k.len() + j.heap_size() + size_of::<(Box<str>, Json)>()).sum(),

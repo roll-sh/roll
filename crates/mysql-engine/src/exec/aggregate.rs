@@ -113,7 +113,7 @@ impl Grouping {
                     env.row = *given;
                     for (c, a) in collected.into_iter().zip(aggregates) {
                         row.push(match &a.grouping[..] {
-                            [] => c.finish(a, env)?,
+                            [] => c.finish(a, env, &mut self.charge)?,
                             keys => Value::Int(keys.iter().fold(0, |bits, k| bits << 1 | (*k >= level) as i64)),
                         });
                     }
@@ -211,11 +211,16 @@ impl Collected {
         env.work.step(ROW)?;
         let (Some(state), Some(f)) = (&mut self.state, &a.func) else { return Ok(()) };
         // Only the ones that keep their rows grow.
-        let grows = matches!(state, State::Text { .. } | State::Array(_) | State::Object(_));
-        if grows {
-            // A document's elements are in a list that doubles.
-            let each = if let State::Text { .. } = state { 16 } else { 2 * size_of::<(Box<str>, mysql_types::Json)>() };
+        if let State::Array(_) | State::Object(_) = state {
+            // Their elements are in a list that doubles.
+            let each = 2 * size_of::<(Box<str>, mysql_types::Json)>();
             charge.add(args.iter().map(|v| v.heap_size() + each).sum())?;
+        }
+        // (While it grows, a text's old buffer and the new one are there.)
+        if let Some((has, then)) = state.grows(&f.0, args, env) {
+            charge.add(then)?;
+            state.room(then);
+            charge.give(has);
         }
         // The value it holds on to, a MAX's, takes the place of the one before.
         let text = |v: &Value| if let Value::Bytes(b) = v { Some(b.as_ptr()) } else { None };
@@ -231,7 +236,7 @@ impl Collected {
         Ok(())
     }
 
-    pub fn finish(self, a: &Aggregate, env: &mut Env) -> Result<Value> {
+    pub fn finish(self, a: &Aggregate, env: &mut Env, charge: &mut Charge) -> Result<Value> {
         let (Some(mut state), Some(f)) = (self.state, &a.func) else { return Ok(self.first.unwrap_or(Value::Null)) };
         let from = a.args.len();
         let mut waiting = self.waiting;
@@ -242,10 +247,24 @@ impl Collected {
             });
             each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
         })?;
+        if let State::Text { .. } = state && !waiting.is_empty() {
+            // How long it gets is known. (The row that is too much is put in before it's cut.)
+            let each = || waiting.iter().map(|r| f.0.adds(&r[..from]));
+            let bytes = each().sum::<usize>().min(env.group_concat_max_len.saturating_add(each().max().unwrap_or(0)));
+            charge.add(bytes)?;
+            state.room(bytes);
+        }
+        let before = state.buffer();
         for r in &waiting {
             env.work.step(ROW)?;
             state.add(&f.0, &r[..from], env)?;
         }
-        state.finish(&f.0, env)
+        let rows: usize = waiting.iter().map(|r| super::work::row_size(r)).sum();
+        drop(waiting);
+        if let State::Text { .. } = state {
+            // From here on the value counts the text. (What a document's elements take stays counted for the rows.)
+            charge.give(before + rows);
+        }
+        state.into_value(&f.0, env)
     }
 }
