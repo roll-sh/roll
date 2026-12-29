@@ -6880,11 +6880,7 @@ impl Planner<'_, '_> {
                 e.walk(&mut |x| {
                     plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..) | Expr::Outer(..))
                 });
-                if plain && let Ok(v) = crate::sql::expr::eval_now(&e, &[], self.ctx) {
-                    let ty = e.ty();
-                    return Expr::Const(v, ty);
-                }
-                e
+                if plain { pullup::fold_immutable(e, self.ctx) } else { e }
             }
             e => e,
         }

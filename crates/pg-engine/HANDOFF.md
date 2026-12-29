@@ -50836,3 +50836,11 @@ Golden `kept_statement_dates`.
 `cast_immutable` to run; it did so for custom plans only. Plans show the call, `(d = ('2020-02-01'::cstring)::date)`, and index scans and partition pruning take it as they take now(). Planning evaluates it for its estimates, so a value the cast refuses fails there (`custom::estimate_casts`).
 A scan's filter has their values as constants for the run (`kernel::compile_stable`, `compile_bound`): for each row they cost nine times as much (`text = '2020-02-03'::date::text`, 1M rows: 69 ms folded, 607 run). So a setting changed by the statement itself, between two rows, doesn't count there; 18.6 converts for each row.
 A literal is another matter: it is read as its statement is analysed (cand/a374-12). Golden `stable_conversions_run`.
+For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## A row of constants pulled up folds only what is immutable (agent 374, cand/a374-16, 2026-12-29)
+
+`SELECT now(), x FROM (VALUES (1)) q(x)`, prepared, gave the first run's now() for ever; so did current_setting(), a conversion that goes by DateStyle or TimeZone and a stable function, in the select list, WHERE, an aggregate's arguments and a UNION ALL's arms:
+`pull_up_consts` and `simplify_consts` evaluated whatever wasn't volatile, and the plan is kept. `fold_immutable` (paths/pullup.rs) folds the immutable parts, as eval_const_expressions does, and decides COALESCE, CASE, AND and OR; the rest runs.
+Open, as before: `WHERE NULL::int = 1 / (x - 1)` over such an item, where 18.6 raises 22012 as it plans, has no rows here: the call runs, and a strict one stops at its NULL.
+Golden `stable_over_one_row`.

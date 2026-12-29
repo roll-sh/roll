@@ -11624,7 +11624,7 @@ fn has_indeterminate_keys(plan: &Plan) -> bool {
 
 /// A CASE's WHEN comparison with its constant operand in place of the CaseTest (not into
 /// a nested CASE, whose tests are its own).
-fn substitute_case_test(e: Expr, v: &Expr) -> Expr {
+pub(crate) fn substitute_case_test(e: Expr, v: &Expr) -> Expr {
     match e {
         Expr::CaseTest(_) => v.clone(),
         e @ Expr::Case { .. } => e,

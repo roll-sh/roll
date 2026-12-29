@@ -68,6 +68,109 @@ fn const_rel(p: &Plan, ctx: &ExecCtx) -> Option<Vec<Expr>> {
     ok.then(|| exprs.clone())
 }
 
+/// eval_const_expressions over `e`, which reads no column, parameter or sub-select: what is immutable
+/// is its value. The rest runs with the statement: a plan is kept, and `now()`, a setting or a
+/// conversion that goes by one is another value at its next run.
+pub(super) fn fold_immutable(e: Expr, ctx: &ExecCtx) -> Expr {
+    if matches!(e, Expr::Const(..)) {
+        return e;
+    }
+    if e.is_immutable()
+        && let Ok(v) = crate::sql::expr::eval_now(&e, &[], ctx)
+    {
+        return Expr::Const(v, e.ty());
+    }
+    e.clone().transform(&mut |x| Ok(fold_node(x, ctx))).unwrap_or(e)
+}
+
+/// `fold_immutable` of one node, whose arguments are folded.
+fn fold_node(e: Expr, ctx: &ExecCtx) -> Expr {
+    let is = |e: &Expr, b: bool| matches!(e, Expr::Const(Value::Bool(v), _) if *v == b);
+    let null = |e: &Expr| matches!(e, Expr::Const(Value::Null, _));
+    match e {
+        Expr::Coalesce(mut args, ty) => {
+            args.retain(|a| !null(a));
+            if let Some(i) = args.iter().position(Expr::is_const) {
+                args.truncate(i + 1);
+            }
+            match args.first() {
+                None => Expr::Const(Value::Null, ty),
+                Some(Expr::Const(..)) => args.swap_remove(0),
+                Some(_) => Expr::Coalesce(args, ty),
+            }
+        }
+        Expr::And(args) => fold_bool(args, true),
+        Expr::Or(args) => fold_bool(args, false),
+        // (`CASE 1 WHEN 1`: decided where every comparison with the constant is.)
+        Expr::Case { operand: Some(o), whens, else_, ty } if o.is_const() => {
+            let put = |c: &Expr| fold_immutable(crate::sql::binder::substitute_case_test(c.clone(), &o), ctx);
+            let conds: Vec<Expr> = whens.iter().map(|(c, _)| put(c)).collect();
+            if !conds.iter().all(Expr::is_const) {
+                return Expr::Case { operand: Some(o), whens, else_, ty };
+            }
+            let whens = conds.into_iter().zip(whens).map(|(c, (_, r))| (c, r)).collect();
+            fold_node(Expr::Case { operand: None, whens, else_, ty }, ctx)
+        }
+        Expr::Case { operand: None, mut whens, mut else_, ty } => {
+            whens.retain(|(c, _)| !is(c, false) && !null(c));
+            if let Some(i) = whens.iter().position(|(c, _)| is(c, true)) {
+                whens.truncate(i + 1);
+                else_ = whens.pop().map(|(_, r)| Box::new(r));
+            }
+            if whens.is_empty() {
+                return else_.map_or(Expr::Const(Value::Null, ty), |e| *e);
+            }
+            Expr::Case { operand: None, whens, else_, ty }
+        }
+        Expr::Call(def, args, ty) if def.strict && !def.is_srf() && args.iter().any(null) && !args.iter().any(failed) => {
+            let _ = (def, args);
+            Expr::Const(Value::Null, ty)
+        }
+        e => {
+            let plain = match &e {
+                Expr::Call(def, ..) => !def.is_srf(),
+                Expr::Cast(..) | Expr::Relabel(..) | Expr::Not(_) | Expr::IsNull(..) | Expr::BoolTest(..) | Expr::IsDistinct(..)
+                | Expr::Case { .. } | Expr::MinMax(..) | Expr::NullIf(..) | Expr::InList(..) | Expr::ArrayOp { .. } | Expr::Array(..)
+                | Expr::Row(..) | Expr::Subscript(..) | Expr::Field(..) | Expr::RowCompare(_) => true,
+                _ => false,
+            };
+            if plain
+                && e.children().iter().all(|c| c.is_const())
+                && e.is_immutable()
+                && let Ok(v) = crate::sql::expr::eval_now(&e, &[], ctx)
+            {
+                return Expr::Const(v, e.ty());
+            }
+            e
+        }
+    }
+}
+
+/// Whether something in `e`, which is folded, failed to: planning raises its error, and nothing beside it decides first.
+fn failed(e: &Expr) -> bool {
+    let mut any = false;
+    e.walk(&mut |x| {
+        any |= matches!(x, Expr::Call(..) | Expr::Cast(..)) && x.children().iter().all(|c| c.is_const()) && x.is_immutable();
+    });
+    any
+}
+
+fn fold_bool(mut args: Vec<Expr>, and: bool) -> Expr {
+    let is = |e: &Expr, b: bool| matches!(e, Expr::Const(Value::Bool(v), _) if *v == b);
+    if let Some(i) = args.iter().position(|a| is(a, !and))
+        && !args[..i].iter().any(failed)
+    {
+        return Expr::Const(Value::Bool(!and), DataType::Bool);
+    }
+    args.retain(|a| !is(a, and));
+    match args.len() {
+        0 => Expr::Const(Value::Bool(and), DataType::Bool),
+        1 => args.swap_remove(0),
+        _ if and => Expr::And(args),
+        _ => Expr::Or(args),
+    }
+}
+
 impl Planner<'_, '_> {
     pub(super) fn pull_up_consts(&self, p: &mut Plan) {
         // A WHERE can discard a literal row below the target list. Keep its values
@@ -149,7 +252,8 @@ impl Planner<'_, '_> {
                 .unwrap();
             let mut plain = q.columns().is_empty() && !q.is_volatile() && !q.has_outer_refs();
             q.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..)));
-            if plain && let Ok(v) = crate::sql::expr::eval_now(&q, &[], self.ctx) {
+            let q = if plain { fold_immutable(q, self.ctx) } else { q };
+            if plain && let Expr::Const(v, _) = &q {
                 *p = if matches!(v, Value::Bool(true)) {
                     (**input).clone()
                 } else {
@@ -201,11 +305,7 @@ impl Planner<'_, '_> {
                     if !plain {
                         return (!opaque && e.columns().is_empty() && !e.has_outer_refs()).then_some(e);
                     }
-                    if matches!(e, Expr::Const(..)) {
-                        return Some(e);
-                    }
-                    let ty = e.ty();
-                    Some(crate::sql::expr::eval_now(&e, &[], self.ctx).map_or(e, |v| Expr::Const(v, ty)))
+                    Some(fold_immutable(e, self.ctx))
                 })
                 .collect();
             if let Some(folded) = folded {
@@ -252,11 +352,7 @@ impl Planner<'_, '_> {
                     .unwrap();
                 let mut plain = !matches!(e, Expr::Const(..)) && !super::expr_volatile_deep(&e) && !e.has_outer_refs();
                 e.walk(&mut |x| plain &= !matches!(x, Expr::Col(..) | Expr::Subquery(_) | Expr::Param(..) | Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..)));
-                if !plain {
-                    return e;
-                }
-                let ty = e.ty();
-                crate::sql::expr::eval_now(&e, &[], ctx).map_or(e, |v| Expr::Const(v, ty))
+                if plain { fold_immutable(e, ctx) } else { e }
             };
             for a in aggs.iter_mut() {
                 a.args = a.args.iter().map(put).collect();
