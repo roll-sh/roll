@@ -1558,6 +1558,13 @@ impl Binder<'_, '_> {
                 && items.iter().all(|x| matches!(x, Expr::Col(..) | Expr::Outer(..))))
             && !self.cat.composites.contains_key(&fields.oid);
         if fields.oid == 0 || rel_row || nullable_whole_row(base).is_some() {
+            // (The row of a function in FROM: its column is the type's.)
+            if let Expr::Row(items, _) = base
+                && let Some(x) = items.get(i)
+            {
+                let col = self.scope().rels.iter().flat_map(|r| &r.cols).find(|c| c.expr.same_as(x)).and_then(|c| c.rowtype_col);
+                self.note_rowtype_col(col);
+            }
             return;
         }
         let col = (self.rowtype_attnums(fields.oid))
