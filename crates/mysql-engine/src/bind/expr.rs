@@ -39,11 +39,12 @@ impl Binder<'_> {
         }
         self.work.step(EXPRESSION)?;
         // What goes on with a text, a truth or a query of its own doesn't hand digits on.
-        let (kept, valued) = (self.types.kept, self.valued);
+        let (kept, valued, looks_up) = (self.types.kept, self.valued, self.looks_up);
         self.types.kept = kept && params::hands_on(e);
         self.valued = valued || !is_condition(e);
+        self.looks_up = looks_up.filter(|_| is_choice(e));
         let bound = walk::deeper(|| self.expr_here(e));
-        (self.types.kept, self.valued) = (kept, valued);
+        (self.types.kept, self.valued, self.looks_up) = (kept, valued, looks_up);
         bound
     }
 
@@ -480,8 +481,8 @@ impl Binder<'_> {
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
-        if std::mem::take(&mut self.looks_up) {
-            params::looked_up(answers.iter_mut(), self.types.env.collation);
+        if let Some(beside_text) = self.looks_up.take() {
+            params::looked_up(answers.iter_mut(), beside_text, self.types.env.collation);
         }
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
@@ -806,9 +807,9 @@ impl Binder<'_> {
             // (Prepared anew it is a DECIMAL beside any number.)
             (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
             (None, Some(ty)) => {
-                self.looks_up = is_looked_up && ty.is_numeric() && is_choice(w);
+                self.looks_up = (is_looked_up && ty.is_numeric() && is_choice(w)).then(|| self.hands_on_text(w));
                 let bound = self.expr_as_sent(w, ty);
-                self.looks_up = false;
+                self.looks_up = None;
                 bound
             }
             (None, None) => self.expr(w),
@@ -1058,7 +1059,7 @@ impl Binder<'_> {
     }
 }
 
-fn is_choice(e: &ast::Expr) -> bool {
+pub(super) fn is_choice(e: &ast::Expr) -> bool {
     use ast::ExprKind as A;
     match &e.kind {
         A::Case { .. } => true,
