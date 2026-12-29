@@ -4107,6 +4107,12 @@ impl Catalog {
         d.collation.clone().or_else(own).filter(|c| c != "default")
     }
 
+    /// The collation, by name, a value of domain type `oid`, or of an array of one, has when nothing it is made of says
+    /// (typcollation; None: the base type's own).
+    pub fn typcollation(&self, oid: u32) -> Option<String> {
+        self.domain_collation(self.domain_type(oid)?.0.oid)
+    }
+
     /// The array-of-domain type a domain is declared over (through domains over domains).
     pub fn domain_array_base(&self, d: &Domain) -> Option<u32> {
         let mut cur = d;

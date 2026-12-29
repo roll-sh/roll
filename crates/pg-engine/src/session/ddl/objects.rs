@@ -787,6 +787,8 @@ impl Ddl<'_, '_> {
             let mut top_coll_at = -1;
             // (An expression whose columns' collations conflict.)
             let mut no_collation = false;
+            // The key's own, where the index has to name it: a call's, which one that names none isn't under.
+            let mut own_collation = None;
             let (key, key_ty) = if !e.name.is_empty() {
                 if t.column_index(&e.name).is_none() && is_system_column(&e.name) {
                     return Err(system_column_index());
@@ -825,6 +827,10 @@ impl Ddl<'_, '_> {
                     }
                     let (bx, derived) = b.bind_key(&ta, x, Clause::IndexExpr)?;
                     no_collation = derived == KeyCollation::Conflict;
+                    own_collation = match derived {
+                        KeyCollation::Of(c) if crate::sql::paths::has_call_collation(&bx) => Some(c),
+                        _ => None,
+                    };
                     if bx.columns().into_iter().any(virtual_col) {
                         return Err(virtual_err(false));
                     }
@@ -890,6 +896,7 @@ impl Ddl<'_, '_> {
                     });
                 }
             }
+            let collation = collation.or(own_collation);
             let am = self
                 .cat
                 .access_method_by_name(method)
@@ -3342,6 +3349,7 @@ impl Ddl<'_, '_> {
         }) {
             // Over an array of a domain: the elements are checked against it.
             d.base_domain = Some(ad);
+            d.collation = self.cat.typcollation(ad);
         }
         if let Some(cc) = &s.coll_clause {
             let cn = names(&cc.collname);

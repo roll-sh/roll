@@ -4052,9 +4052,9 @@ fn equal_by_bytes(cat: &crate::catalog::Catalog, t: &Table, c: &crate::catalog::
 
 /// The collation of an index expression without a COLLATE clause of its own: what its value is made of derives (a COLLATE in
 /// it, a column's; not what a CASE compares). None: the default.
-fn expr_collation(t: &Table, k: &Expr) -> Option<String> {
+pub(crate) fn expr_collation(t: &Table, k: &Expr) -> Option<String> {
     let colls: Vec<Option<String>> = t.columns.iter().map(|c| c.collation.clone()).collect();
-    crate::sql::paths::result_collation(&colls, k).map(|c| c.0)
+    crate::sql::paths::unnamed_key_collation(&colls, k)
 }
 
 #[cfg(test)]

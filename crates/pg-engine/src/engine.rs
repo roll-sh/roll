@@ -1958,7 +1958,7 @@ impl Engine {
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
         // (Strings and bpchar values an expression makes changed with formats 2 to 4.)
-        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || Self::recollated(&cat, from) || cat.recollated.get(&oid) == Some(&Doubt::Own) {
+        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || Self::recollated(&cat, from) || (Self::results_recollated(&cat, from) && Self::asks_functions(&cat, &ix)) || cat.recollated.get(&oid) == Some(&Doubt::Own) {
             return false;
         }
         let recollated = cat.recollated.get(&oid).is_some_and(|d| *d != Doubt::Called);
@@ -2013,6 +2013,7 @@ impl Engine {
     /// And those the upgrade of the collations' names left in doubt (`Catalog::recollated`).
     fn reencoded_indexes(cat: &Catalog, from: u32) -> Vec<(String, u32)> {
         let mut out = Vec::new();
+        let results = Self::results_recollated(cat, from);
         for ix in cat.indexes.values() {
             let Some(t) = cat.index_table(ix.table) else {
                 warn!(index = %ix.name, relation = ix.table, "an index of no known relation is left as it is");
@@ -2027,7 +2028,12 @@ impl Engine {
                 continue;
             }
             let computed = ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)));
-            if (from < 5 && computed) || (computed && Self::recollated(cat, from)) || Self::rekeyed(cat, &t, ix, from) || cat.recollated.contains_key(&ix.oid) {
+            if (from < 5 && computed)
+                || (computed && Self::recollated(cat, from))
+                || (computed && results && Self::asks_functions(cat, ix))
+                || Self::rekeyed(cat, &t, ix, from)
+                || cat.recollated.contains_key(&ix.oid)
+            {
                 out.push((
                     format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name)),
                     ix.oid,
@@ -2058,20 +2064,65 @@ impl Engine {
                 }))
     }
 
+    /// Whether a function's result may have another collation since the upgrade from format `from` (format 7), so that what compares it
+    /// inside an expression, or in another function's body, compares otherwise: one that orders unlike the database's default is written
+    /// down somewhere, a domain's, a column's, in a function or an index. (Without any, every result has the default as before.)
+    fn results_recollated(cat: &Catalog, from: u32) -> bool {
+        let bytes = cat.db_locale.as_ref().is_none_or(|d| d.collation.bytewise());
+        let other = |c: &str| c != "default" && !(bytes && matches!(c, "C" | "POSIX" | "ucs_basic"));
+        let of = |c: &Option<String>| c.as_deref().is_some_and(other);
+        let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
+        from < 7
+            && (cat.domains.values().any(|d| of(&d.collation))
+                || cat.functions.values().any(|f| of(&f.ret_domain.and_then(|d| cat.typcollation(d))) || named(&f.body))
+                || cat.composites.values().any(|c| c.collations.values().any(|c| other(c)))
+                || cat.tables.values().any(|t| t.columns.iter().any(|c| of(&c.collation)))
+                || cat.indexes.values().any(|ix| Self::computes(ix).any(|d| named(d.text()))))
+    }
+
+    /// The expressions of index `ix`, and its predicate.
+    fn computes(ix: &crate::catalog::Index) -> impl Iterator<Item = &crate::catalog::Def> {
+        let keys = ix.columns.iter().filter_map(|c| match &c.key {
+            crate::catalog::IndexKey::Expr(e) => Some(e),
+            crate::catalog::IndexKey::Column(_) => None,
+        });
+        keys.chain(&ix.predicate)
+    }
+
+    /// Whether an expression or the predicate of `ix` calls a function whose result's collation counts: one that returns a domain with
+    /// a collation of its own, or one in SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Yes, where
+    /// what is called isn't known.
+    fn asks_functions(cat: &Catalog, ix: &crate::catalog::Index) -> bool {
+        use crate::catalog::depend;
+        let counts = |oid: u32| {
+            cat.functions.get(&oid).is_none_or(|f| matches!(f.language.as_str(), "sql" | "plpgsql") || f.ret_domain.is_some_and(|d| cat.typcollation(d).is_some()))
+        };
+        Self::computes(ix).any(|d| {
+            !d.uses.is_made()
+                || d.uses.is_broken()
+                || d.uses.objects().any(|(class, oid)| match class {
+                    depend::PROC => counts(oid),
+                    depend::OPERATOR => cat.operators.get(&oid).is_none_or(|o| o.func >= crate::catalog::FIRST_USER_OID && counts(o.func)),
+                    _ => false,
+                })
+        })
+    }
+
     /// Stored generated columns whose own expression compares under a collation as `recollated` ones do now (a simple CASE,
     /// width_bucket, a call of a SQL function): named in a warning. Their values stay as they are, right or not: a value may be old
     /// on purpose (a function it was computed by was replaced since, a setting it read was another), as PostgreSQL keeps it.
     fn warn_of_generated(db: &Database, from: u32) {
         use pg_query::NodeEnum as N;
         let cat = db.catalog();
-        if !Self::recollated(&cat, from) {
+        let results = Self::results_recollated(&cat, from);
+        if !Self::recollated(&cat, from) && !results {
             return;
         }
         let compares = |n: &pg_query::protobuf::Node| match n.node.as_ref() {
-            Some(N::CaseExpr(c)) => c.arg.is_some(),
+            Some(N::CaseExpr(c)) => c.arg.is_some() && from < 6,
             Some(N::FuncCall(c)) => crate::sql::binder::ast::names(&c.funcname)
                 .last()
-                .is_some_and(|f| f == "width_bucket" || cat.functions_named(f).any(|f| f.language == "sql")),
+                .is_some_and(|f| (f == "width_bucket" && from < 6) || cat.functions_named(f).any(|f| f.language == "sql" || (results && (f.language == "plpgsql" || f.ret_domain.is_some())))),
             _ => false,
         };
         let asks = |e: &str| match crate::sql::scs::quietly(|| crate::sql::parse::parse(&format!("SELECT {e}"))) {
@@ -2662,8 +2713,8 @@ impl Engine {
     pub fn set_index_key_format_for_test(&self, dbname: &str, format: u32) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
         let db = self.open_db(&entry)?;
-        if format == 5 {
-            Self::change_catalog(&db, "the catalog format before", |c| c.catalog_format = 6)?;
+        if let Some(before) = [(5, 6), (6, 8)].into_iter().find(|f| f.0 == format).map(|f| f.1) {
+            Self::change_catalog(&db, "the catalog format before", |c| c.catalog_format = before)?;
         }
         Self::set_index_key_format(&db, format)
     }

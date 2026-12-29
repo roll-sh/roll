@@ -1758,7 +1758,17 @@ impl Deparser<'_, '_> {
             self.nested.as_deref_mut()?.binder(&mut |b| found = b.named_type(tn).ok());
             let (t, domain) = found?;
             let ty = if domain.is_some() { self.cat.format_type(&t, domain, &self.ctx.search_path) } else { self.type_name(&t) };
-            shown.push(format!("{} {ty}", quote_ident(&d.colname)));
+            let mut col = format!("{} {ty}", quote_ident(&d.colname));
+            if let Some(cc) = &d.coll_clause {
+                let mut named = None;
+                self.nested.as_deref_mut()?.binder(&mut |b| named = b.written_collation(cc, &t).ok());
+                let named = named?;
+                let own = domain.and_then(|d| self.cat.typcollation(d)).or_else(|| t.default_collation().map(str::to_string));
+                if own.as_ref() != Some(&named) {
+                    col.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&self.cat, &self.ctx.search_path, &named)));
+                }
+            }
+            shown.push(col);
         }
         Some(shown)
     }
@@ -2531,7 +2541,7 @@ impl Deparser<'_, '_> {
                                             continue;
                                         };
                                         calls.push((
-                                            crate::sql::func::display_def(&fdef),
+                                            crate::sql::func::display_def(&b.cat, &fdef),
                                             args,
                                             fdef.ret.clone(),
                                         ));

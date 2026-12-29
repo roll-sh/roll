@@ -2541,6 +2541,7 @@ pub fn dropped_column(attnum: i16, sibling: Expr, sibling_name: &str, ty: DataTy
         arg_names: Vec::new(),
         defaults: Vec::new(),
         coll: None,
+        ret_coll: None,
     };
     let args = vec![
         sibling,
@@ -2596,6 +2597,7 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
         arg_names: Vec::new(),
         defaults: Vec::new(),
         coll: None,
+        ret_coll: None,
     };
     let text = |s: Option<String>| match s {
         Some(s) => Expr::Const(Value::text(s), DataType::Text),

@@ -137,8 +137,10 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// its subtype's collation, jsonb in jsonb_cmp's order (`put_jsonb`), and an array's dimensions
 /// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key);
 /// 6 keys a GiST index's strings under a nondeterministic collation by its sort keys, and what an expression or a predicate compares inside it compares
-/// under the collation PostgreSQL derives (a simple CASE's operand, a SQL function's parameters).
-pub const INDEX_KEY_FORMAT: u32 = 6;
+/// under the collation PostgreSQL derives (a simple CASE's operand, a SQL function's parameters);
+/// 7 the same of what a function gives: under the collation of the domain it is declared to return, a set-returning one in a select
+/// list under its arguments' (`Engine::results_recollated`).
+pub const INDEX_KEY_FORMAT: u32 = 7;
 
 thread_local! {
     /// Store tables with a primary key the way builds before storage format 1

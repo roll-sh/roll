@@ -138,7 +138,13 @@ fn column(p: &Plan, c: usize, around: Around) -> Found {
             Expr::Col(j, _) => below(input, *j),
             e => of(input, e),
         },
-        Plan::ProjectSet { input, exprs, .. } => of(input, exprs.get(c)?),
+        Plan::ProjectSet { input, exprs, srfs } => match exprs.get(c)? {
+            Expr::Srf(i, ty) => {
+                let s = srfs.get(*i)?;
+                result(ty, s.func.ret_coll.as_deref(), s.args.iter().collect(), &|c| below(input, c), around)
+            }
+            e => of(input, e),
+        },
         Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::LockRows { input, .. } => below(input, c),
         // (A subquery's column, however its query gives it.)
         Plan::Barrier { input, .. } => below(input, c).map(|f| (f.0, false)),
@@ -165,14 +171,14 @@ fn column(p: &Plan, c: usize, around: Around) -> Found {
             Some(a) => {
                 let a = aggs.get(a)?;
                 let made_of: Vec<&Expr> = a.args.iter().chain(&a.direct).chain(a.order_by.iter().filter(|_| a.args.is_empty()).map(|k| &k.expr)).collect();
-                result(&a.ty, made_of, &|c| below(input, c), around)
+                result(&a.ty, None, made_of, &|c| below(input, c), around)
             }
         },
         Plan::Window { input, calls } => match c.checked_sub(crate::sql::binder::plan_width(input)) {
             None => below(input, c),
             Some(w) => {
                 let w = calls.get(w)?;
-                result(&w.ty, w.args.iter().collect(), &|c| below(input, c), around)
+                result(&w.ty, None, w.args.iter().collect(), &|c| below(input, c), around)
             }
         },
         Plan::Scan(s) => {
@@ -182,7 +188,10 @@ fn column(p: &Plan, c: usize, around: Around) -> Found {
         Plan::Values { rows, .. } => common(rows.iter().map(|r| expr(r.get(c)?, &|_| None, around)), "default"),
         // (A function of one column: its call's. A record's columns have their own.)
         Plan::FunctionScan { calls, .. } => match calls.as_slice() {
-            [SrfCall { ncols: 1, args, ty, .. }] if c == 0 => result(ty, args.iter().collect(), &|_| None, around),
+            [SrfCall { func, ncols: 1, args, ty, .. }] if c == 0 => match &func.ret_coll {
+                Some(n) => Some((n.to_string(), false)),
+                None => result(ty, None, args.iter().collect(), &|_| None, around),
+            },
             _ => None,
         },
         // (A catalog's: a name, or text under "C".)
@@ -195,10 +204,12 @@ fn column(p: &Plan, c: usize, around: Around) -> Found {
     .filter(|f| !f.0.is_empty())
 }
 
-/// The collation of a value of type `ty` made of `made_of`.
-fn result(ty: &DataType, made_of: Vec<&Expr>, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
-    let own = ty.default_collation()?;
-    common(made_of.into_iter().filter(|x| x.ty().collatable()).map(|x| expr(x, col, around)), own)
+/// The collation of a value of type `ty` made of `made_of`; `own`: the one its type is declared with (`FuncDef::ret_coll`).
+fn result(ty: &DataType, own: Option<&str>, made_of: Vec<&Expr>, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
+    let of_type = ty.default_collation()?;
+    let made_of: Vec<&Expr> = made_of.into_iter().filter(|x| x.ty().collatable()).collect();
+    let own = own.filter(|_| made_of.is_empty()).unwrap_or(of_type);
+    common(made_of.into_iter().map(|x| expr(x, col, around)), own)
 }
 
 /// The collation `e` derives (assign_collations_walker), over columns of the collations `col` says.
@@ -214,13 +225,13 @@ fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
             None => Some((c.clone(), false)),
         },
         Expr::Const(..) => Some((ty.default_collation()?.to_string(), false)),
-        Expr::Case { whens, else_, .. } => result(&ty, whens.iter().map(|(_, r)| r).chain(else_.as_deref()).collect(), col, around),
-        Expr::Subquery(s) if s.call.is_some() => result(&ty, s.params.iter().collect(), col, around),
+        Expr::Case { whens, else_, .. } => result(&ty, None, whens.iter().map(|(_, r)| r).chain(else_.as_deref()).collect(), col, around),
+        Expr::Subquery(s) if let Some(call) = &s.call => result(&ty, call.def.ret_coll.as_deref(), s.params.iter().collect(), col, around),
         Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar && s.func.is_none() => {
             column(&s.plan, 0, around).map(|f| (f.0, false))
         }
-        Expr::Call(..)
-        | Expr::Cast(..)
+        Expr::Call(f, args, _) => result(&ty, f.ret_coll.as_deref(), args.iter().collect(), col, around),
+        Expr::Cast(..)
         | Expr::Relabel(..)
         | Expr::CoerceToDomain(..)
         | Expr::SqlSyntax(_)
@@ -228,7 +239,7 @@ fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
         | Expr::MinMax(..)
         | Expr::NullIf(..)
         | Expr::Array(..)
-        | Expr::Subscript(..) => result(&ty, e.children(), col, around),
+        | Expr::Subscript(..) => result(&ty, None, e.children(), col, around),
         // (A value from outside, a composite's field, a placeholder.)
         _ => None,
     })
