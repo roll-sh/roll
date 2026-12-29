@@ -270,7 +270,8 @@ async fn who_computes_for_long_keeps_no_turn_either() {
     for c in &mut all {
         c.command(&[b"\x03", computes.as_bytes()].concat()).await;
     }
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    // (They share the cores, so all are through with their first call at about the same time.)
+    tokio::time::sleep(Duration::from_secs(25)).await;
     let (answer, without) = without_a_turn(c, looks, format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long} WHERE a.n < 6")).await;
     println!("beside 64 who compute: {answer:?}, without a turn for {without:.1?} at most");
     for c in &all {
