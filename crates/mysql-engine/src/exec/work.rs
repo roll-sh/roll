@@ -264,13 +264,11 @@ pub(crate) struct Evaluation {
     turns: Arc<Turns>,
     /// When others last had the thread.
     given: Mutex<Instant>,
-    /// It is in short calls that go on without a turn, as there was no room.
-    without: AtomicBool,
 }
 
 impl Evaluation {
     pub fn new(budget: Arc<Budget>, killer: Killer, turns: Arc<Turns>) -> Evaluation {
-        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()), without: AtomicBool::new(false) }
+        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()) }
     }
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
@@ -288,15 +286,18 @@ impl Evaluation {
         Ok(())
     }
 
-    /// The same of a call that isn't worth an error: with too many waiting, a statement that can't begin again goes on without a turn,
-    /// until there is room or a call that is.
+    /// The same of a call that isn't worth an error: with too many waiting, a statement begins again if it can wait then, and goes on
+    /// without a turn if not.
     fn give_way_if_there_is_room(&self) -> Result<()> {
-        let turn = self.give_way();
-        let without = matches!(&turn, Err(e) if e.code == 1041) && !self.killer.place().can_begin_again();
-        self.without.store(without, Relaxed);
-        if !without {
+        let (turn, place) = (self.give_way(), self.killer.place());
+        if !matches!(&turn, Err(e) if e.code == 1041) {
             return turn;
         }
+        // (Only once: it may begin again only so many times.)
+        if !place.is_short(true) && place.can_wait() {
+            return turn;
+        }
+        place.goes_without();
         turns::hand_on();
         self.rested();
         Ok(())
@@ -321,7 +322,7 @@ impl Host for Evaluation {
         let held = self.given.lock().unwrap().elapsed();
         if held < turns::HOLD {
             Ok(())
-        } else if self.without.load(Relaxed) {
+        } else if self.killer.place().is_without() {
             self.give_way_if_there_is_room()
         } else {
             self.give_way()
@@ -333,7 +334,7 @@ impl Host for Evaluation {
     }
 
     fn aside(&self) -> Result<()> {
-        self.without.store(false, Relaxed);
+        self.killer.place().is_short(false);
         self.give_way()
     }
 

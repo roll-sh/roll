@@ -739,7 +739,7 @@ impl Session {
             self.larger_place(wanted.saturating_sub(self.killer.place().has()).max(1), tries).await?;
         }
         let place = self.killer.place();
-        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
+        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? && !place.goes_without() {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
         }
         if let (Some(next), None) = (next, &self.transaction.tx) {

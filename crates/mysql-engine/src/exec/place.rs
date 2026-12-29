@@ -41,6 +41,9 @@ pub struct Place {
     /// ([`turns::place`]).
     long: AtomicBool,
     crowded: AtomicBool,
+    /// What found no room was a call of some milliseconds: to have no turn is no error then, and it goes on without one.
+    short: AtomicBool,
+    without: AtomicBool,
     turn: Mutex<Option<Placed>>,
 }
 
@@ -90,6 +93,31 @@ impl Place {
         self.taken.store(false, Relaxed);
         self.end();
         self.long.store(false, Relaxed);
+        self.is_short(false);
+    }
+
+    /// Its calls that find no room are short from here on, or aren't. Whether they were before.
+    pub fn is_short(&self, short: bool) -> bool {
+        if !short {
+            self.without.store(false, Relaxed);
+        }
+        self.short.swap(short, Relaxed)
+    }
+
+    /// It has waited for a turn in vain. Whether it goes on without one.
+    pub fn goes_without(&self) -> bool {
+        let short = self.short.load(Relaxed);
+        self.without.fetch_or(short, Relaxed);
+        short
+    }
+
+    pub fn is_without(&self) -> bool {
+        self.without.load(Relaxed)
+    }
+
+    /// Whether it can begin again and then wait for a turn for long: its transaction has no locks.
+    pub fn can_wait(&self) -> bool {
+        self.can_begin_again() && !self.brief.load(Relaxed)
     }
 
     pub fn is_taken(&self) -> bool {

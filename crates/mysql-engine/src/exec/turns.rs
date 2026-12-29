@@ -174,8 +174,15 @@ mod tests {
         let (turns, killer) = (Arc::new(Turns::default()), Killer::default());
         turns.waiting.store(WAITING * MORE, Relaxed);
         killer.computes(cores.runs(&who));
-        assert!(!killer.place().can_begin_again());
-        let call = Evaluation::new(Budget::new(work, None), killer, turns);
+        let call = Evaluation::new(Budget::new(work, None), killer.clone(), turns);
+        // One that can wait begins again, and waits for a turn. When it had none it goes on.
+        killer.place().begin(false, &Default::default());
+        assert_eq!(call.aside_if_there_is_room().unwrap_err().code, 1041);
+        call.aside_if_there_is_room().unwrap();
+        assert!(killer.place().is_without());
+        killer.place().over();
+        // Not one whose transaction has locks.
+        killer.place().begin(true, &Default::default());
         let later = || std::thread::sleep(HOLD + Duration::from_millis(5));
         for _ in 0..2 {
             call.aside_if_there_is_room().unwrap();
@@ -183,6 +190,7 @@ mod tests {
             call.tick().unwrap();
         }
         assert_eq!(call.aside().unwrap_err().code, 1041);
+        assert!(!killer.place().goes_without());
         later();
         assert_eq!(call.tick().unwrap_err().code, 1041);
     }
