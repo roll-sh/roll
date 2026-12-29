@@ -50699,3 +50699,11 @@ the search_path is found by ours and not by 18.6 (12 of 19 cases, among them a s
 permanent one's name). That gives nobody a new way in: in 18.6 the same table made before the first call is found too, and after it once
 anything invalidates the plan, an ANALYZE of the table by autovacuum say (asked of both with a SECURITY DEFINER function and with
 a statement prepared before SET ROLE). `SET search_path = app, pg_temp` is safe in both.
+
+**ALTER COLUMN TYPE and SET EXPRESSION check the keys on the column again** (agent 364, cand/a364-83c, 2026-12-29). The foreign keys on it, from both sides,
+and the EXCLUDE constraints are checked at the statement's end (`Ddl::check_retyped_keys`), once every table of it has its new rows and indexes; the tables at
+the other end are locked before any row is written (`lock_retyped_keys`). Before, `ALTER a TYPE bigint USING 7` left rows without a parent under a key that
+counted as valid. Tests: goldens a364_retyped_keys, a364_exclude_forms, a364_exclude_row_types. Reviewed beside other sessions' commits (rv-a364): every pair
+of statements waits as in 18.6, under older snapshots, with savepoints and prepared transactions. **Where 18.6 stops with an error of its own lookup** (XX000
+or 42703, something the other session dropped or renamed while the ALTER waited) ours goes on, and ends where 18.6 does with the two one after the other.
+**Not tested:** a crash in the middle of such an ALTER, and more than two sessions that write at once.
