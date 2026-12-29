@@ -4854,6 +4854,9 @@ fn sort_suffix(k: &SortKey) -> String {
         .and_then(|c| crate::catalog::partition::comparator_op(c))
     {
         let _ = write!(s, " USING {op}");
+        if k.nulls_first != k.desc {
+            s.push_str(if k.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+        }
         return s;
     }
     // A key sorted under its (non-byte-order) collation shows it (not the database default, nor

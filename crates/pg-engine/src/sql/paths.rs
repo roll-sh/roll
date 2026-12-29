@@ -8951,6 +8951,7 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         fdw: None,
         sels: SelMemo::default(),
     };
+    let cat = ctx.catalog();
     let mut out = Vec::new();
     for (i, k) in b.keys.iter().enumerate() {
         if const_equated(&rel, k) {
@@ -8958,15 +8959,14 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         }
         let c = &ix.columns[i];
         let coll = derived_collation(&s.table, k).map(|d| c.collation.clone().unwrap_or(d));
-        out.push((
-            SortKey {
-                expr: k.clone(),
-                desc: c.desc != s.reverse,
-                nulls_first: c.nulls_first != s.reverse,
-                using: None,
-            },
-            coll,
-        ));
+        let desc = c.desc != s.reverse;
+        // (By a made operator class: its order, as `ORDER BY .. USING` its operator says it, not the type's.)
+        let using = (c.opclass != 0).then(|| user_order(&cat, c.opclass)).flatten().and_then(|(f, ops)| {
+            let op = ops.iter().find(|(_, is)| *is == if desc { ">" } else { "<" }).map_or("<", |(op, _)| op.as_str());
+            let lt = crate::sql::func::family_op("<", &k.ty()).or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4)).ok()?.def;
+            Some(Arc::new(FuncDef { coll: crate::catalog::partition::comparator_for_op(f, op, 0), ..(*lt).clone() }))
+        });
+        out.push((SortKey { expr: k.clone(), desc, nulls_first: c.nulls_first != s.reverse, using }, coll));
     }
     out
 }
