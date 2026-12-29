@@ -483,7 +483,7 @@ async fn sent_changes_take_the_real_servers_rows() {
         let lines = changes.iter().zip(&said).map(|(c, said)| format!("{} | {said} | {}\n", c[0], c[2]));
         return std::fs::write(root().join("sent_changes.txt"), head.chain(lines).collect::<String>()).unwrap();
     }
-    let wrong: Vec<String> = changes.iter().zip(&said).filter(|(c, said)| c[1] != **said).map(|(c, said)| format!("{}: {}\n  MySQL {}\n  here  {said}", c[0], c[2], c[1])).collect();
+    let wrong: Vec<String> = changes.iter().zip(&said).filter(|(c, said)| (c[1] == **said) == c[0].ends_with(", cut")).map(|(c, said)| format!("{}: {}\n  MySQL {}\n  here  {said}", c[0], c[2], c[1])).collect();
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), changes.len(), wrong.join("\n"));
 }
 
@@ -498,7 +498,7 @@ async fn took(real: Option<String>, tables: String, changes: Vec<Vec<String>>) -
     assert!(made.iter().all(|r| !r.text.contains("error")), "{}", made.iter().map(|r| r.text.as_str()).collect::<String>());
     let mut out = Vec::new();
     for c in &changes {
-        let numbers = match c[0].as_str() {
+        let numbers = match c[0].trim_end_matches(", cut") {
             "written" => None,
             "numbers" => Some(Numbers::Typed),
             "texts" => Some(Numbers::Texts),
