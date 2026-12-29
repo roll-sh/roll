@@ -51180,3 +51180,8 @@ The same for a GROUP BY (a371-91, found by rv-a371-5): `runs_sorted` asks the gr
 disabled; with default settings neither 247 random queries nor the reviewer's showed it. Test locale a371_group_not_sorted.
 It looks through a LIMIT too, and the first estimate asked for is the one a grouping runs by: so the LIMIT's say comes first there as well (`note_below_limit`, which the LIMIT's own node calls). Without that a grouping of two keys under a LIMIT ran hashed
 over the whole table with default settings, 98 ms for 1.4, and the LIMIT took other groups than 18.6 (rv-a371-5; EXPLAIN ANALYZE didn't show it). Golden a371_limit_group_below_setop.
+
+### ICU strings are sorted by their sort keys (a371-86)
+
+A sort of strings under an ICU collation compared them anew each time; since a371-81 more sorts run under one. `fastsort` takes such a key now as the bytes an index has for it (`Collation::index_key`: ICU's sort key, then the string), so a sort
+of rows in memory, or of one run, compares bytes. From 8 rows on, up to 50 bytes a string on average (comparing stops where two strings differ, a key is made of all of one: at 1 kB it took four times as long, and the memory) and up to 64 MB of keys; past that, for enums and for made operator classes, as before. A cancel or a timeout is seen while the keys are made. Test locale a371_icu_sort. Merging spilled runs still compares strings.
