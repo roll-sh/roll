@@ -33,7 +33,8 @@ pub struct Near {
 }
 
 impl Near {
-    /// The last of `rows` was just pushed.
+    /// The last of `rows` was just pushed. (Only the row's texts are asked where they lie: a key is made of the row that comes
+    /// with it, or was taken in before. One whose text is from elsewhere would hold blocks that nobody sees here.)
     pub fn pushed(&mut self, rows: &mut [Pair], charge: &mut Charge) -> Result<()> {
         let Some((_, row)) = rows.last() else { return Ok(()) };
         for (n, b) in row.iter().filter_map(text).enumerate() {
