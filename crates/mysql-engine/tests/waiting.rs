@@ -107,19 +107,24 @@ impl Node {
 
     /// `n` connections say `sql(i)` at the same moment. What they were answered, and how long the last one took.
     async fn at_once(&self, n: usize, sql: impl Fn(usize) -> String) -> (Vec<String>, Duration) {
+        let (said, took): (Vec<String>, Vec<Duration>) = self.each_at_once(n, sql).await.into_iter().unzip();
+        (said, took.into_iter().max().unwrap_or_default())
+    }
+
+    /// The same, with how long each one took.
+    async fn each_at_once(&self, n: usize, sql: impl Fn(usize) -> String) -> Vec<(String, Duration)> {
         let all = Arc::new(Barrier::new(n + 1));
         let mut running = Vec::new();
         for i in 0..n {
             let (mut s, sql, all) = (self.session(Some("test")).await, sql(i), all.clone());
             running.push(tokio::spawn(async move {
                 all.wait().await;
-                run(&mut s, &sql).await
+                let began = Instant::now();
+                (run(&mut s, &sql).await, began.elapsed())
             }));
         }
-        let began = Instant::now();
         all.wait().await;
-        let said = futures::future::join_all(running).await.into_iter().map(|s| s.unwrap()).collect();
-        (said, began.elapsed())
+        futures::future::join_all(running).await.into_iter().map(|s| s.unwrap()).collect()
     }
 }
 
@@ -225,6 +230,19 @@ async fn what_a_trigger_does_waits_for_room() {
     assert!(n.held() < 1 << 20, "{}", n.held());
 }
 
+/// Of statements that keep the room from each other somebody goes at once, and nobody waits their ten seconds for nothing: whoever is
+/// refused heard it within twice the time that one takes `alone`, or a little `longer`. Two who both waited hear it after ten seconds
+/// and half of that. (How long the others then take says nothing. And on a very slow machine this shows nothing.)
+fn refused_at_once(got: &[(String, Duration)], alone: Duration, longer: Duration) {
+    assert!(got.iter().any(|g| !g.0.starts_with("1041 ")), "{got:?}");
+    if alone > Duration::from_millis(6500) {
+        return println!("one alone took {alone:.1?}: this machine is too slow to show who waited for nothing");
+    }
+    for (said, took) in got.iter().filter(|g| g.0.starts_with("1041 ")) {
+        assert!(*took < alone * 2 + longer, "{said} after {took:?}, where one alone took {alone:?}");
+    }
+}
+
 /// Such statements keep what they have while they wait. If all that hold the memory waited, none would get on before their
 /// time is over, and then maybe none at all: the one that would be the last is refused at once, and the others go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -236,13 +254,19 @@ async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
         assert_eq!(run(&mut s, &sql).await, "");
     }
     let own = list(80_000);
-    // (Two who both waited would take ten seconds. Six go one after the other.)
-    for (connections, most) in [(2, 9), (2, 9), (2, 9), (6, 40)] {
-        let (said, took) = n.at_once(connections, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10)).await;
-        let answered = said.iter().filter(|s| s.is_empty()).count();
-        println!("{answered} of {connections} that fire triggers, after {took:.1?}");
-        assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")), "{said:?}");
-        assert!(answered == connections || answered > 0 && took < Duration::from_secs(most), "{answered} of {connections} after {took:?}");
+    let fires = |i: usize| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10);
+    let (said, alone) = n.at_once(1, fires).await;
+    assert_eq!((said, run(&mut s, "DELETE FROM fires").await), (vec![String::new()], String::new()));
+    for connections in [2, 2, 2, 6] {
+        let got = n.each_at_once(connections, fires).await;
+        let answered = got.iter().filter(|g| g.0.is_empty()).count();
+        println!("{answered} of {connections} that fire triggers, after {:.1?}; one alone {alone:.1?}", got.iter().map(|g| g.1).collect::<Vec<_>>());
+        assert!(got.iter().all(|g| g.0.is_empty() || g.0.starts_with("1041 ")), "{got:?}");
+        // (Six go one after the other, and may wait for that.)
+        if connections == 2 {
+            refused_at_once(&got, alone, Duration::ZERO);
+        }
+        assert!(answered > 0, "{got:?}");
         assert_eq!(run(&mut s, "SELECT COUNT(*), SUM(s) FROM fires; DELETE FROM fires").await, format!("{}\tDecimal({})\n", 2 * answered, 2 * answered));
     }
     // Many small statements whose trigger needs much: one after the other, or each would get a part and none enough.
@@ -254,23 +278,34 @@ async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
     // Who could help both of them goes, and it turns out that they lack more than that was.
     assert_eq!(run(&mut s, &format!("DROP TRIGGER fires_i; CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(95_000))).await, "");
     let (own, helps) = (list(60_000), list(40_000));
+    let three = |i: usize| match i {
+        2 => format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(2) = 0 AND n IN ({helps})"),
+        i => format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND SLEEP(0.4) = 0", i * 10),
+    };
+    let short = |got: &[(String, Duration)]| got.iter().map(|g| (g.0.chars().take(4).collect::<String>(), g.1.as_millis())).collect::<Vec<_>>();
+    let (said, alone) = n.at_once(1, three).await;
+    assert_eq!((said, run(&mut s, "DELETE FROM fires").await), (vec![String::new()], String::new()));
     for _ in 0..3 {
-        let (said, took) = n.at_once(3, |i| match i {
-            2 => format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(2) = 0 AND n IN ({helps})"),
-            i => format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND SLEEP(0.4) = 0", i * 10),
-        }).await;
-        println!("two that fire triggers beside one that goes: {:?} after {took:.1?}", said.iter().map(|s| s.chars().take(4).collect::<String>()).collect::<Vec<_>>());
-        assert!(said[..2].iter().any(String::is_empty) && said[2] == "1\n" && took < Duration::from_secs(9), "{said:?} after {took:?}");
+        let got = n.each_at_once(3, three).await;
+        println!("two that fire triggers beside one that goes: {:?}; one alone {alone:.1?}", short(&got));
+        assert!(got[..2].iter().any(|g| g.0.is_empty()) && got[2].0 == "1\n", "{got:?}");
+        // (That it was for nothing shows once the third has slept its two seconds and gone.)
+        refused_at_once(&got, alone, Duration::from_secs(2));
         run(&mut s, "DELETE FROM fires").await;
     }
     // One that waits for what it binds beside one that waits for a value.
     for sql in ["CREATE TABLE values_of (id INT PRIMARY KEY, n INT, s INT)", "CREATE TRIGGER values_i BEFORE INSERT ON values_of FOR EACH ROW SET NEW.s = LENGTH(REPEAT(CHAR(64 + NEW.n), 30000000))"] {
         assert_eq!(run(&mut s, sql).await, "");
     }
+    let own = list(78_000);
+    let both = |i: usize| format!("INSERT INTO {} SELECT id, n, 0 FROM t WHERE n IN ({own}) AND SLEEP(0.2) = 0", ["fires", "values_of"][i]);
+    let (said, alone) = n.at_once(1, both).await;
+    assert_eq!((said, run(&mut s, "DELETE FROM fires").await), (vec![String::new()], String::new()));
     for _ in 0..3 {
-        let (said, took) = n.at_once(2, |i| format!("INSERT INTO {} SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.2) = 0", ["fires", "values_of"][i], list(78_000))).await;
-        println!("one for its binding and one for a value: {:?} after {took:.1?}", said.iter().map(|s| s.chars().take(4).collect::<String>()).collect::<Vec<_>>());
-        assert!(said.iter().any(String::is_empty) && took < Duration::from_secs(9), "{said:?} after {took:?}");
+        let got = n.each_at_once(2, both).await;
+        println!("one for its binding and one for a value: {:?}; one alone {alone:.1?}", short(&got));
+        assert!(got.iter().any(|g| g.0.is_empty()), "{got:?}");
+        refused_at_once(&got, alone, Duration::ZERO);
         run(&mut s, "DELETE FROM fires; DELETE FROM values_of").await;
     }
     assert!(n.held() < 1 << 20, "{}", n.held());
@@ -367,13 +402,14 @@ async fn two_databases_never_wait_for_each_other() {
     }
     // (Each has its rows, and is there, before the other one's trigger comes.)
     let sql = format!("INSERT INTO fires SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(1) = 0", list(100_000));
+    let (said, alone) = a.at_once(1, |_| sql.clone()).await;
+    assert_eq!((said, run(&mut a.session(Some("test")).await, "DELETE FROM fires").await), (vec![String::new()], String::new()));
     for _ in 0..3 {
-        let began = Instant::now();
-        let ((x, _), (y, _)) = tokio::join!(a.at_once(1, |_| sql.clone()), b.at_once(1, |_| sql.clone()));
-        let (said, took) = ([&x[0], &y[0]], began.elapsed());
-        println!("two databases: {:?} after {took:.1?}", said.map(|s| s.chars().take(60).collect::<String>()));
-        assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")) && said.iter().filter(|s| s.is_empty()).count() == 1, "{said:?} after {took:?}");
-        assert!(took < Duration::from_secs(8), "{took:?}");
+        let (x, y) = tokio::join!(a.each_at_once(1, |_| sql.clone()), b.each_at_once(1, |_| sql.clone()));
+        let got = [x, y].concat();
+        println!("two databases: {:?}; one alone {alone:.1?}", got.iter().map(|g| (g.0.chars().take(60).collect::<String>(), g.1)).collect::<Vec<_>>());
+        assert!(got.iter().all(|g| g.0.is_empty() || g.0.starts_with("1041 ")) && got.iter().filter(|g| g.0.is_empty()).count() == 1, "{got:?}");
+        refused_at_once(&got, alone, Duration::ZERO);
         for n in [&a, &b] {
             run(&mut n.session(Some("test")).await, "DELETE FROM fires").await;
         }
