@@ -530,7 +530,8 @@ async fn rejects_unsigned_and_tampered_internal_requests() {
 }
 
 /// The owner's machine dies without a word while requests forwarded to it are open. None is left hanging: a WebSocket and an answer
-/// that is still coming end, a request that may have run fails, and one that may be sent again runs on the next owner.
+/// that is still coming end, a request that may have run fails (a POST, also one that asks for an upgrade), and one that may be
+/// sent again runs on the next owner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -550,6 +551,9 @@ async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
     assert_eq!(ws.read_u8().await.unwrap(), b'x');
     let mut tail = client().get(a.url(&format!("/r/{key}/tail"))).send().await.unwrap().bytes_stream();
     assert_eq!(tail.next().await.unwrap().unwrap(), "first");
+    // (Whatever asks for an upgrade is sent on a connection of its own.)
+    let mut upgrade = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    upgrade.write_all(format!("POST /r/{key}/waits HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
     let [get, post] = [Method::GET, Method::POST].map(|m| tokio::spawn(client().request(m, a.url(&format!("/r/{key}/waits"))).send()));
 
     // While it is there, however long they take, all go on.
@@ -568,6 +572,8 @@ async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
         assert_eq!((get.status(), post.status()), (StatusCode::OK, StatusCode::BAD_GATEWAY));
         assert!(post.headers().contains_key(roll_cluster::FORWARD_FAILED));
         assert_eq!(get.text().await.unwrap(), "answered");
+        let head = read_head(&mut upgrade).await;
+        assert!(head.starts_with("http/1.1 502") && head.contains(roll_cluster::FORWARD_FAILED), "{head}");
     };
     tokio::time::timeout(Duration::from_secs(20), ends).await.expect("something still waits for it");
 }

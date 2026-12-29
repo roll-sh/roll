@@ -4,7 +4,9 @@
 use crate::backend::{Backend, Holder, Registration, Timing};
 use crate::{Error, Result, clock, placement, sign};
 use parking_lot::Mutex;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -103,7 +105,9 @@ struct State {
     /// Bumped whenever the set of eligible nodes changes (placement cache).
     nodes_gen: u64,
     eligible: Vec<String>,
-    remote: HashMap<String, (Node, Duration)>,
+    remote: HashMap<String, Known>,
+    /// Keys whose holder somebody is asking for, or that had none a moment ago.
+    asked: HashMap<String, Asked>,
     subs: Vec<mpsc::UnboundedSender<Ownership>>,
     /// Singletons this node may not try to take again before the given time.
     singleton_backoff: HashMap<String, Duration>,
@@ -111,6 +115,50 @@ struct State {
     handoffs: HashSet<String>,
     /// No held lease's deadline is before this (a lower bound; `None` when nothing's held).
     earliest: Option<Duration>,
+}
+
+/// Which node has a key.
+struct Known {
+    node: Node,
+    until: Duration,
+    /// So long it is kept also if it didn't help ([`Cluster::forget`]).
+    keep: Duration,
+}
+
+/// An answer holds for so long, and up to half as long again, for everybody who asks. A dead node's lease names it for some
+/// seconds, and all who wait for the next one would ask the backend again and again.
+const HOLDS: Duration = Duration::from_millis(100);
+
+/// (Not all nodes ask again at one moment.)
+fn holds() -> Duration {
+    HOLDS + Duration::from_millis(RandomState::new().hash_one(0) % (HOLDS.as_millis() as u64 / 2))
+}
+
+enum Asked {
+    /// Who asks says it here.
+    Now(watch::Receiver<Option<Said>>),
+    /// Nobody had it.
+    Nowhere { until: Duration, retry_after: Duration },
+}
+
+/// What came of a question, for the others who had it too.
+#[derive(Clone)]
+pub(crate) enum Said {
+    /// Each needs a guard of their own.
+    Here,
+    At(Node),
+    Nowhere { retry_after: Duration },
+    Failed(String),
+}
+
+/// How somebody gets to know who holds a key.
+pub(crate) enum Ask {
+    /// By asking, for others too.
+    Backend(watch::Sender<Option<Said>>),
+    /// Somebody else is asking.
+    Others(watch::Receiver<Option<Said>>),
+    /// It was asked just now.
+    Nowhere { retry_after: Duration },
 }
 
 #[derive(Default)]
@@ -560,7 +608,7 @@ impl Inner {
             Local::None => {}
         }
         let st = self.state.lock();
-        st.remote.get(key).filter(|(_, until)| *until > clock::now()).map(|(n, _)| Route::Forward(n.clone()))
+        st.remote.get(key).filter(|k| k.until > clock::now()).map(|k| Route::Forward(k.node.clone()))
     }
 
     pub(crate) fn route(self: &Arc<Self>, key: &str) -> Result<Route> {
@@ -604,9 +652,51 @@ impl Inner {
         let now = clock::now();
         let mut st = self.state.lock();
         if st.remote.len() >= 8192 {
-            st.remote.retain(|_, (_, until)| *until > now);
+            st.remote.retain(|_, k| k.until > now);
         }
-        st.remote.insert(key.to_string(), (n.clone(), now + self.cfg.remote_cache_ttl));
+        let until = now + self.cfg.remote_cache_ttl;
+        st.remote.insert(key.to_string(), Known { node: n.clone(), until, keep: until.min(now + holds()) });
+    }
+
+    /// Who wants to know where `key` is, when memory doesn't say: only one asks the backend at a time.
+    pub(crate) fn ask(&self, key: &str) -> Ask {
+        let now = clock::now();
+        let mut st = self.state.lock();
+        match st.asked.get(key) {
+            // (Closed without an answer: whoever asked didn't get to it.)
+            Some(Asked::Now(said)) if said.has_changed().is_ok() => return Ask::Others(said.clone()),
+            Some(Asked::Nowhere { until, retry_after }) if *until > now => return Ask::Nowhere { retry_after: *retry_after },
+            _ => {}
+        }
+        if st.asked.len() >= 8192 {
+            st.asked.retain(|_, a| match a {
+                Asked::Now(said) => said.has_changed().is_ok(),
+                Asked::Nowhere { until, .. } => *until > now,
+            });
+        }
+        let (tell, said) = watch::channel(None);
+        st.asked.insert(key.to_string(), Asked::Now(said));
+        Ask::Backend(tell)
+    }
+
+    /// [`Inner::route`] by the one who asks, who tells the others.
+    pub(crate) fn route_for_all(self: &Arc<Self>, key: &str, tell: watch::Sender<Option<Said>>) -> Result<Route> {
+        let route = self.route(key);
+        let said = match &route {
+            Ok(Route::Local(_)) => Said::Here,
+            Ok(Route::Forward(n)) => Said::At(n.clone()),
+            Ok(Route::Unavailable { retry_after }) => Said::Nowhere { retry_after: *retry_after },
+            Err(e) => Said::Failed(e.to_string()),
+        };
+        {
+            let mut st = self.state.lock();
+            match said {
+                Said::Nowhere { retry_after } => _ = st.asked.insert(key.to_string(), Asked::Nowhere { until: clock::now() + holds().min(retry_after), retry_after }),
+                _ => _ = st.asked.remove(key),
+            }
+        }
+        tell.send_replace(Some(said));
+        route
     }
 
     // ---- handoff ----
@@ -962,6 +1052,7 @@ impl Cluster {
                 nodes_gen: 0,
                 eligible: Vec::new(),
                 remote: HashMap::new(),
+                asked: HashMap::new(),
                 subs: Vec::new(),
                 singleton_backoff: HashMap::new(),
                 handoffs: HashSet::new(),
@@ -1208,9 +1299,21 @@ impl Cluster {
     }
 
     /// Forget where `key` was routed (after a forward to that node failed or answered
-    /// Unavailable).
+    /// Unavailable), if that wasn't asked just now: all who wait for the owner of a dead node's
+    /// key find that out one after the other, and one question does for them.
     pub fn forget(&self, key: &str) {
-        self.inner.state.lock().remote.remove(key);
+        if let Some(k) = self.inner.state.lock().remote.get_mut(key) {
+            k.until = k.until.min(k.keep);
+        }
+    }
+
+    /// Forget it whenever it was asked: the node that has it says that it's somewhere else.
+    pub(crate) fn forget_now(&self, key: &str) {
+        let mut st = self.inner.state.lock();
+        st.remote.remove(key);
+        if let Some(Asked::Nowhere { .. }) = st.asked.get(key) {
+            st.asked.remove(key);
+        }
     }
 
     /// Start handing `key` off now (normally rebalancing does this): no new guards, wait for
