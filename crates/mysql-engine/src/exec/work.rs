@@ -293,8 +293,9 @@ impl Evaluation {
         if !matches!(&turn, Err(e) if e.code == 1041) {
             return turn;
         }
-        // (Only once: it may begin again only so many times.)
-        if !place.is_short(true) && place.can_wait() {
+        // (Who hears that may take it for a value that isn't known beforehand, and go on. Then the next call says it again.)
+        place.is_short(true);
+        if place.can_wait() {
             return turn;
         }
         if !place.is_without() {

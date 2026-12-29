@@ -733,6 +733,7 @@ impl Session {
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
+        self.killer.place().begins_anew();
         self.killer.place().end();
         // The memory first: whoever has a turn runs, and waits for nobody. (The statement's tree stays.)
         if wanted > 0 {

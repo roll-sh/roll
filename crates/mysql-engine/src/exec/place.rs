@@ -44,6 +44,8 @@ pub struct Place {
     /// What found no room was a call of some milliseconds: to have no turn is no error then, and more of them may wait on a thread.
     short: AtomicBool,
     without: AtomicBool,
+    /// It has begun again for one.
+    began_again: AtomicBool,
     turn: Mutex<Option<Placed>>,
 }
 
@@ -96,12 +98,17 @@ impl Place {
         self.is_short(false);
     }
 
-    /// Its calls that find no room are short from here on, or aren't. Whether they were before.
-    pub fn is_short(&self, short: bool) -> bool {
+    /// Its calls that find no room are short from here on, or aren't.
+    pub fn is_short(&self, short: bool) {
+        self.short.store(short, Relaxed);
         if !short {
             self.without.store(false, Relaxed);
+            self.began_again.store(false, Relaxed);
         }
-        self.short.swap(short, Relaxed)
+    }
+
+    pub fn begins_anew(&self) {
+        self.began_again.fetch_or(self.short.load(Relaxed), Relaxed);
     }
 
     /// It has waited for a turn in vain. Whether it goes on without one ([`turns::next`]).
@@ -115,9 +122,10 @@ impl Place {
         self.without.load(Relaxed)
     }
 
-    /// Whether it can begin again and then wait for a turn for long: its transaction has no locks.
+    /// Whether it can begin again and then wait for a turn for long: its transaction has no locks. (For a short call only once: it may
+    /// only so many times.)
     pub fn can_wait(&self) -> bool {
-        self.can_begin_again() && !self.brief.load(Relaxed)
+        self.can_begin_again() && !self.brief.load(Relaxed) && !self.began_again.load(Relaxed)
     }
 
     pub fn is_taken(&self) -> bool {

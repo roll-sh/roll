@@ -182,6 +182,8 @@ mod tests {
         // One that can wait begins again, and waits for a turn. When it had none it goes on.
         killer.place().begin(false, &Default::default());
         assert_eq!(call.aside_if_there_is_room().unwrap_err().code, 1041);
+        assert_eq!(call.aside_if_there_is_room().unwrap_err().code, 1041, "nobody began again for the first");
+        killer.place().begins_anew();
         call.aside_if_there_is_room().unwrap();
         assert!(killer.place().is_without());
         killer.place().over();
