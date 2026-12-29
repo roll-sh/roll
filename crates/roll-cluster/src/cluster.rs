@@ -1307,8 +1307,10 @@ impl Cluster {
         }
     }
 
-    /// Forget it whenever it was asked: the node that has it says that it's somewhere else.
-    pub(crate) fn forget_now(&self, key: &str) {
+    /// Forget where `key` was routed, whenever that was asked: another node says that it's somewhere
+    /// else (it sent a request or a connection here, or back). Where a node couldn't be reached it's
+    /// [`Cluster::forget`].
+    pub fn forget_now(&self, key: &str) {
         let mut st = self.inner.state.lock();
         st.remote.remove(key);
         if let Some(Asked::Nowhere { .. }) = st.asked.get(key) {
