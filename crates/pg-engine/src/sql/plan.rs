@@ -1279,6 +1279,8 @@ pub struct TableRules {
     pub table: Arc<Table>,
     /// Default per column (None = NULL).
     pub defaults: Vec<Option<Expr>>,
+    /// The columns whose default can't be bound, and why: only a statement that uses it fails (`needs`).
+    pub late: Vec<(usize, crate::error::Error)>,
     /// Generated (stored) column expressions over the row.
     pub generated: Vec<Option<Expr>>,
     /// CHECK constraints: (name, expr over the row).
@@ -1305,6 +1307,14 @@ pub struct TableRules {
 }
 
 impl TableRules {
+    /// An error if the default of column `i`, which a statement uses, can't be bound (and none is in its place).
+    pub fn needs(&self, i: usize) -> crate::error::Result<()> {
+        match self.late.iter().find(|x| x.0 == i) {
+            Some((_, e)) if self.defaults[i].as_ref().is_some_and(crate::sql::expr::is_raising) => Err(e.clone()),
+            _ => Ok(()),
+        }
+    }
+
     /// Only its generated columns' domains are checked as a row is stored: COPY checks the others' as
     /// it reads them.
     pub fn keep_generated_domains(&mut self) {

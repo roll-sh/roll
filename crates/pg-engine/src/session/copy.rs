@@ -1241,6 +1241,7 @@ impl Session {
                     && (f.default.is_some() || !target.contains(&i))
                     && t.columns[i].generated.is_none()
                 {
+                    rules.needs(i)?;
                     crate::sql::binder::check_folds(d, ctx)?;
                 }
             }

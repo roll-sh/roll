@@ -330,8 +330,38 @@ impl Binder<'_, '_> {
         r
     }
 
+    /// Column `i`'s default `d`, of a type and name. One that can't be bound fails the statements that use it
+    /// (`TableRules::needs`), no others: Postgres looks at no default of a column that is given (rewriteTargetListIU,
+    /// BeginCopyFrom), and a function it calls may name a table that this search_path doesn't have, as in a dump's restore.
+    pub(super) fn bind_default(&mut self, ty: &DataType, name: &str, d: &crate::catalog::Def, i: usize, late: &mut Vec<(usize, Error)>) -> Result<Expr> {
+        let depth = self.levels.len();
+        match self.bind_def_at(Place::Default(ty, name), d) {
+            Err(e) if e.code != code::INTERNAL_ERROR => {
+                self.levels.truncate(depth);
+                self.fn_perms = None;
+                late.retain(|x| x.0 != i);
+                late.push((i, e.clone()));
+                let code = e.code;
+                Ok(crate::sql::expr::raising_as(e, code, ty.clone()))
+            }
+            r => r,
+        }
+    }
+
+    /// `needs_default` of the columns that an INSERT of `target` leaves out.
+    fn needs_defaults(&self, rules: &TableRules, target: &[usize]) -> Result<()> {
+        let left = (0..rules.table.columns.len()).filter(|i| !target.contains(i) && !rules.table.columns[*i].dropped);
+        left.map(|i| self.needs_default(rules, i)).collect()
+    }
+
+    /// `TableRules::needs`, in a statement that is planned.
+    fn needs_default(&self, rules: &TableRules, i: usize) -> Result<()> {
+        if self.unplanned || self.nothing_runs || self.deparse { Ok(()) } else { rules.needs(i) }
+    }
+
     fn table_rules_inner(&mut self, t: &Arc<Table>) -> Result<TableRules> {
         let mut defaults = Vec::new();
+        let mut late = Vec::new();
         let mut generated = Vec::new();
         let mut domain_checks = Vec::new();
         for c in &t.columns {
@@ -364,7 +394,7 @@ impl Binder<'_, '_> {
                     // A default is simplified only when a statement uses it: what fails
                     // folding fails then.
                     let defer = std::mem::replace(&mut self.defer_fold, true);
-                    let e = self.bind_def_at(Place::Default(&c.ty, &c.name), &d);
+                    let e = self.bind_default(&c.ty, &c.name, &d, defaults.len(), &mut late);
                     self.defer_fold = defer;
                     let e = e?;
                     // An identity column's sequence is read without privileges on it.
@@ -433,6 +463,7 @@ impl Binder<'_, '_> {
         Ok(TableRules {
             table: t.clone(),
             defaults,
+            late,
             generated,
             checks,
             indexes,
@@ -1267,6 +1298,7 @@ impl Binder<'_, '_> {
         if let Some(v) = &view {
             self.require_view_bodies(v, true);
         }
+        self.needs_defaults(&rules, &target)?;
         let plan_checks = rules.view_checks.clone();
         let plan = InsertPlan {
             rules,
@@ -1484,6 +1516,7 @@ impl Binder<'_, '_> {
             return Ok(Expr::null(c.ty.clone()));
         }
         if is_default || (over_user && c.identity.is_some()) {
+            self.needs_default(rules, col)?;
             return Ok(rules.defaults[col]
                 .clone()
                 .unwrap_or_else(|| Expr::null(c.ty.clone())));
@@ -2203,6 +2236,7 @@ impl Binder<'_, '_> {
                 if rules.is_none() {
                     rules = Some(self.table_rules(t)?);
                 }
+                self.needs_default(rules.as_ref().unwrap(), col)?;
                 rules.as_ref().unwrap().defaults[col]
                     .clone()
                     .unwrap_or_else(|| Expr::null(c.ty.clone()))
@@ -3262,6 +3296,7 @@ impl Binder<'_, '_> {
                     }
                     let (values, target) =
                         self.insert_row(vals, &target, &paths, t, own.as_ref().unwrap_or(&rules), over_system, over_user)?;
+                    self.needs_defaults(own.as_ref().unwrap_or(&rules), &target)?;
                     match view {
                         Some(_) => self.note_merge_cols(t, view, &view_cols, true),
                         None => self.note_merge_cols(t, None, &target, true),

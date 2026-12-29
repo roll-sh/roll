@@ -638,7 +638,7 @@ impl Binder<'_, '_> {
         let cat = self.cat.clone();
         for d in view.into_iter().flat_map(|v| v.defaults(&cat)) {
             if let Some(i) = d.base.filter(|i| !(over_user && rules.table.columns[*i].identity.is_some()) && !std::mem::replace(&mut done[*i], true)) {
-                rules.defaults[i] = Some(self.bind_def_at(super::place::Place::Default(&d.ty, &d.name), &d.def)?);
+                rules.defaults[i] = Some(self.bind_default(&d.ty, &d.name, &d.def, i, &mut rules.late)?);
             }
         }
         Ok(())
