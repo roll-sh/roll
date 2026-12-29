@@ -662,6 +662,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         None => StorageConfig::Local(home.join("objects")),
     };
 
+    // Until it's ready (`announce`, below). (Unsealing it may take people hours, before this.)
+    code_sql::starting(true);
     // Each product on starts here (ROLL_PRODUCTS); one that's off binds nothing and runs nothing.
     let postgres = match on.on(Product::Postgres) {
         true => Some(start_postgres(&args, &home, &storage).await?),
@@ -1762,6 +1764,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             if let Some(go) = go.as_mut() {
                 let mut policy = policy_read.clone();
                 let _ = policy.wait_for(|read| *read).await;
+                code_sql::starting(false);
                 write("ROLL_READY_FILE", b"ready\n")?;
                 info!("ready, held: taking connections once the supervisor switches to this process");
                 go.recv().await;
@@ -1771,6 +1774,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             // supervisor keeps the old process serving, rather than serve out of placement.
             let c = cluster.clone();
             tokio::task::spawn_blocking(move || c.serve()).await??;
+            code_sql::starting(false);
             if let Some(d) = &edge_drain {
                 d.set_held(false);
             }
@@ -1778,6 +1782,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             write("ROLL_READY_FILE", b"ready\n")?;
             write("ROLL_SERVING_FILE", b"serving\n")?;
             info!("taking connections on the shared listeners");
+        } else {
+            code_sql::starting(false);
         }
         std::future::pending::<anyhow::Result<()>>().await
     };

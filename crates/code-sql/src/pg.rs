@@ -11,6 +11,7 @@ use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_postgres::config::SslMode;
@@ -244,6 +245,41 @@ pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// How long a process may take to start before a caller that waits for a connection gives up. All products' starts go through what
+/// connections it may have then, which are few beside a process that still serves, and one that gives up ends the whole start. For the
+/// start as a whole, and less than the supervisor gives it (`ROLL_SWAP_READY_TIMEOUT`, 180 s), which only says that it took too long.
+const STARTS_WITHIN: Duration = Duration::from_secs(150);
+
+static STARTING: AtomicBool = AtomicBool::new(false);
+static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the process is starting: until it's ready, its callers wait longer for a connection ([`PgOptions::acquire_timeout`] is for
+/// those that somebody waits for).
+pub fn starting(yes: bool) {
+    *STARTED.lock() = yes.then(Instant::now);
+    STARTING.store(yes, Ordering::Release);
+}
+
+/// How long a caller that comes now waits for a connection: `most`, and while the process starts for what the start has left, if that's more.
+fn waits_for(most: Duration) -> Duration {
+    if !STARTING.load(Ordering::Acquire) {
+        return most;
+    }
+    STARTED.lock().map_or(most, |at| within_start(at.elapsed(), most))
+}
+
+fn within_start(gone: Duration, most: Duration) -> Duration {
+    STARTS_WITHIN.saturating_sub(gone).max(most)
+}
+
+/// Nobody got a connection within `waited`: said here if it's the start that ends with it, as whose it was.
+fn waited_out(schema: &str, waited: Duration) -> Error {
+    if STARTING.load(Ordering::Acquire) {
+        tracing::warn!(schema, waited_s = waited.as_secs(), "no database connection was free while the process starts");
+    }
+    Error::PoolTimeout(waited)
+}
+
 impl Pool {
     pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool, read_only: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
@@ -311,7 +347,8 @@ impl Pool {
 
     fn get(&self) -> Result<Lease<'_>> {
         let inner = &*self.inner;
-        let deadline = Instant::now() + inner.opts.acquire_timeout;
+        let most = waits_for(inner.opts.acquire_timeout);
+        let deadline = Instant::now() + most;
         inner.here()?;
         let mut st = inner.state.lock();
         loop {
@@ -341,7 +378,7 @@ impl Pool {
                 return Err(e);
             }
             if inner.freed.wait_until(&mut st, deadline).timed_out() {
-                return Err(Error::PoolTimeout(inner.opts.acquire_timeout));
+                return Err(waited_out(&inner.schema, most));
             }
         }
     }
@@ -811,7 +848,10 @@ impl PoolInner {
 
     fn open_conn(&self, pooled: bool, generation: u64) -> Result<PgConn> {
         let slot = match &self.cap {
-            Some(cap) => Some(cap.slot(self.opts.acquire_timeout, (!self.membership).then_some(&self.server))?),
+            Some(cap) => Some(cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
+                Error::PoolTimeout(waited) => waited_out(&self.schema, waited),
+                e => e,
+            })?),
             None => None,
         };
         let (config, tls) = (self.config.clone(), self.tls.clone());
@@ -1453,6 +1493,12 @@ fn numeric_from_i64(i: i64, out: &mut BytesMut) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_has_so_long_as_a_whole() {
+        let after = |s| within_start(Duration::from_secs(s), Duration::from_secs(30)).as_secs();
+        assert_eq!([after(0), after(100), after(119), after(149), after(400)], [150, 50, 31, 30, 30]);
+    }
 
     #[test]
     fn numerics_round_trip() {
