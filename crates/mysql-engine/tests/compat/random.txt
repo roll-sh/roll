@@ -1,3 +1,7 @@
+2026-12-29, engine of f2ac84b449 (seeds from 3001000, 3002000 and 3003000): 5,848 statements over random schemas, 811 of them writes, 12 differ.
+Prepared, with parameters (3006000 to 3008000): 979 statements, 126 of them writes, 8 differ. No index disagreed with its table. 300,000 rows of 40
+columns through mysqldump: loaded, summed and dumped again, all the same.
+
 2026-12-28, engine of 909cf48a7c (seeds from 191000, 192000 and 193000) and of fe6ca3e438 (199000, 200000, 201000): 16,527 statements over random
 schemas, customers' and anything the grammar allows, 2,368 of them writes. 39 differ (0.2%); 47 more aren't counted, as MySQL answers them
 differently itself. After every write all tables are compared, and each index of ours with its table: no index disagreed.
@@ -53,6 +57,13 @@ Known, and left as they are (whoever finds them again needn't report them):
     DATETIME (1292; here of today); a text '2024-02-29T10:00' into a TIME (1292; here 10:00:00); a DATETIME cast to JSON into a TIME (3156;
     here its time of day).
   - A quotient that a cursor fetches into a variable: 7.3333 there, 7.333333333 here, as with SELECT ... INTO on both.
+  - A quotient in a text variable, parameter or result of a stored program (DECLARE x VARCHAR(60); SET x = i / 3), and in a trigger's NEW.x of a
+    text column: 7.3333 here, 7.333333333 there. What goes on calculating with it (x * 3) has the shorter one. Number variables have all digits.
+  - The result of a stored function weighs like a column in collations here, like a constant there: with another collation on the connection
+    f() = 'a' is 1267 there and works here, and f() = c, with a column of a third collation, the other way round. So does c LIKE @x: 1267 there.
+  - The average of a table that is asked for each row of a derived table (SELECT x FROM (SELECT (SELECT AVG(n) FROM k) x FROM k) s) into a text
+    column: 4.250000000 there, 4.250000 here.
+  - A JSON column into a YEAR: 2.5 is 2002 there and 2003 here, true is 2001 there and refused here.
   - A quotient's digits past those that are shown (0.333333333 for 0.3333), where MySQL's plan decides whether they count. These can find other rows:
     a join on one (t JOIN r ON t.c = r.a / r.b): mostly all digits here. A derived table that is kept, with DISTINCT, GROUP BY, UNION or LIMIT,
     joined with one that isn't: 0.3333 = 0.333333333 is false there, true here. c IN (... UNION ...): all digits there, the shown ones here.
