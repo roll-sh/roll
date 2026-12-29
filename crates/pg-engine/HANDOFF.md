@@ -51154,3 +51154,10 @@ conversion through text two, a cast to a length of a string's own type one. Gold
 
 `ALTER TABLE c ALTER a TYPE text COLLATE "C"`, a in a foreign key to a column under a collation that isn't deterministic, was accepted: a child row could be left without a parent, and a dump's `ADD CONSTRAINT` failed. 42P21 now, from the rule that
 ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a row is converted; an ALTER TABLE with several ALTER COLUMN TYPE looked at neither types nor collations (`fks_still_fit` in `combined_rewrite`). Golden a371_fk_collation.
+
+### The query of a command in a function (a371-76)
+
+`CREATE TABLE t AS SELECT x` with x a PL/pgSQL variable failed ("column x does not exist"), and where a column had the name too it was taken silently, where 18.6 says it is ambiguous or, under `#variable_conflict use_variable`, takes the
+variable. EXPLAIN in a FOR loop and a SQL function's CREATE TABLE AS over its parameters were the same: the command was bound as if nobody ran it. PostgreSQL analyzes such a query with the function's parser hooks; `ExecCtx::caller_vars` has
+what they know, the values as the constants of a custom plan, and `Binder::of_caller` is a binder with them (`Ddl::query_binder`, explain_spi). A materialized view refuses them. Golden a371_command_in_a_function. **Open**: PREPARE in PL/pgSQL.
+The planner's own fault (a371-73) is looked at in a simple expression's sub-selects too (`bind_simple`).

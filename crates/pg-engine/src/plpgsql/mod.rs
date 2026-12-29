@@ -1073,6 +1073,20 @@ pub(crate) fn sql_fn_again(ctx: &ExecCtx, call: &ExecCtx, c: &crate::sql::plan::
     Ok((Arc::new(plan), perms))
 }
 
+/// The arguments of SQL function `f`, constants, for the query of a command in its body (`ExecCtx::caller_vars`).
+fn sql_fn_vars(ctx: &ExecCtx, f: &crate::catalog::Function, consts: &[Expr]) -> crate::sql::binder::CallerVars {
+    crate::sql::binder::CallerVars {
+        args: f.args.iter().zip(consts).map(|((n, _), a)| (n.clone(), a.ty())).collect(),
+        param_colls: Some(Binder::new(ctx, Vec::new()).param_collations(f, consts)),
+        values: consts.to_vec(),
+        pl_vars: Vec::new(),
+        fn_name: f.name.clone(),
+        quals: Vec::new(),
+        aliases: Vec::new(),
+        conflict: None,
+    }
+}
+
 /// A body's plan, as `bind` makes it, with its relations locked and its privileges checked.
 #[allow(clippy::type_complexity)]
 fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<OutCol>)>) -> Result<(Arc<Plan>, Vec<OutCol>, crate::sql::binder::perms::Perms)> {
@@ -1249,7 +1263,14 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
                                 {
                                     crate::session::ddl::prevent_in_block("VACUUM")?;
                                 }
-                                crate::session::ddl::execute(ctx, n, &text)
+                                if !has_a_query(n) {
+                                    return crate::session::ddl::execute(ctx, n, &text);
+                                }
+                                let mut own = ctx.child(ctx.params);
+                                own.caller_vars = Some(Rc::new(sql_fn_vars(ctx, f, &consts)));
+                                let r = crate::session::ddl::execute(&own, n, &text);
+                                ctx.notices.borrow_mut().extend(own.notices.borrow_mut().drain(..));
+                                r
                             })?;
                             sql_fn_pgss(ctx, f, &text, 0, started);
                         }
@@ -3057,31 +3078,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         if consts {
             let lvl = &mut b.levels[0];
-            lvl.params = self
-                .vars
-                .iter()
-                .map(|v| {
-                    let c = Expr::Const(self.passed(&v.value), v.ty.clone());
-                    // (A Const with the variable's collation, as the Param it replaces.)
-                    let c = match &v.coll {
-                        Some(coll) if v.ty.collatable() => Expr::Collate(
-                            Box::new(c),
-                            coll.clone(),
-                            crate::sql::binder::IMPLICIT_COLLATE,
-                        ),
-                        _ => c,
-                    };
-                    // A substituted value still has the variable's declared
-                    // domain. Assignment has already checked its constraints.
-                    match &v.domain {
-                        Some(d) if d.fields.is_empty() => Expr::CoerceToDomain(
-                            Box::new(c),
-                            Arc::new(crate::sql::binder::domain_tag(d)),
-                        ),
-                        _ => c,
-                    }
-                })
-                .collect();
+            lvl.params = self.values_as_constants();
             lvl.inline_args = true;
         }
         bind_node(&mut b, *node, targets)
@@ -4110,17 +4107,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         match (cols, &*c) {
                             (Some(cols), _) => (self.run(&c)?.0, cols),
                             (None, Compiled::Utility(n)) => {
-                                let Some(NodeEnum::ExplainStmt(e)) = n.node.as_ref() else {
-                                    unreachable!()
-                                };
-                                let cx = self.cx();
-                                let child = cx.child(&[]);
-                                let r = crate::session::explain_spi::explain(&child, e, Vec::new());
-                                self.cx()
-                                    .notices
-                                    .borrow_mut()
-                                    .extend(child.notices.borrow_mut().drain(..));
-                                r?
+                                self.utility_rows(n)?.ok_or_else(|| crate::error::internal("a FOR loop over a command without rows"))?
                             }
                             _ => unreachable!(),
                         }
@@ -4421,18 +4408,11 @@ impl<'c, 'a> Interp<'c, 'a> {
                             must_return_tuples(&me.cx(), &c)?;
                             me.check_read_only(&c)
                         })?;
-                        let Compiled::Query { cols, .. } = &*c else {
-                            return Err(Error::new(
-                                code::SYNTAX_ERROR,
-                                "RETURN QUERY needs a query",
-                            ));
-                        };
-                        let cols = cols.clone();
-                        (
-                            self.spi("SQL statement", &q.text, 0, |me| me.run(&c))?.0,
-                            cols,
-                            q.text.clone(),
-                        )
+                        let (rows, cols) = self.spi("SQL statement", &q.text, 0, |me| match &*c {
+                            Compiled::Query { cols, .. } => Ok((me.run(&c)?.0, cols.clone())),
+                            Compiled::Utility(n) => me.utility_rows(n)?.ok_or_else(|| Error::new(code::SYNTAX_ERROR, "RETURN QUERY needs a query")),
+                        })?;
+                        (rows, cols, q.text.clone())
                     }
                     QuerySrc::Dynamic(q, using) => {
                         let (rows, cols, _) = self.execute(q, using, Dynamic::Tuples)?;
@@ -4806,9 +4786,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                         "INTO used with a command that cannot return data",
                     ));
                 }
-                self.spi("SQL statement", shown, 0, |me| me.utility(node, &[]))?;
-                self.row_count = 0;
-                self.pgss(&sql.text, 0, started);
+                let n = self.spi("SQL statement", shown, 0, |me| me.utility(node, &[]))?;
+                self.row_count = n;
+                self.pgss(&sql.text, n, started);
             }
         }
         Ok(())
@@ -4959,10 +4939,67 @@ impl<'c, 'a> Interp<'c, 'a> {
         Ok(())
     }
 
-    /// Run a utility (DDL) statement.
-    fn utility(&mut self, node: &Node, params: &[Value]) -> Result<()> {
+    /// The variables' current values, as the constants of a custom plan.
+    fn values_as_constants(&self) -> Vec<Expr> {
+        let constant = |v: &Var| {
+            let c = Expr::Const(self.passed(&v.value), v.ty.clone());
+            // (A Const with the variable's collation, as the Param it replaces.)
+            let c = match &v.coll {
+                Some(coll) if v.ty.collatable() => Expr::Collate(Box::new(c), coll.clone(), crate::sql::binder::IMPLICIT_COLLATE),
+                _ => c,
+            };
+            // A substituted value still has the variable's declared
+            // domain. Assignment has already checked its constraints.
+            match &v.domain {
+                Some(d) if d.fields.is_empty() => Expr::CoerceToDomain(Box::new(c), Arc::new(crate::sql::binder::domain_tag(d))),
+                _ => c,
+            }
+        };
+        self.vars.iter().map(constant).collect()
+    }
+
+    /// The variables for the query of command `n`, which the binder of it sees as `binder` does (`ExecCtx::caller_vars`): only those
+    /// that have one of their own analyzed with the function's names.
+    fn vars_for(&self, n: &NodeEnum) -> Option<Rc<crate::sql::binder::CallerVars>> {
+        if !has_a_query(n) {
+            return None;
+        }
+        let (args, quals, aliases) = self.signature();
+        Some(Rc::new(crate::sql::binder::CallerVars {
+            args,
+            values: self.values_as_constants(),
+            param_colls: None,
+            pl_vars: self.vars.iter().map(|v| (v.coll.clone(), v.declared_domain())).collect(),
+            fn_name: self.fn_name.clone(),
+            quals,
+            aliases,
+            conflict: Some(self.conflict),
+        }))
+    }
+
+    /// The rows of a command that returns some: EXPLAIN, SHOW of a setting. None: another.
+    fn utility_rows(&mut self, node: &Node) -> Result<Option<(Vec<Row>, Vec<OutCol>)>> {
+        match node.node.as_ref() {
+            Some(stmt @ NodeEnum::ExplainStmt(e)) => {
+                let cx = self.cx();
+                let mut child = cx.child(&[]);
+                child.caller_vars = self.vars_for(stmt);
+                let r = crate::session::explain_spi::explain(&child, e, Vec::new());
+                self.cx().notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
+                r.map(Some)
+            }
+            Some(NodeEnum::VariableShowStmt(v)) if !v.name.eq_ignore_ascii_case("all") => {
+                let shown = self.cx().sess.show(&v.name)?;
+                Ok(Some((vec![vec![text(&shown)]], vec![OutCol::new(v.name.to_ascii_lowercase(), DataType::Text)])))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Run a utility (DDL) statement: the rows it processed, as SPI counts them.
+    fn utility(&mut self, node: &Node, params: &[Value]) -> Result<u64> {
         let Some(n) = node.node.as_ref() else {
-            return Ok(());
+            return Ok(0);
         };
         match n {
             NodeEnum::TransactionStmt(_) => {
@@ -4970,7 +5007,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             NodeEnum::DoStmt(d) => {
                 let body = do_body(d)?;
-                return run_do(&self.cx(), &body, self.atomic);
+                return run_do(&self.cx(), &body, self.atomic).map(|_| 0);
             }
             NodeEnum::CallStmt(c) => {
                 let (f, args) = crate::session::bind_call(&self.cx(), c, params)?;
@@ -4979,10 +5016,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .map(|e| eval(e, &[], &self.cx()))
                     .collect::<Result<Vec<_>>>()?;
                 call_procedure(&self.cx(), &f, values, self.atomic)?;
-                return Ok(());
+                return Ok(0);
             }
             NodeEnum::VariableSetStmt(v) => {
-                return crate::session::routine_set(&self.cx(), v);
+                return crate::session::routine_set(&self.cx(), v).map(|_| 0);
             }
             // SHOW returns a row, which a plain statement has nowhere to put.
             NodeEnum::VariableShowStmt(_) => {
@@ -4994,8 +5031,9 @@ impl<'c, 'a> Interp<'c, 'a> {
             _ => {}
         }
         let cx = self.cx();
-        let child = cx.child(params);
-        let r = spi_utility(&child, n);
+        let mut child = cx.child(params);
+        child.caller_vars = self.vars_for(n);
+        let r = spi_utility(&child, n, &[]);
         self.cx()
             .notices
             .borrow_mut()
@@ -5159,7 +5197,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                                     .collect::<Result<Vec<_>>>()?;
                                 call_procedure(&child, &f, values, self.atomic)?;
                             }
-                            Some(n) => spi_utility(&child, n)?,
+                            Some(n) => return Ok((Vec::new(), Vec::new(), spi_utility(&child, n, &types)?)),
                             None => {}
                         }
                         Ok((Vec::new(), Vec::new(), 0))
@@ -5825,6 +5863,10 @@ fn bind_simple(
         exprs.push(e);
         cols.push(name);
     }
+    // (Its sub-selects are planned now, as `Step::Planned`: a plan of theirs that is wrong.)
+    if let Some(e) = b.ctx.take_plan_fault() {
+        return Err(e);
+    }
     let st = &b.levels[0].st;
     if !st.aggs.is_empty() || !st.srfs.is_empty() || !st.windows.is_empty() {
         b.levels[0].st = Default::default();
@@ -6255,15 +6297,26 @@ fn returns_tuples(ctx: &ExecCtx, c: &Compiled) -> bool {
 }
 
 /// Run a utility statement through SPI: nested in what is running (PROCESS_UTILITY_QUERY).
-fn spi_utility(ctx: &ExecCtx, n: &NodeEnum) -> Result<()> {
+/// The rows it processed: those of CREATE TABLE AS and COPY (_SPI_execute_plan), none of another.
+fn spi_utility(ctx: &ExecCtx, n: &NodeEnum, params: &[DataType]) -> Result<u64> {
     crate::session::maintain::check_utility(ctx.sess, n)?;
     crate::session::ddl::run_nested(|| {
         // PreventInTransactionBlock (VACUUM, not ANALYZE alone).
         if matches!(n, NodeEnum::VacuumStmt(v) if v.is_vacuumcmd) {
             crate::session::ddl::prevent_in_block("VACUUM")?;
         }
-        crate::session::ddl::execute(ctx, n, "").map(|_| ())
+        let tag = crate::session::ddl::execute_typed(ctx, n, "", params)?;
+        Ok(match n {
+            NodeEnum::CreateTableAsStmt(_) | NodeEnum::CopyStmt(_) => tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0),
+            _ => 0,
+        })
     })
+}
+
+/// Whether utility command `n` has a query of its own, analyzed as part of it with the parser hooks of the function it is in:
+/// transformCreateTableAsStmt, transformExplainStmt.
+fn has_a_query(n: &NodeEnum) -> bool {
+    matches!(n, NodeEnum::CreateTableAsStmt(_) | NodeEnum::ExplainStmt(_))
 }
 
 /// The command a statement is named by in SPI's errors.

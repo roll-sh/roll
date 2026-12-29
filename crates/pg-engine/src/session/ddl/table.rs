@@ -4830,7 +4830,7 @@ impl Ddl<'_, '_> {
         let rv = into.rel.as_ref().unwrap();
         let matview = pb::ObjectType::try_from(s.objtype) == Ok(pb::ObjectType::ObjectMatview);
         let q = s.query.as_deref().unwrap();
-        let mut b = self.binder();
+        let mut b = self.query_binder();
         // WITH NO DATA isn't planned. A materialized view is created WITH NO DATA and then
         // refreshed, which plans its query: what fails then has taken the view's oids.
         // (The query is analyzed, then the target looked for, then the query planned: where the target can't be made, only the
@@ -4846,7 +4846,7 @@ impl Ddl<'_, '_> {
         while self.moved_on() {
             drop(b);
             self.refresh_catalog()?;
-            b = self.binder();
+            b = self.query_binder();
             b.unplanned = unplanned;
             (b.persistent, b.transitions) = (matview, Transitions::Seen);
             let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
@@ -4855,6 +4855,10 @@ impl Ddl<'_, '_> {
                 crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
             }
         }
+        // (A stored query can't have them.)
+        if matview && b.caller_vars_used {
+            return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "materialized views may not be defined using bound parameters"));
+        }
         // (By the path as it is after the wait.)
         if self.target_exists(rv, s.if_not_exists)? {
             return Ok(if matview { "CREATE MATERIALIZED VIEW".into() } else { "CREATE TABLE AS".into() });
@@ -4862,7 +4866,7 @@ impl Ddl<'_, '_> {
         if refused && !into.skip_data && !matview {
             // (Another took the target away meanwhile.)
             drop(b);
-            b = self.binder();
+            b = self.query_binder();
             b.transitions = Transitions::Seen;
             bq = b.bind_statement(q)?;
         }
@@ -4878,7 +4882,7 @@ impl Ddl<'_, '_> {
                 rounds.again(self.ctx)?;
                 drop(b);
                 self.refresh_catalog()?;
-                b = self.binder();
+                b = self.query_binder();
                 b.unplanned = matview;
                 (b.persistent, b.transitions) = (matview, Transitions::Seen);
                 bq = b.bind_statement(q)?;
