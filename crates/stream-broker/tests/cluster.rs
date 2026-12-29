@@ -1415,3 +1415,49 @@ async fn an_http_read_beside_a_move_is_asked_again() {
     assert_eq!(waits.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(waits.headers()["retry-after"], "1");
 }
+
+/// The last thing the owner before did is recorded while the next one already has the partition's
+/// chunks: a compaction, then retention. Its readers and its own compaction find what's there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn chunks_replaced_at_the_last_moment_are_found() {
+    let mut f = Fleet::new(Kind::Memory, "late-chunks").unwrap();
+    f.clean_interval_ms = 3_600_000;
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "min.cleanable.dirty.ratio": "0", "min.compaction.lag.ms": "0" })).await;
+    for i in 0..4 {
+        assert_eq!(append(&a, "state", &[(&format!("k{i}"), Some(&i.to_string()))]).await, i);
+        uploaded(&a, &id, "state", i).await;
+    }
+    let mut n = a;
+    for (next, start) in [("b", 0), ("c", 2), ("d", 2)] {
+        n = replace(&f, n, next, &id).await;
+        let b = n.broker.clone();
+        let s = b.stream(&id).unwrap();
+        let t = s.topic("state").unwrap();
+        let p = t.partition(0).unwrap();
+        let log = b.log(&t, &p).unwrap();
+        let was = chunks(&n, &id, "state");
+        let merged = if next == "c" {
+            b.store.set_log_start(&id, b.store.tenure(&id), &t.id, 0, 2).unwrap();
+            None
+        } else {
+            let (x, y) = (b.objects.get(&was[0].key).await.unwrap().unwrap(), b.objects.get(&was[1].key).await.unwrap().unwrap());
+            let data = Bytes::from([x, y].concat());
+            let c = stream_log::Chunk { first: was[0].first, last: was[1].last, max_timestamp: was[1].max_timestamp, bytes: data.len() as u64, key: format!("streams/{id}/{next}.c1.kb") };
+            b.objects.put(&c.key, data).await.unwrap();
+            Some(c)
+        };
+        let gone = &was[..if merged.is_some() { 2 } else { 1 }];
+        let firsts: Vec<i64> = gone.iter().map(|c| c.first).collect();
+        b.store.replace_chunks(&id, b.store.tenure(&id), &t.id, 0, &firsts, merged.as_slice(), 1).unwrap();
+        for c in gone {
+            b.objects.delete(&c.key).await.unwrap();
+        }
+        if next == "d" {
+            assert!(b.compact_partition(&s, &t, &p, &log).await.unwrap().is_none(), "the next pass");
+            b.compact_partition(&s, &t, &p, &log).await.unwrap().expect("a compaction");
+        }
+        assert_eq!(consume(&n, "state", 4 - start).await, (start..4).collect::<Vec<_>>(), "{next}");
+    }
+}

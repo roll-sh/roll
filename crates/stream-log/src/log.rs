@@ -1403,9 +1403,22 @@ impl Log {
         self.lock().tail_bytes
     }
 
-    /// Whether a chunk is still part of the log (a read may race with compaction).
-    pub fn has_chunk(&self, key: &str) -> bool {
-        self.lock().chunks.iter().any(|c| c.key == key)
+    pub fn chunks(&self) -> Vec<Chunk> {
+        self.lock().chunks.clone()
+    }
+
+    /// The catalog has other chunks for what's uploaded than this log, which had `was` when it was
+    /// asked: they and `log_start` are what counts. (Nothing happens if this log has changed since.)
+    pub fn reread(&self, was: &[Chunk], mut chunks: Vec<Chunk>, log_start: i64) {
+        let mut g = self.lock();
+        if g.chunks != was {
+            return;
+        }
+        g.log_start = g.log_start.max(log_start);
+        // (One of its own that is being recorded comes later.)
+        chunks.retain(|c| c.first < g.uploaded_end && c.last >= g.log_start);
+        chunks.sort_by_key(|c| c.first);
+        g.chunks = chunks;
     }
 
     /// Note that offsets below `offset` are already compacted (known from the catalog on open).
