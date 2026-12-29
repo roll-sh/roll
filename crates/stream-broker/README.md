@@ -70,7 +70,9 @@ keyless records, aborted transactional data and, after `delete.retention.ms`, to
 uploaded chunks, writes the survivors to new objects (`.c<generation>.kb`, never reusing a key) and
 swaps them into the catalog atomically. Offsets don't change. The triggers are
 `min.cleanable.dirty.ratio`, `min.compaction.lag.ms` and `max.compaction.lag.ms`. Old objects are
-deleted after a grace period, so in-flight reads still find them.
+deleted after a grace period, so in-flight reads still find them. If a pass drops the last records
+of what it compacts, an empty batch has their offsets (as in Kafka), so the chunks end where they
+did.
 
 **Branches** (`branch.rs`, `POST /v1/streams/{s}/branches {name}`, `roll stream branch`). A branch
 is a new stream, with its own id and its first key (the secret is in the answer, once), that has

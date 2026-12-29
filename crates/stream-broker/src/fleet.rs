@@ -27,7 +27,7 @@
 //!
 //! [`Store::claim`]: crate::store::Store::claim
 
-use crate::broker::{Broker, Partition, Stream};
+use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::store::{WalRow, is_fenced};
 use crate::wal;
 use bytes::Bytes;
@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc, watch};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const KEY_PREFIX: &str = "stream:cluster:";
 /// How long a connection or request waits for its stream to get an owner that serves it.
@@ -374,6 +374,7 @@ impl Broker {
                 let Some(t) = s.topic_by_id(&topic) else { continue };
                 let Some(p) = t.partition(index) else { continue };
                 let log = self.log(&t, &p).map_err(|e| anyhow::anyhow!(e.message()))?;
+                self.bridge(&t, &p, &log, &batch).await?;
                 if log.replay(batch, crate::ids::now_ms())? {
                     replayed += 1;
                 }
@@ -552,6 +553,28 @@ impl Broker {
             info!(stream = %s.id, took_ms = started.elapsed().as_millis() as u64, "handing the stream off");
         }
         drop(guard);
+    }
+
+    /// Compacted chunks may end before the first batch replayed, or within it: what came after them is
+    /// gone, and an empty batch has its offsets. Any other gap means that something is missing, and is
+    /// an error.
+    async fn bridge(self: &Arc<Self>, t: &Topic, p: &Partition, log: &stream_log::Log, batch: &Bytes) -> anyhow::Result<()> {
+        let (from, h) = (log.log_end(), stream_log::batch::parse_header(batch)?);
+        let to = if h.base_offset < from { h.next_offset() } else { h.base_offset };
+        if to <= from || from != log.uploaded_end() {
+            return Ok(());
+        }
+        let (b, id, index) = (self.clone(), t.id, p.index);
+        let compacted = match blocking(move || b.store.chunks(&id, index)).await?.last() {
+            Some(c) => crate::config::is_compacted_key(&c.key),
+            // Retention took them since.
+            None => from > 0 && t.effective().compact,
+        };
+        if compacted {
+            error!(topic = %t.name, partition = p.index, from, to, "compacted chunks end before the write-ahead log goes on; an empty batch fills the gap");
+            log.fill(to, crate::ids::now_ms())?;
+        }
+        Ok(())
     }
 
     /// Delete write-ahead log objects whose records are all in chunks (after

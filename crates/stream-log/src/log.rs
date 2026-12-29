@@ -640,7 +640,7 @@ impl Log {
             }
             let h = if validate {
                 let whole = read_at(&seg.file, pos, size as u64)?;
-                match batch::validate(&whole) {
+                match batch::validate_stored(&whole) {
                     Ok(h) => h,
                     Err(e) => {
                         warn!(path = %path.display(), pos, error = %e, "corrupt batch; truncating");
@@ -959,16 +959,32 @@ impl Log {
         if h.base_offset != g.leo {
             return Err(AppendError::InvalidRecord("a gap before a replayed batch"));
         }
-        g.write(&self.dir, &mut h, data.clone(), now_ms)?;
+        self.write_replayed(g, &mut h, data, now_ms)?;
+        Ok(true)
+    }
+
+    /// Between replayed batches: nothing is left of what was between the log's end and `to`.
+    pub fn fill(&self, to: i64, now_ms: i64) -> Result<(), AppendError> {
+        let g = self.lock();
+        if to <= g.leo {
+            return Ok(());
+        }
+        let data = batch::empty(g.leo, to - 1);
+        let mut h = batch::parse_header(&data)?;
+        self.write_replayed(g, &mut h, data, now_ms)
+    }
+
+    fn write_replayed(&self, mut g: MutexGuard<'_, Inner>, h: &mut Header, data: Bytes, now_ms: i64) -> Result<(), AppendError> {
+        g.write(&self.dir, h, data.clone(), now_ms)?;
         if let Some(s) = g.segments.last_mut() {
             s.synced = s.size;
         }
-        g.observe(&h, &data);
+        g.observe(h, &data);
         g.high_watermark = g.leo;
         let hw = g.high_watermark;
         drop(g);
         self.hw.send_replace(hw);
-        Ok(true)
+        Ok(())
     }
 
     /// fsync everything appended so far and advance the high watermark. Blocking; concurrent
@@ -2004,6 +2020,27 @@ mod tests {
         }
         assert!(log.stats().segments > 3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Offsets of which nothing is left stay given out, also once the log is opened again.
+    #[test]
+    fn an_empty_batch_has_the_offsets_in_between() {
+        let remote = || LogConfig { remote: true, ..cfg() };
+        let (from, to) = (tmp("fill-from"), tmp("fill"));
+        let old = Log::open(&from, remote(), Recovered { log_start: 5, ..Default::default() }, 0).unwrap();
+        old.append(&[batch_of(2, 1)], AppendOptions::at(1)).unwrap();
+        let next = old.take_wal().unwrap().batches[0].clone();
+        let chunk = || Recovered { log_start: 0, chunks: vec![Chunk { first: 0, last: 1, max_timestamp: 0, bytes: 1, key: "c".into() }], aborted: vec![] };
+        let log = Log::open(&to, remote(), chunk(), 0).unwrap();
+        assert!(log.replay(next.clone(), 0).is_err());
+        log.fill(5, 0).unwrap();
+        assert_eq!((log.log_end(), log.high_watermark()), (5, 5));
+        assert!(log.replay(next, 0).unwrap());
+        drop(log);
+        assert_eq!(Log::open(&to, remote(), chunk(), 0).unwrap().log_end(), 7);
+        for d in [from, to] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// Remote durability: nothing is visible until the write-ahead log has it; a new owner
