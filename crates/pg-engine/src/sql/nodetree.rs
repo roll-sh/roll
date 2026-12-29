@@ -161,7 +161,7 @@ fn tree_here(b: &mut Binder, place: Place, n: &Node) -> Option<String> {
         };
         for (refname, schema, inh) in entries {
             let (rte, perm) = tr.relation_rte(t.oid, 'r', None, refname, &names, inh, 1, 0, false);
-            let (mut rel, _) = tr.table_item(t, rte, perm, refname, schema, &names)?;
+            let (mut rel, _) = tr.table_item(t, rte, perm, refname, schema, &[])?;
             tr.b.own_columns(t, &mut rel).ok()?;
             rels.push(rel);
         }
@@ -673,7 +673,8 @@ impl Tree<'_, '_, '_> {
         (self.add_rte(text), perm - 1)
     }
 
-    /// A table's columns as a FROM item.
+    /// A table's columns as a FROM item, named as the table does but for an alias's `colnames` (which the dropped ones have
+    /// no name in).
     fn table_item(
         &mut self,
         t: &Arc<Table>,
