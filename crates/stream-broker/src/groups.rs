@@ -234,10 +234,14 @@ impl Group {
 }
 
 type Key = (String, String);
+type Idle = (Option<i64>, HashMap<String, Instant>);
 
 #[derive(Default)]
 pub struct Groups {
     groups: Mutex<HashMap<Key, Arc<Mutex<Group>>>>,
+    /// By stream, since when a group with offsets has had no members, as far as this owner has seen
+    /// (under which tenure of the stream).
+    idle: Mutex<HashMap<String, Idle>>,
 }
 
 fn key(stream: &str, group: &str) -> Key {
@@ -268,6 +272,7 @@ impl Groups {
 
     pub fn drop_stream(&self, stream: &str) {
         code_sql::lock(&self.groups).retain(|(s, _), _| s != stream);
+        code_sql::lock(&self.idle).remove(stream);
     }
 
     pub async fn join(&self, b: &Broker, stream: &str, req: JoinRequest) -> JoinResult {
@@ -294,6 +299,9 @@ impl Groups {
             Ok(g) => g,
             Err(e) => return Ok(JoinResult::error(e, &req.member_id)),
         };
+        if let Some((_, idle)) = code_sql::lock(&self.idle).get_mut(stream) {
+            idle.remove(&req.group_id);
+        }
         let mut g = code_sql::lock(&group);
         if g.state == State::Dead {
             return Ok(JoinResult::error(ResponseError::CoordinatorNotAvailable, &req.member_id));
@@ -803,11 +811,23 @@ impl Groups {
         self.get(stream, group_id).is_some_and(|g| !code_sql::lock(&g).members.is_empty())
     }
 
-    /// Expire offsets of empty groups.
-    fn expire_offsets(&self, b: &Broker) {
+    /// Expire offsets of empty groups. After a restart, a takeover or a deploy of its own a group's
+    /// members come back within the longest session there can be: only then is it empty.
+    pub fn expire_offsets(&self, b: &Broker) {
         let cutoff = now() - b.config.groups.offsets_retention_ms / 1000;
+        let back = Duration::from_millis(b.config.groups.max_session_timeout_ms.max(0) as u64);
         for s in b.served_streams() {
-            let idle: Vec<String> = b.store.offset_groups(&s.id).unwrap_or_default().into_iter().filter(|g| !self.is_active(&s.id, g)).collect();
+            let tenure = b.store.tenure(&s.id);
+            let Ok(groups) = b.store.offset_groups(&s.id) else { continue };
+            let idle: Vec<String> = {
+                let mut all = code_sql::lock(&self.idle);
+                let was = all.remove(&s.id).filter(|(t, _)| *t == tenure).map(|(_, idle)| idle).unwrap_or_default();
+                let since = |g: String| (was.get(&g).copied().unwrap_or_else(Instant::now), g);
+                let idle: HashMap<_, _> = groups.into_iter().filter(|g| !self.is_active(&s.id, g)).map(since).map(|(t, g)| (g, t)).collect();
+                let empty = idle.iter().filter(|(_, t)| t.elapsed() >= back).map(|(g, _)| g.clone()).collect();
+                all.insert(s.id.clone(), (tenure, idle));
+                empty
+            };
             if let Ok(n) = b.store.expire_offsets(&s.id, &idle, cutoff)
                 && n > 0
             {

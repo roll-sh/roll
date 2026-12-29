@@ -15,6 +15,7 @@ use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::{Offset, TopicPartitionList};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
+use stream_broker::store::OffsetRow;
 
 const T: Duration = Duration::from_secs(20);
 
@@ -303,6 +304,44 @@ async fn a_batch_without_records_is_read_past() {
         tpl.add_partition_offset("gaps", 0, Offset::Offset(3)).unwrap();
         within.assign(&tpl).unwrap();
         assert_eq!(drain(&within, 1)[0].1, 5);
+    })
+    .await;
+}
+
+/// Old offsets go with a group that is empty, not with one whose members are about to come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offsets_expire_once_a_group_stays_empty() {
+    let session = Duration::from_secs(7);
+    let tb = TestBroker::start_with("rdk-expire", |c| {
+        c.groups.offsets_retention_ms = 60_000;
+        c.groups.max_session_timeout_ms = session.as_millis() as i32;
+    })
+    .await;
+    let (addr, b, stream) = (tb.addr.clone(), tb.broker.clone(), tb.stream_id.clone());
+    blocking(move || {
+        create_topic(&addr, "quiet", 1, &[]);
+        let p = producer(&addr, &[]);
+        send(&p, "quiet", "k", "v");
+        p.flush(T).unwrap();
+        let row = OffsetRow { topic: "quiet".into(), partition: 0, offset: 0, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() - 3600 };
+        b.store.commit_offsets(&stream, "g", &[row]).unwrap();
+        let left = || {
+            b.groups.expire_offsets(&b);
+            b.store.offsets(&stream, "g").unwrap().len()
+        };
+        // Nobody has joined yet, as after a restart.
+        assert_eq!(left(), 1);
+        std::thread::sleep(session / 2);
+        let c = consumer(&addr, "g", &[]);
+        c.subscribe(&["quiet"]).unwrap();
+        drain(&c, 1);
+        assert_eq!(left(), 1);
+        drop(c);
+        std::thread::sleep(session / 2 + Duration::from_millis(200));
+        // (A member was there since it was first seen empty.)
+        assert_eq!(left(), 1);
+        std::thread::sleep(session + Duration::from_millis(200));
+        assert_eq!(left(), 0);
     })
     .await;
 }
