@@ -1272,3 +1272,26 @@ fn a_literal_that_reads_the_clock_is_read_by_each_statement() {
     let now = s.kept_plan_uses() + s.generic_custom_uses();
     assert!(now >= used + 3, "kept plans used for a literal that reads no clock: {}", now - used);
 }
+
+/// Two prepared statements of one text, parsed under two DateStyles: each goes by its own dates, whichever ran last.
+#[test]
+fn statements_of_one_text_have_their_own_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "dates");
+    s.query("CREATE TABLE t (d date, n int); INSERT INTO t VALUES ('2020-03-04', 1), ('2020-04-03', 2)").unwrap();
+    let sql = "SELECT n FROM t WHERE d = '03/04/2020' AND n < $1";
+    let int = |n: i32| format!("{:?}", Value::Int4(n));
+    s.query("SET datestyle = 'ISO, DMY'").unwrap();
+    assert_eq!(ext(&mut s, "dmy", sql, &[Some("9")]).unwrap(), int(2));
+    s.query("SET datestyle = 'ISO, MDY'").unwrap();
+    for _ in 0..8 {
+        assert_eq!(ext(&mut s, "mdy", sql, &[Some("9")]).unwrap(), int(1));
+        assert_eq!(ext(&mut s, "dmy", sql, &[Some("9")]).unwrap(), int(2));
+    }
+    // (And one that is analysed again, for another path, leaves the other as it was.)
+    s.query("CREATE SCHEMA o; SET datestyle = 'ISO, DMY'; SET search_path = o, public").unwrap();
+    assert_eq!(ext(&mut s, "mdy", sql, &[Some("9")]).unwrap(), int(2));
+    s.query("SET datestyle = 'ISO, MDY'").unwrap();
+    assert_eq!(ext(&mut s, "mdy", sql, &[Some("9")]).unwrap(), int(2));
+    assert_eq!(ext(&mut s, "other", sql, &[Some("9")]).unwrap(), int(1));
+}

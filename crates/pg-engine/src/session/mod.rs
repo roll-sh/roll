@@ -121,6 +121,8 @@ pub struct Prepared {
     /// A simple query's literals and template (`litplan`): its plan may be one kept for the
     /// template's other queries.
     lit: Option<Arc<litplan::LitStmt>>,
+    /// What its dates said when it was analysed.
+    pinned: Arc<crate::sql::binder::pinned::Pinned>,
 }
 
 /// What a plan counted in its statement's `PlanUses`: the generic plan's use, or a custom
@@ -1514,6 +1516,7 @@ impl Session {
                 bound: Mutex::new(None),
                 plans: Default::default(),
                 lit,
+                pinned: Default::default(),
             })
         };
         let (stmts, lit) = match stmts {
@@ -2210,6 +2213,8 @@ impl Session {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
+            p.pinned.settle(ctx);
+            b.pinned = Some(p.pinned.clone());
             if names_known {
                 b.names_known();
             }
@@ -2233,6 +2238,7 @@ impl Session {
             };
             let waited = ctx.defer_estimates(false);
             bound.map(|(mut bq, u)| {
+                ctx.with_catalog(|c| p.pinned.analysed(c, &bq.perms));
                 bq.procs.deferred |= waited.call;
                 bq.procs.ends |= waited.end;
                 (bq, u)
@@ -2337,7 +2343,10 @@ impl Session {
             let mut b = Binder::new(ctx, types);
             b.param_consts = true;
             b.param_domains = domains;
+            p.pinned.settle(ctx);
+            b.pinned = Some(p.pinned.clone());
             let bq = b.bind_statement(stmt)?;
+            ctx.with_catalog(|c| p.pinned.analysed(c, &bq.perms));
             if b.kept_casts {
                 crate::sql::binder::custom::estimate_casts(&bq.plan, ctx)?;
             }
@@ -3013,6 +3022,7 @@ impl Session {
             bound: Mutex::new(None),
             plans: Default::default(),
             lit: None,
+            pinned: Default::default(),
         };
         // exec_parse_message: a failed transaction parses only its end.
         if self.status == TxnStatus::Failed
@@ -3068,6 +3078,7 @@ impl Session {
                 assert_eq!(own.params, parsed.param_types, "parameter types of {sql:?}");
             }
             p.param_types = parsed.param_types;
+            p.pinned = parsed.pinned.apart();
             let mut plans = p.plans.lock();
             plans.proc_deferred = parsed.bq.procs.deferred || parsed.bq.procs.ends;
             plans.procs = parsed.bq.procs.deferred || parsed.bq.procs.folded;
@@ -3156,6 +3167,7 @@ impl Session {
                     param_oids: plans.param_oids.clone(),
                     fixed_result: plans.fixed_result.clone(),
                     bq,
+                    pinned: p.pinned.apart(),
                 };
                 drop(plans);
                 let custom = self.param_keep(sql, param_oids, parsed, reads, unplanned);

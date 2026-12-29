@@ -50812,3 +50812,20 @@ For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domai
 `INSERT INTO l VALUES ('now', 1)` sent again and again stored the time of an earlier one: the plan kept for the text or its template (`session::litplan`) had 'now' as a constant. The same for 'today', 'tomorrow', 'yesterday' and a time with a zone, whose offset is that of today; in simple queries and
 in Parse messages, with parameters or without. `literals::note_clock`, where date input takes the current time, marks what a binding read as `SizeRead::Data`: such a plan isn't kept. A prepared statement goes on with the time of its Parse where its plan stays, as in 18.6; bound again for a custom plan it reads
 the clock again (cand/a374-12). Test `a_literal_that_reads_the_clock_is_read_by_each_statement` (tests/kept_plans.rs).
+
+## A date in a kept statement is the day it was when the statement was analysed (agent 374, cand/a374-12, 2026-12-29)
+
+PostgreSQL reads a literal in parse analysis and keeps the analysed tree of a prepared statement, a PL/pgSQL expression and a SQL function's statement. Ours binds a kept statement from its text again: for a custom plan, and for every plan after any session's DDL (the catalog's version is in the plan's key). So
+`'03/04/2020'::date` became another day after a SET, by an unrelated CREATE TABLE in another session.
+- `sql/binder/pinned.rs`: what the date, time and interval literals of one kept statement said, by type and text; asked first by `Binder::read_literal`. It goes with another search path, a changed relation of the statement, and DISCARD PLANS (`SessionState::plans_epoch`).
+- It lives with what 18.6 calls the plan source: `Prepared`; a compiled PL/pgSQL function (`PlFn`), by expression; `SessionState::sql_fn_pinned`. A SQL function that is inlined, and EXECUTE's text, are read with the statement that runs them, as there.
+- A Parse binding shared by the statements of one text (`litplan::ParamPlans`) does for a statement only where its literals said the same there (`ParamEntry::is_of`, `Pinned::says_as`), and each statement has what its own said (`Pinned::apart`).
+- Where a table of the statement has row security, they are the role's and the row_security setting's (`Read::who`, dependsOnRLS).
+- A SQL function's go with its pg_proc row (`func::FnRow`, PL/pgSQL's too): any ALTER FUNCTION, CREATE OR REPLACE, GRANT or REVOKE of it reads them anew.
+- Kept longer than in 18.6, on purpose: 18.6 analyses a statement again after GRANT, ANALYZE, VACUUM, TRUNCATE, a new trigger, policy, statistics object or child on one of its tables, and after any CREATE SCHEMA or operator, and so reads its dates under the DateStyle of then; here they stay while the tables' own catalog entries do.
+- `PLANS` and `FN_PLANS` are the thread's, any session's: a plan with such literals is kept under what they say, and one found without that has none.
+- A SQL function's literals are kept once it ran (`sql_fn_pinned`: a call bound as it runs), and read again as its call is bound for a volatile one alone: any other may be inlined, in FROM as well. Open, as before: a volatile function without arguments is bound with its caller and reads them
+  each time that is planned; 18.6 keeps those of its first run. So is a kept statement whose type was renamed since: it is bound from its text, and 18.6 has the type's oid.
+- Open: a call of an IMMUTABLE function with a SET clause over constants runs as a view of it is made or a statement with it prepared, and so keeps its literals from then; 18.6 runs it with the first statement. And where 18.6 refuses a renamed label (22P02) because it reads a body once to see whether it can be inlined, this answers.
+- An enum's literal is kept as its label's oid: a renamed one is followed. Not kept: a composite literal that has a label beside a date; xml, tsquery, reg*. A conversion at run time (`x::text::date`) is not this: cand/a374-13.
+Golden `kept_statement_dates`.

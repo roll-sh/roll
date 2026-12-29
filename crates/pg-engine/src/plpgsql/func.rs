@@ -10,21 +10,66 @@ use crate::catalog::{Catalog, CompositeType, FIRST_USER_OID, Function, Table, Vi
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::binder::VarConflict;
+use crate::sql::binder::pinned::Pinned;
 use crate::types::DataType;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub struct PlFn {
+/// A pg_proc row, to know it again: what a session keeps of a function is kept while its row is the same
+/// (fn_xmin and fn_tid of a CachedFunction).
+#[derive(Debug)]
+pub struct FnRow {
     instance: u64,
-    /// The pg_proc row it was compiled from, with its proacl. None: nothing that is kept.
-    row: Option<(Arc<Function>, Option<Acl>)>,
+    row: Arc<Function>,
+    acl: Option<Acl>,
     /// The catalog version its proacl was last looked at in.
     seen: AtomicU64,
     /// How many GRANTs and REVOKEs without a change it had had (`granted`), and how many there were of any function
     /// when that was last looked at.
     grants: u64,
     grants_seen: AtomicU64,
+}
+
+impl FnRow {
+    /// Function `oid`'s in `cat`, as it is now.
+    pub(crate) fn of(instance: u64, cat: &Catalog, oid: u32) -> Option<FnRow> {
+        let row = cat.functions.get(&oid)?.clone();
+        Some(FnRow {
+            instance,
+            acl: cat.acl(ObjKind::Function, oid, 0).cloned(),
+            seen: AtomicU64::new(cat.version),
+            grants_seen: AtomicU64::new(GRANTS.load(Ordering::Acquire)),
+            grants: grants_of(instance, oid),
+            row,
+        })
+    }
+
+    /// Whether `row`, the function's in `cat`, is this one. (A GRANT or REVOKE makes another one, too.)
+    pub(crate) fn is(&self, instance: u64, cat: &Catalog, row: &Arc<Function>) -> bool {
+        if self.instance != instance || !Arc::ptr_eq(&self.row, row) {
+            return false;
+        }
+        if self.seen.load(Ordering::Relaxed) != cat.version {
+            if cat.acl(ObjKind::Function, row.oid, 0) != self.acl.as_ref() {
+                return false;
+            }
+            self.seen.store(cat.version, Ordering::Relaxed);
+        }
+        let grants = GRANTS.load(Ordering::Acquire);
+        if self.grants_seen.load(Ordering::Relaxed) != grants {
+            if grants_of(instance, row.oid) != self.grants {
+                return false;
+            }
+            self.grants_seen.store(grants, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+pub struct PlFn {
+    /// The pg_proc row it was compiled from. None: nothing that is kept.
+    row: Option<FnRow>,
     /// What it was compiled for (CachedFunctionHashKey): the trigger, the input collation where an argument
     /// has one, and the argument types where the function is polymorphic or takes a record.
     trigger: u32,
@@ -42,6 +87,10 @@ pub struct PlFn {
     /// The types it declares, by the place of their `TypeSpec` in `block`: not those that name a
     /// variable of it.
     types: Mutex<HashMap<usize, Declared>>,
+    /// What the dates in its expressions and statements said when each was first analysed, by its id: of those that
+    /// have any, and whether one has.
+    pinned: Mutex<HashMap<usize, Arc<Pinned>>>,
+    has_pinned: AtomicBool,
 }
 
 /// A declared type as it was resolved (PLpgSQL_type), and the catalog version it was looked at in.
@@ -172,11 +221,7 @@ impl PlFn {
             }
         });
         Ok(PlFn {
-            instance: ctx.sess.db.instance,
-            row: f.and_then(|f| cat.functions.get(&f.oid)).map(|row| (row.clone(), cat.acl(ObjKind::Function, row.oid, 0).cloned())),
-            seen: AtomicU64::new(cat.version),
-            grants_seen: AtomicU64::new(GRANTS.load(Ordering::Acquire)),
-            grants: f.map_or(0, |f| grants_of(ctx.sess.db.instance, f.oid)),
+            row: f.and_then(|f| FnRow::of(ctx.sess.db.instance, &cat, f.oid)),
             trigger: call.trigger,
             coll: f.and_then(|f| collation(f, call.coll)),
             args: declared.zip(f).filter(|(d, _)| by_call(d)).map(|(_, f)| arg_types(f).cloned().collect()),
@@ -187,7 +232,24 @@ impl PlFn {
             conflict,
             strict_params,
             types: Mutex::new(types),
+            pinned: Default::default(),
+            has_pinned: AtomicBool::new(false),
         })
+    }
+
+    /// What the dates of expression `id` said when it was analysed, if it was and has any, and that still holds in `ctx`.
+    pub(super) fn pinned(&self, id: usize, ctx: &ExecCtx) -> Option<Arc<Pinned>> {
+        if !self.has_pinned.load(Ordering::Relaxed) {
+            return None;
+        }
+        let p = self.pinned.lock().unwrap().get(&id).cloned()?;
+        p.settle(ctx);
+        p.any().then_some(p)
+    }
+
+    pub(super) fn pin(&self, id: usize, p: Arc<Pinned>) {
+        self.pinned.lock().unwrap().insert(id, p);
+        self.has_pinned.store(true, Ordering::Relaxed);
     }
 
     /// Declared type `t` of its body (and the domain, or array of one, it names).
@@ -203,27 +265,9 @@ impl PlFn {
         Ok((d.ty.clone(), d.domain))
     }
 
-    /// Whether it was compiled from `row`, `f`'s in `cat`, as that is now. (A GRANT or REVOKE makes another
-    /// one of a pg_proc row, too.)
+    /// Whether it was compiled from `row`, `f`'s in `cat`, as that is now.
     fn is_of(&self, instance: u64, cat: &Catalog, row: &Arc<Function>) -> bool {
-        let Some((from, acl)) = &self.row else { return false };
-        if self.instance != instance || !Arc::ptr_eq(from, row) {
-            return false;
-        }
-        if self.seen.load(Ordering::Relaxed) != cat.version {
-            if cat.acl(ObjKind::Function, row.oid, 0) != acl.as_ref() {
-                return false;
-            }
-            self.seen.store(cat.version, Ordering::Relaxed);
-        }
-        let grants = GRANTS.load(Ordering::Acquire);
-        if self.grants_seen.load(Ordering::Relaxed) != grants {
-            if grants_of(instance, row.oid) != self.grants {
-                return false;
-            }
-            self.grants_seen.store(grants, Ordering::Relaxed);
-        }
-        true
+        self.row.as_ref().is_some_and(|r| r.is(instance, cat, row))
     }
 
     /// Whether a call of `f` as `call` says runs it.

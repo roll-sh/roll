@@ -382,6 +382,11 @@ pub struct SessionState {
     /// The plan cache of SQL functions' statements that run when called (functions.c's
     /// cached plans): by function and statement, how they were planned so far.
     pub sql_fn_plans: RefCell<HashMap<(u32, usize), SqlFnPlans>>,
+    /// What the dates of SQL functions' statements said when they were first analysed (`Pinned`), of the bodies they were in:
+    /// of those that have any.
+    pub sql_fn_pinned: RefCell<HashMap<(u32, usize), (crate::plpgsql::func::FnRow, Arc<crate::sql::binder::pinned::Pinned>)>>,
+    /// How often DISCARD PLANS or DISCARD ALL ran.
+    pub plans_epoch: Cell<u64>,
     /// PL/pgSQL statements' CachedPlanSource counters, per function (oid, body) and
     /// statement, for the session (a DO block's are its run's: `Interp::do_plans`).
     pub pl_plans: RefCell<HashMap<(u32, u64, usize), PlPlans>>,
@@ -629,6 +634,8 @@ impl SessionState {
             seq_cache: RefCell::new(HashMap::new()),
             currval: RefCell::new(HashMap::new()),
             sql_fn_plans: RefCell::new(HashMap::new()),
+            sql_fn_pinned: RefCell::new(HashMap::new()),
+            plans_epoch: Cell::new(0),
             pl_plans: RefCell::new(HashMap::new()),
             advisory: RefCell::new(HashMap::new()),
             on_commit: RefCell::new(Vec::new()),

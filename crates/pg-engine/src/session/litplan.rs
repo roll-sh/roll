@@ -743,6 +743,14 @@ struct ParamEntry {
     kept: Option<KeptCustom>,
 }
 
+impl ParamEntry {
+    /// Whether it does for `p`, a statement of its text: of the Parse's types, and with literals that said there what
+    /// `p`'s say. (Another one of the text may have been parsed under another DateStyle.)
+    fn is_of(&self, p: &Prepared) -> bool {
+        self.parsed.param_types == p.param_types && self.parsed.pinned.says_as(&p.pinned)
+    }
+}
+
 /// A custom plan of a lone scan kept for the next execution: the choice of its scan's path
 /// (`paths::ScanChoice`) and the sizes planning read, which must read the same.
 struct KeptCustom {
@@ -761,6 +769,8 @@ pub(super) struct Parsed {
     pub param_oids: Vec<(usize, u32)>,
     pub fixed_result: Option<Vec<(String, u32, i32)>>,
     pub bq: Arc<BoundQuery>,
+    /// What the statement's dates said.
+    pub pinned: Arc<crate::sql::binder::pinned::Pinned>,
 }
 
 const MAX_PARAM_KEYS: usize = 256;
@@ -940,7 +950,7 @@ impl Session {
         }
         let env = self.lit_env()?;
         let e = self.param_entry(&p.sql, &oids)?;
-        if e.env != env || e.parsed.param_types != p.param_types {
+        if e.env != env || !e.is_of(p) {
             return None;
         }
         let (bq, cost) = self.param_current(&p.sql, &oids, &env, true)?;
@@ -1005,7 +1015,7 @@ impl Session {
         }
         let Some(env) = self.lit_env() else { return };
         let Some(e) = self.param_entry(&p.sql, &oids) else { return };
-        if e.custom_is_generic.is_some() || e.env != env || e.parsed.param_types != p.param_types {
+        if e.custom_is_generic.is_some() || e.env != env || !e.is_of(p) {
             return;
         }
         // (Bound over other sizes, it could differ by its estimates alone.)
@@ -1036,7 +1046,7 @@ impl Session {
         self.param_plans.map.get(&*p.sql)?;
         let env = self.lit_env()?;
         let e = self.param_entry(&p.sql, &oids)?;
-        if e.env != env || e.parsed.param_types != p.param_types || e.values_ok == Some(false) {
+        if e.env != env || !e.is_of(p) || e.values_ok == Some(false) {
             return None;
         }
         let (a, checked) = (e.unplanned.clone()?, e.values_ok == Some(true));
