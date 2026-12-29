@@ -300,7 +300,9 @@ async fn planning() {
         joined.push((n, began.elapsed()));
         println!("a join of {n}, {} bytes: {:?} {said}", q.len(), began.elapsed());
     }
-    assert!(took[2].2 < Duration::from_secs(1) && joined[2].1 < Duration::from_secs(1), "nothing looks for KILL meanwhile: conditions {took:?}, tables {joined:?}");
+    // (An unoptimised build takes 1.4 s for it on a busy machine.)
+    let most = Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 1 });
+    assert!(took[2].2 < most && joined[2].1 < most, "nothing looks for KILL meanwhile: conditions {took:?}, tables {joined:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

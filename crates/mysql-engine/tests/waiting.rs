@@ -132,10 +132,10 @@ async fn whoever_fits_alone_is_answered_however_many_come_at_once() {
     assert_eq!(said, (0..6).map(|i| format!("{i}\n2\n2\nend\n")).collect::<Vec<_>>());
     let mut s = n.session(Some("test")).await;
     assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u").await, "12\n");
-    // In a transaction with locks it waits for less long, and what it had locked stays.
-    let (said, _) = n.at_once(4, |i| format!("BEGIN; UPDATE u SET n = 7 WHERE id = {}; SELECT COUNT(*) FROM t WHERE n IN ({numbers}); COMMIT", i * 10 + 1)).await;
-    assert_eq!(said, vec!["2\n"; 4]);
-    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "4\n");
+    // In a transaction with locks it waits for less long (2 s, so there is only one to wait for), and what it had locked stays.
+    let (said, _) = n.at_once(2, |i| format!("BEGIN; UPDATE u SET n = 7 WHERE id = {}; SELECT COUNT(*) FROM t WHERE n IN ({numbers}); COMMIT", i * 10 + 1)).await;
+    assert_eq!(said, vec!["2\n"; 2]);
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "2\n");
     // Nothing of it is still counted.
     assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
 }

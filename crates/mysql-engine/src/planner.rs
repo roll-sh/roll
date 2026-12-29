@@ -86,6 +86,8 @@ pub struct From {
     pub local: bool,
     /// Its rows are changed: a calculated number is equal to a column's with all its digits, however they are joined.
     pub exact: bool,
+    /// Slots of what subqueries of WHERE find ([`unnest`]): the same holds for these.
+    pub found: BTreeSet<usize>,
     /// Where to ask how much there is, for a read that locks.
     pub looks: Option<(Arc<Looks>, mysql_types::Env)>,
     pub joined: Joined,
@@ -460,13 +462,14 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
             _ => crate::exec::hashes(by, &a.ty, &to.ty),
         };
         // (A table of the different values has them as they show.)
-        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { exprs, .. } if matches!(exprs[0].kind, ExprKind::Slot(_)));
+        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { input, exprs } if matches!(exprs[0].kind, ExprKind::Slot(_)) && !digits::is_gathered(input));
         if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same || calculated {
             rest.push(c);
             continue;
         }
         let slot = f.width;
         f.width += 1;
+        f.found.insert(slot);
         let rows = s.query.root.rows;
         let one = crate::typing::column(0, to.ty.clone(), to.nullable);
         // Its values, each once.
@@ -745,7 +748,7 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     let mut rest = stay.clone();
     let mut alone = Vec::new();
     for c in &inside {
-        match hash_key(c, known, right_slots, f.exact) {
+        match hash_key(c, known, right_slots, f.exact || c.slots().iter().any(|s| f.found.contains(s))) {
             Some(k) => keys.push(k),
             None if reads_only(c, right_slots) => alone.push(c.clone()),
             None => rest.push(c.clone()),
