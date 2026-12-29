@@ -5854,6 +5854,13 @@ impl Binder<'_, '_> {
             && calls[0].ncols == 1
             && cols.len() == 1
             && !matches!(calls[0].ty, DataType::Row(_) | DataType::Record);
+        // (makeWholeRowVar: the row of one function's composite result is of that type, `unnest` of a table's rows.)
+        if let [c] = &calls[..]
+            && !rf.ordinality
+            && matches!(&c.ty, DataType::Row(r) if r.oid != 0)
+        {
+            rel.row_ty = Some(c.ty.clone());
+        }
         self.mark_rowtype_cols(&mut rel, &results);
         // eval_const_expressions over the function RTE's calls (the planner's: the query as
         // written keeps them, its columns named after them): a SQL function not SETOF (never
