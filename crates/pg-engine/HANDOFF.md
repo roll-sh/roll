@@ -49914,7 +49914,9 @@ transaction renamed is refused (42P01: it is bound again by its text), where 18.
 Execute, the portal is bound again and sees that; 18.6 has the body inlined at the Bind and runs the old one (two cases of between.py's own-DDL half, 711
 of 854 as 18.6). Nothing is stored wrong. **Older than this:** a write to a partitioned table can be refused if another session's ATTACH PARTITION commits
 while the Execute itself is running (1 of 1,575 transactions beside endless DDL on a plain build, 2 of 1,582 without this change). An ATTACH between Bind
-and Execute is cured. Nothing is stored wrong. Also open, older:
+and Execute is cured. Nothing is stored wrong. **A plan made again at the Execute is made under the settings of its Bind** (a364-87:
+`Portal::settings`, kept once another statement runs in between; `Session::planned_as_bound`): before, SET LOCAL search_path between the two and any DDL sent
+an INSERT to the other schema's table, and SET LOCAL datestyle read its literals as other days. Rights are asked of the role at the Execute, as in 18.6. Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
 REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
 `parsed` (origin/wip/a371).
