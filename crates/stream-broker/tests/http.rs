@@ -349,9 +349,17 @@ async fn managed_groups_share_partitions_and_redeliver() {
     let (got, _) = group_read(&c, &format!("{url}?group=workers&consumer=rescuer"), 1).await;
     assert_eq!(got, vec![100]);
 
+    // A consumer whose connection broke while it waited goes on with its partitions.
+    let gone = c.get(format!("{url}?group=workers&consumer=rescuer&wait_ms=20000")).timeout(Duration::from_millis(500)).send().await;
+    assert!(gone.is_err(), "{gone:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ok(c.post(&url).json(&json!({ "value": 101, "partition": 0 }))).await;
+    let (got, _) = group_read(&c, &format!("{url}?group=workers&consumer=rescuer&wait_ms=100"), 1).await;
+    assert_eq!(got, vec![101]);
+
     // Manual commits.
     ok(c.post(&url).json(&json!({ "value": 200, "partition": 1 }))).await;
-    let (got, last) = group_read(&c, &format!("{url}?group=manual&commit=manual"), 41).await;
+    let (got, last) = group_read(&c, &format!("{url}?group=manual&commit=manual"), 42).await;
     assert!(got.contains(&200));
     let consumer = last["consumer"].as_str().unwrap().to_string();
     assert!(consumer.starts_with("http-"));
@@ -374,12 +382,12 @@ async fn managed_groups_share_partitions_and_redeliver() {
     })
     .await
     .unwrap();
-    assert_eq!(committed, 42);
+    assert_eq!(committed, 43);
     let (st, _) = status(c.post(format!("{}/v1/streams/test/groups/manual/reset", tb.http)).json(&json!({ "topic": "jobs", "to": "earliest" }))).await;
     assert_eq!(st, StatusCode::CONFLICT, "active HTTP consumers block resets");
     ok(c.delete(format!("{base}/groups/manual/consumers/{consumer}"))).await;
     let r = ok(c.post(format!("{}/v1/streams/test/groups/manual/reset", tb.http)).json(&json!({ "topic": "jobs", "to": "earliest" }))).await;
-    assert_eq!(r["lag"], 42);
+    assert_eq!(r["lag"], 43);
     let groups = ok(c.get(format!("{}/v1/streams/test/groups", tb.http))).await;
     assert!(groups.as_array().unwrap().iter().any(|g| g["group_id"] == "manual"));
 }

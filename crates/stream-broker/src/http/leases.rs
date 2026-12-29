@@ -129,43 +129,6 @@ impl Leases {
         (out, rows(commit))
     }
 
-    /// A read finished: store positions, release the busy flag; returns rows to commit now.
-    #[allow(clippy::too_many_arguments)]
-    fn finish(&self, stream: &str, group: &str, consumer: &str, topic: &str, pos: &BTreeMap<i32, i64>, lease: Duration, mode: Mode) -> Vec<OffsetRow> {
-        let now = Instant::now();
-        let mut map = self.0.lock().unwrap();
-        let Some(g) = map.get_mut(&(stream.to_string(), group.to_string())) else { return vec![] };
-        let mut commit = vec![];
-        for (p, o) in pos {
-            let Some(l) = g.leases.get_mut(&(topic.to_string(), *p)) else { continue };
-            if l.consumer != consumer {
-                continue;
-            }
-            let moved = l.pos != Some(*o);
-            l.busy = false;
-            l.until = now + lease;
-            l.pos = Some(*o);
-            match mode {
-                Mode::Auto if moved => l.pending = Some(*o),
-                Mode::Read if moved => commit.push((topic.to_string(), *p, *o)),
-                _ => {}
-            }
-        }
-        rows(commit)
-    }
-
-    /// Release busy flags after a failed read.
-    fn abort(&self, stream: &str, group: &str, topic: &str, parts: &[i32]) {
-        let mut map = self.0.lock().unwrap();
-        if let Some(g) = map.get_mut(&(stream.to_string(), group.to_string())) {
-            for p in parts {
-                if let Some(l) = g.leases.get_mut(&(topic.to_string(), *p)) {
-                    l.busy = false;
-                }
-            }
-        }
-    }
-
     /// Offsets were committed explicitly: nothing is pending below them any more.
     pub fn committed(&self, stream: &str, group: &str, consumer: Option<&str>, committed: &[OffsetRow]) {
         let mut map = self.0.lock().unwrap();
@@ -245,6 +208,61 @@ impl Leases {
     }
 }
 
+/// A read of leased partitions, which can't move while it lasts. It may end without an answer: an
+/// error, or its client is gone.
+struct Reading<'a> {
+    leases: &'a Leases,
+    stream: &'a Stream,
+    group: &'a str,
+    consumer: &'a str,
+    topic: &'a str,
+    parts: Vec<i32>,
+}
+
+impl Reading<'_> {
+    /// It finished: store positions, release the busy flag; returns rows to commit now.
+    fn finish(mut self, pos: &BTreeMap<i32, i64>, lease: Duration, mode: Mode) -> Vec<OffsetRow> {
+        self.parts.clear();
+        let now = Instant::now();
+        let mut map = self.leases.0.lock().unwrap();
+        let Some(g) = map.get_mut(&(self.stream.id.clone(), self.group.to_string())) else { return vec![] };
+        let mut commit = vec![];
+        for (p, o) in pos {
+            let Some(l) = g.leases.get_mut(&(self.topic.to_string(), *p)) else { continue };
+            if l.consumer != self.consumer {
+                continue;
+            }
+            let moved = l.pos != Some(*o);
+            l.busy = false;
+            l.until = now + lease;
+            l.pos = Some(*o);
+            match mode {
+                Mode::Auto if moved => l.pending = Some(*o),
+                Mode::Read if moved => commit.push((self.topic.to_string(), *p, *o)),
+                _ => {}
+            }
+        }
+        rows(commit)
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        if self.parts.is_empty() {
+            return;
+        }
+        let mut map = self.leases.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = map.get_mut(&(self.stream.id.clone(), self.group.to_string())) else { return };
+        for p in &self.parts {
+            if let Some(l) = g.leases.get_mut(&(self.topic.to_string(), *p))
+                && l.consumer == self.consumer
+            {
+                l.busy = false;
+            }
+        }
+    }
+}
+
 /// `GET .../topics/{t}/records?group=...`.
 pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: &ReadQuery) -> ApiResult<Value> {
     if group.is_empty() || group.len() > 255 {
@@ -270,11 +288,12 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
     let b = &api.b;
 
     let (claimed, first_commit) = api.leases.claim(&stream.id, group, &consumer, &topic.name, topic.partition_count(), lease, mode);
+    let parts: Vec<i32> = claimed.iter().map(|(p, _)| *p).collect();
+    let reading = Reading { leases: &api.leases, stream, group, consumer: &consumer, topic: &topic.name, parts: parts.clone() };
     if !first_commit.is_empty() {
         b.store.commit_offsets(&stream.id, group, &first_commit).map_err(KafkaError::stored)?;
     }
-    let parts: Vec<i32> = claimed.iter().map(|(p, _)| *p).collect();
-    let result = async {
+    let (records, pos) = {
         let mut pos = BTreeMap::new();
         let stored: Option<HashMap<i32, i64>> = if claimed.iter().any(|(_, o)| o.is_none()) {
             Some(b.store.offsets(&stream.id, group).map_err(KafkaError::stored)?.into_iter().filter(|r| r.topic == topic.name).map(|r| (r.partition, r.offset)).collect())
@@ -303,17 +322,9 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
         } else {
             read_many(api, stream, topic, &mut pos, q.opts()?, q.wait()).await?
         };
-        Ok::<_, ApiError>((records, pos))
-    }
-    .await;
-    let (records, pos) = match result {
-        Ok(x) => x,
-        Err(e) => {
-            api.leases.abort(&stream.id, group, &topic.name, &parts);
-            return Err(e);
-        }
+        (records, pos)
     };
-    let now_commit = api.leases.finish(&stream.id, group, &consumer, &topic.name, &pos, lease, mode);
+    let now_commit = reading.finish(&pos, lease, mode);
     if !now_commit.is_empty() {
         b.store.commit_offsets(&stream.id, group, &now_commit).map_err(KafkaError::stored)?;
     }
