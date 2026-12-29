@@ -3525,7 +3525,7 @@ impl Ddl<'_, '_> {
                     ));
                 }
             }
-            if t.pkey.is_some() {
+            if t.pkey.is_some() || t.constraints.iter().any(super::partition::is_primary) {
                 return Err(Error::new(
                     code::INVALID_TABLE_DEFINITION,
                     format!("multiple primary keys for table \"{}\" are not allowed", t.name),
