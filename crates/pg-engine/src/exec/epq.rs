@@ -245,22 +245,28 @@ fn found_by(s: &Subquery) -> Option<&Arc<Plan>> {
     Some(p)
 }
 
-/// Whether the statement has a copy of a row of `q`'s sub-select: not run again, but the row found again (`found_again`).
-fn copied(q: &Expr) -> bool {
-    matches!(q, Expr::Subquery(s) if s.joined == Joined::Copy && found_by(s).is_some())
+/// Whether the statement has a copy of a row of sub-select `s`: not run again, but the row found again (`found_again`).
+fn copied(s: &Subquery) -> bool {
+    s.joined == Joined::Copy && found_by(s).is_some()
+}
+
+/// Whether the row of `plan`, a joined sub-select's, can't be told by running it again: a condition of it is volatile, or a function in it
+/// reads the rows of its other tables, and has others each time (`kept::call_node` has those of any other).
+fn forgets(plan: &Plan) -> bool {
+    asks_volatile(plan) || super::kept::lateral_call(plan)
 }
 
 /// Whether `q`, a condition of the statement or of a MERGE's join, holds for `now`, but for its parts that `found_again` answers alone.
 pub fn holds(q: &Expr, now: &Row, ctx: &ExecCtx) -> Result<bool> {
     match q {
         Expr::And(all) => all.iter().try_fold(true, |held, q| Ok(held && holds(q, now, ctx)?)),
-        q => Ok(copied(q) || eval_bool(q, now, ctx)?),
+        Expr::Subquery(s) if copied(s) || joined_with_rows(s) && found_by(s).is_some() => Ok(true),
+        q => eval_bool(q, now, ctx),
     }
 }
 
 /// An EXISTS or IN of `q` that PostgreSQL makes a join has found a row for the version `read`, and it is that row which
-/// the new version, `now`, is checked beside: that there is another for it doesn't count. (Whether there is one at all
-/// is asked before, `holds`, but where the row is a copy.)
+/// the new version, `now`, is checked beside: that there is another for it doesn't count.
 pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<bool> {
     let s = match q {
         Expr::And(all) => {
@@ -276,54 +282,241 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
     };
     let Some(plan) = found_by(s) else { return Ok(true) };
     // (The same version, for all that it reads: the row it found is there, unless a condition on it is another now.)
-    let asks = !copied(q) && asks_volatile(plan);
-    if !asks && q.columns().iter().all(|&c| read[c] == now[c]) {
+    if (copied(s) || !asks_volatile(plan)) && q.columns().iter().all(|&c| read[c] == now[c]) {
         return Ok(true);
     }
-    let values = |es: &[Expr], row: &Row| es.iter().map(|e| eval(e, row, ctx)).collect::<Result<Row>>();
-    let left = (values(&s.left, read)?, values(&s.left, now)?);
     // (The copy was equal to these values, and is.)
-    if copied(q) && s.ops.iter().all(|o| o.name == "=") && left.0.iter().zip(&left.1).all(|(a, b)| a.same_image(b)) {
+    if copied(s) && s.ops.iter().all(|o| o.name == "=") && values(&s.left, read, ctx)?.iter().zip(&values(&s.left, now, ctx)?).all(|(a, b)| a.same_image(b)) {
         return Ok(true);
     }
-    // Which row it was is found again from the version read, by the rows the statement has of functions; not where that would lock rows, or
-    // may find another. (What an `=` had found isn't what it finds now.)
-    if copied(q) && asks_volatile(plan) || crate::sql::paths::locks_rows(plan) {
-        return Ok(false);
-    }
-    let framed = |row: &Row, f: &mut dyn FnMut() -> Result<Option<Row>>| match s.params.is_empty() {
-        true => f(),
-        false => ctx.with_outer(Rc::new(values(&s.params, row)?), f),
-    };
-    if copied(q) {
-        let mut found = ctx.as_statement(|| ctx.again(|| framed(read, &mut || run(plan, Vec::new(), ctx, |r| Ok(ctx.any_row(s, &left.0, r)? == Some(true))))))?;
-        return found.take().map_or(Ok(false), |r| Ok(ctx.any_row(s, &left.1, &r)? == Some(true)));
-    }
-    let find = |found: &Found| {
-        let holds = |left: &Row, r: &Row| Ok(s.kind != SubqueryKind::Any || ctx.any_row(s, left, &found.output(left.len(), r))? == Some(true));
-        let rows = found.of(s, &left.0, !asks, ctx, &mut |left, r| holds(left, r), &mut |f| framed(read, f))?;
-        let beside = |r: &Row, row: &Row, left: &Row| {
-            let pinned = Arc::new(crate::sql::paths::pinned(&found.plan, &found.marks.copies, r));
-            Ok::<_, crate::error::Error>(framed(row, &mut || run(&pinned, found.marks.tests(&[], |col| Test::of(&r[col])), ctx, |r| holds(left, r)))?.is_some())
-        };
-        let Some(was) = the_one(&rows, |r| ctx.as_statement(|| ctx.again(|| beside(r, read, &left.0))))? else { return Ok(false) };
-        // (A sub-select on it that is a join itself keeps its rows too.)
-        ctx.in_recheck(|| beside(was, now, &left.1))
-    };
-    if !s.params.is_empty() {
-        return Found::new(plan).map_or(Ok(false), |f| find(&f));
-    }
-    match ctx.found(s.id, || Found::new(plan)) {
-        Some(f) => find(&f),
+    match partner(s, plan, read, ctx)? {
+        Some(p) => p.beside(s, now, ctx),
         None => Ok(false),
     }
 }
 
+fn values(es: &[Expr], row: &[Value], ctx: &ExecCtx) -> Result<Row> {
+    es.iter().map(|e| eval(e, row, ctx)).collect()
+}
+
+/// `f` with the values that `s` reads of `row`.
+fn framed<T>(s: &Subquery, row: &[Value], ctx: &ExecCtx, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match s.params.is_empty() {
+        true => f(),
+        false => ctx.with_outer(Rc::new(values(&s.params, row, ctx)?), f),
+    }
+}
+
+/// The row of a joined sub-select that a row of the statement was joined with.
+#[derive(Clone)]
+pub struct Partner {
+    /// None: `row` is the sub-select's own.
+    of: Option<Rc<Found>>,
+    row: Row,
+}
+
+impl Partner {
+    /// Whether it is joined with `now` too.
+    fn beside(&self, s: &Subquery, now: &[Value], ctx: &ExecCtx) -> Result<bool> {
+        let left = values(&s.left, now, ctx)?;
+        match &self.of {
+            Some(found) if !found.copy => ctx.in_recheck(|| found.beside(s, &self.row, now, &left, ctx)),
+            _ => Ok(ctx.any_row(s, &left, &self.row)? == Some(true)),
+        }
+    }
+}
+
+/// The row of `s` (`plan`: `found_by`) that the version `read` was joined with: the one the statement remembers, or found again by the rows it
+/// has of functions; not where that would lock rows, or may find another.
+fn partner(s: &Subquery, plan: &Arc<Plan>, read: &[Value], ctx: &ExecCtx) -> Result<Option<Partner>> {
+    let left = values(&s.left, read, ctx)?;
+    let kept = ctx.subplans().pairs.get(&s.id).cloned().flatten();
+    if let Some(f) = kept {
+        let row = match s.params.is_empty() {
+            true if f.all.get().is_some() => Some(f.of(s, &left, read, true, ctx)?.pop()),
+            true => None,
+            false => {
+                let mut key = values(&s.params, read, ctx)?;
+                key.extend_from_slice(&left);
+                f.joined.borrow().get(&key).cloned().map(Some)
+            }
+        };
+        if let Some(row) = row {
+            return Ok(row.map(|row| Partner { row, of: Some(f) }));
+        }
+    }
+    let asks = asks_volatile(plan);
+    if copied(s) && asks || crate::sql::paths::locks_rows(plan) {
+        return Ok(None);
+    }
+    if copied(s) {
+        let row = ctx.as_statement(|| ctx.again(|| framed(s, read, ctx, || run(plan, Vec::new(), ctx, |r| Ok(ctx.any_row(s, &left, r)? == Some(true))))))?;
+        return Ok(row.map(|row| Partner { of: None, row }));
+    }
+    let found = match s.params.is_empty() {
+        true => ctx.found(s.id, || Found::new(plan)),
+        false => Found::new(plan),
+    };
+    let Some(found) = found else { return Ok(None) };
+    let rows = found.of(s, &left, read, !asks, ctx)?;
+    let row = the_one(&rows, |r| given(&found.marks, r, ctx), |r| ctx.as_statement(|| ctx.again(|| found.beside(s, r, read, &left, ctx))))?.cloned();
+    Ok(row.map(|row| Partner { of: Some(found), row }))
+}
+
+/// A SELECT ... FOR UPDATE's plan runs again (`relocked`): first beside the versions read (`choosing`), which tells the row that each joined
+/// sub-select had for them, then beside the newest, with those rows.
+#[derive(Default)]
+pub struct Pairing {
+    choosing: bool,
+    had: std::collections::HashMap<usize, Option<Partner>>,
+}
+
+impl ExecCtx<'_> {
+    /// Joined sub-select `s` as the statement runs it, where a recheck couldn't tell the row it found again (`forgets`): with the marks of its
+    /// rows, remembered. (18.6 has them in the row it changes or locks: ROW_MARK_REFERENCE, ROW_MARK_COPY.)
+    pub(super) fn remembered(&self, s: &Subquery) -> Option<Rc<Found>> {
+        if s.joined == Joined::No || !self.calls_kept() || self.rechecks_now() || self.replays.get() || !self.outer.borrow().is_empty() {
+            return None;
+        }
+        if let Some(f) = self.subplans().pairs.get(&s.id) {
+            return f.clone();
+        }
+        let plan = found_by(s).filter(|p| joined_with_rows(s) && forgets(p) && !crate::sql::paths::locks_rows(p));
+        let found = plan.and_then(|p| match copied(s) {
+            true => Some(Rc::new(Found::copy(p))),
+            // (One with a join of a sub-select of its own: its marked plan gives a row for each that one finds.)
+            false => (!crate::sql::paths::pulled_up(p)).then(|| Found::new(p)).flatten(),
+        });
+        if let (Some(f), Some(i)) = (&found, &*self.instr.borrow()) {
+            i.made_of.borrow_mut().extend(f.marks.copies.nodes.iter().copied());
+        }
+        self.subplans().pairs.insert(s.id, found.clone());
+        found
+    }
+
+    /// Joined sub-select `s` asked for `row` while a level's plan runs again: whether it has the row it had. None: it is asked as any other.
+    pub(super) fn paired(&self, s: &Subquery, row: &[Value]) -> Result<Option<Value>> {
+        let Some(choosing) = self.subplans().pairing.as_ref().map(|p| p.choosing) else { return Ok(None) };
+        let Some(plan) = found_by(s).filter(|_| joined_with_rows(s)) else { return Ok(None) };
+        let held = if choosing {
+            let had = partner(s, plan, row, self)?;
+            let held = had.is_some();
+            if let Some(p) = self.subplans().pairing.as_mut() {
+                p.had.insert(s.id, had);
+            }
+            held
+        } else {
+            let had = self.subplans().pairing.as_ref().and_then(|p| p.had.get(&s.id).cloned());
+            match had {
+                None => return Ok(None),
+                Some(None) => false,
+                Some(Some(p)) => p.beside(s, row, self)?,
+            }
+        };
+        Ok(Some(Value::Bool(held)))
+    }
+}
+
+/// The inner side of a semi join with a volatile condition in it: the rows it gave, by their tables' rows' keys, for the rechecks to tell which of
+/// them a row was joined with.
+pub struct Given {
+    /// The side, by address, and with its rows' marks.
+    side: usize,
+    plan: Arc<Plan>,
+    marks: crate::sql::paths::RowMarks,
+    tables: std::cell::RefCell<std::collections::HashSet<u32>>,
+    rows: std::cell::RefCell<std::collections::HashSet<Vec<Vec<u8>>>>,
+}
+
+/// Notes the semi joins of `source` whose inner sides have a volatile condition (`Given`).
+pub(super) fn note_inner(source: &Plan, ctx: &ExecCtx) {
+    let mut note = |side: &Arc<Plan>| {
+        // (One made unique: the rows it is made of.)
+        let mut side = side;
+        while let Plan::Distinct { input, .. } | Plan::Project { input, .. } = &**side
+            && !matches!(&**side, Plan::Project { .. } if !matches!(&**input, Plan::Distinct { .. } | Plan::Project { .. }))
+        {
+            side = input;
+        }
+        if !asks_volatile(side) || crate::sql::paths::locks_rows(side) || crate::sql::paths::pulled_up(side) {
+            return;
+        }
+        if let Some((plan, marks)) = crate::sql::paths::with_rows(side) {
+            if let Some(i) = &*ctx.instr.borrow() {
+                i.made_of.borrow_mut().extend(marks.copies.nodes.iter().copied());
+            }
+            let g = Given { side: Arc::as_ptr(side) as usize, plan, marks, tables: Default::default(), rows: Default::default() };
+            ctx.subplans().given.push(Rc::new(g));
+        }
+    };
+    fn walk(p: &Plan, note: &mut dyn FnMut(&Arc<Plan>)) {
+        match p {
+            Plan::Join { kind, left, right, meta, .. } if meta.from_call.is_none() => {
+                if *kind == crate::sql::plan::JoinKind::Semi || meta.unique_inner {
+                    note(right);
+                }
+                if meta.unique_outer {
+                    note(left);
+                }
+                walk(left, note);
+                walk(right, note);
+            }
+            Plan::Filter { input, .. } | Plan::Project { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } | Plan::With { body: input, .. } => walk(input, note),
+            _ => {}
+        }
+    }
+    walk(source, &mut note);
+}
+
+/// `plan`'s node where it is such a side, as the statement runs it.
+pub(super) fn given_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<super::BoxNode>> {
+    if ctx.rechecks_now() || ctx.replays.get() {
+        return Ok(None);
+    }
+    let of = ctx.subplans().given.iter().find(|g| g.side == Arc::as_ptr(plan) as usize).cloned();
+    let Some(of) = of else { return Ok(None) };
+    // (Not `open`: EXPLAIN ANALYZE counts the side as the node it stands for.)
+    let node = super::nodes::open_node(&of.plan, None, ctx)?;
+    Ok(Some(Box::new(GivenNode { node, width: crate::sql::binder::plan_width(plan), of })))
+}
+
+struct GivenNode {
+    of: Rc<Given>,
+    node: super::BoxNode,
+    width: usize,
+}
+
+impl super::Node for GivenNode {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let Some(r) = self.node.next(ctx)? else { return Ok(None) };
+        let mut keys: Vec<Vec<u8>> = self.of.marks.keys(&r).map(<[u8]>::to_vec).collect();
+        keys.sort_unstable();
+        self.of.tables.borrow_mut().extend(keys.iter().map(|k| key_table(k)));
+        self.of.rows.borrow_mut().insert(keys);
+        Ok(Some((0..self.width).map(|c| self.of.marks.column(c).map_or(Value::Null, |k| r[k].clone())).collect()))
+    }
+}
+
+/// Whether the statement had row `r`, with marks `marks`, of such a side. None: it has none.
+fn given(marks: &crate::sql::paths::RowMarks, r: &Row, ctx: &ExecCtx) -> Option<bool> {
+    let sides = ctx.subplans().given.clone();
+    let mut any = sides.iter().filter(|g| !g.rows.borrow().is_empty()).peekable();
+    any.peek()?;
+    Some(any.any(|g| {
+        let mut keys: Vec<Vec<u8>> = marks.keys(r).filter(|k| g.tables.borrow().contains(&key_table(k))).map(<[u8]>::to_vec).collect();
+        keys.sort_unstable();
+        !keys.is_empty() && g.rows.borrow().contains(&keys)
+    }))
+}
+
 /// The row a version of the target's was joined with, of `rows`, those that all but the volatile conditions held for: the first. Where there
-/// are more, those conditions took one of them: the first that they hold for (`held`), asked again beside the version read; the first of
-/// all if they hold for none now. Not any that the new version could be joined with: PostgreSQL has the one.
-fn the_one<'r>(rows: &'r [Row], held: impl Fn(&Row) -> Result<bool>) -> Result<Option<&'r Row>> {
+/// are more, those conditions took one of them: the first that the statement was given (`given`), or else that they hold for (`held`), asked again
+/// beside the version read; the first of all if they hold for none now. Not any that the new version could be joined with: PostgreSQL has the one.
+fn the_one<'r>(rows: &'r [Row], given: impl Fn(&Row) -> Option<bool>, held: impl Fn(&Row) -> Result<bool>) -> Result<Option<&'r Row>> {
     if rows.len() > 1 {
+        if let Some(r) = rows.iter().find(|r| given(r) == Some(true)) {
+            return Ok(Some(r));
+        }
         for r in rows {
             if held(r)? {
                 return Ok(Some(r));
@@ -340,16 +533,28 @@ pub struct Found {
     /// `plan` but for its volatile conditions: they held for the row the statement found, and what they say now isn't what tells which it was.
     steady: Arc<Plan>,
     marks: crate::sql::paths::RowMarks,
-    /// Of one without parameters: every row, read once for all rechecks, and an IN's by the values of its columns, where equal ones are the same.
+    /// Its rows are copies (`copied`): their conditions aren't asked again.
+    copy: bool,
+    /// Of one without parameters: every row, the statement's (`read_whole`) or read once for all rechecks, and an IN's by the values of its
+    /// columns, where equal ones are the same.
     all: std::cell::OnceCell<Vec<Row>>,
     by: std::cell::OnceCell<std::collections::HashMap<Vec<Value>, Vec<usize>>>,
+    /// Of several rows it matches, a row was joined with the last (`last`).
+    last: std::cell::OnceCell<bool>,
+    /// Of one with parameters: the row the statement found, by the values of those and of an IN's left side.
+    joined: std::cell::RefCell<std::collections::HashMap<Vec<Value>, Row>>,
 }
 
 impl Found {
-    fn new(plan: &Plan) -> Option<Rc<Found>> {
+    fn new(plan: &Arc<Plan>) -> Option<Rc<Found>> {
         let (plan, marks) = crate::sql::paths::with_rows(plan)?;
-        let steady = Arc::new(steady(&plan));
-        Some(Rc::new(Found { plan: Arc::new(plan), steady, marks, all: Default::default(), by: Default::default() }))
+        let steady = Arc::new(steady(&plan, false));
+        Some(Rc::new(Found { plan, steady, marks, copy: false, all: Default::default(), by: Default::default(), last: Default::default(), joined: Default::default() }))
+    }
+
+    fn copy(plan: &Arc<Plan>) -> Found {
+        let marks = crate::sql::paths::RowMarks::whole(crate::sql::binder::plan_width(plan));
+        Found { plan: plan.clone(), steady: plan.clone(), marks, copy: true, all: Default::default(), by: Default::default(), last: Default::default(), joined: Default::default() }
     }
 
     /// The sub-select's own first `n` columns of row `r`.
@@ -357,34 +562,87 @@ impl Found {
         (0..n).map(|c| self.marks.column(c).map_or(Value::Null, |k| r[k].clone())).collect()
     }
 
-    /// The rows the version read could have found, `left` its test's values; `first`: that one alone.
-    fn of(
-        &self,
-        s: &Subquery,
-        left: &Row,
-        first: bool,
-        ctx: &ExecCtx,
-        holds: &mut dyn FnMut(&Row, &Row) -> Result<bool>,
-        framed: &mut dyn FnMut(&mut dyn FnMut() -> Result<Option<Row>>) -> Result<Option<Row>>,
-    ) -> Result<Vec<Row>> {
-        let mut read = |first: bool, take: &mut dyn FnMut(&Row) -> Result<bool>| -> Result<Vec<Row>> {
+    /// `s`, which has no parameters, run for the statement: its rows.
+    pub(super) fn read_whole(&self, s: &Subquery, ctx: &ExecCtx) -> Result<Vec<Row>> {
+        let all = super::collect(&self.plan, ctx, None)?;
+        let n = crate::sql::binder::plan_width(&s.plan);
+        let rows = all.iter().map(|r| self.output(n, r)).collect();
+        let _ = self.all.set(all);
+        Ok(rows)
+    }
+
+    /// `s`, which has some, run for `row` of the statement: its value.
+    pub(super) fn joined(&self, s: &Subquery, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
+        super::widths::passed_as_named(&self.plan, &s.params, ctx);
+        let mut key = values(&s.params, row, ctx)?;
+        let exists = s.kind == SubqueryKind::Exists;
+        let rows = ctx.with_outer_again(Rc::new(key.clone()), ctx.passed_to(s).as_ref(), || super::collect(&self.plan, ctx, exists.then_some(1)))?;
+        // (Over no rows the left side is never evaluated.)
+        let left = if rows.is_empty() { Row::new() } else { values(&s.left, row, ctx)? };
+        key.extend_from_slice(&left);
+        let mut null = false;
+        for r in rows {
+            match if exists { Some(true) } else { ctx.any_row(s, &left, &self.output(left.len(), &r))? } {
+                Some(true) => {
+                    self.joined.borrow_mut().insert(key, r);
+                    return Ok(Value::Bool(true));
+                }
+                Some(false) => {}
+                None => null = true,
+            }
+        }
+        Ok(if null { Value::Null } else { Value::Bool(false) })
+    }
+
+    /// Whether 18.6 has the last of several rows of IN `s` with equal values, not the first: where its semi join hashes them, the last one put
+    /// into a bucket is the first found there. (Ours is no join: the planner is asked for one.)
+    fn last(&self, s: &Subquery, ctx: &ExecCtx) -> bool {
+        *self.last.get_or_init(|| {
+            let source = ctx.subplans().source.clone();
+            let Some(mut plan) = source.and_then(|p| with_semi_join(&p, s.id, ctx)) else { return false };
+            crate::sql::paths::plan_query(ctx, &mut plan);
+            // (Its join is the one with its tables or calls on the inner side: the statement may have others.)
+            fn hashed(p: &Plan, of: &[usize]) -> Option<bool> {
+                match p {
+                    Plan::Join { kind: crate::sql::plan::JoinKind::Semi, right, meta, .. } if sources(right).iter().any(|s| of.contains(s)) => {
+                        Some(meta.method == Some(crate::sql::plan::JoinMethod::Hash) && !meta.swapped)
+                    }
+                    p => crate::sql::explain::plan_inputs(p).into_iter().find_map(|c| hashed(c, of)),
+                }
+            }
+            hashed(&plan, &sources(&s.plan)).unwrap_or(false)
+        })
+    }
+
+    fn holds(&self, s: &Subquery, left: &Row, r: &Row, ctx: &ExecCtx) -> Result<bool> {
+        Ok(s.kind != SubqueryKind::Any || ctx.any_row(s, left, &self.output(left.len(), r))? == Some(true))
+    }
+
+    /// Whether row `r` of it is joined with `row`, whose test's values are `left`, all its conditions asked again.
+    fn beside(&self, s: &Subquery, r: &Row, row: &[Value], left: &Row, ctx: &ExecCtx) -> Result<bool> {
+        let pinned = Arc::new(crate::sql::paths::pinned(&self.plan, &self.marks.copies, r));
+        Ok(framed(s, row, ctx, || run(&pinned, self.marks.tests(&[], |col| Test::of(&r[col])), ctx, |r| self.holds(s, left, r, ctx)))?.is_some())
+    }
+
+    /// The rows the version `read` could have found, `left` its test's values; `first`: that one alone.
+    fn of(&self, s: &Subquery, left: &Row, read: &[Value], first: bool, ctx: &ExecCtx) -> Result<Vec<Row>> {
+        let every = |first: bool, take: &mut dyn FnMut(&Row) -> Result<bool>| -> Result<Vec<Row>> {
             let mut rows = Vec::new();
-            let mut every = || {
+            ctx.as_statement(|| ctx.again(|| framed(s, read, ctx, || {
                 run(&self.steady, self.marks.tests(&[], |_| Test::Reads), ctx, |r| {
                     if take(r)? {
                         rows.push(r.clone());
                     }
                     Ok(first && !rows.is_empty())
                 })
-            };
-            ctx.as_statement(|| ctx.again(|| framed(&mut every)))?;
+            })))?;
             Ok(rows)
         };
         if !s.params.is_empty() {
-            return read(first, &mut |r| holds(left, r));
+            return every(first, &mut |r| self.holds(s, left, r, ctx));
         }
         if self.all.get().is_none() {
-            let rows = read(false, &mut |_| Ok(true))?;
+            let rows = every(false, &mut |_| Ok(true))?;
             let _ = self.all.set(rows);
         }
         let all = self.all.get().expect("the rows");
@@ -395,7 +653,7 @@ impl Found {
         if s.kind != SubqueryKind::Any || !s.ops.iter().zip(&s.left).all(|(op, l)| same(op, l)) {
             let mut rows = Vec::new();
             for r in all {
-                if holds(left, r)? {
+                if self.holds(s, left, r, ctx)? {
                     rows.push(r.clone());
                     if first {
                         break;
@@ -412,13 +670,98 @@ impl Found {
         // (A NULL equals nothing.)
         let null = left.iter().any(Value::is_null);
         let n = if first { 1 } else { usize::MAX };
-        Ok(by.get(left).filter(|_| !null).map_or_else(Vec::new, |rows| rows.iter().take(n).map(|&i| all[i].clone()).collect()))
+        let Some(rows) = by.get(left).filter(|_| !null) else { return Ok(Vec::new()) };
+        let row = |&i: &usize| all[i].clone();
+        Ok(if rows.len() > 1 && self.last(s, ctx) { rows.iter().rev().take(n).map(row).collect() } else { rows.iter().take(n).map(row).collect() })
     }
 }
 
-/// `p` without the conditions of its level that are volatile, or have a sub-select run for each row that is.
-fn steady(p: &Plan) -> Plan {
-    fn volatile(e: &Expr) -> bool {
+/// What tells the tables and other sources of `p` from the statement's others: their places in the range table, and the calls (`kept::call`).
+fn sources(p: &Plan) -> Vec<usize> {
+    let rti = match p {
+        Plan::Scan(s) => s.rti.0,
+        Plan::FunctionScan { rti, .. } | Plan::Values { rti, .. } | Plan::CteScan { rti, .. } | Plan::Barrier { rti, .. } => rti.0,
+        _ => 0,
+    };
+    let mut all: Vec<usize> = Some(rti).filter(|&r| r != 0).into_iter().chain(super::kept::call(p)).collect();
+    crate::sql::explain::plan_inputs(p).into_iter().for_each(|c| all.extend(sources(c)));
+    all
+}
+
+/// `p` with IN `id`, a condition of one of its nodes, as a semi join of that node (`semi_join`), and that node's others of the kind too: what
+/// each leaves tells how the next is joined.
+fn with_semi_join(p: &Plan, id: usize, ctx: &ExecCtx) -> Option<Plan> {
+    let rest = |e: &Expr| {
+        let mut parts = Vec::new();
+        crate::sql::binder::optimize::conjuncts(e.clone(), &mut parts);
+        let (joins, mut parts): (Vec<Expr>, Vec<Expr>) =
+            parts.into_iter().partition(|e| matches!(e, Expr::Subquery(s) if s.kind == SubqueryKind::Any && s.params.is_empty() && found_by(s).is_some()));
+        joins.iter().any(|e| matches!(e, Expr::Subquery(s) if s.id == id)).then(|| (joins, if parts.len() > 1 { Some(Expr::And(parts)) } else { parts.pop() }))
+    };
+    let joined = |beside: Plan, joins: Vec<Expr>| {
+        joins.iter().try_fold(beside, |p, e| match e {
+            Expr::Subquery(s) => semi_join(p, s, ctx),
+            _ => None,
+        })
+    };
+    match p {
+        Plan::Scan(scan) if let Some((joins, filter)) = scan.filter.as_ref().and_then(rest) => {
+            let mut scan = scan.clone();
+            scan.filter = filter;
+            joined(Plan::Scan(scan), joins)
+        }
+        Plan::Filter { input, pred } if let Some((joins, pred)) = rest(pred) => {
+            let beside = match pred {
+                Some(pred) => Plan::Filter { input: input.clone(), pred },
+                None => (**input).clone(),
+            };
+            joined(beside, joins)
+        }
+        p => {
+            let mut p = p.clone();
+            let with = crate::sql::explain::plan_inputs_mut(&mut p).into_iter().find_map(|c| {
+                let with = with_semi_join(c, id, ctx)?;
+                *c = Arc::new(with);
+                Some(())
+            });
+            with.map(|_| p)
+        }
+    }
+}
+
+/// `left` with IN `s`, which has no parameters, as the semi join that convert_ANY_sublink_to_join makes of it.
+fn semi_join(left: Plan, s: &Subquery, ctx: &ExecCtx) -> Option<Plan> {
+    let (mut right, mut list) = (&*s.plan, None::<Vec<Expr>>);
+    while let Plan::Project { input, exprs } = right {
+        list = Some(match list {
+            None => exprs.clone(),
+            Some(above) => {
+                let of = |x: Expr| Ok(if let Expr::Col(i, _) = &x { exprs.get(*i).cloned().unwrap_or(x) } else { x });
+                above.into_iter().map(|e| e.transform(&mut { of })).collect::<Result<_>>().ok()?
+            }
+        });
+        right = input;
+    }
+    let (nleft, nright) = (crate::sql::binder::plan_width(&left), crate::sql::binder::plan_width(right));
+    let of = |i: usize, op: &crate::sql::func::FuncDef| match &list {
+        Some(l) => l.get(i).cloned(),
+        None => op.args.get(1).map(|t| Expr::Col(i, t.clone())),
+    };
+    let tests = s.left.iter().zip(&s.ops).enumerate().map(|(i, (l, op))| {
+        let r = of(i, op)?.shift_cols(nleft as isize);
+        Some(Expr::Call(op.clone(), vec![l.clone(), r], crate::types::DataType::Bool))
+    });
+    let cond = Expr::And(tests.collect::<Option<_>>()?);
+    Some(crate::sql::binder::optimize::join(&ctx.catalog(), crate::sql::plan::JoinKind::Semi, left, right.clone(), Some(cond), Vec::new(), nleft, nright))
+}
+
+/// `p` without the conditions of its level that are volatile, or have a sub-select run for each row that is. `pairs`: with the sub-selects that
+/// are joins, whose rows are looked for (`Pairing`), and without the volatile values it gives.
+fn steady(p: &Plan, pairs: bool) -> Plan {
+    let volatile = |e: &Expr| {
+        if pairs && matches!(e, Expr::Subquery(s) if joined_with_rows(s)) {
+            return false;
+        }
         // (The value of one that is run once is the statement's.)
         let mut each = false;
         e.walk(&mut |x| each = each || matches!(x, Expr::Subquery(s) if s.func.is_none() && !s.params.is_empty() && crate::sql::paths::plan_volatile_deep(&s.plan)));
@@ -427,7 +770,7 @@ fn steady(p: &Plan) -> Plan {
             e.walk(&mut |x| call = call || matches!(x, Expr::Subquery(s) if s.func == Some('v')));
             call
         }
-    }
+    };
     let rest = |e: &Expr| {
         let mut parts = Vec::new();
         crate::sql::binder::optimize::conjuncts(e.clone(), &mut parts);
@@ -446,11 +789,16 @@ fn steady(p: &Plan) -> Plan {
         Plan::Scan(s) => s.filter = s.filter.as_ref().and_then(rest),
         Plan::Filter { pred, .. } => *pred = rest(pred).unwrap_or(Expr::Const(Value::Bool(true), crate::types::DataType::Bool)),
         Plan::Join { cond, .. } => *cond = cond.as_ref().and_then(rest),
+        Plan::Project { exprs, .. } if pairs => {
+            for e in exprs.iter_mut().filter(|e| crate::sql::paths::expr_volatile_deep(e)) {
+                *e = Expr::Const(Value::Null, e.ty());
+            }
+        }
         _ => {}
     }
     for c in crate::sql::explain::plan_inputs_mut(&mut p) {
         // (Not made another where nothing in it changes: a call's rows are kept by the call, a WITH's by its id.)
-        *c = Arc::new(steady(c));
+        *c = Arc::new(steady(c, pairs));
     }
     p
 }
@@ -463,19 +811,18 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
 }
 
 fn relocked_now(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
+    let read: Vec<Test> = tests.iter().map(|t| match t {
+        Test::Row(k, _) => Test::Row(k.clone(), None),
+        t => t.clone(),
+    }).collect();
     let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::locks_rows(plan);
     if let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() {
-        let joined = Arc::new(joined);
         let col = |r: &Row, c: usize| marks.column(c).map_or(Value::Null, |k| r[k].clone());
-        let read: Vec<Test> = tests.iter().map(|t| match t {
-            Test::Row(k, _) => Test::Row(k.clone(), None),
-            t => t.clone(),
-        }).collect();
         // (Which rows it was joined with: by those the statement has, functions' too, and without the conditions that are volatile. Several may
         // have given this row then, and the conditions tell.)
         let all = asks_volatile(plan);
         let mut rows = Vec::new();
-        let was = Arc::new(steady(&joined));
+        let was = Arc::new(steady(&joined, false));
         ctx.as_statement(|| ctx.again(|| run(&was, marks.tests(&read, |_| Test::Reads), ctx, |r| {
             if (0..row.len()).all(|c| col(r, c) == row[c]) {
                 rows.push(r.clone());
@@ -487,9 +834,34 @@ fn relocked_now(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
             run(&pinned, marks.tests(tests, |col| Test::of(&r[col])), ctx, |_| Ok(true))
         };
         // (None: a volatile column, which has another value now.)
-        if let Some(was) = the_one(&rows, |r| ctx.as_statement(|| ctx.again(|| Ok(beside(r, &read)?.is_some()))))? {
-            return Ok(beside(was, &tests)?.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()));
+        if let Some(was) = the_one(&rows, |r| given(&marks, r, ctx), |r| ctx.as_statement(|| ctx.again(|| Ok(beside(r, &read)?.is_some()))))? {
+            let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, was));
+            let tests = [&read, &tests].map(|t| marks.tests(t, |col| Test::of(&was[col])));
+            return Ok(with_pairs(&pinned, tests, ctx)?.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()));
         }
     }
-    run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true))
+    with_pairs(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), [read, tests], ctx)
+}
+
+/// `plan` run with `tests`, the versions read and then the newest, its joined sub-selects each with the row it had for the first (`Pairing`).
+fn with_pairs(plan: &Arc<Plan>, [read, tests]: [Vec<Test>; 2], ctx: &ExecCtx) -> Result<Option<Row>> {
+    fn any(p: &Plan) -> bool {
+        let mut exprs = Vec::new();
+        crate::sql::explain::node_exprs(p, &mut exprs);
+        let mut had = false;
+        exprs.iter().for_each(|e| e.walk(&mut |x| had = had || matches!(x, Expr::Subquery(s) if joined_with_rows(s))));
+        had || crate::sql::explain::plan_inputs(p).into_iter().any(|c| any(c))
+    }
+    if !any(plan) {
+        return run(plan, tests, ctx, |_| Ok(true));
+    }
+    let outer = ctx.subplans().pairing.replace(Pairing { choosing: true, ..Default::default() });
+    let r = run(&Arc::new(steady(plan, true)), read, ctx, |_| Ok(true)).and_then(|_| {
+        if let Some(p) = ctx.subplans().pairing.as_mut() {
+            p.choosing = false;
+        }
+        run(plan, tests, ctx, |_| Ok(true))
+    });
+    ctx.subplans().pairing = outer;
+    r
 }

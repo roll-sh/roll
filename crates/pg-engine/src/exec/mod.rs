@@ -1229,6 +1229,14 @@ struct Subplans {
     passed: HashMap<usize, Option<Rc<kept::Passed>>>,
     /// The rows of the user functions called in FROM, by the call (`kept::call_node`); None: they aren't kept (`ExecCtx::keep_calls`).
     calls: Option<HashMap<usize, Rc<RefCell<kept::Store>>>>,
+    /// The joined sub-selects whose rows the statement remembers for its rechecks, by id (`epq::Found`; None: it needn't, or can't).
+    pairs: HashMap<usize, Option<Rc<epq::Found>>>,
+    /// The inner sides of semi joins whose rows are noted for the rechecks (`epq::Given`).
+    given: Vec<Rc<epq::Given>>,
+    /// The plan whose rows the statement may ask again (`ExecCtx::keep_calls`).
+    source: Option<Arc<Plan>>,
+    /// While a SELECT ... FOR UPDATE's plan runs again (`epq::relocked`).
+    pairing: Option<epq::Pairing>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
@@ -1703,9 +1711,11 @@ impl<'a> ExecCtx<'a> {
 
     /// The statement may ask rows again after a lock wait: the functions of `source` it joins keep their rows for that. Not in a transaction of
     /// one snapshot, which fails there.
-    pub(super) fn keep_calls(&self, source: &crate::sql::plan::Plan) {
+    pub(super) fn keep_calls(&self, source: &Arc<Plan>) {
         if !self.txn.borrow().isolation.txn_snapshot() && crate::sql::explain::plan_observable(source) {
             self.subplans().calls.get_or_insert_default();
+            self.subplans().source = Some(source.clone());
+            epq::note_inner(source, self);
         }
     }
 
@@ -2330,7 +2340,10 @@ impl<'a> ExecCtx<'a> {
             // (Read as far as its kind needs, as ExecSetParamPlan does: an EXISTS initplan
             // stops at its first row. Every use of one subquery is of its one kind, so it
             // always asks for as many.)
-            let rows = Rc::new(collect(&s.plan, self, limit)?);
+            let rows = Rc::new(match self.remembered(s) {
+                Some(f) => f.read_whole(s, self)?,
+                None => collect(&s.plan, self, limit)?,
+            });
             self.subq_cache.borrow_mut().insert(s.id, rows.clone());
             return Ok(rows);
         }
@@ -2674,6 +2687,11 @@ impl<'a> ExecCtx<'a> {
         // (One that is a join has the rows it was joined with, not new ones. One inside a sub-plan is run with it.)
         // (An InitPlan's value is the statement's; one of a sub-plan's own is made anew with it.)
         let state = self.rechecking.get();
+        if state == Rechecking::Level
+            && let Some(v) = self.paired(s, row)?
+        {
+            return Ok(v);
+        }
         if matches!(state, Rechecking::Level | Rechecking::Apart) {
             let init = !self.in_with.get() && s.func.is_none() && s.params.is_empty() && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
             let to = if init || state == Rechecking::Level && epq::joined_with_rows(s) { Rechecking::No } else { Rechecking::SubPlan };
@@ -2686,6 +2704,11 @@ impl<'a> ExecCtx<'a> {
     }
 
     fn eval_subquery_here(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
+        if !s.params.is_empty()
+            && let Some(f) = self.remembered(s)
+        {
+            return f.joined(s, row, self);
+        }
         match s.kind {
             SubqueryKind::Scalar => {
                 let hashed = if !s.params.is_empty() && !self.instrumented() {

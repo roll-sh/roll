@@ -229,7 +229,7 @@ fn hashed(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
 
 /// A user function's call in FROM, told from every other of the statement by what its clones share: the plan's and a recheck's conditions'
 /// (`Asked`, made as they were bound) are clones of one call.
-fn call(plan: &Plan) -> Option<usize> {
+pub(super) fn call(plan: &Plan) -> Option<usize> {
     match plan {
         Plan::PlCall { func, .. } => Some(Arc::as_ptr(func) as usize),
         Plan::Join { meta, .. } => meta.from_call.as_ref().map(|fc| Arc::as_ptr(fc) as usize),
@@ -239,12 +239,23 @@ fn call(plan: &Plan) -> Option<usize> {
     }
 }
 
+/// Whether a function's call in `plan` reads the rows around it (LATERAL): each of its runs has rows of its own, and `call_node` keeps none.
+pub(super) fn lateral_call(plan: &Plan) -> bool {
+    match call(plan) {
+        Some(_) => crate::sql::explain::plan_observable(plan) && !Reads::of(plan).is_some_and(|r| r.rows.is_empty() && r.ctes.is_empty()),
+        None => crate::sql::explain::plan_inputs(plan).into_iter().any(|p| lateral_call(p)),
+    }
+}
+
 /// `plan`'s node where it is a function's call whose rows a recheck may want (`ExecCtx::keep_calls`): PostgreSQL has a copy of the row of a
 /// function that it joined with (ROW_MARK_COPY), and doesn't run it again. One run, read by the statement as it goes and by its
 /// rechecks from the start.
 pub(super) fn call_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<BoxNode>> {
     if !ctx.calls_kept() {
         return Ok(None);
+    }
+    if let Some(n) = super::epq::given_node(plan, ctx)? {
+        return Ok(Some(n));
     }
     let Some(id) = call(plan) else { return Ok(None) };
     let had = (ctx.replays.get() || ctx.reruns.get()).then(|| ctx.subplans().calls.as_ref().and_then(|c| c.get(&id).cloned())).flatten();

@@ -415,6 +415,16 @@ pub struct RowMarks {
 }
 
 impl RowMarks {
+    /// Of a plan as it is, of `w` columns: its row is all there is.
+    pub fn whole(w: usize) -> RowMarks {
+        RowMarks { map: ident(w), tables: Vec::new(), copies: Copies::default() }
+    }
+
+    /// The keys of the tables' rows that made `row`.
+    pub fn keys<'r>(&self, row: &'r [crate::types::Value]) -> impl Iterator<Item = &'r [u8]> {
+        self.tables.iter().filter_map(move |t| if let crate::types::Value::Bytea(k) = &row[t.0] { Some(&k[..]) } else { None })
+    }
+
     pub fn column(&self, c: usize) -> Option<usize> {
         self.map.get(c).copied()
     }
@@ -429,11 +439,14 @@ impl RowMarks {
 /// `plan` returning the key of every table's row it joins and the whole rows of the other sources, for EvalPlanQual:
 /// those of its semi joins' inner sides too (which may find several: a row for each). None: a node of it isn't one they
 /// go up through.
-pub fn with_rows(plan: &Plan) -> Option<(Plan, RowMarks)> {
-    let (p, map, keys) = key(plan, Adds::Rows)?;
+pub fn with_rows(plan: &Arc<Plan>) -> Option<(Arc<Plan>, RowMarks)> {
+    MADE.set(Some(Vec::new()));
+    let keyed = key(plan, Adds::Rows).map(|(p, map, keys)| (made(plan, p), map, keys));
+    let nodes = MADE.take().unwrap_or_default();
+    let (p, map, keys) = keyed?;
     let (copies, tables): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|k| !k.copy.is_empty());
     let rows = copies.into_iter().map(|k| RowCopy { cols: k.copy, flags: k.flags }).collect();
-    let marks = RowMarks { map, tables: tables.into_iter().map(|k| (k.col, k.keyed)).collect(), copies: Copies { rows, adds: Adds::Rows, nodes: Vec::new() } };
+    let marks = RowMarks { map, tables: tables.into_iter().map(|k| (k.col, k.keyed)).collect(), copies: Copies { rows, adds: Adds::Rows, nodes } };
     Some((p, marks))
 }
 

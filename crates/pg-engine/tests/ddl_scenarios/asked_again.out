@@ -8165,3 +8165,159 @@ s1: COMMIT
   s1 <- ok
   s2 <- 3|1 ; 4|1 ; 5|0 ; 6|0
 F166
+== the row it was joined with is off now, others are not, DELETE
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = 5 WHERE id = 4
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 4 AND k < ANY (SELECT id FROM onoff WHERE hs(id)) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F170
+== the same, the changed row is as it was
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET amount = 1 WHERE id = 4
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 4 AND k < ANY (SELECT id FROM onoff WHERE hs(id)) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F171= t|3|3|30|was ; t|4|4|1|was ; t|5|5|50|was ; t|6|6|60|was
+== the same over a function
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET amount = 1 WHERE id = 4
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 4 AND k < ANY (SELECT v FROM gp() v WHERE hs(v)) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F171
+== the same, MERGE
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = 5 WHERE id = 4
+  s1 <- ok
+s2: MERGE INTO t USING (VALUES (4)) q(id) ON q.id = t.id AND t.k < ANY (SELECT id FROM onoff WHERE hs(id)) WHEN MATCHED THEN DELETE RETURNING t.id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F170
+== the same, FOR UPDATE
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = 5 WHERE id = 4
+  s1 <- ok
+s2: SELECT id FROM t WHERE id = 4 AND k < ANY (SELECT id FROM onoff WHERE hs(id)) FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F170
+== IN, two rows of one value, the first is off now
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 7; UPDATE t SET amount = 1 WHERE id = 4
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 4 AND k IN (SELECT (id + 1) / 2 FROM onoff WHERE hs(id)) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F171
+== the same, the other
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 8; UPDATE t SET amount = 1 WHERE id = 4
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 4 AND k IN (SELECT (id + 1) / 2 FROM onoff WHERE hs(id)) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 4
+F172= t|3|3|30|was ; t|5|5|50|was ; t|6|6|60|was
+== IN over a function called LATERAL
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = k WHERE id = 5
+  s1 <- ok
+s2: UPDATE t SET note = 'mine' WHERE k IN (SELECT v FROM onoff o, LATERAL ga(o.id, o.id) v WHERE random() < 2) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 3 ; 4 ; 5
+F161
+== the same, less
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = 5 WHERE id = 4
+  s1 <- ok
+s2: UPDATE t SET note = 'mine' WHERE id = 4 AND k < ANY (SELECT v FROM onoff o, LATERAL ga(o.id, o.id) v WHERE o.id > 4) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F170
+== the same, EXISTS
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = k WHERE id = 5
+  s1 <- ok
+s2: UPDATE t SET note = 'mine' WHERE EXISTS (SELECT FROM onoff o, LATERAL ga(o.id, o.id) v WHERE v = t.k) RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 3 ; 4 ; 5
+F161
+== the same, MERGE and its other rows
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = k WHERE id = 5
+  s1 <- ok
+s2: MERGE INTO t USING (VALUES (4),(5)) q(id) ON q.id = t.id AND t.k IN (SELECT v FROM onoff o, LATERAL ga(o.id, o.id) v WHERE random() < 2) WHEN MATCHED THEN UPDATE SET note = 'mine' WHEN NOT MATCHED THEN INSERT VALUES (q.id + 100, 0, 0, 'new') RETURNING t.id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 4 ; 5
+F163
+== the same over the function called LATERAL, FOR UPDATE
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'; CREATE FUNCTION ga(a int, z int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_ AND id BETWEEN a AND z ORDER BY id; END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = k WHERE id = 5
+  s1 <- ok
+s2: SELECT id FROM t WHERE k IN (SELECT v FROM onoff o, LATERAL ga(o.id, o.id) v WHERE random() < 2) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 3 ; 4 ; 5
+F166
