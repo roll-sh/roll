@@ -851,6 +851,7 @@ impl Broker {
         if self.fleet.is_some() && !self.stream_cached(&topic.stream_id).is_some_and(|s| self.serves(&s)) {
             return Err(KafkaError::code(ResponseError::NotLeaderOrFollower));
         }
+        let tenure = self.fleet.as_ref().and_then(|_| self.store.tenure(&topic.stream_id));
         let recovered = (|| -> anyhow::Result<Recovered> {
             Ok(Recovered {
                 log_start: self.store.log_start(&topic.id, p.index)?,
@@ -863,6 +864,7 @@ impl Broker {
         let cleaned_to = crate::compaction::cleaned_to(&recovered.chunks, recovered.log_start);
         let log = Log::open(dir, self.log_config(&topic.effective()), recovered, now_ms()).map_err(KafkaError::storage)?;
         log.set_cleaned_to(cleaned_to);
+        log.set_tenure(tenure);
         let log = Arc::new(log);
         *slot = Some(log.clone());
         Ok(log)
@@ -936,12 +938,12 @@ impl Broker {
         let policy = self.retention(&topic.effective());
         let cleaned = log.clean(now_ms(), policy, truncate_to);
         if cleaned.start_moved {
-            self.store.set_log_start(&stream.id, &topic.id, p.index, cleaned.log_start).map_err(KafkaError::storage)?;
+            self.store.set_log_start(&stream.id, log.tenure(), &topic.id, p.index, cleaned.log_start).map_err(KafkaError::storage)?;
         }
         if !cleaned.removed_chunks.is_empty() {
             let firsts: Vec<i64> = cleaned.removed_chunks.iter().map(|c| c.first).collect();
             // A branch may still read some of them: only the ones nobody references go.
-            let free = self.store.delete_chunks(&stream.id, &topic.id, p.index, &firsts).map_err(KafkaError::storage)?;
+            let free = self.store.delete_chunks(&stream.id, log.tenure(), &topic.id, p.index, &firsts).map_err(KafkaError::storage)?;
             for key in &free {
                 self.remote.remove(key);
                 if let Err(e) = self.objects.delete(key).await {
@@ -1057,17 +1059,27 @@ impl Broker {
         futures::stream::iter(futs).buffer_unordered(at_once.max(1)).collect::<Vec<_>>().await.into_iter().sum()
     }
 
+    /// The fleet: this node still has `s` under `tenure`, the one a partition's log was opened under.
+    /// What came of any other isn't recorded any more, so it needn't be stored.
+    pub(crate) fn under(&self, s: &Stream, tenure: Option<i64>) -> anyhow::Result<()> {
+        match self.fleet.is_none() || (tenure.is_some() && self.store.tenure(&s.id) == tenure) {
+            true => Ok(()),
+            false => Err(crate::store::Fenced(s.id.clone()).into()),
+        }
+    }
+
     /// `false`: its topic was deleted meanwhile, and nothing is kept of it.
     async fn upload(&self, s: &Stream, t: &Topic, p: &Partition, log: &Log, plan: &stream_log::UploadPlan) -> anyhow::Result<bool> {
         let plan_c = plan.clone();
         let data = tokio::task::spawn_blocking(move || Log::read_upload(&plan_c)).await??;
         let span = batch::summarize(&data).ok_or_else(|| anyhow::anyhow!("nothing to upload"))?;
-        let key = config::chunk_key(&s.id, &t.id, p.index, span.first, span.last, self.tenure_of(s)?);
+        let key = config::chunk_key(&s.id, &t.id, p.index, span.first, span.last, log.tenure());
         let chunk = Chunk { first: span.first, last: span.last, max_timestamp: span.max_timestamp, bytes: data.len() as u64, key };
+        self.under(s, log.tenure())?;
         self.objects.put(&chunk.key, data).await?;
         s.usage.puts.fetch_add(1, Ordering::Relaxed);
         // (Nothing waits from a chunk that is stored to `uploaded`: an upload may be dropped wherever one does, and is planned again.)
-        if t.deleted.load(Ordering::SeqCst) || !self.store.insert_chunk(&s.id, &t.id, p.index, &chunk, now())? {
+        if t.deleted.load(Ordering::SeqCst) || !self.store.insert_chunk(&s.id, log.tenure(), &t.id, p.index, &chunk, now())? {
             // Nor its object, unless something refers to it after all.
             let (store, key) = (self.store.clone(), chunk.key.clone());
             if crate::fleet::blocking(move || store.referenced(&[key])).await?.is_empty() {
@@ -1250,15 +1262,6 @@ impl Broker {
             if let Err(e) = self.store.add_storage_sample(&s.id, &sample) {
                 warn!(error = %e, "recording storage");
             }
-        }
-    }
-
-    /// The fleet: this node's tenure of `s` (`None` on one node), for object keys an owner that
-    /// lost the stream can never write again.
-    pub(crate) fn tenure_of(&self, s: &Stream) -> anyhow::Result<Option<i64>> {
-        match self.fleet {
-            None => Ok(None),
-            Some(_) => self.store.tenure(&s.id).map(Some).ok_or_else(|| crate::store::Fenced(s.id.clone()).into()),
         }
     }
 

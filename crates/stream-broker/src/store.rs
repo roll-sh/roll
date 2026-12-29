@@ -474,9 +474,15 @@ impl Store {
 
     /// A write that belongs to `stream`: on the fleet, one transaction that first checks this
     /// node's tenure is still the stream's ([`Fenced`] otherwise, and the tenure ends).
-    fn fenced<T>(&self, stream: &str, mut f: impl FnMut(&Conn<'_>) -> Res<T>) -> anyhow::Result<T> {
+    fn fenced<T>(&self, stream: &str, f: impl FnMut(&Conn<'_>) -> Res<T>) -> anyhow::Result<T> {
+        self.fenced_by(stream, self.tenure(stream), f)
+    }
+
+    /// The same for work that takes a while: `tenure` is the one it began under. This node may have
+    /// lost the stream since, and have it again.
+    fn fenced_by<T>(&self, stream: &str, tenure: Option<i64>, mut f: impl FnMut(&Conn<'_>) -> Res<T>) -> anyhow::Result<T> {
         let tenure = match self.fencing {
-            true => Some(self.tenure(stream).ok_or_else(|| Fenced(stream.to_string()))?),
+            true => Some(tenure.ok_or_else(|| Fenced(stream.to_string()))?),
             false => None,
         };
         let r = self.db.write(|c| -> Result<T, WriteError> {
@@ -491,7 +497,10 @@ impl Store {
         match r {
             Ok(v) => Ok(v),
             Err(WriteError::Fenced) => {
-                self.tenures.lock().unwrap().remove(stream);
+                let mut tenures = self.tenures.lock().unwrap();
+                if tenures.get(stream).copied() == tenure {
+                    tenures.remove(stream);
+                }
                 Err(Fenced(stream.to_string()).into())
             }
             Err(WriteError::Db(e)) => Err(e.into()),
@@ -729,9 +738,9 @@ impl Store {
         })
     }
 
-    pub fn set_log_start(&self, stream: &str, topic: &Uuid, partition: i32, log_start: i64) -> anyhow::Result<()> {
+    pub fn set_log_start(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, log_start: i64) -> anyhow::Result<()> {
         let id = topic.to_string();
-        self.fenced(stream, |c| {
+        self.fenced_by(stream, tenure, |c| {
             c.execute(
                 "INSERT INTO partitions (topic_id, partition, log_start) VALUES (?1, ?2, ?3)
                  ON CONFLICT (topic_id, partition) DO UPDATE SET log_start =
@@ -762,10 +771,11 @@ impl Store {
         })
     }
 
-    /// `false`: there is no such topic any more, and nothing is stored.
-    pub fn insert_chunk(&self, stream: &str, topic: &Uuid, partition: i32, ch: &Chunk, now: i64) -> anyhow::Result<bool> {
+    /// Record a chunk uploaded under `tenure`. `false`: there is no such topic any more, and nothing is
+    /// stored.
+    pub fn insert_chunk(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, ch: &Chunk, now: i64) -> anyhow::Result<bool> {
         let id = topic.to_string();
-        self.fenced(stream, |c| {
+        self.fenced_by(stream, tenure, |c| {
             if c.query_row("SELECT 1 FROM topics WHERE id = ?1", [&id], |_| Ok(())).optional()?.is_none() {
                 return Ok(false);
             }
@@ -773,11 +783,12 @@ impl Store {
         })
     }
 
-    /// Replace the chunks starting at `firsts` with `added`, atomically (compaction). Returns
-    /// the replaced keys no other stream references (the objects to delete).
-    pub fn replace_chunks(&self, stream: &str, topic: &Uuid, partition: i32, firsts: &[i64], added: &[Chunk], now: i64) -> anyhow::Result<Vec<String>> {
+    /// Replace the chunks starting at `firsts` with `added`, atomically (compaction, begun under
+    /// `tenure`). Returns the replaced keys no other stream references (the objects to delete).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_chunks(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, firsts: &[i64], added: &[Chunk], now: i64) -> anyhow::Result<Vec<String>> {
         let id = topic.to_string();
-        self.fenced(stream, |c| {
+        self.fenced_by(stream, tenure, |c| {
             let keys = delete_chunk_rows(c, &id, partition, firsts)?;
             for ch in added {
                 c.execute(UPSERT_CHUNK, params![id, partition, ch.first, ch.last, ch.max_timestamp, ch.bytes as i64, ch.key, now])?;
@@ -788,9 +799,9 @@ impl Store {
 
     /// Delete the chunks starting at `firsts` (retention). Returns the keys no other stream
     /// references (the objects to delete).
-    pub fn delete_chunks(&self, stream: &str, topic: &Uuid, partition: i32, firsts: &[i64]) -> anyhow::Result<Vec<String>> {
+    pub fn delete_chunks(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, firsts: &[i64]) -> anyhow::Result<Vec<String>> {
         let id = topic.to_string();
-        self.fenced(stream, |c| {
+        self.fenced_by(stream, tenure, |c| {
             let keys = delete_chunk_rows(c, &id, partition, firsts)?;
             unreferenced(c, keys)
         })
@@ -1165,12 +1176,12 @@ mod tests {
         let t = &s.topics().unwrap()[0];
         assert_eq!((t.partitions, t.configs["retention.ms"].as_str()), (6, "1000"));
         let ch = Chunk { first: 0, last: 9, max_timestamp: 5, bytes: 100, key: "k".into() };
-        s.insert_chunk("st_a", &id, 0, &ch, 0).unwrap();
+        s.insert_chunk("st_a", None, &id, 0, &ch, 0).unwrap();
         assert_eq!(s.chunks(&id, 0).unwrap(), vec![ch]);
         assert_eq!(s.uploaded_end(&id, 0).unwrap(), Some(10));
         assert_eq!(s.remote_bytes().unwrap()["st_a"], 100);
-        s.set_log_start("st_a", &id, 0, 5).unwrap();
-        s.set_log_start("st_a", &id, 0, 3).unwrap(); // never moves back
+        s.set_log_start("st_a", None, &id, 0, 5).unwrap();
+        s.set_log_start("st_a", None, &id, 0, 3).unwrap(); // never moves back
         assert_eq!(s.log_start(&id, 0).unwrap(), 5);
         s.delete_stream("st_a").unwrap();
         assert!(s.topics().unwrap().is_empty());
@@ -1268,16 +1279,22 @@ mod tests {
         let id = Uuid::from_u128(1);
         let ch = |first| Chunk { first, last: first, max_timestamp: 0, bytes: 1, key: format!("k{first}") };
         let topic = |s: &Store| s.insert_topic(&TopicRow { id, stream_id: "st_a".into(), name: "t".into(), partitions: 1, configs: BTreeMap::new(), created_at: 1 });
-        assert!(is_fenced(&a.insert_chunk("st_a", &id, 0, &ch(0), 0).unwrap_err()), "nothing is written before a claim");
+        assert!(is_fenced(&a.insert_chunk("st_a", None, &id, 0, &ch(0), 0).unwrap_err()), "nothing is written before a claim");
         let ga = a.claim("st_a", "a").unwrap();
         topic(&a).unwrap();
-        a.insert_chunk("st_a", &id, 0, &ch(0), 0).unwrap();
+        a.insert_chunk("st_a", Some(ga), &id, 0, &ch(0), 0).unwrap();
         let gb = b.claim("st_a", "b").unwrap();
         assert!(gb > ga);
-        assert!(is_fenced(&a.insert_chunk("st_a", &id, 0, &ch(1), 0).unwrap_err()));
+        assert!(is_fenced(&a.insert_chunk("st_a", Some(ga), &id, 0, &ch(1), 0).unwrap_err()));
         assert!(a.tenure("st_a").is_none(), "a fenced write ends the tenure");
-        b.insert_chunk("st_a", &id, 0, &ch(1), 0).unwrap();
+        b.insert_chunk("st_a", Some(gb), &id, 0, &ch(1), 0).unwrap();
         assert_eq!(b.chunks(&id, 0).unwrap().len(), 2);
+        // The first one has it again: what it began before still doesn't count, what it does now does.
+        let again = a.claim("st_a", "a").unwrap();
+        assert!(is_fenced(&a.insert_chunk("st_a", Some(ga), &id, 0, &ch(2), 0).unwrap_err()));
+        assert!(is_fenced(&a.replace_chunks("st_a", Some(ga), &id, 0, &[0, 1], &[ch(0)], 0).unwrap_err()));
+        assert_eq!((a.tenure("st_a"), a.chunks(&id, 0).unwrap().len()), (Some(again), 2));
+        a.insert_chunk("st_a", Some(again), &id, 0, &ch(2), 0).unwrap();
     }
 
     #[test]
