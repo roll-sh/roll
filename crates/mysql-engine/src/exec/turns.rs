@@ -401,8 +401,7 @@ mod tests {
     }
 
     /// A hundred and sixty statements in ten databases of one owner who only compute, without an end, and one of another owner's: that one
-    /// has a turn between their pieces. If they kept theirs until they are through, it would wait for as long as it may; and behind all who
-    /// came before it if it were first come, first served.
+    /// has a turn between their pieces. If they kept theirs until they are through, it would wait for as long as it may.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn who_computes_without_an_end_leaves_turns_to_others() {
         let (cores, node) = (budget::cores::Cores::new(2), Arc::new(Turns::of_node()));
@@ -436,8 +435,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let longest = tokio::time::timeout(Duration::from_secs(20), statement("b", &Default::default(), 50)).await;
         others.iter().for_each(|o| o.abort());
-        // (Behind the ninety-six who wait it would be 100 ms each time and more.)
-        println!("without a turn for {longest:?} at most");
         assert!(longest.as_ref().is_ok_and(|l| *l < Duration::from_secs(1)), "{longest:?}");
     }
 
