@@ -14115,6 +14115,8 @@ it (`Engine::prepared_in_the_way`), and the older build has to finish it. Catalo
 database, and `--downgrade-catalog` refuses it too (dropping the tables would open the hole again). It comes before the index
 key upgrade, which reads definitions; `Catalog::index_keys_begun` says what format 6 alone said before. An expression index, stored generated column or materialized view
 written while a wrong function was found still holds what it returned: REINDEX, REFRESH. Nothing does it by itself.
+The same step names, in the log only, the partitions that lack a foreign key of their table's (`old_defs::keys_partitions_lack`): builds before gave
+that of ALTER TABLE .. ADD COLUMN .. REFERENCES to the partitioned table alone. It adds none, for their rows may break it: `tools/partition-foreign-keys.sql`.
 Older builds also kept a CREATE COLLATION collation by its bare name, in columns, keys, domains and attributes, and took it for the oldest of that
 name each time. `catalog/old_collations.rs` keeps that one by oid (`types::collation::identity`), warns when there were several or none, and marks
 every index and partitioned table that may be in another collation's order (`Catalog::recollated`): built again, or their rows looked at, once.

@@ -1271,3 +1271,26 @@ fn an_older_hash_table_with_renamed_labels_and_empty_ones() {
         assert_eq!(scans, if t == "part" { 4 } else { 1 }, "{t}");
     }
 }
+
+/// Partitions that a build before left without a foreign key of their table's (ALTER TABLE .. ADD COLUMN .. REFERENCES gave it to
+/// the table alone): the upgrade names them in the log, once, and changes nothing.
+#[test]
+fn partitions_an_older_build_gave_no_foreign_key_are_named() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/old_partition_keys.tar.gz");
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    for _ in 0..2 {
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // (p2's own partition gets the key with p2's. p3 was made after the key, and has it.)
+        assert_eq!(rows(&mut s, "SELECT string_agg(conrelid::regclass::text, ' ' ORDER BY conrelid) FROM pg_constraint WHERE conname = 'gap'"), [r#"Text("\"S\".p p3")"#]);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM \"S\".p WHERE d = 7"), ["Int8(2)"]);
+        drop(s);
+        engine.shutdown();
+    }
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    let said: Vec<&str> = text.lines().filter(|l| l.contains("lack a foreign key")).collect();
+    assert_eq!(said.len(), 1, "{text}");
+    assert!(said[0].contains("WARN") && said[0].contains("table=\"S\".p key=gap partitions=public.p1, public.p2"), "{}", said[0]);
+}
