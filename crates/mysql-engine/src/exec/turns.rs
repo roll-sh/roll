@@ -635,7 +635,7 @@ mod tests {
         assert!(take(&never).await);
     }
 
-    /// rv-wire: a statement with locks that has had a turn waits on while many are without one. It keeps its place in the line: the next
+    /// A statement with locks that has had a turn waits on while many are without one. It keeps its place in the line: the next
     /// turn is its own, and not that of one who came a second later.
     #[tokio::test(start_paused = true)]
     async fn who_waits_on_keeps_their_place_in_the_line() {

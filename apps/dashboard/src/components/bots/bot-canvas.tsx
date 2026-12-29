@@ -15,7 +15,7 @@ import { botColor } from "@/lib/bot-color";
 import { planOf, planProgress, stepLine, turnGoing } from "@/lib/bot-state";
 import type { BotRow, Chat, LiveAgent, SessionView } from "@/lib/bots-api";
 import { botAppHref } from "@/lib/bots-panel";
-import { useRoster } from "@/lib/bots-roster";
+import { useRosterRows } from "@/lib/bots-roster";
 import { teamRow, useTeam, type TeamRow } from "@/lib/bots-team";
 import { AgentGlyph, agentWord } from "./chat-together";
 import { RosterHead } from "./sidebar-bots";
@@ -34,7 +34,7 @@ const AGENT_W = 296;
 export function BotCanvas({ bot: b, chat, open, onOpen }: { bot: BotRow; chat: Chat | null; /** The agent whose conversation is open here. */ open: string | null; onOpen: (thread: string | null) => void }) {
   const navigate = useNavigate();
   const { sessions } = useTeam();
-  const { bots } = useRoster();
+  const bots = useRosterRows();
   const row = bots.find((r) => r.bot.id === b.id) ?? teamRow(b, sessions[b.id] ?? [], [], Math.floor(Date.now() / 1000));
   const team = bots.filter((r) => r.bot.owner === b.owner && r.bot.reports_to === b.handle);
   // The agents' own records, from the owner's mirror: what each does right now, its model, its changes.

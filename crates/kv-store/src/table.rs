@@ -193,14 +193,14 @@ impl Table {
         self.meta.version.unwrap_or(stored)
     }
 
-    /// A sealed piece, unpacked. A damaged copy on local disk is read again from storage.
+    /// A sealed piece, unpacked, in memory of its own: it may be kept for long. A damaged copy on local disk is read again from storage.
     async fn piece(&self, range: std::ops::Range<u64>, raw: u32) -> Result<Bytes> {
         let stored = self.cache.read(&self.place, range.clone()).await?;
-        match (unseal(&stored, raw as usize), &self.place) {
+        match (unseal_own(&stored, raw as usize), &self.place) {
             (Err(e), Place::Object(key, _)) => {
                 tracing::warn!(error = %e, key = &**key, "a damaged piece of a table, read again");
                 self.cache.distrust(key, range.clone()).await;
-                unseal(&self.cache.read(&self.place, range).await?, raw as usize)
+                unseal_own(&self.cache.read(&self.place, range).await?, raw as usize)
             }
             (r, _) => r,
         }
@@ -267,7 +267,7 @@ impl Table {
         let mut out = Vec::with_capacity(to - from);
         for (i, e) in index.blocks[from..to].iter().enumerate() {
             let s = (e.at - at) as usize;
-            let raw = match unseal(&stored.slice(s..s + e.stored as usize), e.raw as usize) {
+            let raw = match unseal_own(&stored.slice(s..s + e.stored as usize), e.raw as usize) {
                 Ok(raw) => raw,
                 Err(_) => {
                     out.push(self.block(index, from + i).await?);

@@ -630,10 +630,11 @@ async fn who_computes_long_calls_in_many_databases_leaves_turns_to_others() {
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
         let began = Instant::now();
-        other.command(&[b"\x03", asks.as_bytes()].concat()).await;
-        let there = tokio::time::timeout(Duration::from_secs(150), other.io.peek(&mut [0; 1])).await.is_ok();
+        // (What it says, too: an error would be a fast answer.)
+        let answer = tokio::time::timeout(Duration::from_secs(150), PATIENCE.scope(Duration::from_secs(160), other.query(&asks))).await;
+        let there = matches!(&answer, Ok(Ok(rows)) if *rows == ["3"]);
         let took = began.elapsed();
-        println!("TURNS {customers} customers with {} statements in {each} databases each: another's takes {alone:.1?} alone, {took:.1?} beside them (it ended: {there})", 16 * each);
+        println!("TURNS {customers} customers with {} statements in {each} databases each: another's takes {alone:.1?} alone, {took:.1?} beside them (the right answer: {there}, {answer:?})", 16 * each);
         if !there || took > alone * 8 + Duration::from_secs(3) {
             late.push((customers, each, alone, took));
         }

@@ -75,14 +75,13 @@ The workflows stay as they are. Only the machine a job runs on changes.
 
 1. It works for repositories in a GitHub organization, not in a personal account. Run
    `roll ci actions <owner>`, where the owner is their name or their team's on roll. If it says no
-   organization is connected, they connect it at `https://roll.sh/<owner>?tab=settings`,
-   in their browser: GitHub asks them, not you.
-2. Turn it on with `roll ci actions <owner> on`. If roll answers that it isn't available, say so and
+   organization is connected, they connect it at `https://roll.sh/dashboard?ci`,
+   in their browser: GitHub asks them, not you. If roll answers that it isn't available, say so and
    leave their CI as it is.
-3. On a new branch, change `runs-on: ubuntu-latest` to `runs-on: roll` in `.github/workflows`. That's
-   2 vCPUs and 8 GB; `roll-4`, `roll-8` and `roll-16` are larger. Leave jobs for macOS, Windows or
-   Arm, and jobs that already name their own machines. Change nothing else.
-4. Open a pull request with their usual git. Its own checks show whether it works. Let them merge it.
+2. `roll ci actions <owner>/<repo>` lists the repository's jobs: which move, to what machine, and which
+   stay and why. The repository stays on GitHub.
+3. `roll ci actions <owner>/<repo> --open` opens the pull request that changes those lines and nothing
+   else. Its own checks show whether it works. Let them merge it.
 
 ## Use it
 

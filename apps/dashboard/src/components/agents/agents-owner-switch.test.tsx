@@ -1,5 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetOrgs } from "@/lib/org-scope";
+import type { Org } from "@/lib/orgs-api";
 
 vi.mock("@/lib/code-shell", () => ({
   codeShell: {
@@ -10,9 +12,10 @@ vi.mock("@/lib/code-shell", () => ({
 vi.mock("@/lib/agents-client", () => ({ DEMO_OWNER: "demo", clientFor: (owner: string) => ({ owner }) }));
 vi.mock("@/lib/agents-services", () => ({ httpServices: () => ({}) }));
 const who = vi.hoisted(() => ({ handle: null as string | null }));
-vi.mock("@/lib/accounts-session", () => ({ signedInHandle: async () => who.handle }));
+vi.mock("@/lib/accounts-session", () => ({ signedInHandle: async () => who.handle, useSession: () => ({ status: "loading" }) }));
 
 const { chooseOwner, useAgentsConnection, useShownOwner } = await import("./use-connection");
+const { useAgentsOwner } = await import("@/lib/on-space");
 const { notifyTokenChanged } = await import("@/lib/code-token");
 
 describe("an admin's owner", () => {
@@ -48,5 +51,20 @@ describe("an admin's owner", () => {
     notifyTokenChanged();
     const again = renderHook(() => ({ conn: useAgentsConnection({}) }));
     await waitFor(() => expect(again.result.current.conn.need).toBe("pick"));
+  });
+});
+
+/** An organisation's space shows the organisation's agents to those who run it, and the person's own to everybody else (docs/desks.md). */
+describe("a space's agents", () => {
+  const org = (role: "admin" | "member") => ({ status: "ready" as const, scope: "org_1" as const, orgs: [{ id: "org_1", name: "acme", role } as Org] });
+  it("are its organisation's for who runs it", () => {
+    vi.stubGlobal("fetch", async () => Response.json([]));
+    resetOrgs(org("admin"));
+    const { result } = renderHook(() => useAgentsOwner());
+    expect(result.current).toEqual({ owner: "acme", wait: false });
+    act(() => resetOrgs(org("member")));
+    expect(result.current.owner).toBeUndefined();
+    act(() => resetOrgs({ status: "ready", scope: "personal", orgs: org("admin").orgs }));
+    expect(result.current.owner).toBeUndefined();
   });
 });

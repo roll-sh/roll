@@ -409,14 +409,19 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   permissions (with Members' own machines), Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
   while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
   says what a person reaches of each org's owner, so repo pages show their actions too.
-- **Making one**: `/dashboard/orgs/new`, from the account menu and the app's context switcher; the name
-  is checked as it's typed (`GET /v1/code/names/{name}`).
+- **Making one** asks for a name and nothing else, in a sheet (`components/orgs/org-sheet.tsx`): from the "+" over
+  the sidebar's spaces (its own row for somebody in no org yet), the account menu, and the list of all spaces.
+  Its address comes from the name, checked as it's typed (`GET /v1/code/names/{name}`), and is asked for only where
+  that one is taken. Then the same sheet has its people, to invite the first ones, over its new space.
+  `/dashboard/orgs/new` is the same form on a page, for public pages' links and ⌘K.
+- **Looking after one**: that sheet again (invites, people and their roles), from its space's menu, the account menu,
+  the list of all spaces and the line on Home that says whose it is. "All settings" goes to the org's page.
 - **Accepting**: an invite's link is `/dashboard/invites?org_invite=…`; the page also lists the person's
   pending org invites to accept or decline by id.
-- **The context switcher** atop the app's sidebar (`lib/org-scope.ts`): you or one of your orgs,
-  scoping Home's numbers and projects and Code's repositories; remembered per browser. The sidebar lists its
-  projects first, then every other the person reaches, each saying whose it is; opening one of those
-  doesn't switch the context (docs/code/agents-design.md, "Projects").
+- **Desks** (docs/desks.md): each org a person is in has a desk of its own, beside one for their own things,
+  and they make others with any orgs, projects and bots on them. The desk scopes the sidebar, Home and Code's
+  repositories, and the app's context (`lib/org-scope.ts`: whose billing shows, where a new project goes)
+  follows it.
 - **Owner pickers**: New project always asks whose it is: you, an org you own or administer, or
   a new organisation made with it (named and checked in the dialog, made before the project, so
   the project and its bill are the org's from the start), starting from the

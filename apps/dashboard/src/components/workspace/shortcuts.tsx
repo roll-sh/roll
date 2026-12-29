@@ -1,5 +1,6 @@
 import { PinOff } from "lucide-react";
 import { Link } from "@/components/link";
+import { useDesk } from "@/lib/desks";
 import { useOrgs } from "@/lib/org-scope";
 import { unpin, useShortcuts } from "@/lib/shortcuts";
 import type { ResourceKind, Shortcut, WorkspaceProject } from "@/lib/workspace-api";
@@ -11,7 +12,7 @@ import { Portrait } from "../repo/avatar";
 import { KindTile } from "./kind";
 
 /** The org something lives in, by its name and mark: on a shortcut, a crumb, a card. */
-export function LivesIn({ org, className = "" }: { org: { name: string; display_name?: string }; className?: string }) {
+function LivesIn({ org, className = "" }: { org: { name: string; display_name?: string }; className?: string }) {
   return (
     <span className={`inline-flex min-w-0 items-center gap-1 ${className}`} title={`In ${org.display_name || org.name}: its roles and billing decide`}>
       <Portrait name={org.name} size={12} org />
@@ -21,16 +22,17 @@ export function LivesIn({ org, className = "" }: { org: { name: string; display_
 }
 
 /**
- * In the person's own view: the resources they pinned from their orgs, each with the org it lives
+ * On a desk with the person's own things: the resources they pinned from their orgs, each with the org it lives
  * in (every project they reach is a row above). Only those they still reach come back (the API
  * asks on every read).
  */
 export function SidebarShortcuts({ pathname }: { pathname: string }) {
   const ws = useWorkspace();
   const orgs = useOrgs();
+  const desk = useDesk();
   const s = useShortcuts([ws.projects, orgs.orgs]);
   const pinned = s.list.filter((x): x is Shortcut & { kind: ResourceKind } => x.kind !== "project" && x.kind !== "org");
-  if (orgs.scope !== "personal" || !pinned.length) return null;
+  if (!desk.all.includes("personal") || !pinned.length) return null;
   return (
     <section aria-label="Pinned from your organisations">
       <div className="px-2 pb-1 text-[11px] font-medium text-subtle">From your organisations</div>

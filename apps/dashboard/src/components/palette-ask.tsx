@@ -7,9 +7,11 @@ import { showAgents } from "@/lib/agents-surface";
 import { askBot, usePaletteBots } from "@/lib/bots-palette";
 import { openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { useInbox } from "@/lib/bots-inbox";
-import { botJumps, findJumps, jumpTargets, kindJumps, offeredJumps, orgJumps, type BotJump, type JumpAction } from "@/lib/jump";
+import { botJumps, findJumps, jumpTargets, kindJumps, offeredJumps, orgJumps, deskJumps, type BotJump, type JumpAction } from "@/lib/jump";
 import { useOffered, useOpened } from "@/lib/opened";
-import { inContext, setScope, useOrgs } from "@/lib/org-scope";
+import { goDesk } from "@/lib/desk-switch";
+import { deskName, onDesk, useDesk, useDesks } from "@/lib/desks";
+import { useOrgs } from "@/lib/org-scope";
 import { useKnownEnvs } from "@/lib/known-envs";
 import { recentJumps, useRecentPlaces } from "@/lib/recent-places";
 import type { ResourceKind } from "@/lib/workspace-api";
@@ -43,17 +45,19 @@ export function PaletteAsk({ kind, onClose, typed, onHere }: { /** Opened with e
   const inbox = useInbox(session.status === "signed_in");
   const waiting = inbox.items.length;
   const orgs = useOrgs();
+  const desks = useDesks();
+  const desk = useDesk();
   const page = useOpened();
   const offered = useOffered();
   // A roll without roll code has no agents: ⌘K only goes places there.
   const agents = !ws.off?.has("repo");
   const targets = useMemo(() => {
-    const all = [...offered.flatMap(offeredJumps), ...jumpTargets(ws.projects, ws.inventory, ws.kinds, envs, agents, runs), ...orgJumps(orgs.orgs, orgs.scope)];
+    const all = [...offered.flatMap(offeredJumps), ...jumpTargets(ws.projects, ws.inventory, ws.kinds, envs, agents, runs), ...orgJumps(orgs.orgs), ...deskJumps(desks.desks.map((d) => ({ id: d.id, name: deskName(d, orgs.orgs) })), desks.current)];
     return bots.status === "ready" ? [...all, ...botJumps(bots.bots, waiting)] : all;
-  }, [offered, ws.projects, ws.inventory, ws.kinds, envs, agents, runs, bots, waiting, orgs.orgs, orgs.scope]);
+  }, [offered, ws.projects, ws.inventory, ws.kinds, envs, agents, runs, bots, waiting, orgs.orgs, desks]);
   const [chosen, choose] = useState(kind);
-  // Of the context that's open, as Home counts them.
-  const all = useMemo(() => (chosen ? kindJumps(chosen, ws.projects, orgs.scope === "personal" ? ws.inventory : inContext(ws.projects, ws.inventory, orgs.scope).inventory) : []), [chosen, ws.projects, ws.inventory, orgs.scope]);
+  // Of the desk they're on, as Home counts them.
+  const all = useMemo(() => (chosen ? kindJumps(chosen, ws.projects, onDesk(desk, ws.projects, ws.inventory, { orgs: orgs.orgs, status: orgs.status }).inventory) : []), [chosen, ws.projects, ws.inventory, desk, orgs.orgs, orgs.status]);
   const places = useRecentPlaces();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const owner = useShownOwner()?.owner ?? null;
@@ -146,7 +150,7 @@ export function PaletteAsk({ kind, onClose, typed, onHere }: { /** Opened with e
         if ("kind" in j) return choose(j.kind);
         onClose();
         if ("run" in j) return j.run();
-        if ("scope" in j) return setScope(j.scope);
+        if ("desk" in j) return goDesk(j.desk);
         // Needs you (and anything else the teammate panel shows) opens beside the page.
         const panel = "href" in j ? panelViewOf(j.href) : null;
         if (panel) openTeammate(panel);

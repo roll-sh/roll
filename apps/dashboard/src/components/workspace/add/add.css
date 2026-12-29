@@ -10,7 +10,7 @@
 .ad-place[data-still] .ad-field, .ad-back[data-still][data-dim] { animation: none; }
 
 .ad-field { display: flex; flex-direction: column; width: 100%; max-height: min(680px, calc(100dvh - 140px)); overflow: hidden; border-radius: 14px; font-size: 13px; color: var(--fg); font-variant-numeric: tabular-nums; animation: pop-in 0.16s var(--ease-out-soft); }
-.ad-inline { max-width: 600px; border: 1px solid var(--pop-line); background: var(--popover); animation: none; }
+.ad-inline { max-width: 600px; border: 1px solid var(--line-2); background: var(--popover); animation: none; }
 .ad-field button { display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 8px; border-radius: 6px; font-size: 12.5px; font-weight: 480; color: var(--muted); cursor: pointer; transition: background-color 0.12s, color 0.12s; }
 .ad-field button:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
 .ad-field button:disabled { cursor: default; opacity: 0.6; }

@@ -44,25 +44,39 @@ export const mayCome = (part: string): boolean => kept()[part]?.h !== 0;
 
 /**
  * For the server's HTML, right behind such a part of `<view>/<name>`: gives it its place before the page is drawn,
- * which its own code would do only once that's here. The view is the one `lib/org-scope.ts` keeps.
+ * which its own code would do only once that's here. The view is the desk this tab is on (`lib/desks.ts`).
  */
 export const placeScript = (name: string, first: number) =>
-  `try{(function(s,u){var p=(JSON.parse(s.getItem("${KEPT}"))||{})[(s.getItem("roll.app.scope")||"personal")+"/${name}"];if(!p||p.h)u.style.height=(p&&[0,p.w].includes(u.offsetWidth)?p.top||p.h:${first})+"px"})(localStorage,document.currentScript.previousElementSibling)}catch(e){}`;
+  `try{(function(s,u){var p=(JSON.parse(s.getItem("${KEPT}"))||{})[(sessionStorage.getItem("roll.desk")||s.getItem("roll.app.scope")||"personal")+"/${name}"];if(!p||p.h)u.style.height=(p&&[0,p.w].includes(u.offsetWidth)?p.top||p.h:${first})+"px"})(localStorage,document.currentScript.previousElementSibling)}catch(e){}`;
+
+/** Room that's kept for this visit only: a picture of the page leaves it out (`lib/desk-stills.ts`), as the next visit does. */
+function keepRoom(at: HTMLElement, h: number) {
+  at.style.minHeight = `${h}px`;
+  at.dataset.room = "";
+}
 
 const never = () => () => {};
 /** While the page is still as the server drew it, which knows nothing of this browser: not the last visit, nor whose Home it was. */
 export const useEarly = () => useSyncExternalStore(never, () => false, () => true);
 
-/** Each of them where it stands: what has stood for a second isn't pushed aside by what comes in later, which is put behind it. */
-export function useInPlace<T extends { key: string }>(all: readonly T[]): T[] {
-  const stood = useRef<readonly string[]>([]);
-  const at = ({ key }: T) => (stood.current.includes(key) ? stood.current.indexOf(key) : stood.current.length);
+/** What stood in each list, and in what order. */
+const order = new Map<string, readonly string[]>();
+subscribeToken(() => order.clear());
+/**
+ * Each of them where it stands: what has stood for a second isn't pushed aside by what comes in later, which is put behind
+ * it, nor by a visit elsewhere: `list` stands the same when they come back.
+ */
+export function useInPlace<T extends { key: string }>(list: string, all: readonly T[]): T[] {
+  const stood = order.get(list) ?? [];
+  const at = ({ key }: T) => (stood.includes(key) ? stood.indexOf(key) : stood.length);
   const now = [...all].sort((a, b) => at(a) - at(b));
   const keys = now.map((t) => t.key).join("\n");
   useEffect(() => {
-    const id = setTimeout(() => (stood.current = keys.split("\n")), 1_000);
+    // Nothing yet, as while it's read, is no order.
+    if (!keys) return;
+    const id = setTimeout(() => order.set(list, keys.split("\n")), 1_000);
     return () => clearTimeout(id);
-  }, [keys]);
+  }, [list, keys]);
   return now;
 }
 
@@ -84,7 +98,7 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
     if (!at) return;
     if (is === "none") {
       const { current: was } = stood;
-      if (was?.waits && was.part === part) at.style.minHeight = `${was.h}px`;
+      if (was?.waits && was.part === part) keepRoom(at, was.h);
       return;
     }
     let most = { w: 0, h: 0 };
@@ -101,7 +115,7 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
         if (gone) style.display = "none";
         else if (room) [style.height, style.overflow] = [`${room}px`, "hidden"];
       } else if (is === "partly") {
-        if (room > h) style.minHeight = `${room}px`;
+        if (room > h) keepRoom(at, room);
       } else {
         // As high as it got at this width: a narrower window's is another height.
         most = { w, h: most.w === w ? Math.max(most.h, h) : h };
@@ -110,7 +124,7 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
         if (is === "here") keep(part, { of, ...most, ...(top > most.h && { top }) });
         // How high it was on the way counts once: what goes away after that takes its room with it.
         if (is === "here" && before) [before.own, before.waits] = [0, false];
-        if (before && before.h > h) style.minHeight = `${before.h}px`;
+        if (before && before.h > h) keepRoom(at, before.h);
         return;
       }
       stood.current = { part, w, h: at.offsetHeight, own: is === "partly" ? Math.max(before?.own ?? 0, h) : 0, waits: true };

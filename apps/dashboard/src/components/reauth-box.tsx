@@ -256,7 +256,7 @@ export function ReauthBox({ pending, onGone }: { pending: Asked; onGone: () => v
       </button>
       <AnimatedHeight>
         <div className="px-6 pt-10 pb-6 sm:px-8 sm:pb-8">
-          <ProofMark name={user?.name || user?.handle || "you"} by={way ? WAYS[way].icon : <HorizonMark size={26} />} state={view.kind === "done" ? "done" : busy || (view.kind === "away" && !view.url) ? "waiting" : "still"} />
+          <ProofMark name={user?.handle || user?.name || "you"} by={way ? WAYS[way].icon : <HorizonMark size={26} />} state={view.kind === "done" ? "done" : busy || (view.kind === "away" && !view.url) ? "waiting" : "still"} />
           <div aria-live="polite">
             <div key={title} className="arrive mt-6 text-center">
               <h2 className="text-[24px] leading-[1.1] font-semibold tracking-[-0.04em]">{title}</h2>

@@ -156,6 +156,7 @@ async fn all(texts: &[(&str, &str)]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_that_computes_ends_with_its_client() {
+    let _alone = ALONE.lock().await;
     let late = all(&COMPUTE).await;
     assert!(late.is_empty(), "{late:#?}");
 }

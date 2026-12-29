@@ -1624,7 +1624,7 @@ impl Secrets {
     fn sign_crl(&self, id: &str, key: Option<u32>, now_ms: i64) -> Result<Vec<u8>> {
         let revoked: Vec<(String, i64, Option<i64>)> =
             self.db.read(|c| Ok::<_, Error>(c.query("SELECT serial, revoked_at, reason FROM ca_certs WHERE ca_id = ? AND revoked_at IS NOT NULL AND not_after >= ? ORDER BY serial", params![id, now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?))?;
-        let ca = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
+        let ca = self.pki()?.open(id).map_err(|e| e.or_missing(|| format!("no CA {id}")))?;
         // Never signed by another key than the one its leaves name: a client would refuse it.
         let wanted = key.unwrap_or(1);
         if ca.unopened.contains(&wanted) {

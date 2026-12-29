@@ -331,7 +331,11 @@ impl Meter {
             return self.record(cluster, at_ms, 0, counted, None).await;
         };
         let seconds = ((at_ms - r.since).max(0) + 999) / 1000;
-        self.record(cluster, at_ms, seconds, counted, larger(r.bytes, resident)).await
+        let recorded = self.record(cluster, at_ms, seconds, counted, larger(r.bytes, resident)).await;
+        if recorded.as_ref().is_err_and(code_sql::unavailable) {
+            self.put_back(cluster, at_ms, 0, counted);
+        }
+        recorded
     }
 
     /// One metering interval: accounts whole loaded seconds and the requests counted since the
@@ -362,8 +366,17 @@ impl Meter {
             out.extend(counted.drain().map(|(name, c)| (name, 0, c, None)));
             out
         };
+        let mut failed = None;
         for (name, seconds, counted, bytes) in &work {
-            self.record(name, at_ms, *seconds, *counted, *bytes).await?;
+            if let Err(e) = self.record(name, at_ms, *seconds, *counted, *bytes).await {
+                if code_sql::unavailable(&e) {
+                    self.put_back(name, at_ms, *seconds, *counted);
+                }
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         let mut st = self.state.lock();
         let mut refresh: Vec<(String, bool)> = st.dirty.drain().map(|n| (n, true)).collect();
@@ -401,6 +414,23 @@ impl Meter {
     /// Clusters marked for a refresh are put back when the refresh failed.
     pub fn mark_dirty(&self, cluster: &str) {
         self.state.lock().dirty.insert(cluster.to_string());
+    }
+
+    /// An interval that couldn't be recorded is in the next one.
+    fn put_back(&self, name: &str, at_ms: i64, seconds: i64, c: Counted) {
+        let mut st = self.state.lock();
+        // (Loaded again since, it began anew.)
+        if let Some(r) = st.loaded.get_mut(name).filter(|r| r.since <= at_ms && at_ms - r.since < 1000) {
+            r.since -= seconds * 1000;
+        }
+        if !c.is_empty() {
+            let into = st.counted.entry(name.to_string()).or_default();
+            into.requests = into.requests.saturating_add(c.requests);
+            into.inference += c.inference;
+            into.request_cpu += c.request_cpu;
+            into.input_tokens = into.input_tokens.saturating_add(c.input_tokens);
+            into.output_tokens = into.output_tokens.saturating_add(c.output_tokens);
+        }
     }
 
     /// `resident`: the measured size over the interval; without a measurement (a cluster the

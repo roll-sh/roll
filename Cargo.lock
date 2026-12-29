@@ -1831,6 +1831,7 @@ name = "budget"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "rustix 1.1.5",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -5296,6 +5297,7 @@ dependencies = [
  "crossbeam-skiplist",
  "futures",
  "hashbrown 0.16.1",
+ "libc",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -5933,9 +5935,12 @@ dependencies = [
  "lapin",
  "mq-core",
  "parking_lot",
+ "rcgen",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tokio",
+ "tokio-rustls 0.26.6",
  "tracing",
  "tracing-subscriber",
 ]
@@ -8852,6 +8857,7 @@ dependencies = [
  "roll-tls",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",

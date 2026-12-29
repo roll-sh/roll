@@ -230,17 +230,18 @@ async fn what_a_trigger_does_waits_for_room() {
     assert!(n.held() < 1 << 20, "{}", n.held());
 }
 
-/// Of statements that keep the room from each other somebody goes at once, and nobody waits their ten seconds for nothing: whoever is
-/// refused heard it within twice the time that one takes `alone`, or a little `longer`. Two who both waited hear it after ten seconds
-/// and half of that. (How long the others then take says nothing. And on a very slow machine this shows nothing.)
+/// Of statements that keep the room from each other somebody goes at once, and nobody waits their ten seconds for nothing: where one
+/// is refused, that one hears it, and the others are through, within twice the time that one takes `alone`, or a little `longer`.
+/// Whoever had waited for nothing would need ten seconds and half of that. (If all are answered they went one after the other, and how
+/// long that takes says nothing. And on a very slow machine this shows nothing.)
 fn refused_at_once(got: &[(String, Duration)], alone: Duration, longer: Duration) {
-    assert!(got.iter().any(|g| !g.0.starts_with("1041 ")), "{got:?}");
-    if alone > Duration::from_millis(6500) {
+    let refused = got.iter().filter(|g| g.0.starts_with("1041 ")).count();
+    assert!(refused < got.len(), "{got:?}");
+    let most = alone * 2 + longer;
+    if most > Duration::from_secs(10) + alone / 2 {
         return println!("one alone took {alone:.1?}: this machine is too slow to show who waited for nothing");
     }
-    for (said, took) in got.iter().filter(|g| g.0.starts_with("1041 ")) {
-        assert!(*took < alone * 2 + longer, "{said} after {took:?}, where one alone took {alone:?}");
-    }
+    assert!(refused == 0 || got.iter().all(|g| g.1 < most), "{got:?}, where one alone took {alone:?}");
 }
 
 /// Such statements keep what they have while they wait. If all that hold the memory waited, none would get on before their

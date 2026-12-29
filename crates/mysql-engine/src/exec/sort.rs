@@ -34,9 +34,12 @@ async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], killer: &Kill
         None => None,
     };
     let sort = move || {
-        let _place = place;
         rows.sort_by(|a, b| compare(a, b, &by));
         rows
+    };
+    let sort = move || match place {
+        Some(place) => place.run(sort),
+        None => sort(),
     };
     tokio::task::spawn_blocking(sort).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
 }

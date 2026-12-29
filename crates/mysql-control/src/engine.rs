@@ -5,6 +5,7 @@ use crate::users::{self, Login, Users};
 use crate::{PRODUCT, SCHEMA, console};
 use crate::sql::{Answer, Query};
 use budget::Who;
+use budget::cores::Tells;
 use futures::future::BoxFuture;
 use kv_store::Store;
 use mysql_engine::{Options, Work};
@@ -142,7 +143,11 @@ impl mysql_server::Engine for Stored {
         }
         self.opened.lock().insert(id.to_string(), (Arc::downgrade(&served.0), served.0.size_now() as i64));
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone() })
+        let works: Tells = {
+            let (usage, id) = (self.usage.clone(), id.to_string());
+            Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
+        };
+        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone() })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
@@ -166,6 +171,8 @@ pub struct Open {
     tenant: String,
     catalog: Catalog,
     usage: Arc<Usage>,
+    /// Counts its statements' working time.
+    works: Tells,
     opened: Opened,
     /// In good order: nothing of it is on its way to storage any more.
     closed: AtomicBool,
@@ -194,11 +201,17 @@ impl mysql_server::Database for Open {
     type Session = Counted;
 
     async fn start(&self, start: Start<'_>) -> Result<Counted, SqlError> {
-        Ok(self.counted(self.served.start(start).await?))
+        let runs = start.runs;
+        let session = self.served.start(start).await?;
+        runs.tell(&self.works);
+        Ok(self.counted(session))
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Counted, SqlError> {
-        Ok(self.counted(self.served.wake(start, state).await?))
+        let runs = start.runs;
+        let session = self.served.wake(start, state).await?;
+        runs.tell(&self.works);
+        Ok(self.counted(session))
     }
 
     async fn close(&self) -> anyhow::Result<()> {
@@ -377,7 +390,9 @@ impl crate::Engine for Engine {
                 tokio::time::sleep(self.node.cfg.grace).await;
             };
             let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
-            console::run(&db.served.0, self.node.cfg.cores.runs(&who), q, leaving).await
+            let runs = self.node.cfg.cores.runs(&who);
+            runs.tell(&db.works);
+            console::run(&db.served.0, runs, q, leaving).await
         })
     }
 

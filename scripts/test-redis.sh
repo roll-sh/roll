@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 
 PATHS=(crates/redis-proto crates/redis-lua crates/redis-engine crates/redis-server crates/redis-control crates/rolld crates/roll-cli
        crates/roll-cluster crates/roll-edge crates/roll-net crates/pg-storage crates/code-sql
-       Cargo.toml Cargo.lock scripts/test-redis.sh .github/workflows/redis.yml)
+       tests/support Cargo.toml Cargo.lock scripts/test-redis.sh .github/workflows/redis.yml)
 STAMP=target/.test-redis.hash
 # Images are pinned by digest (tag@multi-arch index digest): a rebuilt upstream tag can't change them.
 COMPAT_IMAGE=${ROLL_COMPAT_IMAGE:-valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c}
