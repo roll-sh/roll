@@ -1,0 +1,50 @@
+-- An EXISTS whose WHERE clause is volatile is no join: it is asked for each row of the query around.
+CREATE TABLE exv_b (id int, x int);
+INSERT INTO exv_b SELECT i, i % 5 FROM generate_series(1, 20) i;
+CREATE TABLE exv_c (id int, k int);
+INSERT INTO exv_c SELECT i, nullif(i % 7, 6) FROM generate_series(1, 30) i;
+ANALYZE exv_b, exv_c;
+CREATE SEQUENCE exv_s;
+CREATE FUNCTION exv_f(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 2';
+CREATE FUNCTION exv_g(int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT $1 > 2';
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 5);
+SELECT count(*), sum(id) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 5);
+SELECT last_value FROM exv_s;
+SELECT setval('exv_s', 1, false);
+EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE NOT EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 4 AND c.k = b.x AND nextval('exv_s') > 2);
+SELECT count(*), sum(id) FROM exv_b b WHERE NOT EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 4 AND c.k = b.x AND nextval('exv_s') > 2);
+SELECT last_value FROM exv_s;
+SELECT setval('exv_s', 1, false);
+-- In a sub-select of the condition; two of them; under OR; a join in the sub-select.
+SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND c.id > (SELECT nextval('exv_s') / 4));
+SELECT last_value FROM exv_s;
+SELECT setval('exv_s', 1, false);
+SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 1) AND EXISTS (SELECT 1 FROM exv_c c WHERE c.id = b.id);
+SELECT last_value FROM exv_s;
+SELECT setval('exv_s', 1, false);
+SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c JOIN exv_b d ON d.id = c.id WHERE c.k = b.x AND nextval('exv_s') % 3 = 0);
+SELECT last_value FROM exv_s;
+SELECT setval('exv_s', 1, false);
+-- Not volatile, or not in the WHERE clause: a join as before.
+EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND exv_g(c.id));
+EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE EXISTS (SELECT nextval('exv_s') FROM exv_c c WHERE c.k = b.x);
+SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND exv_f(c.id));
+-- Under a policy, and what writes.
+CREATE ROLE exv_r;
+GRANT ALL ON exv_b, exv_c, exv_s TO exv_r;
+ALTER TABLE exv_c ENABLE ROW LEVEL SECURITY;
+CREATE POLICY q ON exv_c USING (id < 20);
+SET ROLE exv_r;
+SELECT count(*), sum(id) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 5);
+SELECT last_value FROM exv_s;
+RESET ROLE;
+SELECT setval('exv_s', 1, false);
+UPDATE exv_b b SET x = 9 WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 3 AND c.k = b.x AND nextval('exv_s') % 2 = 0);
+SELECT count(*), sum(id) FROM exv_b WHERE x = 9;
+DELETE FROM exv_b b WHERE NOT EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 4 AND c.k = b.x AND nextval('exv_s') > 6);
+SELECT count(*), sum(id) FROM exv_b;
+DROP TABLE exv_b, exv_c;
+DROP SEQUENCE exv_s;
+DROP FUNCTION exv_f(int), exv_g(int);
+DROP ROLE exv_r;

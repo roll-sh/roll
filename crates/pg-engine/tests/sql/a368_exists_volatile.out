@@ -1,0 +1,209 @@
+> CREATE TABLE exv_b (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO exv_b SELECT i, i % 5 FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> CREATE TABLE exv_c (id int, k int)
+-- CREATE TABLE
+
+> INSERT INTO exv_c SELECT i, nullif(i % 7, 6) FROM generate_series(1, 30) i
+-- INSERT 0 30
+
+> ANALYZE exv_b, exv_c
+-- ANALYZE
+
+> CREATE SEQUENCE exv_s
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION exv_f(int) RETURNS bool LANGUAGE sql AS 'SELECT $1 > 2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION exv_g(int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT $1 > 2'
+-- CREATE FUNCTION
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 5)
+QUERY PLAN:text
+Seq Scan on exv_b b
+  Filter: EXISTS(SubPlan 1)
+  SubPlan 1
+    ->  Seq Scan on exv_c c
+          Filter: ((k = b.x) AND (nextval('exv_s'::regclass) > 5))
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 5)
+count:int8 | sum:int8
+19 | 209
+-- SELECT 1
+
+> SELECT last_value FROM exv_s
+last_value:int8
+24
+-- SELECT 1
+
+> SELECT setval('exv_s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE NOT EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 4 AND c.k = b.x AND nextval('exv_s') > 2)
+QUERY PLAN:text
+Seq Scan on exv_b b
+  Filter: (NOT EXISTS(SubPlan 1))
+  SubPlan 1
+    ->  Seq Scan on exv_c c
+          Filter: ((id = 4) AND (k = b.x) AND (nextval('exv_s'::regclass) > 2))
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM exv_b b WHERE NOT EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 4 AND c.k = b.x AND nextval('exv_s') > 2)
+count:int8 | sum:int8
+18 | 177
+-- SELECT 1
+
+> SELECT last_value FROM exv_s
+last_value:int8
+4
+-- SELECT 1
+
+> SELECT setval('exv_s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND c.id > (SELECT nextval('exv_s') / 4))
+count:int8
+20
+-- SELECT 1
+
+> SELECT last_value FROM exv_s
+last_value:int8
+1
+-- SELECT 1
+
+> SELECT setval('exv_s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 1) AND EXISTS (SELECT 1 FROM exv_c c WHERE c.id = b.id)
+count:int8
+20
+-- SELECT 1
+
+> SELECT last_value FROM exv_s
+last_value:int8
+21
+-- SELECT 1
+
+> SELECT setval('exv_s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c JOIN exv_b d ON d.id = c.id WHERE c.k = b.x AND nextval('exv_s') % 3 = 0)
+count:int8
+16
+-- SELECT 1
+
+> SELECT last_value FROM exv_s
+last_value:int8
+50
+-- SELECT 1
+
+> SELECT setval('exv_s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND exv_g(c.id))
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (b.x = c.k)
+  ->  Seq Scan on exv_b b
+  ->  Hash
+        ->  HashAggregate
+              Group Key: c.k
+              ->  Seq Scan on exv_c c
+                    Filter: (id > 2)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM exv_b b WHERE EXISTS (SELECT nextval('exv_s') FROM exv_c c WHERE c.k = b.x)
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (b.x = c.k)
+  ->  Seq Scan on exv_b b
+  ->  Hash
+        ->  HashAggregate
+              Group Key: c.k
+              ->  Seq Scan on exv_c c
+-- EXPLAIN
+
+> SELECT count(*) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND exv_f(c.id))
+count:int8
+20
+-- SELECT 1
+
+> CREATE ROLE exv_r
+-- CREATE ROLE
+
+> GRANT ALL ON exv_b, exv_c, exv_s TO exv_r
+-- GRANT
+
+> ALTER TABLE exv_c ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY q ON exv_c USING (id < 20)
+-- CREATE POLICY
+
+> SET ROLE exv_r
+-- SET
+
+> SELECT count(*), sum(id) FROM exv_b b WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.k = b.x AND nextval('exv_s') > 5)
+count:int8 | sum:int8
+19 | 209
+-- SELECT 1
+
+> SELECT last_value FROM exv_s
+last_value:int8
+24
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT setval('exv_s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> UPDATE exv_b b SET x = 9 WHERE EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 3 AND c.k = b.x AND nextval('exv_s') % 2 = 0)
+-- UPDATE 2
+
+> SELECT count(*), sum(id) FROM exv_b WHERE x = 9
+count:int8 | sum:int8
+2 | 26
+-- SELECT 1
+
+> DELETE FROM exv_b b WHERE NOT EXISTS (SELECT 1 FROM exv_c c WHERE c.id = 4 AND c.k = b.x AND nextval('exv_s') > 6)
+-- DELETE 18
+
+> SELECT count(*), sum(id) FROM exv_b
+count:int8 | sum:int8
+2 | 33
+-- SELECT 1
+
+> DROP TABLE exv_b, exv_c
+-- DROP TABLE
+
+> DROP SEQUENCE exv_s
+-- DROP SEQUENCE
+
+> DROP FUNCTION exv_f(int), exv_g(int)
+-- DROP FUNCTION
+
+> DROP ROLE exv_r
+-- DROP ROLE
+

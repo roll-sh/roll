@@ -773,13 +773,16 @@ pub(crate) struct Written {
     join_reads: bool,
     /// It has aggregates, windows or set-returning calls in its list.
     shaped: bool,
+    /// Its WHERE clause calls a volatile function, before anything of it is folded.
+    volatile_where: bool,
 }
 
 impl Written {
-    /// convert_EXISTS_sublink_to_join: simplify_EXISTS_query's shape, no WITH, and nothing but the WHERE clause reads the query around.
+    /// convert_EXISTS_sublink_to_join: simplify_EXISTS_query's shape, no WITH, nothing but the WHERE clause reads the query around, and
+    /// that one isn't volatile: it is asked once for each row there.
     fn exists(self, n: Option<&pb::Node>) -> Joined {
         let with = matches!(n.and_then(ast::inner), Some(NodeEnum::SelectStmt(q)) if q.with_clause.is_some());
-        if fold::exists_query(n) && !with && !self.from_reads && !self.shaped { Joined::Merged } else { Joined::No }
+        if fold::exists_query(n) && !with && !self.from_reads && !self.shaped && !self.volatile_where { Joined::Merged } else { Joined::No }
     }
 
     /// convert_ANY_sublink_to_join makes a subquery of it, always; is_simple_subquery and is_simple_union_all say whether that is pulled

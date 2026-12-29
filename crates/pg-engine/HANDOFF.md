@@ -50769,3 +50769,9 @@ It is said right after `rls_using` (`Binder::rls_answer`, `optimize::police`) by
 `Perms::rels` wouldn't do: it says who reads what, not whether the policies ask anything (`USING (true)` rightly leaves no list). Not told: a scan that lost some of its conditions from the filter and the list alike.
 Also: a scroll cursor that takes a scan's conditions off to ask them above it checks the scan first in every build (`session/cursor.rs`), and kept nodes that take another plan's scan in check it as they start again (`ScanNode::restart`).
 **Run `vet_tests.rs` and `wrong_plan_tests.rs` on a build without debug assertions too** (`--profile verify`): what only an assertion refuses looks refused everywhere else. A fault is tried on a table, a partition and a child, read and written, as the target and beside it.
+
+## An EXISTS whose WHERE is volatile is no join (agent 368, cand/a368-59, 2026-12-29; WRONG ROWS)
+
+`DELETE FROM b WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.id = 4 AND c.k = b.x AND nextval('s') > 2)` deleted 20 rows, 18.6 deletes 18: the sub-select was joined, its function called once a row of c and not once a row of b. convert_EXISTS_sublink_to_join refuses a volatile WHERE, a sub-select's in it too. `Written::exists`
+(sql/binder/mod.rs) asks that of the WHERE as bound (`volatile_where`), before anything of it is folded; the select list and a JOIN's ON don't count. An IN is a join all the same, there as here. Golden `a368_exists_volatile`. Was "Open" in a368-50's section.
+**Open**: a SQL function without a mark whose body isn't volatile is a SubPlan in 18.6; here its body is in its place by then and the EXISTS is joined: the same rows.

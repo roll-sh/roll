@@ -2017,6 +2017,7 @@ impl Binder<'_, '_> {
                     );
                 }
             };
+            self.level().written.volatile_where = crate::sql::explain::expr_volatile_deep(&pred);
             let pred = self.simplify_where(pred);
             let below = self.level().on_reads > 0;
             self.note_joins_read(&pred, below);
