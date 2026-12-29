@@ -39,6 +39,9 @@ pub struct Perms {
     /// (rellockmode: AccessShare to read, RowShare to lock rows, RowExclusive to change),
     /// then the members its plan scans and their indexes (the planner's and executor's).
     pub locks: Vec<(u32, LockMode)>,
+    /// Those of `locks` that it only reads and its plan doesn't: a join that was removed, a part that is never true, the
+    /// parent of the partitions that are read. They are locked, not open (`open`).
+    pub unread: Vec<u32>,
     /// How many of `locks` the statement names (taken before it is analyzed; a wait for
     /// them can change what it means); the rest the planner and executor take.
     pub named_locks: usize,
@@ -126,6 +129,8 @@ impl Perms {
 
     /// What `other` needs, too.
     pub fn add(&mut self, other: &Perms) {
+        self.unread.retain(|o| other.unread.contains(o) || !other.locks.iter().any(|l| l.0 == *o));
+        self.unread.extend(other.unread.iter().filter(|o| !self.locks.iter().any(|l| l.0 == **o)));
         self.temporary |= other.temporary;
         for r in &other.rels {
             match self.rels.iter_mut().find(|p| p.oid == r.oid && p.as_user == r.as_user) {
@@ -186,6 +191,14 @@ impl Perms {
             let mode = if top == Some(LockMode::RowShare) { mode.max(LockMode::RowShare) } else { mode };
             way.into_iter().rev().for_each(|oid| self.note_lock(oid, mode));
         }
+        // (Mostly each is in the plan itself; the sub-selects are looked at if one isn't.)
+        let only_read = |l: &&(u32, LockMode)| l.1 <= LockMode::RowShare && cat.table(l.0).is_some();
+        let mut read = Vec::new();
+        plan_reads(plan, false, &mut read);
+        if self.locks.iter().filter(only_read).any(|l| !read.contains(&l.0)) {
+            plan_reads(plan, true, &mut read);
+        }
+        self.unread = self.locks.iter().filter(only_read).map(|l| l.0).filter(|o| !read.contains(o)).collect();
         let tables: Vec<(u32, LockMode)> = self.locks.clone();
         for (oid, mode) in tables {
             if let Some(t) = cat.table(oid) {
@@ -195,6 +208,40 @@ impl Perms {
             }
         }
     }
+}
+
+impl Perms {
+    /// The relations the statement has open while it runs. (What it changes always is, also where its plan has none of it: DDL on
+    /// that is what leaves wrong rows.)
+    pub fn open(&self) -> impl Iterator<Item = u32> + '_ {
+        self.locks.iter().map(|l| l.0).filter(|o| !self.unread.contains(o))
+    }
+}
+
+/// The relations `plan` reads or changes, with those of its expressions' sub-selects (`subs`). Not what a function's own
+/// statement does, which says so itself as it runs.
+pub(crate) fn plan_reads(plan: &Plan, subs: bool, out: &mut Vec<u32>) {
+    match plan {
+        Plan::Scan(s) => out.push(s.table.oid),
+        Plan::Insert(i) => out.push(i.rules.table.oid),
+        Plan::Update(u) => out.extend(u.members.iter().map(|m| m.rules.table.oid).chain([u.rules.table.oid])),
+        Plan::Delete(d) => out.extend(d.members.iter().map(|m| m.table.oid).chain([d.table.oid])),
+        Plan::Merge(m) => out.extend(m.members.iter().map(|x| x.rules.table.oid).chain([m.rules.table.oid])),
+        Plan::Context { perms: Some(_), .. } => return,
+        _ => {}
+    }
+    if subs {
+        let mut exprs = Vec::new();
+        crate::sql::explain::node_exprs(plan, &mut exprs);
+        for e in exprs {
+            e.walk(&mut |x| {
+                if let crate::sql::expr::Expr::Subquery(s) = x {
+                    plan_reads(&s.plan, true, out);
+                }
+            });
+        }
+    }
+    crate::sql::explain::plan_children(plan).into_iter().for_each(|p| plan_reads(p, subs, out));
 }
 
 /// `plan_locks` of the sub-selects in a plan's expressions. (Not of what a function's own statement
@@ -671,6 +718,7 @@ fn stale(perms: &Perms) -> Result<()> {
 
 /// ExecCheckPermissions, of a statement whose relations are locked (`locked`).
 pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
+    ctx.sess.uses(perms.open());
     if perms.is_empty() {
         return Ok(());
     }
