@@ -1,0 +1,248 @@
+> CREATE TABLE one_row_log (a text, b timestamptz)
+-- CREATE TABLE
+
+> PREPARE o_item AS SELECT current_setting('datestyle'), x FROM (SELECT 1 x) q
+-- PREPARE
+
+> PREPARE o_values AS SELECT current_setting('datestyle') || x FROM (VALUES (' v')) q(x)
+-- PREPARE
+
+> PREPARE o_where AS SELECT count(*) FROM (SELECT 1 x) q WHERE current_setting('datestyle') = 'ISO, DMY'
+-- PREPARE
+
+> PREPARE o_and AS SELECT x FROM (SELECT 1 x) q WHERE x = 1 AND current_setting('datestyle') = 'ISO, DMY'
+-- PREPARE
+
+> PREPARE o_agg AS SELECT max(current_setting('datestyle')), count(*) FILTER (WHERE current_setting('datestyle') = 'ISO, DMY') FROM (SELECT 1 x) q
+-- PREPARE
+
+> PREPARE o_union AS SELECT s FROM (SELECT current_setting('datestyle') s UNION ALL SELECT 'ISO, DMY') q WHERE s = 'ISO, DMY'
+-- PREPARE
+
+> PREPARE o_conv AS SELECT to_date(x, 'YYYY-MM-DD')::text, x::text::date::text FROM (SELECT '2026-02-01'::text x) q
+-- PREPARE
+
+> PREPARE o_zone AS INSERT INTO one_row_log SELECT x, d::timestamptz FROM (SELECT 'z'::text x, '2026-01-01'::date d) q
+-- PREPARE
+
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> SET timezone = 'UTC'
+-- SET
+
+> EXECUTE o_item
+current_setting:text | x:int4
+ISO, MDY | 1
+-- SELECT 1
+
+> EXECUTE o_values
+?column?:text
+ISO, MDY v
+-- SELECT 1
+
+> EXECUTE o_where
+count:int8
+0
+-- SELECT 1
+
+> EXECUTE o_and
+x:int4
+-- SELECT 0
+
+> EXECUTE o_agg
+max:text | count:int8
+ISO, MDY | 0
+-- SELECT 1
+
+> EXECUTE o_union
+s:text
+ISO, DMY
+-- SELECT 1
+
+> EXECUTE o_conv
+to_date:text | x:text
+2026-02-01 | 2026-02-01
+-- SELECT 1
+
+> EXECUTE o_zone
+-- INSERT 0 1
+
+> SET datestyle = 'ISO, DMY'
+-- SET
+
+> SET timezone = 'Asia/Tokyo'
+-- SET
+
+> EXECUTE o_item
+current_setting:text | x:int4
+ISO, DMY | 1
+-- SELECT 1
+
+> EXECUTE o_values
+?column?:text
+ISO, DMY v
+-- SELECT 1
+
+> EXECUTE o_where
+count:int8
+1
+-- SELECT 1
+
+> EXECUTE o_and
+x:int4
+1
+-- SELECT 1
+
+> EXECUTE o_agg
+max:text | count:int8
+ISO, DMY | 1
+-- SELECT 1
+
+> EXECUTE o_union
+s:text
+ISO, DMY
+ISO, DMY
+-- SELECT 2
+
+> EXECUTE o_zone
+-- INSERT 0 1
+
+> SET datestyle = 'German, DMY'
+-- SET
+
+> EXECUTE o_conv
+to_date:text | x:text
+01.02.2026 | 01.02.2026
+-- SELECT 1
+
+> EXECUTE o_item
+current_setting:text | x:int4
+German, DMY | 1
+-- SELECT 1
+
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> SET timezone = 'UTC'
+-- SET
+
+> SELECT * FROM one_row_log ORDER BY b
+a:text | b:timestamptz
+z | 2025-12-31 15:00:00+00
+z | 2026-01-01 00:00:00+00
+-- SELECT 2
+
+> PREPARE o_now AS SELECT now() = transaction_timestamp(), x FROM (VALUES (1)) q(x)
+-- PREPARE
+
+> EXECUTE o_now
+?column?:bool | x:int4
+t | 1
+-- SELECT 1
+
+> SELECT pg_sleep(0.01)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE o_now
+?column?:bool | x:int4
+t | 1
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT coalesce(y, now()), CASE WHEN x = 1 THEN now() ELSE '2020-01-01' END, CASE WHEN x = 2 THEN now() WHEN now() > '2020-01-01' THEN '2020-01-01' END, CASE x WHEN 1 THEN now() END FROM (SELECT 1 x, null::timestamptz y) q
+QUERY PLAN:text
+Result
+  Output: COALESCE(now()), now(), CASE WHEN (now() > '2020-01-01 00:00:00+00'::timestamp with time zone) THEN '2020-01-01 00:00:00+00'::timestamp with time zone ELSE NULL::timestamp with time zone END, now()
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x + 1, x + 1 + extract(year FROM now()), ARRAY[x, x + 1], ARRAY[x, extract(year FROM now())::int], now() + x * interval '1 day', nullif(x, 1), greatest(x, 2), x IN (1, 2), x IS NULL FROM (SELECT 1 x) q
+QUERY PLAN:text
+Result
+  Output: 2, ('2'::numeric + EXTRACT(year FROM now())), '{1,2}'::integer[], ARRAY[1, (EXTRACT(year FROM now()))::integer], (now() + '1 day'::interval), NULL::integer, 2, true, false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM (SELECT 1 x) q WHERE x = 1 AND now() > '2020-01-01'
+QUERY PLAN:text
+Result
+  Output: 1
+  One-Time Filter: (now() > '2020-01-01 00:00:00+00'::timestamp with time zone)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM (SELECT 1 x) q WHERE x = 2 AND now() > '2020-01-01'
+QUERY PLAN:text
+Result
+  Output: 1
+  One-Time Filter: false
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM (SELECT 1 x) q WHERE x = 2 OR now() > '2020-01-01'
+QUERY PLAN:text
+Result
+  Output: 1
+  One-Time Filter: (now() > '2020-01-01 00:00:00+00'::timestamp with time zone)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT max(x), max(now()), max(x + 1) FILTER (WHERE now() > '2020-01-01') FROM (SELECT 1 x) q
+QUERY PLAN:text
+Aggregate
+  Output: max(1), max(now()), max(2) FILTER (WHERE (now() > '2020-01-01 00:00:00+00'::timestamp with time zone))
+  ->  Result
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT now() n) q WHERE n > '2020-01-01'
+QUERY PLAN:text
+Result
+  Output: now()
+  One-Time Filter: (now() > '2020-01-01 00:00:00+00'::timestamp with time zone)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT now() a UNION ALL SELECT '2020-01-01') q WHERE a > '2021-01-01'
+QUERY PLAN:text
+Result
+  Output: now()
+  One-Time Filter: (now() > '2021-01-01 00:00:00+00'::timestamp with time zone)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO one_row_log SELECT x, now() FROM (VALUES ('a')) q(x)
+QUERY PLAN:text
+Insert on public.one_row_log
+  ->  Result
+        Output: 'a'::text, now()
+-- EXPLAIN
+
+> SELECT 1 FROM (SELECT 1 x) q WHERE 1 / (x - 1) = 1 AND x = 2 AND now() IS NOT NULL
+ERROR 22012: division by zero
+
+> SELECT 1 FROM (SELECT 1 x) q WHERE x = 2 AND 1 / (x - 1) = 1 AND now() IS NOT NULL
+?column?:int4
+-- SELECT 0
+
+> SELECT 1 FROM (SELECT 1 x) q WHERE x = 1 OR 1 / (x - 1) = 1 OR now() IS NULL
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT 1 FROM (SELECT 1 x) q WHERE 1 / (x - 1) = 1 OR x = 1 OR now() IS NULL
+ERROR 22012: division by zero
+
+> SELECT coalesce(x::text, (1 / (x - 1))::text, now()::text), CASE WHEN x = 1 THEN 'a' WHEN 1 / (x - 1) = 1 THEN now()::text END FROM (SELECT 1 x) q
+coalesce:text | case:text
+1 | a
+-- SELECT 1
+
+> SELECT coalesce((1 / (x - 1))::text, x::text, now()::text) FROM (SELECT 1 x) q
+ERROR 22012: division by zero
+
+> SELECT now() + (NULL::int / (x - 1)) * interval '1 day' FROM (SELECT 1 x) q
+?column?:timestamptz
+NULL
+-- SELECT 1
+
+> DROP TABLE one_row_log
+-- DROP TABLE
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
