@@ -2487,13 +2487,18 @@ impl<'b, 'a> Binder<'b, 'a> {
         use decisions::{Answer, Ask, Mode};
         let (Mode::Stored(d), Some(class)) = (&self.mode, Self::names_objects(ty)) else { return Ok(None) };
         match d.answer(&Ask::Object { class, name: s.to_string() })? {
-            Answer::Objects(v) => Ok(Some(match ty.elem() {
-                None => v.first().copied().flatten().map_or(Value::Null, Value::Oid),
-                Some(e) => {
-                    let items = v.iter().map(|o| o.map_or(Value::Null, Value::Oid)).collect();
-                    Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(e.clone(), items)))
+            Answer::Objects(v) => {
+                if matches!(ty.elem().unwrap_or(ty), DataType::Regclass) {
+                    v.iter().flatten().for_each(|o| crate::catalog::planepoch::note(*o));
                 }
-            })),
+                Ok(Some(match ty.elem() {
+                    None => v.first().copied().flatten().map_or(Value::Null, Value::Oid),
+                    Some(e) => {
+                        let items = v.iter().map(|o| o.map_or(Value::Null, Value::Oid)).collect();
+                        Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(e.clone(), items)))
+                    }
+                }))
+            }
             // (An array of a shape of its own: read as it is written.)
             _ => Ok(None),
         }
