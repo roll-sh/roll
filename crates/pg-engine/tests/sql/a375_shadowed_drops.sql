@@ -1,0 +1,57 @@
+-- DROP TYPE, DROP DOMAIN and ALTER TYPE .. ATTRIBUTE of a name that is a relation, a built-in or an array type earlier in the
+-- search path: they took a type further on, with the columns that used it.
+create schema a375sd_app;
+create schema a375sd;
+create type a375sd.status as enum ('open', 'done');
+create domain a375sd.amount as int check (value > 0);
+create type a375sd.pair as (a int, b text);
+create type a375sd.int4 as enum ('mine');
+create type a375sd.pg_class as enum ('mine');
+create type a375sd._tag as enum ('u');
+create table a375sd.orders (id int, st a375sd.status, am a375sd.amount, p a375sd.pair, i a375sd.int4, c a375sd.pg_class, t a375sd._tag);
+insert into a375sd.orders values (1, 'open', 5, row(1, 'kept'), 'mine', 'mine', 'u');
+create table a375sd_app.status (z int);
+create view a375sd_app.amount as select 1 as z;
+create type a375sd_app.tag as enum ('t');
+create sequence a375sd_app.pair;
+set search_path = a375sd_app, a375sd;
+drop type status cascade;
+drop type if exists status cascade;
+drop type status[] cascade;
+drop type if exists nosuch, status cascade;
+drop domain amount cascade;
+drop domain if exists amount cascade;
+drop type amount cascade;
+drop type "int4" cascade;
+drop type if exists "int4"[] cascade;
+drop type if exists pg_class cascade;
+drop type _tag cascade;
+do $$ begin alter type status add value 'more'; exception when others then raise notice 'refused'; end $$;
+do $$ begin alter type status rename value 'open' to 'shut'; exception when others then raise notice 'refused'; end $$;
+select enum_range(null::a375sd.status);
+alter type pair drop attribute b;
+alter type pair add attribute c int;
+alter type pair alter attribute a type text;
+drop sequence a375sd_app.pair;
+create table a375sd_app.pair (b int);
+alter type pair drop attribute b cascade;
+drop type pair cascade;
+select * from a375sd.orders;
+-- A temporary table comes first of all.
+create temp table level (q text);
+create type a375sd.level as enum ('low');
+create table a375sd.logs (l a375sd.level);
+drop type level cascade;
+drop table level;
+-- What isn't a type doesn't hide one, nor what is later in the path; and by its schema each is itself.
+create sequence a375sd_app.colour;
+create type a375sd.colour as enum ('red');
+create table a375sd.paint (c a375sd.colour);
+drop type colour cascade;
+drop type a375sd.level cascade;
+set search_path = a375sd, a375sd_app;
+drop type status cascade;
+alter type pair drop attribute b;
+select * from a375sd.orders;
+set client_min_messages = warning;
+drop schema a375sd_app, a375sd cascade;

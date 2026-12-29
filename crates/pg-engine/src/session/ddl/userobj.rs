@@ -82,8 +82,25 @@ impl Ddl<'_, '_> {
         })
     }
 
-    /// The owner of a type (the bootstrap superuser for Postgres's own), of a row type its relation's.
+    /// The element type of a user type's array type `oid`.
+    fn array_element(&self, oid: u32) -> Option<u32> {
+        let cat = &self.cat;
+        if let Some((rel, array)) = cat.rowtype_rel(oid) {
+            let row = cat.tables.get(&rel).map(|t| t.rowtype).or_else(|| cat.views.get(&rel).map(|v| v.rowtype));
+            return row.filter(|_| array);
+        }
+        (cat.enums.values().find(|e| e.array_oid == oid).map(|e| e.oid))
+            .or_else(|| cat.composites.values().find(|c| c.array_oid == oid).map(|c| c.oid))
+            .or_else(|| cat.domains.values().find(|d| d.array_oid == oid).map(|d| d.oid))
+            .or_else(|| cat.base_types.values().find(|b| b.ty.array_oid == oid).map(|b| b.ty.oid))
+            .or_else(|| cat.ranges.values().find(|r| r.array_oid == oid).map(|r| r.oid))
+            .or_else(|| cat.ranges.values().find(|r| r.multi_array_oid == oid).map(|r| r.multi_oid))
+    }
+
+    /// The owner of a type (the bootstrap superuser for Postgres's own), of a row type its relation's, of an array type
+    /// its element's.
     pub(super) fn type_owner(&self, oid: u32) -> u32 {
+        let oid = self.array_element(oid).unwrap_or(oid);
         if let Some((owner, _)) = self.cat.rowtype_rel(oid).and_then(|(rel, _)| self.cat.rel_owner(rel)) {
             return owner;
         }

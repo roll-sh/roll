@@ -210,6 +210,10 @@ impl Proc {
         self.slot.number
     }
 
+    pub fn kind(&self) -> ProcKind {
+        self.kind
+    }
+
     pub fn subxacts(&self) -> (usize, bool) {
         let status = self.slot.subxacts.load(Relaxed);
         ((status & 127) as usize, status & 128 != 0)
