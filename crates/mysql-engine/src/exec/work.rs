@@ -296,11 +296,12 @@ pub(crate) struct Evaluation {
     turns: Arc<Turns>,
     /// When others last had the thread.
     given: Mutex<Instant>,
-    /// When the last call began that isn't worth an error.
-    short: Mutex<Option<Instant>>,
+    /// What has been done since the last call began that isn't worth an error.
+    short: Mutex<Option<Duration>>,
 }
 
-/// So long such a call is a short one, however often it gives its thread to others meanwhile. (16 MB take a function up to a second.)
+/// With so much done such a call isn't a short one any more. What it waited doesn't count: beside many others that's more than it works.
+/// (16 MB take a function up to a second.)
 pub(super) const SHORT_CALL: Duration = Duration::from_secs(1);
 
 impl Evaluation {
@@ -361,8 +362,13 @@ impl Host for Evaluation {
         self.killer.check()?;
         let held = self.given.lock().unwrap().elapsed();
         if held < turns::HOLD {
-            Ok(())
-        } else if self.killer.place().is_without() || self.short.lock().unwrap().is_some_and(|began| began.elapsed() < SHORT_CALL) {
+            return Ok(());
+        }
+        let is_short = self.short.lock().unwrap().as_mut().is_some_and(|done| {
+            *done += held;
+            *done < SHORT_CALL
+        });
+        if is_short || self.killer.place().is_without() {
             self.give_way_if_there_is_room()
         } else {
             self.give_way()
@@ -370,7 +376,7 @@ impl Host for Evaluation {
     }
 
     fn aside_if_there_is_room(&self) -> Result<()> {
-        *self.short.lock().unwrap() = Some(Instant::now());
+        *self.short.lock().unwrap() = Some(Duration::ZERO);
         self.give_way_if_there_is_room()
     }
 
