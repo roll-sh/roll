@@ -27,7 +27,7 @@ use crate::{LockMode, TableLock};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use tokio::sync::oneshot;
 
@@ -304,9 +304,16 @@ impl Locks {
 
     fn register(&mut self, seq: u64, b: &Blocked) {
         // Who is behind another has nothing to hope for before that one is through.
+        // (It may be under one of them from the last time.)
+        let mut under = |tx: TxId| {
+            let seqs = self.blocked_on.entry(tx).or_default();
+            if seqs.last() != Some(&seq) {
+                seqs.push(seq);
+            }
+        };
         match b.behind {
-            Some(tx) => self.blocked_on.entry(tx).or_default().push(seq),
-            None => b.holders.iter().for_each(|tx| self.blocked_on.entry(*tx).or_default().push(seq)),
+            Some(tx) => under(tx),
+            None => b.holders.iter().for_each(|tx| under(*tx)),
         }
     }
 
@@ -611,7 +618,8 @@ impl Locks {
         self.wake(tx);
     }
 
-    /// Whether anybody waits for `tx` to let go of something now. (Who waits behind another one is that one's.)
+    /// Whether anybody waits for `tx` to let go of something now. (Who waits behind another one is that one's, and who waits
+    /// for others already when `tx` gets a lock in its way is theirs until they are through: then it's told.)
     pub fn is_wanted(&self, tx: TxId) -> bool {
         self.blocked_on.get(&tx).is_some_and(|seqs| seqs.iter().any(|s| self.waits.contains_key(s)))
     }
@@ -662,10 +670,9 @@ impl Locks {
         }
     }
 
-    fn look_again(&mut self, mut seqs: Vec<u64>) {
-        seqs.sort_unstable();
-        seqs.dedup();
-        for seq in seqs {
+    fn look_again(&mut self, seqs: Vec<u64>) {
+        let mut seqs = BTreeSet::from_iter(seqs);
+        while let Some(seq) = seqs.pop_first() {
             let Some(w) = self.waits.get(&seq) else { continue };
             let (tx, ask) = (w.tx, w.ask.clone());
             let blocked = self.blocked(tx, &ask, seq);
@@ -677,6 +684,8 @@ impl Locks {
             let new = self.grant(tx, &ask);
             // Not heard any more: the lock is held until the transaction ends.
             let _ = w.tell.send(Verdict::Granted { new });
+            // Who was behind it now waits for it and for all others that have the lock, too ([`Locks::is_wanted`]).
+            seqs.extend(self.blocked_on.remove(&tx).unwrap_or_default());
         }
     }
 
