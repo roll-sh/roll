@@ -1567,6 +1567,64 @@ fn a_sub_select_asks_its_plan_once() {
     assert!(per_row.is_empty(), "{}", per_row.join("\n"));
 }
 
+/// `bodies_of_functions_forget_what_was_undone` of plans that are made in the transaction that is undone: those before were there,
+/// and only followed it. The body of a function in such a plan is planned over the undone catalog, whose version is the higher one.
+/// (Two things prevent that, and either is enough: `planepoch::note_sql_body` and `perms::Undone`. This is red without both.)
+#[test]
+fn plans_made_over_what_was_undone_are_gone_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "made");
+    s.query("CREATE TABLE o (i int); INSERT INTO o VALUES (1);
+        CREATE FUNCTION n(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + count(*)::int FROM o';
+        CREATE FUNCTION many(int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT count(*) < 2 FROM o';
+        CREATE FUNCTION step(int, int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + $2 + count(*)::int FROM o';
+        CREATE FUNCTION rows() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT count(*)::int FROM o';
+        CREATE TYPE c AS (a int); CREATE FUNCTION f(c) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1.a + count(*)::int FROM o';
+        CREATE OPERATOR ### (RIGHTARG = int, FUNCTION = n); CREATE CAST (c AS int) WITH FUNCTION f(c);
+        CREATE AGGREGATE g(int) (SFUNC = step, STYPE = int, INITCOND = '0');
+        CREATE TABLE def (a int, b int DEFAULT n(0));
+        CREATE TABLE trg (a int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := -1; RETURN NEW; END';
+        CREATE TRIGGER t BEFORE INSERT ON trg FOR EACH ROW WHEN (NOT many(NEW.a)) EXECUTE FUNCTION tf();
+        CREATE VIEW v AS SELECT ### 1 AS a").unwrap();
+    // (`@`: a statement of its own each time.)
+    let cases = [
+        ("INSERT INTO def(a) VALUES (1) RETURNING b AS x@", 1, 3),
+        ("INSERT INTO trg VALUES (1) RETURNING a AS x@", 1, -1),
+        ("SELECT ### 1 AS x@", 2, 4),
+        ("SELECT a AS x@ FROM v", 2, 4),
+        ("SELECT ROW(1)::c::int AS x@", 2, 4),
+        ("SELECT g(v) AS x@ FROM (VALUES (1)) q(v)", 2, 4),
+        ("SELECT n(1) AS x@", 2, 4),
+        ("SELECT r AS x@ FROM rows() r", 1, 3),
+    ];
+    let other = "DROP TABLE o; CREATE TABLE o (i int); INSERT INTO o VALUES (1), (2), (3)";
+    let ends = [("BEGIN", "ROLLBACK"), ("BEGIN; SAVEPOINT y", "ROLLBACK TO y; COMMIT"), ("BEGIN; SAVEPOINT y", "ROLLBACK TO y")];
+    for (n, (begin, end)) in ends.iter().enumerate() {
+        let sql = |c: &str| c.replace('@', &n.to_string());
+        for (k, c) in cases.iter().enumerate() {
+            s.query(&format!("PREPARE m{n}_{k} AS {}", sql(c.0))).unwrap();
+        }
+        let round = |s: &mut pg_engine::session::Session, undone: bool| {
+            for (k, (c, now, then)) in cases.iter().enumerate() {
+                let want = Value::Int4(if undone { *now } else { *then });
+                for how in [format!("EXECUTE m{n}_{k}"), sql(c)] {
+                    assert_eq!(one(s, &how), Some(want.clone()), "{how}: {c}, {begin} .. {end}, undone {undone}");
+                }
+                assert_eq!(ext(s, "", &sql(c), &[]).unwrap(), format!("{want:?}"), "{c}, {begin} .. {end}, undone {undone}");
+            }
+        };
+        s.query(&format!("{begin}; {other}")).unwrap();
+        for _ in 0..3 {
+            round(&mut s, false);
+        }
+        s.query(end).unwrap();
+        for _ in 0..2 {
+            round(&mut s, true);
+        }
+        s.query("ROLLBACK").unwrap();
+    }
+}
+
 /// An SQL function's body is a plan within the statement's, wherever the call stands, and what the session undid of its
 /// own DDL is gone from it: a function hidden in a default, a check, a domain, an operator, a cast, an aggregate, a
 /// trigger's WHEN or a policy read the undone table on, and a row of what it said was stored. And a sequence read as a
