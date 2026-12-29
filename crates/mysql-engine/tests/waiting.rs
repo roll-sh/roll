@@ -711,7 +711,7 @@ async fn who_has_locks_that_are_wanted_goes_soon() {
 }
 
 /// Nor when DDL waits for a table it uses, as everybody who comes to that table then waits behind the DDL. One that has only read
-/// keeps its table and its turn: it isn't refused as long as others get on.
+/// has five seconds then; and whoever has only a lock of GET_LOCK that is wanted waits on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_has_locks_goes_soon_when_ddl_wants_its_table() {
     let n = Node::with(16 << 20).await;
@@ -731,17 +731,25 @@ async fn who_has_locks_goes_soon_when_ddl_wants_its_table() {
         let mut others = n.room.0.nothing(&Who::new("others", "others"));
         others.must_grow(250 << 20);
         let gone = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio::time::sleep(Duration::from_secs(7)).await;
             drop(others);
         });
+        let (mut has, mut wants) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        assert_eq!(run(&mut has, "SELECT GET_LOCK('l', 10)").await, "1\n");
+        let wants = tokio::spawn(async move { run(&mut wants, "SELECT GET_LOCK('l', 60)").await });
+        let asks = format!("SELECT COUNT(*) FROM t WHERE n IN ({list})");
+        let has = tokio::spawn(async move { run(&mut has, &asks).await });
         let began = Instant::now();
         let said = run(&mut a, &format!("SELECT COUNT(*) FROM t WHERE n IN ({list})")).await;
         let took = began.elapsed();
         println!("{uses}: {said} after {took:.1?}");
         match column {
             0 => assert!(said.starts_with("1041 ") && took > Duration::from_secs(1) && took < Duration::from_secs(5), "{said} after {took:?}"),
-            _ => assert!(said.trim().parse::<u32>().is_ok() && took > Duration::from_secs(5), "{said} after {took:?}"),
+            _ => assert!(said.starts_with("1041 ") && took > Duration::from_secs(5) && took < Duration::from_millis(6900), "{said} after {took:?}"),
         }
+        assert!(!has.is_finished());
+        assert_eq!(has.await.unwrap(), "2\n");
+        wants.abort();
         gone.await.unwrap();
         run(&mut a, "ROLLBACK").await;
         assert_eq!(ddl.await.unwrap(), "");
