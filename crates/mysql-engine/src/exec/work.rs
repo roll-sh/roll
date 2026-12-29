@@ -258,7 +258,7 @@ impl Charge {
     }
 
     /// The same of a row that stays when its batch is gone. **Whoever keeps rows takes them in by this**: a text that was read
-    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`).
+    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`). A sort does it by [`super::near`].
     pub fn keep(&mut self, row: &mut [Value]) -> Result<()> {
         row.iter_mut().for_each(own_short);
         self.row(row)

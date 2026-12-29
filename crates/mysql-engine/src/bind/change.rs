@@ -127,9 +127,12 @@ impl Binder<'_> {
                 }
                 // Into whatever column a number goes, it goes as it was calculated, not rounded to what the query would show: a quotient has
                 // more digits than that.
-                self.kept_items = if matches!(q.body, ast::QueryBody::Select(_)) { columns.len() } else { 0 };
+                let at_once = matches!(q.body, ast::QueryBody::Select(_));
+                if at_once || matches!(q.body, ast::QueryBody::SetOperation(_)) {
+                    self.goes_into = GoesInto { types: columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()?, at_once };
+                }
                 let q = self.query(&q);
-                self.kept_items = 0;
+                self.goes_into = GoesInto::default();
                 let mut q = q?;
                 if q.counts.is_some() {
                     return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());
@@ -235,7 +238,7 @@ impl Binder<'_> {
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
-        (self.changes, self.keeps_found) = (Some(Privileges::UPDATE), false);
+        (self.changes, self.row_by_row) = (Some(Privileges::UPDATE), !u.order_by.is_empty() || u.limit.is_some());
         self.rereads = true;
         if let Some(w) = &u.with {
             self.common(w, None)?;
@@ -284,8 +287,7 @@ impl Binder<'_> {
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
-        // (With tables named before FROM, an order or a limit it is found row by row.)
-        (self.changes, self.keeps_found) = (Some(Privileges::DELETE), d.targets.is_empty() && d.order_by.is_empty() && d.limit.is_none());
+        (self.changes, self.row_by_row) = (Some(Privileges::DELETE), !d.order_by.is_empty() || d.limit.is_some());
         self.rereads = true;
         if let Some(w) = &d.with {
             self.common(w, None)?;
@@ -346,6 +348,7 @@ impl Binder<'_> {
                 return Err(Error::new(1221, format!("Incorrect usage of UPDATE and {what}")).into());
             }
             if let Some(e) = filter {
+                self.stands = Stands::Itself;
                 let e = self.truth(e)?;
                 self.types.constants_hold(&e)?;
                 query::conjuncts(e, &mut f.filter);

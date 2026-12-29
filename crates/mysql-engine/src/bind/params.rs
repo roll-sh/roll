@@ -337,6 +337,14 @@ impl Binder<'_> {
         }
     }
 
+    /// [`Binder::expr_as`], but what is calculated is calculated with the parameters as they were sent.
+    pub(super) fn expr_as_sent(&mut self, e: &ast::Expr, want: &Type) -> Bound<Expr> {
+        self.as_sent = true;
+        let bound = self.expr_as(e, want);
+        self.as_sent = false;
+        bound
+    }
+
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let e = self.expr_as(e, &whole(false))?;
@@ -347,7 +355,11 @@ impl Binder<'_> {
     pub(super) fn open_operands(&mut self, list: &[&ast::Expr], wanted: Option<Type>, default: Type, by: By) -> Bound<Vec<Expr>> {
         let sits = std::mem::take(&mut self.sits);
         if let Some(ty) = wanted {
-            return list.iter().map(|e| self.settle(e, ty.clone(), sits)).collect();
+            let calculates = self.as_sent || ty.is_string() && default.is_numeric();
+            return list.iter().map(|e| {
+                let ty = if calculates { self.sent_as(e) } else { None }.unwrap_or_else(|| ty.clone());
+                self.settle(e, ty, sits)
+            }).collect();
         }
         let mut out = Vec::with_capacity(list.len());
         for e in list {
@@ -375,6 +387,20 @@ impl Binder<'_> {
         }).collect()
     }
 
+    /// What a parameter is that is calculated with where a text is wanted: what it was sent as, and a text a double.
+    fn sent_as(&self, e: &ast::Expr) -> Option<Type> {
+        let ast::ExprKind::Param(n) = e.kind else { return None };
+        let (v, ty) = self.params.get(n as usize)?;
+        match v {
+            Value::Int(_) => Some(whole(false)),
+            Value::UInt(_) => Some(whole(true)),
+            Value::Decimal(_) => Some(exact()),
+            Value::Real(_) => Some(double()),
+            Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(double()),
+            _ => None,
+        }
+    }
+
     /// The same where the operation has a type of its own: nothing outside can say what they are.
     pub(super) fn operands(&mut self, list: &[&ast::Expr], default: Type, by: By) -> Bound<Vec<Expr>> {
         match self.open_operands(list, None, default, by) {
@@ -393,7 +419,14 @@ impl Binder<'_> {
     /// A function's arguments, each open one as that function takes it.
     pub(super) fn arguments(&mut self, name: &str, list: &[ast::Expr], wanted: Option<Type>) -> Bound<Vec<Expr>> {
         if !self.has_params {
-            return self.exprs(list);
+            return match list {
+                [c, rest @ ..] if name == "if" => {
+                    let mut all = vec![self.keeping(false, |s| s.expr(c))?];
+                    all.append(&mut self.exprs(rest)?);
+                    Ok(all)
+                }
+                _ => self.exprs(list),
+            };
         }
         let all: Vec<&ast::Expr> = list.iter().collect();
         let text = self.text_type();
@@ -405,10 +438,10 @@ impl Binder<'_> {
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
-                two.insert(0, self.truth(c)?);
+                two.insert(0, self.keeping(false, |s| s.truth(c))?);
                 Ok(two)
             }
-            ("mod", _) => self.open_operands(&all, wanted, double(), By::First),
+            ("mod" | "abs" | "ceil" | "ceiling" | "floor", _) => self.open_operands(&all, wanted, double(), By::First),
             ("field", _) => self.operands(&all, text, By::First),
             _ => {
                 if wanted.is_some() {
@@ -422,6 +455,15 @@ impl Binder<'_> {
     /// Where a sent value stands in an expression, for a strict change. A query takes what it can of one.
     pub(super) fn judged(&self, sits: Sits) -> Sits {
         if self.types.env.writing && self.types.env.mode.strict { sits } else { Sits::Free }
+    }
+
+    /// Binds what goes into a text column or a quotient, with the digits it has ([`typing::Typing::kept`]), or what goes nowhere itself, the
+    /// condition of a choice.
+    pub(super) fn keeping<T>(&mut self, kept: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let around = std::mem::replace(&mut self.types.kept, kept);
+        let out = f(self);
+        self.types.kept = around;
+        out
     }
 
     /// For arguments that aren't all evaluated.
@@ -482,7 +524,7 @@ impl Binder<'_> {
             StddevPop | StddevSamp | VarPop | VarSamp => exact(),
             _ => self.text_type(),
         };
-        list.iter().map(|e| self.expr_as(e, &ty)).collect()
+        self.keeping(matches!(f, Sum | Avg | Min | Max), |s| list.iter().map(|e| s.expr_as(e, &ty)).collect())
     }
 
     /// The value of a column: a parameter as it was sent, which that column takes as it takes any other.
@@ -494,27 +536,18 @@ impl Binder<'_> {
             self.says(n, &ty);
             return Ok(e);
         }
-        self.types.kept = is_sum(e);
-        let bound = self.expr_as(e, to);
-        self.types.kept = false;
-        let mut bound = bound?;
+        let mut bound = self.keeping(true, |s| s.expr_as(e, to))?;
         typing::with_its_digits(&mut bound);
         Ok(bound)
     }
 }
 
-/// Sums, products and choices of what stands there, and of nothing that is a text on the way. (IF and CASE hand on what they chose as it is,
-/// and their conditions are nobody's sum.)
-pub(super) fn is_sum(e: &ast::Expr) -> bool {
+/// Sums, products and choices: what hands on the digits of what it is made of.
+pub(super) fn hands_on(e: &ast::Expr) -> bool {
     use ast::{BinaryOp::*, ExprKind as A, UnaryOp};
     match &e.kind {
-        A::Param(_) | A::Literal(_) | A::Column(_) => true,
-        A::Unary { op: UnaryOp::Neg, expr } => crate::walk::deeper(|| is_sum(expr)),
-        A::Binary { op: Add | Sub | Mul | Div, left, right } => crate::walk::deeper(|| is_sum(left) && is_sum(right)),
-        A::Func { name, args } => {
-            let its = ["coalesce", "ifnull", "nullif", "greatest", "least", "abs"];
-            name.schema.is_none() && its.iter().any(|n| name.name.name.eq_ignore_ascii_case(n)) && args.iter().all(|e| crate::walk::deeper(|| is_sum(e)))
-        }
+        A::Param(_) | A::Literal(_) | A::Column(_) | A::Case { .. } | A::Aggregate(_) | A::Unary { op: UnaryOp::Neg, .. } | A::Binary { op: Add | Sub | Mul | Div | Mod, .. } => true,
+        A::Func { name, .. } => name.schema.is_none() && typing::hands_on_from(&name.name.name.to_ascii_lowercase()).is_some(),
         _ => false,
     }
 }
@@ -523,7 +556,7 @@ pub(super) fn is_sum(e: &ast::Expr) -> bool {
 fn takes(name: &str, n: usize) -> Option<Type> {
     let date = || Type::temporal(Kind::DateTime, 6);
     Some(match (name, n) {
-        ("abs" | "ceil" | "ceiling" | "floor" | "sign" | "sqrt" | "pow" | "power" | "exp" | "ln" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos"
+        ("sign" | "sqrt" | "pow" | "power" | "exp" | "ln" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos"
             | "atan" | "atan2" | "degrees" | "radians" | "rand" | "sleep", _) => double(),
         ("round" | "truncate" | "format" | "from_unixtime" | "sec_to_time", 0) | ("maketime", 2) => exact(),
         ("round" | "truncate" | "format" | "left" | "right" | "repeat" | "lpad" | "rpad" | "sha2" | "week" | "yearweek" | "get_lock", 1)

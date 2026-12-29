@@ -13,8 +13,19 @@
 //!   table and whatever else, each row is a group and stands in none.
 //! - what rows are sorted by, and what window functions take: where these are written down (`exec`).
 //!
-//! For `a IN (SELECT …)` and EXISTS its plan decides: the same statement compares all digits where the tables are small and the
-//! shown ones where they are large or have an index. Here it is always as it is there with large ones ([`Subquery::shown`]).
+//! What a subquery finds is such a table too, where MySQL finds it once and keeps it ([`Subquery::shown`]); the value beside it has
+//! all its digits, but in a SELECT whose WHERE has the IN or EXISTS as a condition by itself: there MySQL joins the two, and both have
+//! as many digits as either shows, unless the subquery has its own from a table that is apart or from an aggregate. It is kept
+//!
+//! - for IN, `= ANY`, NOT IN and `<> ALL`, where the subquery reads nothing of the row around it and is no UNION, and
+//! - for IN and EXISTS that are a condition of WHERE by themselves, also where it does read that row by `its = around` alone, if it has no aggregate, HAVING or
+//!   window function; but not where a
+//!   whole unique key of a table in it is given (`IN (SELECT a / b FROM t WHERE t.id = …)`): that is a join, and all digits count.
+//!
+//! In an UPDATE or DELETE with an ORDER BY or a LIMIT it never is, nor for a value beside IN that reads no row: there, and in all
+//! other places, it is asked anew for each row
+//! and has all its digits. An ENUM or a SET beside its numbers goes by the same: its member's number beside what is kept, else the
+//! number that its text says. (On tables of a few rows MySQL's plan may be another one, and with it the digits: docs/mysql.)
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 
@@ -22,7 +33,7 @@ use crate::plan::{Aggregate, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subqu
 use crate::planner::{self, From, Item, Tree};
 use mysql_types::agg::Kinds;
 use mysql_types::types::NOT_FIXED;
-use mysql_types::{Kind, Value};
+use mysql_types::{Kind, Type, Value};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -36,17 +47,132 @@ pub fn as_shown(e: &mut Expr) {
     }
 }
 
-/// `EXISTS (SELECT … WHERE its = around)` is `around IN (SELECT its …)`, when nothing else in it reads a row around it.
-pub fn of_exists(filter: &mut [Expr]) {
+/// The same beside `other`, which may show more digits.
+pub fn as_shown_beside(e: &mut Expr, other: &Type) {
+    if !(other.is_integer() || other.kind == Kind::Decimal && other.scale != NOT_FIXED) {
+        return;
+    }
+    as_shown(e);
+    if other.kind == Kind::Decimal && other.scale > e.ty.scale && matches!(e.kind, ExprKind::Cast(_)) {
+        e.ty.length = (e.ty.length + (other.scale - e.ty.scale) as u32).min(65);
+        e.ty.scale = other.scale;
+    }
+}
+
+/// How MySQL finds the rows of IN or EXISTS that is a condition by itself.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Found {
+    /// It keeps what the subquery finds, as that shows.
+    Kept,
+    /// The same in a SELECT, whose own value shows its digits too ([`as_shown_beside`]).
+    Both,
+    /// A SELECT joins the two, by as many digits as the wider shows.
+    Joined,
+}
+
+/// `EXISTS (SELECT … WHERE its = around)` is `around IN (SELECT its …)`, for each such condition of it.
+pub fn of_exists(filter: &mut [Expr], found: Found) {
     let around = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
-    let mut its = filter.iter_mut().filter(|e| around(e));
-    if let (Some(Expr { kind: ExprKind::Compare(crate::plan::Compare::Eq, a, b, _), .. }), None) = (its.next(), its.next()) {
-        match (around(a), around(b)) {
-            (true, false) => as_shown(b),
-            (false, true) => as_shown(a),
-            _ => {}
+    for c in filter {
+        let ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) = &mut c.kind else { continue };
+        let (outer, its) = match (around(a), around(b)) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => continue,
+        };
+        let shows = its.ty.clone();
+        match found {
+            Found::Joined => as_shown_beside(its, &outer.ty),
+            _ => as_shown(its),
+        }
+        if found != Found::Kept {
+            as_shown_beside(outer, &shows);
         }
     }
+}
+
+/// It reads the row around it by something else than `its = around`. MySQL can't keep what it finds then. (A condition on that row alone it
+/// takes out of the subquery.)
+pub fn reads_otherwise(f: &From) -> bool {
+    let outer = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
+    let sides = |a: &Expr, b: &Expr| outer(a) && a.slots().is_empty() && !outer(b);
+    f.conditions().into_iter().any(|c| outer(c) && !c.slots().is_empty() && !matches!(&c.kind, ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) if sides(a, b) || sides(b, a)))
+}
+
+/// Its slots are columns of tables, as they are stored: none is calculated.
+pub fn are_stored(n: &Node) -> bool {
+    match &n.op {
+        Op::Scan(_) | Op::Derived { shown: true, .. } => true,
+        Op::Filter { input, .. } => are_stored(input),
+        Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| are_stored(left) && are_stored(right)),
+        _ => false,
+    }
+}
+
+/// What a subquery finds that is asked anew for each row has all its digits: nothing is written down for a DISTINCT or a UNION, each
+/// row is compared by itself, and nothing is grouped. (That a value comes twice makes no difference to IN.) `further`: what is compared
+/// with it goes into a derived table there too, unless that is apart for a reason of its own.
+pub fn with_all(query: &mut Query, further: bool) {
+    if let Op::Distinct { input, .. } = &query.root.op {
+        query.root = Node::clone(input);
+    }
+    // (Nor for groups without an aggregate, whose rows are their keys.)
+    if let Op::Project { input, .. } = &mut query.root.op {
+        let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
+        if let Op::Aggregate { input: rows, keys, aggregates, rollup: false, .. } = &input.op && aggregates.is_empty() {
+            *input = Arc::new(planner::project(Node::clone(rows), keys.clone()));
+        }
+    }
+    if further && let Op::Project { input, exprs } = &mut query.root.op && matches!(exprs[0].kind, ExprKind::Slot(_)) {
+        let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
+        if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && !query.apart {
+            *shown = false;
+        }
+    }
+    let Op::Set { first, rest } = &mut query.root.op else { return };
+    if rest.iter().any(|(op, ..)| *op != SetOp::Union) {
+        return;
+    }
+    rest.iter_mut().for_each(|(_, all, _)| *all = true);
+    for arm in std::iter::once(first).chain(rest.iter_mut().map(|(_, _, q)| q)) {
+        let arm = Arc::make_mut(arm);
+        crate::walk::deeper(|| with_all(arm, further));
+        // An arm that is made to fit the others.
+        if let Op::Project { input, exprs } = &mut arm.root.op && matches!(input.op, Op::Project { .. } | Op::Distinct { .. }) {
+            for e in exprs.iter_mut().filter(|e| e.ty.kind == Kind::Decimal) {
+                if let ExprKind::Cast(its) = &e.kind && its.ty.kind == Kind::Decimal && matches!(its.kind, ExprKind::Slot(_)) {
+                    *e = Expr::clone(its);
+                }
+            }
+        }
+        arm.columns.iter_mut().filter(|c| c.ty.kind == Kind::Decimal).for_each(|c| c.ty.scale = NOT_FIXED);
+    }
+}
+
+/// What a subquery finds is a column of a table that is apart.
+pub fn is_from_apart(query: &Query) -> bool {
+    fn has(n: &Node, slot: usize) -> bool {
+        match &n.op {
+            Op::Derived { slots, .. } => slots.contains(&slot),
+            Op::Filter { input, .. } => has(input, slot),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| has(left, slot) || has(right, slot)),
+            _ => false,
+        }
+    }
+    let root = if let Op::Distinct { input, .. } = &query.root.op { input } else { &query.root };
+    matches!(&root.op, Op::Project { input, exprs } if matches!(exprs[0].kind, ExprKind::Slot(s) if has(input, s)))
+}
+
+/// WHERE gives a whole unique key of one of its tables, by constants or by the row around it.
+pub fn is_by_key(f: &From) -> bool {
+    joined(f).iter().any(|i| {
+        let Item::Table { table, first_slot, .. } = i else { return false };
+        let named = |id: u32| table.columns.iter().position(|c| c.id == id).is_some_and(|at| f.filter.iter().any(|c| {
+            let ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) = &c.kind else { return false };
+            [(a, b), (b, a)].iter().any(|(a, b)| a.kind == ExprKind::Slot(first_slot + at) && b.slots().is_empty())
+        }));
+        table.indexes.iter().any(|i| i.is_unique() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
+    })
 }
 
 /// Whether the select list alone keeps a query from being made part of the one around it.

@@ -10,7 +10,7 @@ import { calledOf, HELD, type Table } from "./tables";
 /** What a table is made of: its columns, its indexes and what points at it. None of its rows. */
 export function TableColumns({ table, definitions, open }: { table: Table; definitions: Definitions; open: (called: string) => void }) {
   const { can } = useOpenCard();
-  const { value: known, error, again } = useDetail(table);
+  const { value: known, error, again, needsWake } = useDetail(table);
   const { asleep, dialect } = useSql();
   const detail = definitions.value ?? known;
   const about = new Map(detail?.columns.map((c) => [c.name, c]));
@@ -61,17 +61,18 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
         </table>
         {table.columns.length < table.column_count && <p className="pg-why">{`The first ${table.columns.length} of ${table.column_count} columns`}</p>}
         {/* Without them it would look like a table that has none. */}
-        {!detail && (asleep || error) && (
+        {!detail && (needsWake || error) && (
           <p className="pg-why">
-            {asleep ? "Its indexes and links can be read once it's awake." : error instanceof ApiError && error.code === "busy" ? "The database is busy, so its indexes and links couldn't be read." : "Couldn't read its indexes and links."}{" "}
-            {!asleep && (
+            {needsWake ? "Its indexes and links can be read once it's awake." : error instanceof ApiError && error.code === "busy" ? "The database is busy, so its indexes and links couldn't be read." : "Couldn't read its indexes and links."}{" "}
+            {!needsWake && (
               <button className="pg-follow" onClick={() => void again()}>
                 Try again
               </button>
             )}
           </p>
         )}
-        {can.contents && known && !definitions.value && (
+        {/* They can hold a value, so they aren't known while it sleeps. */}
+        {can.contents && known && !definitions.value && !asleep && (
           <button className="pg-follow pg-words" disabled={definitions.asking} onClick={definitions.ask}>
             {definitions.asking ? "Reading them" : definitions.error ? "Couldn't read them. Try again" : "Show defaults, enum values and comments"}
           </button>
