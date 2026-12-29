@@ -794,6 +794,19 @@ impl Wanted {
         let rowtypes = std::mem::take(&mut self.rowtypes);
         let holds = |t: &DataType| rowtypes.iter().any(|r| *r != 0 && type_holds(t, *r));
         if rowtypes.iter().any(|r| *r != 0) {
+            // The tables and views with a column that holds one: a text reads a field of it by their names (`(h.c).x`,
+            // `unnest(h.arr) k .. k.x`), their own expressions by none. (`row_users` has those that hold it deeper, too.)
+            for r in rowtypes.iter().filter(|r| **r != 0) {
+                for t in cat.tables.ix().row_users.get(r).into_iter().flat_map(|c| c.keys()) {
+                    self.words.extend(cat.tables.get(&t).map(|t| t.name.clone()));
+                    self.with_attached(cat, t);
+                }
+                for v in cat.views.ix().row_users.get(r).into_iter().flat_map(|c| c.keys()) {
+                    self.words.extend(cat.views.get(&v).map(|v| v.name.clone()));
+                    self.with_attached(cat, v);
+                }
+            }
+            self.words.extend(cat.composites.values().filter(|c| c.fields.iter().any(|(_, t)| holds(t))).map(|c| c.name.clone()));
             // Functions taking or returning the row types: named in the texts using them.
             for f in cat.functions.values() {
                 if function_types(f).any(holds) {
@@ -803,6 +816,7 @@ impl Wanted {
             }
             for d in cat.domains.values() {
                 if holds(&d.base) {
+                    self.words.push(d.name.clone());
                     self.entities.push(Entity::Domain(d.oid));
                 }
             }
