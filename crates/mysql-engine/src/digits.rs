@@ -22,7 +22,8 @@
 //!   window function; but not where a
 //!   whole unique key of a table in it is given (`IN (SELECT a / b FROM t WHERE t.id = …)`): that is a join, and all digits count.
 //!
-//! In an UPDATE or DELETE with an ORDER BY or a LIMIT it never is: there, and in all other places, it is asked anew for each row
+//! In an UPDATE or DELETE with an ORDER BY or a LIMIT it never is, nor for a value beside IN that reads no row: there, and in all
+//! other places, it is asked anew for each row
 //! and has all its digits. An ENUM or a SET beside its numbers goes by the same: its member's number beside what is kept, else the
 //! number that its text says. (On tables of a few rows MySQL's plan may be another one, and with it the digits: docs/mysql.)
 //!
@@ -109,8 +110,9 @@ pub fn are_stored(n: &Node) -> bool {
 }
 
 /// What a subquery finds that is asked anew for each row has all its digits: nothing is written down for a DISTINCT or a UNION, each
-/// row is compared by itself, and nothing is grouped. (That a value comes twice makes no difference to IN.)
-pub fn with_all(query: &mut Query) {
+/// row is compared by itself, and nothing is grouped. (That a value comes twice makes no difference to IN.) `further`: what is compared
+/// with it goes into a derived table there too, unless that is apart for a reason of its own.
+pub fn with_all(query: &mut Query, further: bool) {
     if let Op::Distinct { input, .. } = &query.root.op {
         query.root = Node::clone(input);
     }
@@ -121,6 +123,12 @@ pub fn with_all(query: &mut Query) {
             *input = Arc::new(planner::project(Node::clone(rows), keys.clone()));
         }
     }
+    if further && let Op::Project { input, exprs } = &mut query.root.op && matches!(exprs[0].kind, ExprKind::Slot(_)) {
+        let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
+        if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && !query.apart {
+            *shown = false;
+        }
+    }
     let Op::Set { first, rest } = &mut query.root.op else { return };
     if rest.iter().any(|(op, ..)| *op != SetOp::Union) {
         return;
@@ -128,7 +136,7 @@ pub fn with_all(query: &mut Query) {
     rest.iter_mut().for_each(|(_, all, _)| *all = true);
     for arm in std::iter::once(first).chain(rest.iter_mut().map(|(_, _, q)| q)) {
         let arm = Arc::make_mut(arm);
-        crate::walk::deeper(|| with_all(arm));
+        crate::walk::deeper(|| with_all(arm, further));
         // An arm that is made to fit the others.
         if let Op::Project { input, exprs } = &mut arm.root.op && matches!(input.op, Op::Project { .. } | Op::Distinct { .. }) {
             for e in exprs.iter_mut().filter(|e| e.ty.kind == Kind::Decimal) {

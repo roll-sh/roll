@@ -566,9 +566,12 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 - Beside an integer a text of digits is an integer, and any other number a `DECIMAL(65,30)`; beside a `DECIMAL` every
   number is one. So amounts and large ids are calculated with exactly. A double that was sent as one stays one.
-- What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
-  the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
+- What is made of parameters alone (`? + ?`, `-?`, `ABS(?)`, `FLOOR(?)`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
+  the column it is assigned to, in `INSERT … SELECT` too. Where nothing does, arithmetic is of doubles and anything else a text. In a text (`CONCAT(? / ?)`) it is
+  calculated with what was sent: a decimal is a DECIMAL(65,30) and shows its thirty places, a text is a double.
 - `SET column = ?` stores what was sent, as a literal would be stored.
+- A quotient has the digits that the sent values give it, as with literals: `c = ? / ?` with 1 and 3 is `c = 0.333333333` beside a DECIMAL.
+  By themselves two sent values are doubles: `SET d = ? / ?` stores 0.3333333333333333 in a DOUBLE.
 - What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
   stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
 - So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
@@ -587,6 +590,14 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
 
+- **A sent quotient times a whole number**, `? / ? * 3`: MySQL cuts the quotient to a whole number where whole numbers were sent, 1 and 3 give 0 and 5
+  and 2 give 6. Written in the statement it stores 0.999999999 and 7.5. Here it is always the latter. (The same with `? / ? + 0`,
+  `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
+- **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
+  calculated exactly, 0.333333333. Here it is the double that it is without `v`.
+- **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
+  and not `1.5`, and `IF(g > 1, ? / ?, w)` beside a text `w` shows a sent quotient's thirty places there and those it has here. The number is the same.
+
 **The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
 digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
 `tests/compat/sql/query/calculated_digits.sql`, and `calculated_digits_by_plan.sql` for larger tables):
@@ -601,7 +612,7 @@ digits its column shows, and everything else has all of them; so has it here (`d
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
 - What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
-  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Five things differ from that:
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Six things differ from that:
   - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
     1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
   - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
@@ -609,6 +620,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
     around it and stands in NOT IN, beside OR or in the select list.
   - Where the subquery reads the row around it by something else than `its = around` or a condition on that row alone (`r.g <> t.id`, BETWEEN, OR), an UPDATE or DELETE
     compares all digits of both, and a SELECT as many as the wider of the two shows. (IN, EXISTS and NOT EXISTS by themselves in WHERE.)
+  - A value that reads no row, written, sent or `@v`: `DELETE … WHERE ? IN (SELECT a / b …)` compares all digits of both. So 0.3333 isn't
+    found where 1/3 is, and 0.333333333 is. (In the select list, and out of a derived table with a LIMIT, the subquery's are as they show.)
   - Where the subquery's WHERE gives a whole unique key of a table in it, by constants or the row around it, it is joined: `WHERE a / b IN
     (SELECT c / d FROM r WHERE r.id = t.r)` compares all digits of both, in every statement. (Not with NOT IN and NOT EXISTS.)
 
