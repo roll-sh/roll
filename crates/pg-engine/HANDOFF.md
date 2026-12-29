@@ -50749,6 +50749,7 @@ Open, older: COLLATE in such a column list is ignored, and not printed.
 **A function in FROM without an alias keeps its old name as its alias when it is renamed** (`stored::call_names`), and so does a cast to a type that is renamed; several in ROWS FROM keep their columns' names too (`RefLog::calls`).
 NULLIF and the JSON functions in FROM have a text to be stored as (`deparse::func_expr_windowless`; libpg_query's printer leaves them out, so BEGIN ATOMIC failed over them). TREAT, XML functions and SQL's own syntax there print as 18.6's.
 Goldens `a367_76_unread_bodies`, `a367_76_call_names`, `a367_76_in_from`.
+Nor is it read when a CHECK (of a table or a domain), an argument's or a view's default, a trigger's WHEN or statistics over it are made (cand/a367-80): a CHECK stands in its CREATE TABLE, and a dump's restore went without the table. Looking at the rows does read it (ADD CONSTRAINT, VALIDATE). `(f()).q` of a function with several OUT parameters is taken there too. Golden `a367_80_made_unread`.
 Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored definitions say so, the name can't change without them. `FROM CAST(f(1) AS int)` over a set-returning f is refused. A rule's `FROM f(new.a)` prints without LATERAL.
 
 ### A default is looked at by who uses it (agent 367, cand/a367-79, 2026-12-29)
