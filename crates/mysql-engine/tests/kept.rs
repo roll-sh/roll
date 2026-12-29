@@ -35,7 +35,7 @@ const MB: isize = 1 << 20;
 /// Kept rows, of ten times as many: each in a block of its own.
 const KEPT: usize = 3277;
 
-const KEEPS: [(&str, &str); 16] = [
+const KEEPS: [(&str, &str); 19] = [
     ("a sort", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name"),
     ("a sort that keeps few", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name LIMIT 3000"),
     ("groups by the text", "SELECT name, COUNT(*) FROM t WHERE id % 10 = 0 GROUP BY name"),
@@ -51,6 +51,9 @@ const KEEPS: [(&str, &str); 16] = [
     ("a window", "SELECT name, ROW_NUMBER() OVER (ORDER BY name), FIRST_VALUE(name) OVER (ORDER BY id) FROM t WHERE id % 10 = 0"),
     ("INSERT … SELECT", "INSERT INTO other SELECT id, name FROM t WHERE id % 10 = 0"),
     ("UPDATE", "UPDATE t SET n = n + 1 WHERE id % 10 = 0"),
+    ("binary values in a group's document", "SELECT JSON_LENGTH(JSON_ARRAYAGG(bin)) FROM t WHERE id % 10 = 0"),
+    ("documents of binary values, sorted", "SELECT JSON_ARRAY(bin) FROM t WHERE id % 10 = 0 ORDER BY n + 0"),
+    ("a part of a large text", "SELECT LEFT(body, 10000), RIGHT(body, 9000), SUBSTRING(body, 5, 9000), TRIM(LEADING 'x' FROM SUBSTRING_INDEX(body, 'y', 1)) FROM docs ORDER BY n + 0"),
     ("the children of a row that goes", "DELETE FROM parents WHERE id = 0; SELECT ROW_COUNT(), COUNT(*) FROM kids WHERE parent = 1"),
 ];
 
@@ -105,15 +108,19 @@ async fn what_is_kept_is_what_is_counted() {
     let login = Login { user: "app".into(), host: "localhost".into(), access: Access::Full, collation: 255, options: ClientOptions { multi_statements: true, ..ClientOptions::default() }, ..Login::default() };
     let mut s = engine.connect(login).await.unwrap();
     // Rows of 3.2 KB, ten to a block, in tables: a transaction of so much is written there at once.
-    run(&mut s, "CREATE DATABASE test; USE test; CREATE TABLE t (id INT PRIMARY KEY, n INT, name VARCHAR(40), pad VARCHAR(4000)); CREATE TABLE other (id INT PRIMARY KEY, name VARCHAR(40))").await;
+    run(&mut s, "CREATE DATABASE test; USE test; CREATE TABLE t (id INT PRIMARY KEY, n INT, name VARCHAR(40), pad VARCHAR(4000), bin VARBINARY(40)); CREATE TABLE other (id INT PRIMARY KEY, name VARCHAR(40))").await;
     run(&mut s, "SET cte_max_recursion_depth = 100000, group_concat_max_len = 1000000").await;
     let rows = KEPT * 10;
-    run(&mut s, &format!("INSERT INTO t WITH RECURSIVE c AS (SELECT 0 AS i UNION ALL SELECT i + 1 FROM c WHERE i < {}) SELECT i, i, CONCAT('name ', LPAD(i, 8, '0')), REPEAT(MD5(i), 100) FROM c", rows - 1)).await;
+    run(&mut s, &format!("INSERT INTO t WITH RECURSIVE c AS (SELECT 0 AS i UNION ALL SELECT i + 1 FROM c WHERE i < {}) SELECT i, i, CONCAT('name ', LPAD(i, 8, '0')), REPEAT(MD5(i), 100), MD5(i) FROM c", rows - 1)).await;
 
     // (The children of each are every tenth row.)
     run(&mut s, "CREATE TABLE parents (id INT PRIMARY KEY); INSERT INTO parents VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)").await;
     run(&mut s, "CREATE TABLE kids (id INT PRIMARY KEY, parent INT, name VARCHAR(40), pad VARCHAR(4000), FOREIGN KEY (parent) REFERENCES parents (id) ON DELETE CASCADE)").await;
     run(&mut s, "INSERT INTO kids SELECT id, id % 10, name, pad FROM t").await;
+
+    // (A megabyte each, and a hundred of them.)
+    run(&mut s, "CREATE TABLE docs (id INT PRIMARY KEY, n INT, body LONGTEXT)").await;
+    run(&mut s, "INSERT INTO docs SELECT id, n, CONCAT('xx', REPEAT(MD5(id), 300), 'y', REPEAT(MD5(id), 32768)) FROM t WHERE id < 100").await;
 
     let mut wrong = Vec::new();
     for (what, sql) in KEEPS {
