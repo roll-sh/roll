@@ -863,6 +863,7 @@ impl Session {
             }
         };
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(got)).await?;
+        eprintln!("PLACE {} after {} ms", if got.is_ok() { "given" } else { "refused" }, began.elapsed().as_millis());
         place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
