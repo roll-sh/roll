@@ -52,9 +52,10 @@ pub enum Error {
     /// happened.
     #[error("the database is closed here, and what was being committed may or may not be stored: {0}")]
     Gone(String),
-    /// What whoever counts what is read answered ([`TxOptions::reads`]): the statement is to be rolled back.
+    /// What the statement itself answered: there is no memory for what it reads ([`TxOptions::reads`]), or it was to end while it
+    /// waited for a lock ([`TxOptions::ends`]). It is to be rolled back.
     #[error(transparent)]
-    Reader(Box<dyn std::error::Error + Send + Sync>),
+    Statement(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Log(#[from] tenant_log::Error),
     #[error(transparent)]
@@ -157,11 +158,13 @@ pub struct TxOptions {
     pub grow: Option<crate::room::Grow>,
     /// Asked before large values are read, for the memory they take until they are handed over.
     pub reads: Option<crate::room::Reads>,
+    /// Asked while it waits for a lock, of whatever kind.
+    pub ends: Option<crate::room::Ends>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None, ends: None }
     }
 }
 

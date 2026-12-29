@@ -920,6 +920,15 @@ impl Session {
         kv_store::Grow(Arc::new(move |hold, n| killer.place().draw(hold, n)))
     }
 
+    /// A statement that waits for a lock ends when it is killed, its time is over or its client is gone.
+    fn ends(&self) -> kv_store::Ends {
+        let killer = self.killer.clone();
+        kv_store::Ends(Arc::new(move || {
+            let killer = killer.clone();
+            Box::pin(async move { killer.ended().await.into() })
+        }))
+    }
+
     /// Locks from before this statement stay when it goes back to where it began.
     pub(crate) fn keeps_locks(&self) -> bool {
         self.transaction.holds && (self.transaction.begun || !self.vars.on("autocommit"))
@@ -938,6 +947,7 @@ impl Session {
             tally: self.tally.clone(),
             grow: Some(self.grow()),
             reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
+            ends: Some(self.ends()),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);

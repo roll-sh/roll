@@ -4,7 +4,7 @@ use crate::codec::{Large, Pieces, Value};
 use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::{Counted, Grow, Reads};
+use crate::room::{Counted, Ends, Grow, Reads};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
@@ -75,6 +75,7 @@ pub(crate) struct TxInner {
     used_ms: AtomicU64,
     tally: Arc<Tally>,
     grow: Option<Grow>,
+    ends: Option<Ends>,
     reads: OnceLock<Reads>,
     /// What it said when this began.
     began: Used,
@@ -151,6 +152,7 @@ impl TxInner {
             began: o.tally.used(),
             tally: o.tally,
             grow: o.grow,
+            ends: o.ends,
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
             db,
             counters: Mutex::default(),
@@ -255,12 +257,24 @@ impl TxInner {
         };
         let mut w = Waiting { tx: self, told: Some(told) };
         let wait = Duration::from_millis(self.lock_wait_ms.load(Relaxed));
-        let verdict = match tokio::time::timeout(wait, w.told.as_mut().expect("it was just put there")).await {
+        let ended = async {
+            match &self.ends {
+                Some(ends) => (ends.0)().await,
+                None => std::future::pending().await,
+            }
+        };
+        let heard = tokio::select! {
+            biased;
+            v = w.told.as_mut().expect("it was just put there") => Ok(v),
+            why = ended => Err(Error::Statement(why)),
+            () = tokio::time::sleep(wait) => Err(Error::LockWaitTimeout),
+        };
+        let verdict = match heard {
             Ok(v) => {
                 w.told = None;
                 v.unwrap_or(Verdict::Gone)
             }
-            Err(_) => w.leave().ok_or(Error::LockWaitTimeout)?,
+            Err(why) => w.leave().ok_or(why)?,
         };
         self.told(verdict).await
     }
@@ -352,7 +366,7 @@ impl TxInner {
     /// Room for what is about to be read, until whoever asked for it has it and counts it.
     fn room_to_read(&self, bytes: usize) -> Result<Option<Box<dyn Send + Sync>>> {
         match self.reads.get() {
-            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Reader),
+            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Statement),
             _ => Ok(None),
         }
     }

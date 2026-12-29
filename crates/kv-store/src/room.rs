@@ -2,6 +2,7 @@
 //! (crate `budget`), as they take it.
 
 use budget::{Full, Hold};
+use futures::future::BoxFuture;
 use std::sync::Arc;
 
 /// An empty hold of the database's part: whoever opened it knows whose it is.
@@ -28,6 +29,16 @@ type Asks = dyn Fn(usize) -> Result<Box<dyn Send + Sync>, Box<dyn std::error::Er
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Reads")
+    }
+}
+
+/// Whether the statement that waits for a lock is to end: what this gives is there once it is, and is what it ends with.
+#[derive(Clone)]
+pub struct Ends(pub Arc<dyn Fn() -> BoxFuture<'static, Box<dyn std::error::Error + Send + Sync>> + Send + Sync>);
+
+impl std::fmt::Debug for Ends {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ends")
     }
 }
 
