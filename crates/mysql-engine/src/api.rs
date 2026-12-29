@@ -170,6 +170,22 @@ pub enum Change {
     Variable(String, String),
 }
 
+/// Whether what a statement read is stored ([`Sink::rows_of`]).
+#[derive(Clone, Copy)]
+pub struct Sure<'a>(pub(crate) &'a kv_store::Tx);
+
+impl Sure<'_> {
+    /// Asks nobody: nearly always yes.
+    pub fn is(&self) -> bool {
+        self.0.is_certain()
+    }
+
+    /// 1053 if it will never be known.
+    pub async fn wait(&self) -> Result<()> {
+        self.0.certain().await.map_err(crate::error::from_store)
+    }
+}
+
 /// Where a statement's answers go. For each result: `columns` then `rows` any number of times then
 /// `done`, or `done` alone when the statement answers no rows. An error ends the text:
 /// `execute` returns it, and nothing more is called.
@@ -184,6 +200,13 @@ pub trait Sink: Send {
     /// with [`Column::ty`] is its text. Strings are already in the character set
     /// [`Column::collation`] names, and a TIMESTAMP is a `Value::DateTime` in the session's zone.
     async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
+
+    /// The same of a statement that is a transaction by itself. Its locks may come from commits that storage doesn't have
+    /// yet, and so may its rows: a sink that lets any of them go before the statement is over waits for
+    /// [`Sure::wait`] first. (The default is for one that doesn't.)
+    async fn rows_of(&mut self, rows: &[Vec<Value>], _sure: Sure<'_>) -> Result<()> {
+        self.rows(rows).await
+    }
 
     async fn done(&mut self, done: &Done) -> Result<()>;
 
@@ -245,11 +268,17 @@ struct KillState {
     /// since [`EPOCH`].
     closed: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     asked: AtomicU64,
+    /// Its share of the node's cores, if somebody hands them out.
+    runs: std::sync::OnceLock<Arc<budget::cores::Runs>>,
 }
 
 impl Killer {
     /// The running statement ends with 1317. Nothing happens when none runs.
     pub fn kill_query(&self) {
+        // (First, and not after: the statement may end in between, and the next one isn't to go without a place.)
+        if let Some(runs) = self.runs() {
+            runs.end();
+        }
         self.0.query.store(true, Ordering::Release);
         self.0.wake.notify_waiters();
     }
@@ -265,6 +294,18 @@ impl Killer {
     /// has the thread for itself: then that asks, [`ASK`] after another.
     pub fn ask(&self, closed: impl Fn() -> bool + Send + Sync + 'static) {
         let _ = self.0.closed.set(Box::new(closed));
+    }
+
+    /// Whoever polls the session's statements does it in a [`budget::cores::Timed`] of these.
+    pub fn computes(&self, runs: Arc<budget::cores::Runs>) {
+        // Its turn for long calls goes back whenever it waits for anything.
+        let me = Arc::downgrade(&self.0);
+        runs.with_its_place(move || if let Some(me) = me.upgrade() { me.place.rest() });
+        let _ = self.0.runs.set(runs);
+    }
+
+    pub(crate) fn runs(&self) -> Option<&Arc<budget::cores::Runs>> {
+        self.0.runs.get()
     }
 
     /// [`Killer::check`] in the middle of work that nobody can listen beside.
@@ -305,7 +346,11 @@ impl Killer {
 
     pub(crate) fn begin(&self) {
         self.0.late.store(false, Ordering::Release);
-        self.0.query.store(false, Ordering::Release);
+        if self.0.query.swap(false, Ordering::AcqRel)
+            && let Some(runs) = self.runs()
+        {
+            runs.goes_on();
+        }
     }
 
     /// The running statement ends with 3024 after so long, unless what this returns is dropped before.

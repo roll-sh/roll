@@ -7,7 +7,7 @@ use common::*;
 use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Writer, cap};
 use futures::future::BoxFuture;
-use mysql_server::{Catalog, Config, Known, Node, Owner, Refused, Tenure};
+use mysql_server::{Config, Node, Owner, Refused, Tenure};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
@@ -630,33 +630,8 @@ mod given_back {
 
     const MB: usize = 1 << 20;
 
-    /// `my-1` is one customer's, `my-2` another's.
-    pub struct Two(Users);
-
-    impl Catalog for Two {
-        fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
-            self.0.lookup(db, user)
-        }
-
-        fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
-            Box::pin(async move { Some(budget::Who::new(&format!("owner of {db}"), db)) })
-        }
-    }
-
     pub async fn two(memory: &Arc<Budget>, sleep_after: Duration) -> std::net::SocketAddr {
-        let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
-        let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
-        let store = kv_store::Store::new(log, Default::default()).unwrap();
-        for db in ["mysql/my-1", "mysql/my-2"] {
-            store.create(db, Duration::from_secs(3600)).await.unwrap();
-        }
-        let users = Users::default();
-        let engine = mysql(store, &users);
-        let node = Node::new(Config { turn: Duration::ZERO, memory: memory.clone(), sleep_after, ..quick() }, Arc::new(Two(users)), engine);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(node.serve_listener(listener, None));
-        addr
+        common::two(Config { turn: Duration::ZERO, memory: memory.clone(), sleep_after, ..quick() }).await
     }
 
     /// A row that finds no room is refused; its bytes are gone, and so is what was counted for them.

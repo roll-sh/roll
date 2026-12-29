@@ -298,7 +298,8 @@ impl Typing<'_> {
                 let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
                 Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
-            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
+            // (Of a TEXT, and a variable's text is one, it stays the text that it is: `'10:00:00'` is 10.)
+            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && !e.ty.is_blob() && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
                 Arc::make_mut(&mut function.0).compares_numbers();
                 Ok(Expr { kind: ExprKind::Call { function, args }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
@@ -321,9 +322,10 @@ impl Typing<'_> {
 
     /// Whether a name is a built-in's, as a call may have it.
     pub fn is_builtin(name: &str) -> bool {
-        // Operators have names in the registry that no call can have.
+        // Operators have names in the registry that no call can have, and CAST and CASE have a grammar of their own: in quotes
+        // each is a stored function's name.
         let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg")
+        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg" | "cast" | "case")
     }
 
     /// A constant that is no date is like none here: where it is an error, [`Typing::literal`] said so.

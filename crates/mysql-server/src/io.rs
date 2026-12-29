@@ -366,8 +366,10 @@ impl Output {
             self.gone = true;
             return Err(crate::Gone);
         }
+        // What stays is what isn't counted: compressed, a buffer counts twice.
+        let stays = if self.compression.is_some() { LARGE / 2 } else { LARGE };
         for b in [&mut self.packets.out, &mut self.framed] {
-            if b.capacity() > LARGE {
+            if b.capacity() > stays {
                 *b = Vec::new();
             }
         }

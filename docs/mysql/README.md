@@ -173,7 +173,9 @@ time, as one statement: a megabyte of `(1,0,0,1,…)` takes a few megabytes of m
 values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred bytes for each value.
 
 **One large value** is in memory more than once on its way in: in the command, of which the statement's literal is a part,
-and in the row. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
+and as the value it becomes. It isn't copied again to be in its row: from 8 MB on the row goes to the node's disk from there,
+and its commit takes one packed value at a time to object storage. To change a row takes it as it was and as it is, so one
+of more than about 40 MB can be put in and not be changed any more. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
 (`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
@@ -314,9 +316,9 @@ in `tests/compat/pending.txt`.
   `ROLLBACK`, once the commit is stored. If the node is lost in those milliseconds, such a row never was: the client gets
   error 1053 or finds its connection gone, whichever way it ends the transaction. So what a transaction with a lock
   read is certain once its end is answered; a client that closes the connection instead is told nothing. Everybody else
-  reads only what is stored. A locking read outside a transaction is over only then too, but if its answer is longer
-  than 32 KB, its first rows are sent before. MySQL has its log on disk before it lets go of the locks
-  (`sync_binlog` and `innodb_flush_log_at_trx_commit` at 1).
+  reads only what is stored (but at `READ UNCOMMITTED`, which reads what nobody has committed). A locking read outside a
+  transaction is a transaction by itself: none of its rows is sent before. MySQL has its log on disk before it lets go of
+  the locks (`sync_binlog` and `innodb_flush_log_at_trx_commit` at 1).
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -400,15 +402,24 @@ one budget holds everything that clients make the node keep in memory:
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| A large value (from 256 KB) that is read | before it is read, until its row is counted |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
 | A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk; with 256 KB when a quarter of the database's part is left, and with 64 KB when nothing is |
 | Row locks | before each is given, for the whole database, 64 MB at most (1206) |
 | Temporary tables' definitions, warnings | after each statement |
 | What names stand for: views, those in them, and the columns of every table | while the statement is planned |
+| Definitions that were read (tables, views, routines), and what functions, procedures and triggers were compiled to | as long as they are kept, by what the allocator says they take. They are kept for the next use and go when anybody finds no room: first those not used for longest, never one in use. Before that nobody is refused or waits |
+| Compiling one | as a part of the statement that needs it. One statement compiles it, and the others that need it wait as long as that computes |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |
+
+Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
+block of its own, which is 8 MB. Whoever keeps rows for longer copies their short texts out of the blocks first
+(`Charge::keep`). A sort copies them only where it keeps few rows of a block (`exec/near.rs`), and counts the rest of the
+blocks it keeps. Until it has looked, the rows of the last 32 blocks aren't counted for them, 1 to 2 MB for each sort.
+`mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -450,6 +461,14 @@ counts for both, down to 32 MB, which any database has.
     connections that insert with a list of 20,000 numbers and a trigger of 80,000: half of the SELECTs with a list of 100 KB
     took no longer than 94 ms, but one of a hundred 2.2 s, and of the INSERTs of 4,000 rows about 3 of 100 were refused. Its small
     statements and other databases don't wait for that.
+  - **A crowd on a database that has just woken up:** many connections at one moment, whose trigger has a list of some 60,000 numbers or
+    more that nobody has compiled yet. One compiles it for all; then all of them are in the middle at once and keep the room from each
+    other. Those who find none hear 1041: that the database has too much in progress at once, mostly after 10 to 20 s; or, when
+    others hold much of the node, that the node is busy, and that within half a second. Measured with 40 connections that insert two
+    rows each, four times, on a node that is empty otherwise (29 December 2026): 126 of 160 were answered with 60,000 numbers and 64
+    of 160 with 100,000. When those who were refused asked again, all 34 were answered with 60,000 and 73 of 96 with 100,000. With
+    triggers of up to 20,000 numbers nobody was refused. Functions with such lists that call one another do the same: of 20
+    connections with ten in one another 15 were answered.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
@@ -493,7 +512,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
   `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
-  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each, and from a
+  megabyte on it leaves its thread to others first. (16 MB took `QUOTE` 0.3 s, `CONVERT` 0.5 s and `WEIGHT_STRING` 1 s on GitHub's
+  machines, 29 December 2026.) Meanwhile it keeps its place on the cores.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
@@ -512,6 +533,76 @@ the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half
 
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
+
+**Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
+processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
+(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+
+The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
+else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
+in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
+that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
+first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
+long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
+only statements.
+
+What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
+owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,
+writing it out and merging its tables.
+
+What a point read of one customer takes beside another's connections, with two processors for the node and two for the
+clients (`--example shares`, GitHub's arm64 runner, kernel 7.0, 28 December 2026; medians of three rounds of 8 s):
+
+| Beside | Half under, before | 99% under, before | Half under | 99% under |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 statements without an end | 2.2 s | 2.2 s | 0.4 ms | 5.6 ms |
+| 1,000 connections with statements of about 16 ms | 1.7 s | 1.9 s | 1.3 ms | 5.8 ms |
+| 1,000 connections with point reads | 9 ms | 71 ms | 0.7 ms | 2.0 ms |
+| 60 connections that ask for the 600 columns of a table (COM_FIELD_LIST), measured later | 36 ms | 54 ms | 2.3 ms | 4.6 ms |
+
+A new connection to the node that asks whether it is well had its answer in 3.5 to 6.4 ms (99%), and in 0.1 to 4 s before.
+The customer with the 1,000 point reads gets 10 to 16% fewer of them done while somebody else is there. Alone, a customer
+who fills the node gets fewer point reads done than without all this: on arm64 1.4 to 3.4% with 64 connections and 2.7 to
+3.6% with 1,000, on x86-64 1.0 and 1.4% (medians of 40 pairs of runs on five machines each, three measurements on arm64 and
+one on x86-64, most of them with working time counted too). A single client who asks one thing after another gets 1 to 2% fewer
+point reads and joins of 20 ms done, on arm64 and x86-64, and as many updates by key (29 December 2026; the places themselves are a
+bit less than half of that, the rest differs from build to build). Measurements of the same code differ by 1 to 2% on arm64. Of long
+statements it's about as many; four at once were 3 to 4% fewer in one measurement, whose runs differed by more than that. Of four
+customers' joins of 25 to 60 ms, on eight connections each, it's 9% fewer on arm64 and 3% on x86-64, and of their long calls of
+functions as many as before. One customer alone gets nearly twice as many of those done, which had half of the processors at most
+before. 99% of the calls take less than 0.5 s with eight at once and 2 s with thirty-two, where it was 2.4 to 7.7 s (two processors,
+29 December 2026, medians of eight runs).
+
+**Where a machine has far too much to do, answers take longer than without all this**: by a fifth on arm64 and a quarter on x86-64, for
+clients in long calls of functions with three such nodes on one machine of four processors (a debug build, 29 December 2026; half
+under 13.9 s where it was 11.6 on arm64, and 19 where it was 15.6 on x86-64). Nobody stands still there: while somebody waited, the
+next was let in after 3 s at most, when all places were in long calls.
+
+Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
+customer's join takes 1.09 and 1.12 times as long as its fair share of two processors would let it, beside six such customers
+and beside thirty (arm64; on x86-64 1.21 and 1.23 in one measurement and 1.61 and 1.76 in another, on other machines; medians of
+six and eight runs; the node held to two processors, as the fleet's nodes have, and its clients on two others).
+
+Whoever asks again after a short pause goes before others by what they were kept from, and no more: at most three of the longest
+pieces that somebody waited for lately, each counted as 150 ms at most. Who uses less than their share saves nothing up. The price
+is paid beside pieces near a second, which large sorts have and functions on many megabytes of text: there a customer with short pieces on one connection has about
+0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
+free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
+
+**What a node full of long calls gets done depends on the processor.** 24 connections of three customers in long calls of
+functions for 18 s, an ordinary client of a fourth beside them, two processors for the node: on arm64, which the fleet has, 14
+to 22% more calls than without places, and each is through sooner (99% within 1.7 to 1.9 s instead of 5 s). On x86-64 it was
+between 8% more and 2% fewer on an EPYC 9V74 and 9V45 and a Xeon 6975P, but 13% fewer on a Xeon 8370C and 24 to 27% fewer on an
+EPYC 7763, where the ordinary client got more done than before; without that client 15% fewer on a Xeon 8573C. Why isn't known:
+the processors are busy all the time, and on the EPYC 7763 one client alone is as quick in these calls as before. To be looked
+into before a node runs on x86-64 (29 December 2026).
+
+**Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
+customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
+the node. Where everybody only sleeps in their places, so that processors play no part, a statement has about 0.8 of its share
+with two, four and eight places.
 
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
@@ -784,12 +875,23 @@ value, and a document's text on its way to the client, one value at a time.
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
-another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
-processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
-waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
-takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+another one. After that it asks every few milliseconds whether it is somebody else's turn (`exec/turns.rs`, "Many at
+once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more
+begins again if it can, as one that finds no memory does, and waits for one of 16 places (64 on the node) without a thread;
+1041 if it can't, or after 30 s. A function on 1 to 16 MB of text takes milliseconds, and isn't worth an error: its statement
+begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
+databases' long calls. One more goes on without a turn. Whoever had a long call once
+takes such a place before functions are computed, and gives it back whenever it doesn't compute: while it waits for a lock,
+`SLEEP`, storage, memory or its client, and between two long calls. The next one goes to the owner who has the fewest, and
+of theirs to the database that has the fewest. A call of minutes keeps its place for as long, so the last 16 of the node's are
+for owners who have fewer than two, and a quarter of the threads for calls without one for those who have fewer than eight there.
+Who has had a place and waits for the next in vain goes on without one while there is much room for that, and waits on otherwise,
+rather than hear 1041 for having given it back, in the same place in the line; a transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
+their database waiting for 30 s, and those of four databases everybody's.) Beside 160 statements of one owner who only compute,
+another owner's with five calls of 60 ms takes 0.4 to 0.9 s on arm64 and 0.5 to 1.2 s on x86-64 (four processors, optimised,
+29 December 2026). One with three such calls beside eight owners with four databases each, 16 statements in every one: at most
+0.3 s on arm64 and 0.8 s on x86-64, where it takes 0.1 s alone, and in a debug build 3.9 and 6.3 s, where it takes up to 0.9 and 1 s
+(two processors for the node and its clients, sixteen runs on four machines of each kind; the fair share of nine owners there is four and a half times as long as alone). A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |
@@ -819,7 +921,9 @@ The engine's are in `mysql-engine/tests/`:
   writes (`ROLL_SEEDS=1..500` for more of them than the twelve a run has).
 - `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
 - `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
+- `kept.rs`: every way to keep rows, and that what is there of them is what is counted.
 - `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
+- `large_rows.rs`: rows of many megabytes, by every way a statement writes them, and what they take beside themselves.
 - `deep.rs`: everything that nests, as deep as it goes and beyond, in every statement that computes, keeps or explains it.
   The gate runs it and others a second time with `ROLL_STACK=tight`. Never give the tests larger stacks
   (`RUST_MIN_STACK`): that hides what they look for.

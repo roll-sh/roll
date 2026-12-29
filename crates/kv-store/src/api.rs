@@ -52,6 +52,9 @@ pub enum Error {
     /// happened.
     #[error("the database is closed here, and what was being committed may or may not be stored: {0}")]
     Gone(String),
+    /// What whoever counts what is read answered ([`TxOptions::reads`]): the statement is to be rolled back.
+    #[error(transparent)]
+    Reader(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Log(#[from] tenant_log::Error),
     #[error(transparent)]
@@ -66,7 +69,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct StoreOptions {
     /// Decoded blocks, indexes and filters in memory, for all databases together.
     pub cache_bytes: usize,
-    /// Pieces of objects on local disk, for all databases together. `None`: no disk cache.
+    /// Pieces of objects on local disk, for all databases together. `None`: no disk cache. What was read is written there
+    /// afterwards; when 16 MB wait for the disk, the next isn't.
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
@@ -151,11 +155,13 @@ pub struct TxOptions {
     pub tally: Arc<Tally>,
     /// Asked for the memory that its changes and locks take, instead of the database's part itself.
     pub grow: Option<crate::room::Grow>,
+    /// Asked before large values are read, for the memory they take until they are handed over.
+    pub reads: Option<crate::room::Reads>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None }
     }
 }
 
