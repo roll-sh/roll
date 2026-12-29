@@ -591,7 +591,9 @@ impl mysql_server::Catalog for OfOne {
 #[ignore = "a measurement"]
 async fn who_computes_long_calls_in_many_databases_leaves_turns_to_others() {
     let mut late = vec![];
-    for (customers, each) in [(1, 4), (1, 10), (4, 4), (8, 4)] {
+    // (Each by itself, or what the one before leaves behind is measured too: `ROLL_CASE=2`.)
+    let only: Option<usize> = std::env::var("ROLL_CASE").ok().map(|n| n.parse().unwrap());
+    for (_, (customers, each)) in [(1, 4), (1, 10), (4, 4), (8, 4)].into_iter().enumerate().filter(|(n, _)| only.is_none_or(|o| o == *n)) {
         let databases = customers * each;
         let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
         let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
@@ -639,4 +641,119 @@ async fn who_computes_long_calls_in_many_databases_leaves_turns_to_others() {
         serves.abort();
     }
     assert!(late.is_empty(), "(customers, databases of each, alone, beside): {late:?}");
+}
+
+/// One customer's statements in calls of minutes (`databases`, statements in each), after so many seconds: another customer's with three
+/// calls of a third of a second beside them, one that can begin again, one that can't, and one in a transaction with a lock.
+async fn beside_calls_of_minutes(databases: usize, each: usize, after: u64, sql: &str) -> Vec<(&'static str, Result<Vec<String>, String>, Duration, Duration)> {
+    let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+    let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
+    for n in 1..=databases + 1 {
+        store.create(&format!("mysql/my-{n}"), Duration::from_secs(3600)).await.unwrap();
+    }
+    let users = Users::default();
+    let engine = mysql(store, &users);
+    let memory = budget::Budget::new(budget::Share { node: 6 << 30, owner: 4 << 30, database: 1 << 30 });
+    let node = mysql_server::Node::new(Config { cores: budget::cores::Cores::new(4), memory, sleep_after: Duration::from_secs(600), ..quick() }, Arc::new(OfOne(users, databases)), engine);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(node.serve_listener(listener, None));
+    for n in 1..=databases + 1 {
+        let mut c = Client::connect(addr, &format!("app.my-{n}")).await;
+        for sql in ["CREATE DATABASE d", "CREATE TABLE d.s (n INT PRIMARY KEY, v INT)", "INSERT INTO d.s VALUES (1, 0), (2, 0), (3, 0)"] {
+            c.query(sql).await.unwrap();
+        }
+    }
+    let long = format!("LENGTH({}CONCAT(a.n, '\\''){})", "QUOTE(".repeat(19), ")".repeat(19));
+    let asks = [
+        ("can begin again", format!("SELECT COUNT(*) FROM d.s a WHERE {long} > 0")),
+        ("can't", format!("SELECT @x := a.n, IF(a.n = 1, 1, {long} > 0) FROM d.s a")),
+        ("changes, in a transaction with a lock", format!("UPDATE d.s a SET a.v = {long} > 0")),
+    ];
+    let mut other = Client::connect(addr, &format!("app.my-{}", databases + 1)).await;
+    let mut alone = vec![];
+    for (_, ask) in &asks {
+        let began = Instant::now();
+        other.query(ask).await.unwrap();
+        alone.push(began.elapsed());
+    }
+    other.query("UPDATE d.s SET v = 0").await.unwrap();
+    let mut many = vec![];
+    for k in 0..each * databases {
+        many.push(Client::connect(addr, &format!("app.my-{}", k % databases + 1)).await);
+    }
+    // One that has had a turn when they come.
+    let mut before = Client::connect(addr, &format!("app.my-{}", databases + 1)).await;
+    let calls = format!("SELECT COUNT(*) FROM d.s a JOIN d.s b JOIN d.s c WHERE {long} > 0");
+    let began = Instant::now();
+    before.query(&calls).await.unwrap();
+    let (alone_before, began) = (began.elapsed(), Instant::now());
+    let had = tokio::spawn(async move {
+        let answer = tokio::time::timeout(Duration::from_secs(150), PATIENCE.scope(Duration::from_secs(200), before.query(&calls))).await;
+        (answer.map_or_else(|_| Err("no answer".into()), |a| a.map_err(|e| format!("{e:?}"))), began.elapsed())
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for c in &mut many {
+        c.command(format!("\x03{sql}").as_bytes()).await;
+    }
+    tokio::time::sleep(Duration::from_secs(after)).await;
+    let mut out = vec![];
+    for ((what, ask), alone) in asks.iter().zip(alone) {
+        if what.starts_with("changes") {
+            other.query("BEGIN").await.unwrap();
+            other.query("UPDATE d.s SET v = 1 WHERE n = 1").await.unwrap();
+        }
+        let began = Instant::now();
+        let answer = match tokio::time::timeout(Duration::from_secs(100), PATIENCE.scope(Duration::from_secs(120), other.query(ask))).await {
+            Ok(answer) => answer.map_err(|e| format!("{e:?}")),
+            Err(_) => {
+                // (It isn't asked again while it computes.)
+                out.push((*what, Err("no answer".into()), alone, began.elapsed()));
+                break;
+            }
+        };
+        out.push((*what, answer, alone, began.elapsed()));
+    }
+    let (answer, took) = had.await.unwrap();
+    out.push(("had a turn before they came, with 27 calls", answer, alone_before, took));
+    out
+}
+
+/// A call that takes a fifth of a second for the first row, and minutes for others.
+fn minutes(first: usize) -> String {
+    let list = |v: u8| format!("CONCAT('[', REPEAT('[{v}],', IF(a.n = 1, {first}, 20000)), '[{v}]]')");
+    format!("JSON_OVERLAPS({}, {})", list(1), list(2))
+}
+
+fn told(case: &str, out: Vec<(&'static str, Result<Vec<String>, String>, Duration, Duration)>) {
+    let mut bad = vec![];
+    for (what, answer, alone, took) in out {
+        println!("MINUTES {case}, another's that {what}: {alone:.1?} alone, {took:.1?} beside them: {}", answer.as_ref().map_or_else(|e| e.clone(), |_| "ok".into()));
+        if answer.is_err() || took > alone * 8 + Duration::from_secs(3) {
+            bad.push(what);
+        }
+    }
+    assert!(bad.is_empty(), "{case}: {bad:?}");
+}
+
+/// A customer has all of the node's turns, in calls that don't end for minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn calls_of_minutes_leave_others_a_turn() {
+    told("80 in 5 databases", beside_calls_of_minutes(5, 16, 15, &format!("SELECT COUNT(*) FROM d.s a WHERE {}", minutes(1500))).await);
+}
+
+/// The same with more of them, who have waited for a turn in vain and hold the threads for calls without one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn calls_of_minutes_that_got_no_turn_leave_others_a_thread() {
+    told("256 in 8 databases", beside_calls_of_minutes(8, 32, 70, &format!("SELECT COUNT(*) FROM d.s a WHERE {}", minutes(1500))).await);
+}
+
+/// And with first calls that take minutes, of statements that can't begin again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn first_calls_of_minutes_leave_others_a_thread() {
+    // (The first row has shown something before the second one's call: it can't begin again.)
+    told("288 first calls in 3 databases", beside_calls_of_minutes(3, 96, 15, &format!("SELECT @x := a.n, {} FROM d.s a", minutes(10))).await);
 }
