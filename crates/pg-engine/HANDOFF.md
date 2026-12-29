@@ -49939,7 +49939,8 @@ function that 18.6 doesn't inline goes by the settings of its call: a plan with 
 are others at the Execute, with those bodies left to their call (`SessionState::bodies_when_called`).
 Where the catalog has changed since the Bind, by another session or the transaction itself, the plan stays as long as nothing it uses has (`plandeps::runs_as_bound`):
 a nearer table made meanwhile isn't found, as in 18.6; before, a bound INSERT wrote to it. Only the bodies of SQL functions that aren't inlined are read again, at
-their calls (`SessionState::bodies_anew`). The written table's
+their calls (`SessionState::bodies_anew`). A function another session has replaced is the new one as soon as the transaction has heard of it, by a lock
+(`TxnState::hears`, `ExecCtx::heard_function`), with the rights and settings 18.6 gives it (`ExecCtx::called_as`). The written table's
 CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
 A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
