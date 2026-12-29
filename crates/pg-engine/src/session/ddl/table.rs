@@ -10166,7 +10166,8 @@ impl Ddl<'_, '_> {
         let Some(k) = tables[ti].constraints.iter().position(|x| x.oid == con) else {
             return;
         };
-        let enforced = tables[ti].constraints[k].enforced;
+        // (One that isn't enforced has no triggers, but the oids for them: it can be enforced again, and what is made meanwhile
+        // would have them.)
         let ri_check = tables[ti].constraints[k].ri_check;
         // Derived constraints, in creation (oid) order, of this one transitively.
         let mut derived: Vec<u32> = Vec::new();
@@ -10179,10 +10180,7 @@ impl Ddl<'_, '_> {
         }
         derived.sort_unstable();
         let mut map: Vec<(u32, u32)> = Vec::new();
-        let new = if !enforced {
-            // (It has no triggers, nor oids for them: `alter_constraint` when it is enforced again.)
-            self.cat.alloc_oid()
-        } else if ri_check != 0 || !derived.is_empty() {
+        let new = if ri_check != 0 || !derived.is_empty() {
             self.cat.alloc_oids(3)
         } else {
             self.cat.alloc_oids(5)
@@ -10191,7 +10189,7 @@ impl Ddl<'_, '_> {
         for d in &derived {
             map.push((*d, self.cat.alloc_oids(3)));
         }
-        let new_check = if enforced && (ri_check != 0 || !derived.is_empty()) {
+        let new_check = if ri_check != 0 || !derived.is_empty() {
             self.cat.alloc_oids(2) - 1
         } else {
             0
@@ -10227,7 +10225,7 @@ impl Ddl<'_, '_> {
                 continue;
             };
             let o = c.oid;
-            let n = self.cat.alloc_oids(if enforced { 3 } else { 1 });
+            let n = self.cat.alloc_oids(3);
             c.ri_enabled.clear();
             c.ri_check = 0;
             c.oid = n;
@@ -12331,7 +12329,7 @@ impl Ddl<'_, '_> {
             self.cat.triggers.contains_key(o)
                 || crate::exec::trigger::ri_trigger(&self.cat, *o).is_some_and(|r| !family.contains(&r.constraint))
         };
-        oids.windows(2).any(|w| w[0] == w[1]) || oids.iter().any(anothers)
+        oids.windows(2).any(|w| w[0] == w[1]) || oids.last().is_some_and(|o| *o >= self.cat.next_oid) || oids.iter().any(anothers)
     }
 }
 
