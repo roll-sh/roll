@@ -405,9 +405,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn who_computes_without_an_end_leaves_turns_to_others() {
         let (cores, node) = (budget::cores::Cores::new(2), Arc::new(Turns::of_node()));
+        // (If nobody ever paused, nothing else would run here either: they stop by themselves.)
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn({
+            let over = over.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(10));
+                over.store(true, Relaxed);
+            }
+        });
         // Computes in pieces of 2 ms, and says how long it waited for a turn at most.
         let statement = |owner: &str, database: &Arc<Turns>, pieces: usize| {
-            let (killer, database, node) = (Killer::default(), database.clone(), node.clone());
+            let (killer, database, node, over) = (Killer::default(), database.clone(), node.clone(), over.clone());
             let runs = cores.runs(&budget::Who::new(owner, owner));
             killer.computes(runs.clone());
             killer.place().begin(false, &Default::default());
@@ -416,6 +425,9 @@ mod tests {
                 let mut longest = Duration::ZERO;
                 let work = Box::pin(async {
                     for _ in 0..pieces {
+                        if pieces == usize::MAX && over.load(Relaxed) {
+                            return;
+                        }
                         let began = Instant::now();
                         killer.place().take_turn(&database, &node, &killer).await.unwrap();
                         longest = longest.max(began.elapsed());
