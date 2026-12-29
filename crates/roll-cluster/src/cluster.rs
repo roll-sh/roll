@@ -157,6 +157,8 @@ fn bump(c: &AtomicU64, n: usize) {
 pub(crate) struct Faults {
     pub freeze: AtomicBool,
     pub fail_db: AtomicBool,
+    /// Each of its calls takes this long before it fails.
+    pub fail_after_ms: AtomicU64,
 }
 
 #[derive(Default)]
@@ -289,6 +291,7 @@ impl Inner {
     /// The backend, unless a test made it unreachable.
     fn backend(&self) -> Result<&dyn Backend> {
         if self.faults.fail_db.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(self.faults.fail_after_ms.load(Ordering::SeqCst)));
             return Err(Error::Fault("the cluster backend is unreachable from this node (test fault)"));
         }
         Ok(&*self.backend)
@@ -1427,6 +1430,13 @@ impl Cluster {
     #[doc(hidden)]
     pub fn fault_db(&self, on: bool) {
         self.inner.faults.fail_db.store(on, Ordering::SeqCst);
+    }
+
+    /// Test hook: every backend call of this node gets no answer, and fails after `wait`.
+    #[doc(hidden)]
+    pub fn fault_db_silent(&self, wait: Duration) {
+        self.inner.faults.fail_after_ms.store(wait.as_millis() as u64, Ordering::SeqCst);
+        self.fault_db(true);
     }
 
     /// Test hook: die without cleaning up (no `Lost`, no releases, the row stays), like a

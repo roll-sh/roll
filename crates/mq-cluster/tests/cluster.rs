@@ -756,6 +756,35 @@ fn a_drained_node_serves_its_clients_until_it_closes_them() {
     });
 }
 
+/// A node stops as fast when the leases' store has gone silent: nobody can say then where its queues
+/// are, and it doesn't ask that for one after the other.
+#[test]
+fn a_node_stops_while_the_lease_store_is_silent() {
+    let env = Env::memory();
+    let a = Node::start(&env, "a");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_a, ch) = channel(&a.url).await;
+        for i in 0..40 {
+            declare(&ch, &format!("q{i}")).await;
+        }
+        wait_until("a runs them all", Duration::from_secs(5), async || a.cluster.owned_count() == 40).await;
+        let wait = Duration::from_millis(300);
+        a.nodes.fault_db_silent(wait);
+        // As rolld does.
+        let (an, ac, ab) = (a.nodes.clone(), a.cluster.clone(), a.broker.clone());
+        let took = a.spawn(async move {
+            an.drain(Duration::from_secs(5)).await;
+            ac.leave().await;
+            let began = Instant::now();
+            ab.stop().await;
+            began.elapsed()
+        });
+        let took = took.await.unwrap();
+        assert!(took < wait * 10, "{took:?} for 40 queues");
+    });
+}
+
 /// Correctness never rests on the lease: an owner whose membership died but whose process keeps
 /// running (cut off, frozen) is fenced out of the log by the next owner, so it can't confirm a
 /// message the next owner doesn't have.
