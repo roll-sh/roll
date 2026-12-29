@@ -9,8 +9,9 @@
 //! be, and never one for each row.)
 
 use super::BATCH;
+use super::sort::aside;
 use super::work::{Charge, in_a_block};
-use mysql_types::{BLOCK, Error, Result, Row};
+use mysql_types::{BLOCK, Result, Row};
 
 /// Rows of so many blocks are gathered before they are looked at. So much isn't counted meanwhile.
 const BLOCKS: usize = 32;
@@ -54,8 +55,8 @@ impl Near {
     pub async fn look_again(&mut self, mut rows: Vec<Pair>, charge: &mut Charge) -> Result<Vec<Pair>> {
         let few = rows.len() <= 8 * BATCH;
         let look = move || (leave_few(&mut rows), rows);
-        // (Many of them hold up nobody.)
-        let (beside, rows) = if few { look() } else { tokio::task::spawn_blocking(look).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))? };
+        let killer = charge.budget.killer.clone();
+        let (beside, rows) = if few { look() } else { aside(&killer, look).await? };
         self.looked(rows.len(), beside, charge)?;
         Ok(rows)
     }

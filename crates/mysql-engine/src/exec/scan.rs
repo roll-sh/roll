@@ -256,7 +256,6 @@ impl ScanCursor {
         let mut bytes = 0;
         while out.len() < BATCH.min(self.enough) && bytes < super::BATCH_BYTES {
             let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
-            cx.killer.place().rest();
             let Some(entry) = cx.killer.guard(std::pin::pin!(c.next())).await?.map_err(from_store)? else {
                 self.open = None;
                 break;

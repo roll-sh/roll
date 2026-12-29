@@ -40,7 +40,7 @@ pub use git::{Kind, TreeEntry};
 pub use ids::{ChangesetId, Oid};
 pub use import::ImportReport;
 pub use meet::Meeting;
-pub use lander::{CommitFault, Conflict, ConflictKind, ConflictPath, Expect, LAND_LOG_RETENTION_MS, LandError, Landed, RefMoved};
+pub use lander::{Asker, CommitFault, Conflict, ConflictKind, ConflictPath, Expect, LAND_LOG_RETENTION_MS, LandError, Landed, RefMoved};
 pub use model::{Changeset, FileChange, Mode, Signature};
 pub use path::RepoPath;
 pub use read::{Added, LOG_SCAN, ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogPage, LogQuery, RefInfo, RepoStats};

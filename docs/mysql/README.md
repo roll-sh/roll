@@ -514,7 +514,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
   `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
-  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each, and from a
+  megabyte on it leaves its thread to others first. (16 MB took `QUOTE` 0.3 s, `CONVERT` 0.5 s and `WEIGHT_STRING` 1 s on GitHub's
+  machines, 29 December 2026.) Meanwhile it keeps its place on the cores.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
@@ -533,6 +535,76 @@ the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half
 
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
+
+**Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
+processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
+(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+
+The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
+else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
+in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
+that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
+first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
+long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
+only statements.
+
+What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
+owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,
+writing it out and merging its tables.
+
+What a point read of one customer takes beside another's connections, with two processors for the node and two for the
+clients (`--example shares`, GitHub's arm64 runner, kernel 7.0, 28 December 2026; medians of three rounds of 8 s):
+
+| Beside | Half under, before | 99% under, before | Half under | 99% under |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 statements without an end | 2.2 s | 2.2 s | 0.4 ms | 5.6 ms |
+| 1,000 connections with statements of about 16 ms | 1.7 s | 1.9 s | 1.3 ms | 5.8 ms |
+| 1,000 connections with point reads | 9 ms | 71 ms | 0.7 ms | 2.0 ms |
+| 60 connections that ask for the 600 columns of a table (COM_FIELD_LIST), measured later | 36 ms | 54 ms | 2.3 ms | 4.6 ms |
+
+A new connection to the node that asks whether it is well had its answer in 3.5 to 6.4 ms (99%), and in 0.1 to 4 s before.
+The customer with the 1,000 point reads gets 10 to 16% fewer of them done while somebody else is there. Alone, a customer
+who fills the node gets fewer point reads done than without all this: on arm64 1.4 to 3.4% with 64 connections and 2.7 to
+3.6% with 1,000, on x86-64 1.0 and 1.4% (medians of 40 pairs of runs on five machines each, three measurements on arm64 and
+one on x86-64, most of them with working time counted too). A single client who asks one thing after another gets 1 to 2% fewer
+point reads and joins of 20 ms done, on arm64 and x86-64, and as many updates by key (29 December 2026; the places themselves are a
+bit less than half of that, the rest differs from build to build). Measurements of the same code differ by 1 to 2% on arm64. Of long
+statements it's about as many; four at once were 3 to 4% fewer in one measurement, whose runs differed by more than that. Of four
+customers' joins of 25 to 60 ms, on eight connections each, it's 9% fewer on arm64 and 3% on x86-64, and of their long calls of
+functions as many as before. One customer alone gets nearly twice as many of those done, which had half of the processors at most
+before. 99% of the calls take less than 0.5 s with eight at once and 2 s with thirty-two, where it was 2.4 to 7.7 s (two processors,
+29 December 2026, medians of eight runs).
+
+**Where a machine has far too much to do, answers take longer than without all this**: by a fifth on arm64 and a quarter on x86-64, for
+clients in long calls of functions with three such nodes on one machine of four processors (a debug build, 29 December 2026; half
+under 13.9 s where it was 11.6 on arm64, and 19 where it was 15.6 on x86-64). Nobody stands still there: while somebody waited, the
+next was let in after 3 s at most, when all places were in long calls.
+
+Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
+customer's join takes 1.09 and 1.12 times as long as its fair share of two processors would let it, beside six such customers
+and beside thirty (arm64; on x86-64 1.21 and 1.23 in one measurement and 1.61 and 1.76 in another, on other machines; medians of
+six and eight runs; the node held to two processors, as the fleet's nodes have, and its clients on two others).
+
+Whoever asks again after a short pause goes before others by what they were kept from, and no more: at most three of the longest
+pieces that somebody waited for lately, each counted as 150 ms at most. Who uses less than their share saves nothing up. The price
+is paid beside pieces near a second, which large sorts have and functions on many megabytes of text: there a customer with short pieces on one connection has about
+0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
+free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
+
+**What a node full of long calls gets done depends on the processor.** 24 connections of three customers in long calls of
+functions for 18 s, an ordinary client of a fourth beside them, two processors for the node: on arm64, which the fleet has, 14
+to 22% more calls than without places, and each is through sooner (99% within 1.7 to 1.9 s instead of 5 s). On x86-64 it was
+between 8% more and 2% fewer on an EPYC 9V74 and 9V45 and a Xeon 6975P, but 13% fewer on a Xeon 8370C and 24 to 27% fewer on an
+EPYC 7763, where the ordinary client got more done than before; without that client 15% fewer on a Xeon 8573C. Why isn't known:
+the processors are busy all the time, and on the EPYC 7763 one client alone is as quick in these calls as before. To be looked
+into before a node runs on x86-64 (29 December 2026).
+
+**Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
+customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
+the node. Where everybody only sleeps in their places, so that processors play no part, a statement has about 0.8 of its share
+with two, four and eight places.
 
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
@@ -805,12 +877,23 @@ value, and a document's text on its way to the client, one value at a time.
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
-another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
-processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
-waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
-takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+another one. After that it asks every few milliseconds whether it is somebody else's turn (`exec/turns.rs`, "Many at
+once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more
+begins again if it can, as one that finds no memory does, and waits for one of 16 places (64 on the node) without a thread;
+1041 if it can't, or after 30 s. A function on 1 to 16 MB of text takes milliseconds, and isn't worth an error: its statement
+begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
+databases' long calls. One more goes on without a turn. Whoever had a long call once
+takes such a place before functions are computed, and gives it back whenever it doesn't compute: while it waits for a lock,
+`SLEEP`, storage, memory or its client, and between two long calls. The next one goes to the owner who has the fewest, and
+of theirs to the database that has the fewest. A call of minutes keeps its place for as long, so the last 16 of the node's are
+for owners who have fewer than two, and a quarter of the threads for calls without one for those who have fewer than eight there.
+Who has had a place and waits for the next in vain goes on without one while there is much room for that, and waits on otherwise,
+rather than hear 1041 for having given it back, in the same place in the line; a transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
+their database waiting for 30 s, and those of four databases everybody's.) Beside 160 statements of one owner who only compute,
+another owner's with five calls of 60 ms takes 0.4 to 0.9 s on arm64 and 0.5 to 1.2 s on x86-64 (four processors, optimised,
+29 December 2026). One with three such calls beside eight owners with four databases each, 16 statements in every one: at most
+0.3 s on arm64 and 0.8 s on x86-64, where it takes 0.1 s alone, and in a debug build 3.9 and 6.3 s, where it takes up to 0.9 and 1 s
+(two processors for the node and its clients, sixteen runs on four machines of each kind; the fair share of nine owners there is four and a half times as long as alone). A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |

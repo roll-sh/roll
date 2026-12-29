@@ -3,6 +3,7 @@
 use crate::peers::Connections;
 use crate::results::Results;
 use crate::socket::Link;
+use budget::cores::Runs;
 use futures::future::BoxFuture;
 use bytes::Bytes;
 use mysql_proto::Value;
@@ -84,6 +85,8 @@ pub struct Start<'a> {
     /// To its client: a statement that computes for long without a pause has to ask it ([`Link::has_closed`]), as
     /// nobody listens meanwhile. If it has closed that is the same as [`Session::interrupt`].
     pub link: &'a Link,
+    /// Its share of the node's cores: whatever its statements compute off their task takes a place there too.
+    pub runs: &'a Arc<Runs>,
     /// The collation's id the client starts with. Not when waking.
     pub charset: u16,
     /// The current database to start in. Not when waking.

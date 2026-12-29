@@ -60,6 +60,13 @@ pub struct AppsArgs {
     /// is held to it.
     #[arg(id = "apps_build_timeout", long = "apps-build-timeout", env = "ROLL_APPS_BUILD_TIMEOUT", default_value_t = 30)]
     pub build_timeout_min: u64,
+    /// What an account (a person, or an org) may use of roll apps a month, in US dollars at roll's
+    /// prices: past it its services stop until the month turns. roll's own have no limit. Unset: nobody has.
+    #[arg(id = "apps_account_usd", long = "apps-account-usd", env = "ROLL_APPS_ACCOUNT_USD")]
+    pub account_usd: Option<f64>,
+    /// The most vCPUs a service may ask for, its CPU times its instances. Unset: no limit.
+    #[arg(id = "apps_service_vcpus", long = "apps-service-vcpus", env = "ROLL_APPS_SERVICE_VCPUS")]
+    pub service_vcpus: Option<f64>,
     /// Custom domains' certificates (docs/apps/README.md, "Networking").
     #[arg(id = "apps_tls", long = "apps-tls", env = "ROLL_APPS_TLS", value_enum, default_value_t = AppsTls::None)]
     pub tls: AppsTls,
@@ -1737,6 +1744,10 @@ pub async fn start(
     // Local development only: notification targets on this machine or a private network.
     cfg.allow_private = std::env::var("ROLL_APPS_ALLOW_PRIVATE").is_ok_and(|v| v == "1" || v == "true");
     cfg.open = open;
+    for (name, v) in [("ROLL_APPS_ACCOUNT_USD", a.account_usd), ("ROLL_APPS_SERVICE_VCPUS", a.service_vcpus)] {
+        anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v > 0.0), "{name} is a number more than 0");
+    }
+    (cfg.account_usd, cfg.service_vcpus) = (a.account_usd, a.service_vcpus);
     // Built deployments each environment keeps to roll back to (older ones' images go).
     if let Some(n) = std::env::var("ROLL_APPS_KEEP_DEPLOYMENTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0) {
         cfg.keep_deployments = n;
@@ -1828,6 +1839,7 @@ pub async fn start(
     let fleet = apps_control::runtime::aws::FleetConfig::from_lookup(|k| std::env::var(k).ok(), home.join("apps").join("builds"))?;
     let (runtime, builder): (Arc<dyn apps_control::runtime::Runtime>, Arc<dyn apps_control::runtime::Builder>) = match fleet {
         Some(f) => {
+            cfg.regions.disks = false;
             info!(cluster = %f.cluster, project = %f.codebuild_project, "apps: instances run as Fargate tasks, builds in CodeBuild");
             (apps_control::runtime::fargate::Fargate::new(f.clone()).await?, apps_control::runtime::codebuild::CodeBuild::new(f).await?)
         }
@@ -1914,6 +1926,28 @@ pub async fn start(
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
     Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ssh_proxy_from, ports_host: a.ports_host.unwrap_or(a.listen.ip()), access: access_slot, previews: previews_slot })
+}
+
+/// Who pays for a project's services: who owns the project, but for roll's own accounts
+/// (docs/billing.md), which nothing limits.
+pub struct Payers {
+    pub workspace: Arc<roll_workspace::Workspace>,
+    pub orgs: Arc<crate::billing::Orgs>,
+}
+
+impl apps_control::integrations::Payers for Payers {
+    fn payer(&self, project: &str) -> Result<apps_control::integrations::Payer, String> {
+        use apps_control::integrations::Payer;
+        use roll_billing::Directory;
+        use roll_workspace::orgs::Namespace;
+        let account = match self.workspace.namespace(project) {
+            Ok(Namespace::Operator) => return Ok(Payer::Roll),
+            Ok(Namespace::Person(a) | Namespace::Org(a)) => a,
+            Err(roll_workspace::Error::NotFound(_)) => return Ok(Payer::Gone),
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(if self.orgs.internal(&account)?.is_some() { Payer::Roll } else { Payer::Account(account) })
+    }
 }
 
 impl AppsNode {

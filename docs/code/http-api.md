@@ -371,11 +371,11 @@ GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: 
      half of the larger, git log --follow's similarity: of 8 at most, the same name first, then extension, each 1 MB
      at most and not binary); an item where it had another name has path, and cursor_path is the name the next page
      goes on with (send it as path with the cursor). A page follows 4 renames with edits at most (its cursor goes on).
-     author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
+     author: the author's name or email holds it, or it's the handle (`@` or not) of the person who made it (Author, below); q: the message holds it (any case); since/until: authored at or
      after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
      history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
-      ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
+      ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: Author,
                 time, message /* first line */, before: id | null, before_path: string | null}]}
       first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
       the file was there or where the changeset moved it from (an exact rename: `before_path` is its name there); null where
@@ -408,8 +408,12 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 `x-roll-outside: true` header. A team's own branches and changes don't.
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
-                    author: {name, email, time}, message, files_changed}
-Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[],
+                    author: Author, message, files_changed}
+Author = {name, email, time, handle? /* the roll person whose address it is, where they have a hand in the repo: they can work in it, or
+          landed, opened or reviewed something there. Their account's address, their linked GitHub or Google account's, GitHub's private
+          one, or roll's `<handle>@users.roll.sh`. A commit says any address it likes: it's who it says it's by, never proof. In a log,
+          a changeset, a compare and a blame */}
+Changeset = ChangesetSummary & {committer: Author, files: FileDiff[],
             change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an

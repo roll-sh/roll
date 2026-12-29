@@ -9,7 +9,7 @@ import { BLOCK, useRowWindow } from "@/components/code/diff-window";
 import { findInText, matchFrom, type DiffQuery } from "@/lib/diff-search";
 import { codeApi, type Blame } from "@/lib/code-api";
 import { parseLines, type Lines } from "@/lib/line-spec";
-import { firstLine, shortId } from "@/lib/code-names";
+import { authorName, firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
 import { useCopy } from "../ui";
@@ -809,14 +809,14 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
         <span className="flex items-center gap-1">
           <Link
             href={changesetHref(repo, row.range.changeset)}
-            title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
+            title={`${firstLine(row.range.message) || "(no message)"}\n${authorName(row.range.author)} · ${shortId(row.range.changeset)}`}
             className="flex min-w-0 flex-1 items-center gap-2 text-subtle transition hover:text-fg"
           >
             <span className="text-muted">{shortId(row.range.changeset)}</span>
             {row.alone && firstLine(row.range.message) ? (
               <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{firstLine(row.range.message)}</span>
             ) : (
-              <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
+              <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{authorName(row.range.author)}</span>
             )}
             <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
           </Link>

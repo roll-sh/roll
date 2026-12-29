@@ -4,7 +4,7 @@ use crate::codec::{Large, Pieces, Value};
 use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::{Counted, Grow, Reads};
+use crate::room::{Counted, Ends, Grow, Reads, Wanted};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
@@ -14,7 +14,7 @@ use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -59,7 +59,7 @@ struct TxState {
 }
 
 pub(crate) struct TxInner {
-    db: Arc<DbInner>,
+    pub db: Arc<DbInner>,
     id: TxId,
     isolation: Isolation,
     lock_wait_ms: AtomicU64,
@@ -75,7 +75,11 @@ pub(crate) struct TxInner {
     used_ms: AtomicU64,
     tally: Arc<Tally>,
     grow: Option<Grow>,
+    ends: Option<Ends>,
+    wanted: Option<Wanted>,
     reads: OnceLock<Reads>,
+    /// It has locks or changes, or had its chance to wait before them.
+    writes_began: AtomicBool,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
@@ -151,7 +155,10 @@ impl TxInner {
             began: o.tally.used(),
             tally: o.tally,
             grow: o.grow,
+            ends: o.ends,
+            wanted: o.wanted,
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
+            writes_began: AtomicBool::new(false),
             db,
             counters: Mutex::default(),
         })
@@ -212,12 +219,42 @@ impl TxInner {
         matches!(self.isolation, Isolation::RepeatableRead | Isolation::Serializable)
     }
 
+    /// Before its first lock or change it waits while storage is behind. Later it doesn't: others may be waiting for it.
+    async fn begins_to_write(&self) -> Result<()> {
+        if self.writes_began.load(Relaxed) {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            r = self.db.room_to_begin() => r?,
+            why = self.ended() => return Err(Error::Statement(why)),
+        }
+        self.writes_began.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Whether somebody waits for a lock of its, or for something else that its session has.
+    pub fn holds_somebody_up(&self) -> bool {
+        self.db.locks.lock().is_wanted(self.id) || self.wanted.as_ref().is_some_and(|w| (w.0)())
+    }
+
+    /// Its statement is to end while it waits, and with what.
+    pub async fn ended(&self) -> Box<dyn std::error::Error + Send + Sync> {
+        match &self.ends {
+            Some(ends) => (ends.0)().await,
+            None => std::future::pending().await,
+        }
+    }
+
     async fn lock(&self, ask: Ask, on_locked: OnLocked) -> Result<Got> {
         self.lock_as_read(ask, on_locked, NEWEST).await
     }
 
     /// `read_at`: the last commit when the rows were read that `ask` relies on.
     async fn lock_as_read(&self, ask: Ask, on_locked: OnLocked, read_at: u64) -> Result<Got> {
+        if on_locked == OnLocked::Wait {
+            self.begins_to_write().await?;
+        }
         let mut spills = None;
         let answer = loop {
             {
@@ -255,12 +292,18 @@ impl TxInner {
         };
         let mut w = Waiting { tx: self, told: Some(told) };
         let wait = Duration::from_millis(self.lock_wait_ms.load(Relaxed));
-        let verdict = match tokio::time::timeout(wait, w.told.as_mut().expect("it was just put there")).await {
+        let heard = tokio::select! {
+            biased;
+            v = w.told.as_mut().expect("it was just put there") => Ok(v),
+            why = self.ended() => Err(Error::Statement(why)),
+            () = tokio::time::sleep(wait) => Err(Error::LockWaitTimeout),
+        };
+        let verdict = match heard {
             Ok(v) => {
                 w.told = None;
                 v.unwrap_or(Verdict::Gone)
             }
-            Err(_) => w.leave().ok_or(Error::LockWaitTimeout)?,
+            Err(why) => w.leave().ok_or(why)?,
         };
         self.told(verdict).await
     }
@@ -298,6 +341,8 @@ impl TxInner {
     async fn told(&self, v: Verdict) -> Result<Got> {
         match v {
             Verdict::Granted { new } => {
+                // (Also one that didn't wait for it, as SKIP LOCKED: from here on somebody may wait for this one.)
+                self.writes_began.store(true, Relaxed);
                 self.saw.fetch_max(self.db.committed(), AcqRel);
                 Ok(Got::Lock { new })
             }
@@ -352,7 +397,7 @@ impl TxInner {
     /// Room for what is about to be read, until whoever asked for it has it and counts it.
     fn room_to_read(&self, bytes: usize) -> Result<Option<Box<dyn Send + Sync>>> {
         match self.reads.get() {
-            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Reader),
+            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Statement),
             _ => Ok(None),
         }
     }
@@ -547,6 +592,11 @@ impl Tx {
         Self(tx)
     }
 
+    /// Whether another transaction waits for a lock of this one now.
+    pub fn is_wanted(&self) -> bool {
+        self.0.db.locks.lock().is_wanted(self.0.id)
+    }
+
     pub fn isolation(&self) -> Isolation {
         self.0.isolation
     }
@@ -690,15 +740,27 @@ impl Tx {
         let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Result<Option<Bytes>, Large>>>>::new();
         let mut keys = keys.iter();
         let mut out = Vec::with_capacity(keys.len());
-        let mut bytes = 0;
+        let (mut bytes, mut done) = (0, VecDeque::new());
         while bytes < most {
-            while rows.len() < 32 {
+            while done.is_empty() && rows.len() < 32 {
                 let Some(k) = keys.next() else { break };
                 rows.push_back(Box::pin(self.find_small(k)));
             }
-            let Some(r) = rows.next().await else { break };
+            let Some(r) = (match done.pop_front() {
+                Some(r) => Some(r),
+                None => rows.next().await,
+            }) else {
+                break;
+            };
             let row = match r? {
-                Err(l) => Some(self.0.large(&l).await?),
+                Err(l) => {
+                    // The reads that have begun come to their end first. This one may wait for memory, and others for a block that
+                    // one of those is fetching: also whoever has the memory.
+                    while let Some(r) = rows.next().await {
+                        done.push_back(r);
+                    }
+                    Some(self.0.large(&l).await?)
+                }
                 Ok(row) => row,
             };
             bytes += row.as_ref().map_or(0, Bytes::len);
@@ -833,6 +895,7 @@ impl Tx {
 
     pub async fn load_pieces(&self, key: Bytes, value: Option<Pieces>) -> Result<()> {
         let _call = self.0.call()?;
+        self.0.begins_to_write().await?;
         let value = match value {
             Some(v) => self.0.made(v).await?,
             None => Value::Delete,
@@ -884,6 +947,8 @@ impl Tx {
         let tx = self.0.clone();
         match self.commit_it().await {
             // That it failed, or that there was nothing to commit any more, is an answer too.
+            // (If what it saw is lost, `Gone` takes the error's place, which leaves open whether this commit is stored. It isn't:
+            // that is too careful then, and never wrong.)
             Err(e) if !matches!(e, Error::Gone(_)) => {
                 tx.end(Over::Finished);
                 tx.settle().await?;
@@ -903,7 +968,17 @@ impl Tx {
             tx.settle().await?;
             return Ok(db.visible());
         }
-        db.ready().await?;
+        let began = tokio::time::Instant::now();
+        tx.log_to_commit(began).await?;
+        // What goes into the log goes into memory too. (A large one is in tables from the start.)
+        let bytes = {
+            let st = tx.state.lock();
+            (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.bytes())
+        };
+        let room = match bytes {
+            Some(n) => Some(tx.room_to_commit(n, began).await?),
+            None => None,
+        };
         let mut counters = std::mem::take(&mut *tx.counters.lock());
         for i in (0..counters.len()).rev() {
             // Undone since, with its statement.
@@ -944,7 +1019,7 @@ impl Tx {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
             let body = commit.pieces()?;
-            db.append(&body, commit.rows, commit.drops, &counters)?
+            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"))?
         };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);

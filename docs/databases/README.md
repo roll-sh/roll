@@ -260,8 +260,9 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
   work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
   - **Places.** One that works a quarter of the time or more needs places, of which the node has as many as cores: one for
-    each of its statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then
-    by database, it gives one back.
+    each of its statements, at most all of them. When somebody waits who had less since anybody waits, first by owner for
+    their plan, then by database, it gives one back. The places are the same for both products: an owner's work in
+    roll mysql counts here, and the other way round.
   - **How.** With fewer places than statements, or beside others of whom that is true, it's bound to as many cores. With none
     it stands still (`SIGSTOP`) until its next turn. rolld signals it by a handle of the process (a pidfd), so no signal can
     reach another. Nothing of this asks the worker anything: it holds for one that a tenant's code is in too.
@@ -536,7 +537,7 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
 - **What the store takes of a node's memory is a sum of what it's given** (`StoreOptions`), however many databases
-  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes`,
+  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes` (below),
   and `work_bytes` for whatever writes tables. A flush takes what it writes of that, a merge or a large
   transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
   turn; commits go on meanwhile. One that takes over 5 seconds, because its uploads hang, steps aside for the next, and
@@ -544,6 +545,17 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and so do large values that are read: the statement is
   asked for the room before (`TxOptions::reads`), and the log has up to 64 MB on its way.
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
+- **A commit takes its room in memory before it is made** (`kv-store/src/unflushed.rs`), until its rows are in tables: of
+  the node's twice `memtables_bytes`, an owner may have an eighth. When storage is behind, a transaction waits up to 10
+  seconds before its first lock or change, and up to 30 at its commit, but no longer than 2 there when somebody waits for
+  one of its locks, a table it used or a GET_LOCK; for room in the log (64 MB on its way for all databases) up to 10. KILL
+  ends each of these waits. Then it is rolled back with error 1041, which says so: that is how it's meant when more is
+  committed at once than storage takes in that time. An owner whose tables storage doesn't take fills only their own part:
+  three of them leave half of the room for others' large commits, six none, and small commits still go on. What that
+  costs, on a node of 8 GB with the largest commits that stay in memory, 7.5 MB each and one after the other: an owner
+  alone there is about a quarter slower than without a bound, and 40 at once take about one and a half times as long while
+  three more hang. What a long reader keeps of rows that are written out isn't counted, nor are the 1,000 rows a
+  statement's plan looks at by itself.
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
   tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases

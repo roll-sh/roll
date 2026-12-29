@@ -60,7 +60,7 @@ impl Session {
         let engine = self.engine.clone();
         engine.catalog.sweep().await?;
         let change = engine.catalog.change()?;
-        t.id = change.new_table_id().await?;
+        t.id = change.new_table_id(&self.killer).await?;
         change.mark_temporary(t.id, true).await?;
         change.commit().await?;
         let t = Arc::new(t);

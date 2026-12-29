@@ -1,6 +1,7 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { template as templateOf, TEMPLATES, type Template } from "@/lib/templates";
+import { template as templateOf, type Template } from "@/lib/templates";
+import { useTemplates } from "@/lib/use-templates";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { Connecting, input, Panel, primary } from "../ui";
@@ -96,9 +97,10 @@ function Gallery() {
 
 /** The templates as cards linking to their deploy page. */
 function TemplateList() {
+  const templates = useTemplates();
   return (
     <div className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-      {TEMPLATES.map((t: Template) => (
+      {templates.map((t: Template) => (
         <Link
           key={t.id}
           to="/dashboard/deploy"

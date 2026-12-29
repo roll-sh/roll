@@ -1889,11 +1889,11 @@
     },
     "/v1/apps/regions": {
       "get": {
-        "description": "Answers `Region[]`, `{ id, name, default, available }`: where services may run (README \"Region\"). Today one row, this deployment's: `ROLL_APPS_REGION`, else the edge's region, else `local` named \"This server\".",
+        "description": "Answers `Region[]`, `{ id, name, default, available, disks }`: where services may run (`disks`: whether one may have a volume there; not on the fleet yet, and `run.volume` is a 400) (README \"Region\"). Today one row, this deployment's: `ROLL_APPS_REGION`, else the edge's region, else `local` named \"This server\".",
         "operationId": "getRegions",
         "responses": {
           "200": {
-            "description": "`Region[]`, `{ id, name, default, available }`: where services may run (README \"Region\"). Today one row, this deployment's: `ROLL_APPS_REGION`, else the edge's region, else `local` named \"This server\""
+            "description": "`Region[]`, `{ id, name, default, available, disks }`: where services may run (`disks`: whether one may have a volume there; not on the fleet yet, and `run.volume` is a 400) (README \"Region\"). Today one row, this deployment's: `ROLL_APPS_REGION`, else the edge's region, else `local` named \"This server\""
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

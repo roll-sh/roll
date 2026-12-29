@@ -534,6 +534,12 @@ pub struct AppsConfig {
     pub dns_apis: dns::DnsApis,
     /// Between two passes over spend limits (`spend`).
     pub spend_every: Duration,
+    /// What an account may use a month over all its projects, in US dollars at `prices`
+    /// (`ROLL_APPS_ACCOUNT_USD`; docs/apps/README.md, "An account's allowance"). None: no limit.
+    pub account_usd: Option<f64>,
+    /// The most vCPUs a service may ask for at once, its CPU times its instances
+    /// (`ROLL_APPS_SERVICE_VCPUS`): the fleet's capacity is everybody's. None: no limit.
+    pub service_vcpus: Option<f64>,
     /// A failed cron run's first retry waits this long, each next one twice as long (10 min at most).
     pub cron_retry_after: Duration,
     /// Where ECR's API is asked for a registry login's token, instead of each region's (tests'
@@ -593,6 +599,8 @@ impl AppsConfig {
             oncall_apis: OncallApis::default(),
             dns_apis: dns::DnsApis::default(),
             spend_every: Duration::from_secs(30),
+            account_usd: None,
+            service_vcpus: None,
             cron_retry_after: Duration::from_secs(30),
             ecr_endpoint: None,
             keep_deployments: 10,
@@ -665,6 +673,9 @@ pub struct Apps {
     job_slots: Arc<tokio::sync::Semaphore>,
     /// Services whose project reached its spend limit this month (`spend`), as last read.
     capped: Mutex<std::collections::HashSet<String>>,
+    /// Those of them whose account used its allowance (`AppsConfig::account_usd`).
+    over_allowance: Mutex<std::collections::HashSet<String>>,
+    payers: std::sync::OnceLock<Arc<dyn integrations::Payers>>,
     /// Held while the capped services are read and applied ([`Apps::refresh_capped`]).
     capped_refresh: tokio::sync::Mutex<()>,
     /// roll previews' notes for a preview's feedback button ([`Apps::set_feedback_notes`]).
@@ -1297,6 +1308,8 @@ impl Apps {
             preview_hosts_seen: Mutex::default(),
             job_slots: Arc::new(tokio::sync::Semaphore::new(jobs::MAX_CONTAINERS)),
             capped: Mutex::new(Default::default()),
+            over_allowance: Mutex::new(Default::default()),
+            payers: std::sync::OnceLock::new(),
             capped_refresh: tokio::sync::Mutex::new(()),
             notes: std::sync::OnceLock::new(),
             request_log: Default::default(),
@@ -1511,7 +1524,7 @@ impl Apps {
         if let Some(t) = template {
             t.check_run(&name, &run)?;
         }
-        self.cfg.regions.check(&run)?;
+        self.cfg.check_run(&run)?;
         self.check_release_after(&project, None, &name, &run).await?;
         // Production's variables, set before its first deploy (an app that needs DATABASE_URL
         // shouldn't crash-loop first): checked now, before anything is made.
@@ -1593,6 +1606,7 @@ impl Apps {
         if self.db(move |s| s.project_capped(&p, month)).await? {
             return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to add services".into()));
         }
+        self.refuse_over_allowance(&project).await?;
         let this = self.clone();
         let pname = {
             let p = project.clone();
@@ -2334,8 +2348,8 @@ impl Apps {
         if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             t.check_run(&row.name, &row.run)?;
         }
-        if o.get("run").is_some_and(|r| r.get("region").is_some()) {
-            self.cfg.regions.check(&row.run)?;
+        if o.get("run").is_some_and(|r| ["region", "cpu", "max_instances", "sidecars", "volume"].iter().any(|k| r.get(*k).is_some())) {
+            self.cfg.check_run(&row.run)?;
         }
         if o.get("run").is_some_and(|r| r.get("release_after").is_some()) || o.get("name").is_some() {
             self.check_release_after(&row.project, Some(id), &row.name, &row.run).await?;
@@ -3964,11 +3978,14 @@ impl Apps {
                         row.run.insert(k.clone(), v.clone());
                     }
                 }
-                svc.for_env(&row).map_err(|e| Error::BadRequest(e.to_string().replace("no longer fit", "don't fit")))?;
+                let fits = svc.for_env(&row).map_err(|e| Error::BadRequest(e.to_string().replace("no longer fit", "don't fit")))?;
+                if p.contains_key("cpu") || p.contains_key("max_instances") {
+                    self.cfg.check_run(&fits.run)?;
+                }
             }
             if p.get("region").is_some_and(|r| !r.is_null()) {
                 let run = Run::default().merged(Some(&json!({ "region": p["region"] })))?;
-                self.cfg.regions.check(&run)?;
+                self.cfg.check_run(&run)?;
             }
         }
         for k in ["feedback", "follow_tag", "wait_for_ci", "redeploy_on_secrets", "traces", "vitals", "csp_reports", "report", "badge"] {
@@ -7686,6 +7703,11 @@ impl Apps {
     /// roll previews' snapshots from a team's tests (`POST /__roll/snapshot`). Set once.
     pub fn set_preview_snapshots(&self, s: Arc<dyn integrations::PreviewSnapshots>) {
         let _ = self.preview_snapshots.set(s);
+    }
+
+    /// Who pays for a project's services (`AppsConfig::account_usd`). Set once.
+    pub fn set_payers(&self, p: Arc<dyn integrations::Payers>) {
+        let _ = self.payers.set(p);
     }
 
     /// What writes a customer's DNS records with their token (`…/domains/{host}/configure`). Set once.

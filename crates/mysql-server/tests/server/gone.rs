@@ -156,6 +156,7 @@ async fn all(texts: &[(&str, &str)]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_that_computes_ends_with_its_client() {
+    let _alone = ALONE.lock().await;
     let late = all(&COMPUTE).await;
     assert!(late.is_empty(), "{late:#?}");
 }
@@ -172,6 +173,22 @@ async fn a_statement_in_long_calls_ends_with_its_client() {
     let changes = format!("UPDATE d.t SET v = ({}) WHERE id >= 1", long_calls("d.s WHERE n > t.id"));
     let late = all(&[("SELECT of long calls", &long_calls("d.s")), ("UPDATE of long calls", &changes)]).await;
     assert!(late.is_empty(), "{late:#?}");
+}
+
+/// And one that waits for a row somebody has locked, to write there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_that_waits_to_write_ends_with_its_client() {
+    let node = alone(None).await;
+    prepared(&node).await;
+    let mut has = Client::connect(node.addr, "app.my-1").await;
+    has.query("BEGIN").await.unwrap();
+    has.query("SELECT v FROM d.t WHERE id = 2 FOR UPDATE").await.unwrap();
+    for way in [Way::Close, Way::Reset, Way::Half] {
+        let c = Client::connect(node.addr, "app.my-1").await;
+        let (after, _) = goes(&node, c, |io| io, "INSERT INTO d.t VALUES (9, 0), (2, 0)", way, Duration::from_secs(5)).await;
+        assert!(after.iter().all(|a| a.is_some_and(|a| a < Duration::from_secs(2))), "{way:?}: {after:?}");
+        assert_eq!(Client::connect(node.addr, "app.my-1").await.query("SELECT COUNT(*) FROM d.t WHERE id = 9").await.unwrap(), ["0"]);
+    }
 }
 
 /// What such a client had committed stays, and the rest is undone.
@@ -219,7 +236,8 @@ async fn who_waits_for_long_calls_or_sends_ahead_isnt_taken_for_gone() {
         let (mut raw, mut seen) = (Vec::new(), 0);
         // Two results of a column's count, its definition, a row and the end.
         while seen < 8 {
-            let n = tokio::time::timeout(Duration::from_secs(20), tokio::io::AsyncReadExt::read_buf(&mut r, &mut raw)).await.expect("an answer in time").unwrap();
+            // (Its calls alone take a debug build 12 to 15 s on a slow machine.)
+            let n = tokio::time::timeout(Duration::from_secs(60), tokio::io::AsyncReadExt::read_buf(&mut r, &mut raw)).await.expect("an answer in time").unwrap();
             assert!(n > 0, "it was taken for gone after {seen} packets");
             let (mut at, mut all) = (0, 0);
             while raw.len() >= at + 4 && raw.len() >= at + 4 + u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], 0]) as usize {

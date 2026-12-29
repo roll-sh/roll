@@ -4,7 +4,6 @@
 use crate::engine::{self, Database, Field, Interrupt, Sent, Settings, SqlError, Start};
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
-use crate::socket::Link;
 use futures::future::BoxFuture;
 use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Directory, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status, Sure};
 use mysql_proto::response::{self, Column as WireColumn};
@@ -140,7 +139,7 @@ impl Database for Served {
             },
             attributes: start.attributes.to_vec(),
         };
-        Ok(Session::of(self.0.connect(login).await?, start.link))
+        Ok(Session::of(self.0.connect(login).await?, &start))
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Session, SqlError> {
@@ -149,7 +148,7 @@ impl Database for Served {
             tracing::error!(error = %e, "mysql: a sleeping session can't be read");
             internal("the session couldn't be woken")
         })?;
-        Ok(Session::of(self.0.wake(asleep, access(&start)).await?, start.link))
+        Ok(Session::of(self.0.wake(asleep, access(&start)).await?, &start))
     }
 
     async fn close(&self) -> anyhow::Result<()> {
@@ -168,9 +167,10 @@ fn internal(what: &str) -> SqlError {
 pub struct Session(mysql_engine::Session);
 
 impl Session {
-    fn of(session: mysql_engine::Session, link: &Link) -> Session {
-        let link = link.clone();
+    fn of(session: mysql_engine::Session, start: &Start<'_>) -> Session {
+        let link = start.link.clone();
         session.killer().ask(move || link.has_closed());
+        session.killer().computes(start.runs.clone());
         Session(session)
     }
 

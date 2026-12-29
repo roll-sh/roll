@@ -1,5 +1,6 @@
 //! ORDER BY: in memory, or as sorted runs on disk that are merged.
 
+use crate::api::Killer;
 use super::BATCH;
 use super::near::Near;
 use super::spill::{Run, RunReader, Writer, failed};
@@ -22,17 +23,30 @@ pub fn compare(a: &[Value], b: &[Value], by: &[Order]) -> Ordering {
 }
 
 /// Many are sorted where they hold up nobody.
-async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], compare: fn(&T, &T, &[Order]) -> Ordering) -> Result<Vec<T>> {
+async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], killer: &Killer, compare: fn(&T, &T, &[Order]) -> Ordering) -> Result<Vec<T>> {
     if rows.len() <= 8 * BATCH {
         rows.sort_by(|a, b| compare(a, b, by));
         return Ok(rows);
     }
     let by = by.to_vec();
-    let sort = move || {
+    aside(killer, move || {
         rows.sort_by(|a, b| compare(a, b, &by));
         rows
+    }).await
+}
+
+/// `work` that takes long, where it holds up nobody.
+pub(super) async fn aside<T: Send + 'static>(killer: &Killer, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    // (It computes there as well as here.)
+    let place = match killer.runs() {
+        Some(runs) => Some(killer.guard(std::pin::pin!(runs.beside())).await?),
+        None => None,
     };
-    tokio::task::spawn_blocking(sort).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
+    let work = move || {
+        let _place = place;
+        work()
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
 }
 
 pub struct Sorter {
@@ -95,7 +109,7 @@ impl Sorter {
         if all {
             self.near.look(&mut self.rows, &mut self.charge)?;
         }
-        self.rows = sorted(std::mem::take(&mut self.rows), by, |(a, _), (b, _), by| compare(a, b, by)).await?;
+        self.rows = sorted(std::mem::take(&mut self.rows), by, &self.charge.budget.killer, |(a, _), (b, _), by| compare(a, b, by)).await?;
         let over = self.rows.len().min(self.keep);
         for (k, r) in self.rows.drain(over..) {
             self.charge.give(in_blocks(&k) + in_blocks(&r));

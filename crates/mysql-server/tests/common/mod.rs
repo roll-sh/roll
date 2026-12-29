@@ -455,6 +455,47 @@ pub struct Server {
     pub addr: SocketAddr,
 }
 
+/// `my-1` is one customer's, `my-2` another's, and so on.
+/// Whose a database is.
+type Owner = fn(&str) -> String;
+
+struct Two(Users, Owner);
+
+impl Catalog for Two {
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
+        self.0.lookup(db, user)
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        Box::pin(async move { Some(budget::Who::new(&(self.1)(db), db)) })
+    }
+}
+
+/// A node with the real engine and the databases of two customers.
+pub async fn two(cfg: Config) -> SocketAddr {
+    several(cfg, 2).await
+}
+
+pub async fn several(cfg: Config, customers: usize) -> SocketAddr {
+    databases_of(cfg, customers, |db| format!("owner of {db}")).await
+}
+
+/// So many databases, whose owners `owner` says.
+pub async fn databases_of(cfg: Config, databases: usize, owner: Owner) -> SocketAddr {
+    let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+    let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
+    for n in 1..=databases {
+        store.create(&format!("mysql/my-{n}"), Duration::from_secs(3600)).await.unwrap();
+    }
+    let users = Users::default();
+    let engine = mysql(store, &users);
+    let node = Node::new(cfg, Arc::new(Two(users, owner)), engine);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(node.serve_listener(listener, None));
+    addr
+}
+
 /// So many bytes, for whoever comes first.
 pub fn bytes(n: usize) -> budget::Share {
     budget::Share { node: n, owner: n, database: n }
@@ -513,6 +554,13 @@ pub async fn with_tls<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(i
     assert_eq!((c.recv().await.unwrap(), c.recv().await.unwrap()[0]), (vec![1, 3], 0));
     c
 }
+
+tokio::task_local! {
+    /// So long this task's clients wait for a packet, if it isn't [`IN_TIME`].
+    pub static PATIENCE: Duration;
+}
+/// (Only so that no test waits for ever: among eighty that compute the last one has its answer after 20 s in a debug build.)
+const IN_TIME: Duration = Duration::from_secs(60);
 
 /// A client by hand.
 pub struct Client<S = TcpStream> {
@@ -609,8 +657,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
             self.io.read_exact(&mut p).await.ok()?;
             Some(p)
         };
-        // (Only so that no test waits for ever: among eighty that compute the last one has its answer after 20 s in a debug build.)
-        tokio::time::timeout(Duration::from_secs(60), read).await.expect("an answer in time")
+        tokio::time::timeout(PATIENCE.try_with(|p| *p).unwrap_or(IN_TIME), read).await.expect("an answer in time")
     }
 
     pub async fn command(&mut self, payload: &[u8]) {

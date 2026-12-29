@@ -257,6 +257,7 @@ async fn aws(State(f): State<Fake>, method: Method, uri: axum::http::Uri, header
             Some(r) => ok(json!({ "repository": r })),
             None => err("RepositoryNotFoundException", "none"),
         },
+        "PutLifecyclePolicy" => ok(json!({ "repositoryName": s("repositoryName"), "lifecyclePolicyText": s("lifecyclePolicyText") })),
         "BatchDeleteImage" => ok(json!({ "imageIds": req["imageIds"], "failures": [] })),
         // Secrets Manager
         "CreateSecret" => {
@@ -554,6 +555,7 @@ async fn world() -> World {
         log_group: "/roll-cloud/apps".into(),
         arch: "ARM64".into(),
         codebuild_project: "roll-cloud-apps".into(),
+        push_role: "arn:aws:iam::1:role/apps-push".into(),
         ecr_repo: "apps".into(),
         bucket: BUCKET.into(),
         prefix: "apps/".into(),
@@ -671,7 +673,7 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     let (_, log) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{}/logs", d["id"].as_str().unwrap()), None).await;
     assert!(log.to_string().contains("pushing layers done"), "the build's CloudWatch log is in the deploy's: {log}");
 
-    // One task definition for the image; health-checked as a task, then back to zero.
+    // One task definition for the image; the task it was health-checked as serves.
     let defs = w.fake.calls("RegisterTaskDefinition");
     assert_eq!(defs.len(), 1, "{defs:?}");
     let def = &defs[0];
@@ -683,18 +685,17 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     let guard = &def["containerDefinitions"][1];
     assert_eq!(guard["name"], "guard", "{def}");
     let cmd: Vec<&str> = guard["command"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    assert_eq!(&cmd[..5], ["proxy", "--listen", "9970", "--to", "8080"], "{def}");
+    assert_eq!(&cmd[..6], ["roll-fetch", "proxy", "--listen", "9970", "--to", "8080"], "{def}");
     assert!(def["containerDefinitions"][0].get("portMappings").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "the app's own port isn't exposed: {def}");
     let base = format!("/v1/apps/services/{id}/environments/production");
     let (_, env) = call(&w.api, "GET", &base, None).await;
-    assert_eq!(env["state"], "stopped", "{env}");
-    // The health-checked task stops right after the switch (the deploy reads as done first).
-    for _ in 0..200 {
-        if !w.fake.calls("StopTask").is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Whoever opens it right after the deploy waits for no second task; unused, it sleeps.
+    assert_eq!(env["state"], "running", "{env}");
+    assert_eq!((w.fake.calls("RunTask").len(), w.fake.calls("StopTask").len()), (1, 0));
+    let live = w.apps.live(&id, "production");
+    live.backdate(Duration::from_secs(601));
+    live.tick().await;
+    assert_eq!(live.state(), InstanceState::Stopped);
     assert_eq!((w.fake.calls("RunTask").len(), w.fake.calls("StopTask").len()), (1, 1));
 
     // A request wakes it: a new task, its variables from the environment file.
@@ -714,7 +715,6 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     assert_eq!(w.fake.keys("apps/env/"), Vec::<String>::new(), "environment files go once the task runs");
 
     // Running, it's metered by its size (Fargate can't say what it uses, and bills by size).
-    let live = w.apps.live(&id, "production");
     live.tick().await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     live.tick().await;
@@ -735,12 +735,27 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     let d = upload(&w, &broken, &[("index.html", "<h1>hi</h1>"), ("FAIL_BUILD", "")]).await;
     assert_eq!(d["status"], "failed", "{d}");
     let error = d["error"].as_str().unwrap_or_default();
-    assert!(error.contains("the build failed") && error.contains("FAILED in BUILD") && error.contains("exit status 1"), "{d}");
+    assert!(error.contains("the build failed") && error.contains("FAILED in BUILD") && error.contains("exit status 1") && !error.contains("docker buildx"), "{d}");
     let (_, log) = call(&w.api, "GET", &format!("/v1/apps/services/{broken}/environments/production/deploys/{}/logs", d["id"].as_str().unwrap()), None).await;
     assert!(log.to_string().contains("did not complete successfully"), "{log}");
     assert_eq!((w.fake.calls("RunTask").len(), w.fake.calls("RegisterTaskDefinition").len()), (runs, defs));
     assert!(w.fake.aws.lock().secrets.is_empty());
     assert_eq!(w.fake.keys("apps/"), kept);
+}
+
+/// The registry roll keeps every service's images in is never a tenant's to name, by a tag or by
+/// a digest (which nothing has to look up): the task's role would pull another tenant's image.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_in_rolls_own_registry_is_refused() {
+    let w = world().await;
+    for (name, image) in [("tag", format!("{ECR}/apps/other:1")), ("digest", format!("{ECR}/apps/other@{DIGEST}")), ("alias", format!("1.dkr-ecr.us-east-1.on.aws/apps/other@{DIGEST}"))] {
+        let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "image", "image": image}, "run": {"port": 8080} }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{svc}");
+        let d = settled(&w, svc["id"].as_str().unwrap(), svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+        assert_eq!(d["status"], "failed", "{d}");
+        assert!(d["error"].as_str().unwrap_or_default().contains("isn't a registry roll pulls from"), "{d}");
+    }
+    assert!(w.fake.calls("RegisterTaskDefinition").is_empty() && w.fake.calls("RunTask").is_empty());
 }
 
 /// An image from a private registry: its digest read with the login, and the task pulling with

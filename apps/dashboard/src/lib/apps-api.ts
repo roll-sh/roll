@@ -104,6 +104,8 @@ export interface Region {
   name: string;
   default: boolean;
   available: boolean;
+  /** An app may have a disk there. */
+  disks: boolean;
   /** As {@link Service}'s, for a project that has no app yet to say it. */
   link_access?: LinkKind[];
 }
@@ -2369,6 +2371,8 @@ export interface SpendLimits {
   month_usd: number;
   /** Past `hard_usd` this month: its services are stopped, nothing wakes or deploys. */
   capped: boolean;
+  /** What the project's account may use over all its projects this month; null: as much as it likes. */
+  account: { limit_usd: number; month_usd: number; capped: boolean } | null;
 }
 
 export interface NotifyDelivery {

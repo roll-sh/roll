@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "@/components/link";
 import { changesetHref } from "@/components/repo/paths";
 import type { Compare } from "@/lib/code-api";
-import { shortId } from "@/lib/code-names";
+import { authorName, shortId } from "@/lib/code-names";
 import { ago } from "../ui";
 
 /** A pull request's commits one by one (GitHub's Commits tab): oldest first, each one's subject,
@@ -37,7 +37,7 @@ export function ChangeCommits({ repo, diff }: { repo: string; diff: Compare }) {
                 <Link href={changesetHref(repo, cs.id)} className="group flex min-w-0 items-center gap-3 px-4 py-2 text-[13px]">
                   <span className="min-w-0 flex-1 truncate group-hover:underline">{subject}</span>
                   <span className="hidden shrink-0 text-[12px] text-subtle sm:inline">
-                    {cs.author.name} · {ago(cs.author.time)}
+                    {authorName(cs.author)} · {ago(cs.author.time)}
                   </span>
                   <span className="shrink-0 font-mono text-[12px] text-subtle">{cs.git_commit ? cs.git_commit.slice(0, 7) : shortId(cs.id)}</span>
                 </Link>

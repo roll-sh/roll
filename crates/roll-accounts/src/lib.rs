@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS identities (
     PRIMARY KEY (provider, subject)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS identities_user ON identities (user_id);
+CREATE INDEX IF NOT EXISTS identities_email ON identities (email);
 CREATE UNIQUE INDEX IF NOT EXISTS users_code_owner ON users (code_owner_id);
 CREATE TABLE IF NOT EXISTS invites (
     id TEXT PRIMARY KEY,
@@ -1047,6 +1048,80 @@ impl Accounts {
         Ok(self.db.read(|c| c.query_row("SELECT id FROM users WHERE code_owner_id = ?", [owner_id], |r| r.get::<_, String>(0)).optional())?)
     }
 
+    /// The roll code owner of the enabled account each of `emails` belongs to, by the address as it
+    /// was asked: the account's own, its linked GitHub or Google account's (verified there), or
+    /// GitHub's private one (`<id>+<login>@users.noreply.github.com`, by the id: a login can go to
+    /// someone else). None where two accounts have it only through a link. It says whose an
+    /// address in a commit is, which anyone can write there: never for access.
+    pub fn code_owners_by_email(&self, emails: &[String]) -> Result<std::collections::HashMap<String, String>> {
+        use std::collections::HashMap;
+        let kept: Vec<(&String, String)> = emails.iter().filter_map(|e| Some((e, normalize_email(e).ok().filter(|k| k.is_ascii())?))).collect();
+        let mut out = HashMap::new();
+        for some in kept.chunks(500) {
+            let ids: Vec<(&str, &str)> = some.iter().filter_map(|(_, k)| Some((github_id_of(k)?, k.as_str()))).collect();
+            let addresses: Vec<&str> = some.iter().map(|(_, k)| k.as_str()).collect();
+            let marks = |n: usize| vec!["?"; n].join(", ");
+            let pair = |r: &code_sql::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            let (own, linked, github) = self.db.read(|c| {
+                let own = c.query(&format!("SELECT email, code_owner_id FROM users WHERE disabled = 0 AND code_owner_id IS NOT NULL AND email IN ({})", marks(addresses.len())), &addresses, pair)?;
+                let linked = c.query(
+                    &format!(
+                        "SELECT i.email, u.code_owner_id FROM identities i JOIN users u ON u.id = i.user_id \
+                         WHERE i.provider IN ('github', 'google') AND u.disabled = 0 AND u.code_owner_id IS NOT NULL AND i.email IN ({})",
+                        marks(addresses.len())
+                    ),
+                    &addresses,
+                    pair,
+                )?;
+                let github = match ids.is_empty() {
+                    true => Vec::new(),
+                    false => c.query(
+                        &format!(
+                            "SELECT i.subject, u.code_owner_id FROM identities i JOIN users u ON u.id = i.user_id \
+                             WHERE i.provider = 'github' AND u.disabled = 0 AND u.code_owner_id IS NOT NULL AND i.subject IN ({})",
+                            marks(ids.len())
+                        ),
+                        ids.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                        pair,
+                    )?,
+                };
+                Ok::<_, code_sql::Error>((own, linked, github))
+            })?;
+            let mut owners: HashMap<String, Option<String>> = HashMap::new();
+            for (email, owner) in linked {
+                owners.entry(email).and_modify(|o| if o.as_ref() != Some(&owner) { *o = None }).or_insert(Some(owner.clone()));
+            }
+            owners.extend(own.into_iter().map(|(email, owner)| (email, Some(owner))));
+            let github: HashMap<String, String> = github.into_iter().collect();
+            owners.extend(ids.iter().filter_map(|(id, k)| Some((k.to_string(), Some(github.get(*id)?.clone())))));
+            out.extend(some.iter().filter_map(|(asked, k)| Some((asked.to_string(), owners.get(k)?.clone()?))));
+        }
+        Ok(out)
+    }
+
+    /// The addresses [`Accounts::code_owners_by_email`] knows the account behind roll code owner
+    /// `owner_id` by.
+    pub fn emails_of_code_owner(&self, owner_id: &str) -> Result<Vec<String>> {
+        let Some(user) = self.user_of_code_owner(owner_id)? else { return Ok(Vec::new()) };
+        let (own, linked) = self.db.read(|c| {
+            let own = c.query("SELECT email FROM users WHERE id = ?", [user.as_str()], |r| r.get::<_, String>(0))?;
+            let linked = c.query("SELECT provider, subject, login, email FROM identities WHERE provider IN ('github', 'google') AND user_id = ?", [user.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            })?;
+            Ok::<_, code_sql::Error>((own, linked))
+        })?;
+        let mut all = own;
+        for (provider, subject, login, email) in linked {
+            all.push(email);
+            if provider == "github" {
+                all.push(format!("{subject}+{login}{GITHUB_PRIVATE}"));
+            }
+        }
+        let theirs = self.code_owners_by_email(&all)?;
+        all.retain(|e| theirs.get(e).is_some_and(|o| o == owner_id));
+        Ok(all)
+    }
+
     /// The handles of the people `ids` name (at most 500), whatever their state.
     pub fn handles(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let ids = &ids[..ids.len().min(500)];
@@ -1862,6 +1937,15 @@ fn held_check(c: &code_sql::Conn<'_>, owner: &str, handle: &str) -> Result<()> {
         Some((who, true)) => Err(Error::ConflictCode(format!("{handle} belongs to {who}'s account, which is turned off: an invite can't claim it"), "owner_suspended")),
         Some((who, false)) => Err(Error::ConflictCode(format!("{handle} is already {who}'s: an account holds it"), "owner_held")),
     }
+}
+
+/// Where GitHub makes the addresses of people who keep theirs private.
+const GITHUB_PRIVATE: &str = "@users.noreply.github.com";
+
+/// GitHub's numeric user id in the address it gives someone who keeps theirs private.
+fn github_id_of(email: &str) -> Option<&str> {
+    let (id, _) = email.strip_suffix(GITHUB_PRIVATE)?.split_once('+')?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 /// An email address as we keep it: trimmed and lowercased, one `@`, at most 254 characters.

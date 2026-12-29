@@ -893,7 +893,7 @@ fn every_tool() -> Vec<Value> {
                 "repo": repo,
                 "rev": rev,
                 "path": s("Only changesets touching this path"),
-                "author": s("Only changesets whose author's name or email holds this (any case)"),
+                "author": s("Only changesets whose author's name or email holds this (any case), or by the person with this handle"),
                 "query": s("Only changesets whose message holds this (any case)"),
                 "since": int("Only changesets authored at or after this time (unix seconds)"),
                 "until": int("Only changesets authored before this time (unix seconds)"),
