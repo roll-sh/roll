@@ -1,7 +1,7 @@
 //! Sorts that come out exactly as Postgres's quicksort's (`pgsort`) would, done faster:
 //! when every sort key's values encode as bytes that order as `compare_values` orders them
-//! (no USING operator; integers, floats, numerics, dates and times, booleans, text compared
-//! as its bytes), the rows are sorted by those bytes with Rust's sort. That gives the
+//! (no USING operator but an ICU collation's `<`; integers, floats, numerics, dates and times, booleans, text compared
+//! as its bytes or by its ICU sort key), the rows are sorted by those bytes with Rust's sort. That gives the
 //! quicksort's order whenever no two rows with equal keys differ (how equal, identical rows
 //! are arranged can't be seen), which is checked after sorting; when some do, Postgres's
 //! sort runs from the rows as they were, comparing their bytes (the same comparisons'
@@ -50,6 +50,32 @@ fn encode_bpchar(v: &Value, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
         }
     }
 }
+
+/// The ICU collation key `k` sorts strings under, when that is all its operator does.
+fn sort_collation(k: &SortKey) -> Option<&crate::types::collation::Collation> {
+    k.using.as_ref().filter(|lt| lt.name == "<")?.coll.as_deref().filter(|c| c.sorts_by_key())
+}
+
+/// `encode` of a string under `c`: its sort key, then (where strings `c` finds equal differ) the string itself, as `Collation::cmp`
+/// tells them apart.
+fn encode_collated(v: &Value, c: &crate::types::collation::Collation, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
+    let Value::Text(s) = v else { return encode(v, desc, nulls_first, out) };
+    out.push(1);
+    let start = out.len();
+    c.index_key(s, &mut |part| {
+        out.extend_from_slice(part);
+        out.push(0);
+    });
+    if desc {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}
+
+/// The least rows sorted by ICU sort keys, and the most bytes of them held beside the rows: past that they are compared instead.
+const COLLATED_MIN: usize = 8;
+const COLLATED_MAX: usize = 64 << 20;
 
 /// Append `v`'s order-preserving bytes (ascending; inverted for DESC; NULLs placed as
 /// `compare_values` places them whatever the direction).
@@ -668,9 +694,18 @@ fn order_as<'a, const BPCHAR: bool>(
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
 ) -> Option<Vec<usize>> {
-    if n < 2 || n > u32::MAX as usize || keys.is_empty() || keys.iter().any(|k| k.using.is_some()) {
+    if n < 2 || n > u32::MAX as usize || keys.is_empty() {
         return None;
     }
+    // (None but where a key has an operator.)
+    let mut colls: Vec<Option<&crate::types::collation::Collation>> = Vec::new();
+    if keys.iter().any(|k| k.using.is_some()) {
+        if n < COLLATED_MIN || keys.iter().any(|k| k.using.is_some() && sort_collation(k).is_none()) {
+            return None;
+        }
+        colls = keys.iter().map(sort_collation).collect();
+    }
+    let coll = |k: usize| colls.get(k).copied().flatten();
     // Every key's non-NULL values of one class that encodes; where the class is of fixed
     // widths, its values' widest (`fixed`: None once a key's isn't), and whether it has NULLs.
     let mut fixed: Option<Vec<(u32, bool)>> = Some(Vec::with_capacity(keys.len()));
@@ -684,7 +719,7 @@ fn order_as<'a, const BPCHAR: bool>(
                 continue;
             }
             let vc = class(v)?;
-            if c.is_some_and(|c| c != vc) {
+            if c.is_some_and(|c| c != vc) || vc != Class::Text && coll(k).is_some() {
                 return None;
             }
             c = Some(vc);
@@ -721,7 +756,12 @@ fn order_as<'a, const BPCHAR: bool>(
     let mut ends: Vec<usize> = Vec::with_capacity(n);
     for i in 0..n {
         for (k, sk) in keys.iter().enumerate() {
-            if BPCHAR && sk.expr.is_bpchar() {
+            if let Some(c) = coll(k) {
+                encode_collated(key(i, k), c, sk.desc, sk.nulls_first, &mut buf);
+                if buf.len() > COLLATED_MAX {
+                    return None;
+                }
+            } else if BPCHAR && sk.expr.is_bpchar() {
                 encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
             } else {
                 encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);

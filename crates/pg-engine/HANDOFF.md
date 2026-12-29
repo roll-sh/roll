@@ -51054,3 +51054,8 @@ deterministic, joined by hash or nested loop (its FULL JOIN too), though 'a' equ
 
 An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
 sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.
+
+### ICU strings are sorted by their sort keys (a371-86)
+
+A sort of strings under an ICU collation compared them anew each time; since a371-81 more sorts run under one. `fastsort` takes such a key now as the bytes an index has for it (`Collation::index_key`: ICU's sort key, then the string), so a sort
+of rows in memory, or of one run, compares bytes. From 8 rows on, and up to 64 MB of keys; past that, for enums and for made operator classes, as before. Test locale a371_icu_sort. Merging spilled runs still compares strings.
