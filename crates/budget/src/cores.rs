@@ -34,13 +34,12 @@
 //! use, but what it had lately, for some seconds.
 
 use crate::Who;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Once, Weak};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -51,6 +50,11 @@ pub const FREE: Duration = Duration::from_millis(5);
 const ROUND: Duration = Duration::from_millis(2);
 /// A place that nobody had for so long: the runtime has had its turn meanwhile.
 const RESTED: Duration = Duration::from_micros(200);
+/// A place that is given back goes by way of the runtime ([`Cores::pass`]), but for no longer than this. The runtime's thread that has the
+/// task may be in a long piece of work, and no other one can take it from there: then all places would wait for that.
+const LATE: Duration = Duration::from_millis(5);
+/// So long after the last one was on its way nobody looks after them any more.
+const WATCHED: Duration = Duration::from_millis(100);
 /// Lately: of what somebody had, half counts after so long.
 const HALF: Duration = Duration::from_millis(200);
 /// So much lately, in microseconds, is what a quarter of a core comes to.
@@ -235,6 +239,11 @@ struct State {
     /// Places that nobody has: when the runtime last had its turn before them, and since when they are free. Those where
     /// it has its turn now aren't here. Whenever one is, there are at least as many of those as wait.
     free: Vec<(Instant, Instant)>,
+    /// Those on their way to the next one by the runtime: since when. When the last one set out, and whether they are looked after
+    /// ([`Watch`]).
+    passing: VecDeque<Instant>,
+    passed: Instant,
+    watched: bool,
     waiting: usize,
     /// If anybody waits: since when somebody does without a break.
     wanted: Instant,
@@ -287,7 +296,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, watched: false, waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -336,6 +345,7 @@ impl Cores {
     fn enter(self: &Arc<Self>, who: &Who, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Place, Arc<Ask>> {
         let now = Instant::now();
         let mut state = self.state.lock();
+        state.late(now, self.places);
         if state.waiting == 0 && now.saturating_duration_since(state.calm) > REST {
             state.era += 1;
         }
@@ -376,6 +386,7 @@ impl Cores {
     /// `who` gives back a place.
     fn leave(self: &Arc<Self>, who: &Who, place: Place, now: Instant) {
         let mut state = self.state.lock();
+        state.late(now, self.places);
         state.counted(who, place.counted, None);
         // (Whoever tells by themselves what they had asks each slice whether to give it back ([`Runs::yields`]), and keeps it only as
         // long as they are owed something. If that were a piece, being owed much would make more of it.)
@@ -396,15 +407,17 @@ impl Cores {
 
     /// Whoever's turn it is has the place, unless it's the runtime's.
     fn next(self: &Arc<Self>, mut state: MutexGuard<'_, State>, turn: Instant, now: Instant) {
-        if state.waiting == 0 {
-            state.free.push((turn, now));
-        } else if now.saturating_duration_since(turn) < ROUND {
-            state.grant(turn, now);
-            // (Who still waits is kept from it now.)
-            state.short |= state.waiting > 0 && state.held >= self.places;
-        } else {
-            drop(state);
-            self.pass();
+        if state.waiting == 0 || now.saturating_duration_since(turn) < ROUND {
+            state.settle(turn, now, self.places);
+            return;
+        }
+        state.passing.push_back(now);
+        state.passed = now;
+        let first = !std::mem::replace(&mut state.watched, true);
+        drop(state);
+        self.pass();
+        if first {
+            Watch::over(self);
         }
     }
 
@@ -412,8 +425,12 @@ impl Cores {
     fn pass(self: &Arc<Self>) {
         let me = self.clone();
         let open = move || {
-            let now = Instant::now();
-            me.next(me.state.lock(), now, now);
+            let mut state = me.state.lock();
+            // (Unless it was late: then the next one has it already.)
+            if state.passing.pop_front().is_some() {
+                let now = Instant::now();
+                state.settle(now, now, me.places);
+            }
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => _ = runtime.spawn(async move {
@@ -423,6 +440,14 @@ impl Cores {
             }),
             Err(_) => _ = std::thread::spawn(open),
         }
+    }
+
+    /// Those that are late go to the next one. Whether they are to be looked after any longer.
+    fn looks_after(&self) -> bool {
+        let (now, mut state) = (Instant::now(), self.state.lock());
+        state.late(now, self.places);
+        state.watched = !state.passing.is_empty() || now.saturating_duration_since(state.passed) < WATCHED;
+        state.watched
     }
 
     /// Nobody asks for a place any more, and maybe has one.
@@ -486,7 +511,60 @@ fn shrink<T>(map: &mut HashMap<Arc<str>, T>) {
     }
 }
 
+/// Looks after places on their way: one thread for all, which has nothing to do with any runtime. While there are none it sleeps, without
+/// a timer.
+#[derive(Default)]
+struct Watch {
+    over: Mutex<Vec<Weak<Cores>>>,
+    call: Condvar,
+}
+
+impl Watch {
+    fn over(cores: &Arc<Cores>) {
+        static WATCH: LazyLock<Watch> = LazyLock::new(Watch::default);
+        static BEGINS: Once = Once::new();
+        WATCH.over.lock().push(Arc::downgrade(cores));
+        WATCH.call.notify_one();
+        // (Without a thread for it they still go by the runtime.)
+        BEGINS.call_once(|| _ = std::thread::Builder::new().name("cores".into()).spawn(|| WATCH.run()));
+    }
+
+    fn run(&self) {
+        loop {
+            let mut over = self.over.lock();
+            while over.is_empty() {
+                self.call.wait(&mut over);
+            }
+            drop(over);
+            std::thread::sleep(LATE);
+            // (Who comes meanwhile is in the new list, and isn't lost with those who go.)
+            let mut all = std::mem::take(&mut *self.over.lock());
+            all.retain(|c| c.upgrade().is_some_and(|c| c.looks_after()));
+            self.over.lock().append(&mut all);
+        }
+    }
+}
+
 impl State {
+    /// A place that is here, whose runtime had its turn then: for whoever's turn it is, if anybody waits.
+    fn settle(&mut self, turn: Instant, now: Instant, places: usize) {
+        if self.waiting == 0 {
+            self.free.push((turn, now));
+            return;
+        }
+        self.grant(turn, now);
+        // (Who still waits is kept from it now.)
+        self.short |= self.waiting > 0 && self.held >= places;
+    }
+
+    /// The runtime didn't come to these in time.
+    fn late(&mut self, now: Instant, places: usize) {
+        while self.passing.front().is_some_and(|since| now.saturating_duration_since(*since) >= LATE) {
+            self.passing.pop_front();
+            self.settle(now, now, places);
+        }
+    }
+
     /// Whose turn it is of those who wait: the owner and the database.
     fn first(&mut self, now: Instant) -> Option<(Arc<str>, Arc<str>)> {
         let least = |of: &mut dyn Iterator<Item = (&Arc<str>, f64)>| of.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.clone());
@@ -1347,6 +1425,53 @@ mod tests {
         over.store(true, Relaxed);
         println!("a busy one waited for so many ms in each round: {all:?}");
         assert!(all.iter().filter(|l| **l > 100).count() <= 1, "a busy one waited for so many ms in each round: {all:?}");
+    }
+
+    /// The runtime's thread that a place is given back on goes on in a long piece of work, and nobody else can take over what it has to
+    /// do: the next one has the place all the same. (Found in a statement that computed for seconds beside others that waited.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_place_doesnt_wait_for_a_thread_that_is_busy() {
+        let cores = Cores::new(1);
+        for _ in 0..3 {
+            let (first, next) = (cores.runs(&who("a", "d")), cores.runs(&who("b", "d")));
+            let place = first.beside().await;
+            let waits = tokio::spawn(async move {
+                let asked = Instant::now();
+                let _place = next.beside().await;
+                asked.elapsed()
+            });
+            tokio::time::sleep(10 * MS).await;
+            assert!(cores.wanted());
+            let busy = tokio::spawn(async move {
+                drop(place);
+                std::thread::sleep(1000 * MS);
+            });
+            let waited = waits.await.unwrap();
+            assert!(waited < 500 * MS, "{waited:?}");
+            busy.await.unwrap();
+        }
+    }
+
+    /// A place that is on its way when its runtime ends isn't lost.
+    #[tokio::test]
+    async fn a_place_outlives_the_runtime_it_was_given_back_in() {
+        let cores = Cores::new(1);
+        let (first, next) = (cores.runs(&who("a", "d")), cores.runs(&who("b", "d")));
+        let place = first.beside().await;
+        let mut waits = std::pin::pin!(next.beside());
+        assert!(tokio::time::timeout(10 * MS, &mut waits).await.is_err());
+        std::thread::spawn(move || {
+            // (It never runs anything, but has what it was given.)
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let _in = runtime.enter();
+            drop(place);
+        })
+        .join()
+        .unwrap();
+        drop(tokio::time::timeout(Duration::from_secs(5), waits).await.expect("the place is lost"));
+        tokio::time::sleep(WATCHED + 50 * MS).await;
+        let state = cores.state.lock();
+        assert_eq!((state.free.len(), state.passing.len(), state.watched), (1, 0, false));
     }
 
     /// Ten who rested come back at once: they have saved up nothing, and whoever was there goes on in turn with them.
