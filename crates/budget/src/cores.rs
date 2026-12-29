@@ -52,8 +52,10 @@ const ROUND: Duration = Duration::from_millis(2);
 const RESTED: Duration = Duration::from_micros(200);
 /// A place that is given back goes by way of the runtime ([`Cores::pass`]). The runtime's thread that has the task for it may be in a long
 /// piece of work, and no other one can take it from there. So after this it is asked again, from outside: then any of its threads can, if
-/// it has nothing else to run. (While all have, the place waits, for that is what it goes by the runtime for.)
-const LATE: Duration = Duration::from_millis(5);
+/// it has nothing else to run. (While all have, the place waits, for that is what it goes by the runtime for. And a thread has whoever
+/// computes on it for a slice of 5 ms or more: that is nothing unusual. With this at 5 ms, point reads beside a thousand long statements
+/// took 9 to 15 ms and not 4 to 6, 99% under.)
+const LATE: Duration = Duration::from_millis(20);
 /// And when none did after so long, the next one has the place all the same: all of them are in a long piece, or the runtime has ended.
 /// (Not sooner: with this at 5 ms, point reads beside a thousand long statements took 30 ms and not 4, 99% under.)
 const LOST: Duration = Duration::from_millis(200);
@@ -558,7 +560,7 @@ impl Watch {
                 self.call.wait(&mut over);
             }
             drop(over);
-            std::thread::sleep(LATE);
+            std::thread::sleep(LATE / 4);
             // (Who comes meanwhile is in the new list, and isn't lost with those who go.)
             let mut all = std::mem::take(&mut *self.over.lock());
             all.retain(|c| c.upgrade().is_some_and(|c| c.looks_after()));
