@@ -473,6 +473,50 @@ mod tests {
         assert_eq!((all.load(Relaxed), room.hold().of_database().1), (0, 0));
     }
 
+    /// Review: one has a turn for its long calls and waits for memory in the middle of its work. Another has that memory, and waits for
+    /// a turn. (The database's fifteen other turns are taken by who computes for long.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn who_waits_for_memory_keeps_no_turn_from_who_has_it() {
+        const MB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let room: Arc<dyn Room> = Arc::new(Of(budget::Budget::new(Share { node: 2048 * MB, owner: 512 * MB, database: 300 * MB }), Who::new("a", "a")));
+        let (all, turns, node) = (All::default(), Arc::new(Turns::default()), Turns::of_node());
+        let mut others = vec![];
+        for _ in 0..15 {
+            others.push(crate::exec::turns::place(&turns, &node, Duration::from_secs(1)).await.unwrap());
+        }
+        let statement = |mb: usize| {
+            let killer = Killer::default();
+            let budget = Budget::with(work.clone(), Some(room.clone()), killer.clone(), Some((all.clone(), turns.clone())));
+            killer.place().begin(false, &all);
+            killer.place().long();
+            let mut has = Charge::new(&budget);
+            has.add(mb * MB).unwrap();
+            killer.place().no_way_back();
+            (has, killer)
+        };
+        let ((mut a, of_a), (b, of_b)) = (statement(100), statement(150));
+        assert!(of_a.place().take_turn(&turns, &node, &of_a).await.unwrap());
+        let began = Instant::now();
+        let waits = tokio::spawn(async move {
+            let got = a.add(100 * MB);
+            let took = began.elapsed();
+            drop(a);
+            of_a.place().over();
+            (got.map_err(|e| e.message), took)
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // It goes on with its work when it has a turn, and is over soon.
+        let turn = of_b.place().take_turn(&turns, &node, &of_b).await.unwrap();
+        let had = began.elapsed();
+        drop(b);
+        of_b.place().over();
+        let (got, took) = waits.await.unwrap();
+        println!("TURN the one who has the memory had a turn ({turn}) after {had:.1?}; the one who waited for memory: {got:?} after {took:.1?}");
+        assert!(got.is_ok() && took < Duration::from_secs(3), "{got:?} after {took:?}");
+    }
+
     #[test]
     fn statements_take_steps_of_what_their_database_may_have() {
         const MB: usize = 1 << 20;
