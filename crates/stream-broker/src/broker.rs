@@ -782,8 +782,11 @@ impl Broker {
             return Ok(());
         }
         self.store.set_partitions(&stream.id, &topic.id, count).map_err(KafkaError::stored)?;
+        // (A takeover may have replaced it since.)
+        let now = stream.topic_by_id(&topic.id);
+        let topic = now.as_deref().unwrap_or(topic);
         let mut parts = topic.partitions.write().unwrap();
-        for i in current..count {
+        for i in parts.len() as i32..count {
             parts.push(Partition::new(topic, i));
         }
         Ok(())
@@ -798,6 +801,9 @@ impl Broker {
         self.store.set_configs(&topic.stream_id, &topic.id, &configs).map_err(KafkaError::stored)?;
         let effective = topic_config::effective(&configs, &self.config.topics);
         let log_config = self.log_config(&effective);
+        // (A takeover may have replaced it since.)
+        let now = self.stream_cached(&topic.stream_id).and_then(|s| s.topic_by_id(&topic.id));
+        let topic = now.as_deref().unwrap_or(topic);
         *topic.configs.write().unwrap() = configs;
         *topic.effective.write().unwrap() = effective;
         for p in topic.partitions() {
@@ -843,6 +849,16 @@ impl Broker {
     pub fn log(&self, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {
         p.last_used_ms.store(now_ms(), Ordering::Relaxed);
         self.open(topic, p)
+    }
+
+    /// [`Broker::log`], to append to it. On the fleet that's for whoever serves the stream, once
+    /// everything is replayed: a request from before this node lost it and had it again can come earlier.
+    pub fn log_to_write(&self, stream: &Stream, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {
+        let log = self.log(topic, p)?;
+        match self.fleet.is_none() || (log.tenure().is_some() && log.tenure() == stream.tenure.generation()) {
+            true => Ok(log),
+            false => Err(KafkaError::code(ResponseError::NotLeaderOrFollower)),
+        }
     }
 
     fn open(&self, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {

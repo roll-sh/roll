@@ -171,7 +171,15 @@ impl Tenure {
     }
 
     fn is(&self, generation: i64) -> bool {
-        matches!(self.serving(), Serving::Yes { generation: g, .. } if g == generation)
+        self.generation() == Some(generation)
+    }
+
+    /// Under which the stream is served here, everything replayed.
+    pub(crate) fn generation(&self) -> Option<i64> {
+        match self.serving() {
+            Serving::Yes { generation, .. } => Some(generation),
+            _ => None,
+        }
     }
 
     /// A partition appended: queue it for the next write-ahead log object.
@@ -416,6 +424,8 @@ impl Broker {
         if self.fleet().cluster.epoch(&k) != Some(lease) {
             anyhow::bail!("the lease moved during the takeover");
         }
+        // (Requests from before may have asked for some meanwhile.)
+        self.groups.drop_stream(&s.id);
         s.tenure.set(Serving::Yes { lease, generation });
         debug!(stream = %s.id, objects, batches = replayed, "replayed the write-ahead log");
         Ok(Some((s, generation, unfinished)))
@@ -479,6 +489,11 @@ impl Broker {
         while s.tenure.is(generation) {
             let _ = tokio::time::timeout(Duration::from_secs(1), s.tenure.wake.notified()).await;
             if !s.tenure.is(generation) {
+                break;
+            }
+            // Whatever was refused in the catalog, it's lost: there needn't be anything to write here.
+            if self.store.tenure(&s.id) != Some(generation) {
+                self.fenced(&s).await;
                 break;
             }
             if s.tenure.dirty.lock().unwrap().is_empty() {

@@ -61,7 +61,7 @@ async fn add_one(ctx: &Ctx, txn_id: &TransactionalId, pid: i64, epoch: i16, topi
     } else if verify_only {
         let mut r = Ok(());
         for (t, p) in &valid {
-            if let Err(e) = ctx.b.txns.verify(&ctx.stream.id, pid, epoch, t, *p).await {
+            if let Err(e) = ctx.b.txns.verify(&ctx.b, &ctx.stream.id, pid, epoch, t, *p).await {
                 r = Err(e);
                 break;
             }
@@ -129,7 +129,7 @@ pub fn end(ctx: Ctx, req: EndTxnRequest) -> Handled {
 
 pub fn offset_commit(ctx: Ctx, req: TxnOffsetCommitRequest) -> Handled {
     later(async move {
-        let check = ctx.b.txns.check_offsets(&ctx.stream.id, &req.transactional_id, req.producer_id.0, req.producer_epoch, &req.group_id).await;
+        let check = ctx.b.txns.check_offsets(&ctx.b, &ctx.stream.id, &req.transactional_id, req.producer_id.0, req.producer_epoch, &req.group_id).await;
         // v3+ carries the member's generation so zombie consumers are fenced.
         let check = check.and_then(|()| {
             if ctx.version >= 3 && req.generation_id >= 0 {

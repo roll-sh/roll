@@ -863,9 +863,9 @@ impl Store {
         })
     }
 
-    pub fn insert_aborted(&self, stream: &str, topic: &Uuid, partition: i32, a: &AbortedTxn) -> anyhow::Result<()> {
+    pub fn insert_aborted(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, a: &AbortedTxn) -> anyhow::Result<()> {
         let id = topic.to_string();
-        self.fenced(stream, |c| {
+        self.fenced_by(stream, tenure, |c| {
             let there = "SELECT 1 FROM aborted_txns WHERE topic_id = ?1 AND partition = ?2 AND last = ?3 AND producer_id = ?4";
             if c.query_row(there, params![id, partition, a.last_offset, a.producer_id], |_| Ok(())).optional()?.is_some() {
                 return Ok(());
@@ -933,8 +933,8 @@ impl Store {
         })
     }
 
-    pub fn save_group(&self, stream: &str, group: &str, protocol_type: &str, generation: i32, now: i64) -> anyhow::Result<()> {
-        self.fenced(stream, |c| {
+    pub fn save_group(&self, stream: &str, tenure: Option<i64>, group: &str, protocol_type: &str, generation: i32, now: i64) -> anyhow::Result<()> {
+        self.fenced_by(stream, tenure, |c| {
             c.execute(
                 "INSERT INTO groups (stream_id, group_id, protocol_type, generation, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (stream_id, group_id) DO UPDATE SET protocol_type = excluded.protocol_type,
@@ -952,14 +952,14 @@ impl Store {
 
     // ── transactions ──
 
-    pub fn save_txn(&self, t: &TxnRow) -> anyhow::Result<()> {
-        self.fenced(&t.stream_id, |c| save_txn(c, t))
+    pub fn save_txn(&self, t: &TxnRow, tenure: Option<i64>) -> anyhow::Result<()> {
+        self.fenced_by(&t.stream_id, tenure, |c| save_txn(c, t))
     }
 
     /// Keep offsets committed inside the open transaction `t` until it ends
     /// ([`Store::complete_txn`]). False, and nothing is written, if it has too many already.
-    pub fn stage_offsets(&self, t: &TxnRow, group: &str, rows: &[OffsetRow]) -> anyhow::Result<bool> {
-        self.fenced(&t.stream_id, |c| {
+    pub fn stage_offsets(&self, t: &TxnRow, tenure: Option<i64>, group: &str, rows: &[OffsetRow]) -> anyhow::Result<bool> {
+        self.fenced_by(&t.stream_id, tenure, |c| {
             // Left by an earlier transaction of this id that a server without this table ended.
             c.execute("DELETE FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2 AND started_at <> ?3", params![t.stream_id, t.txn_id, t.started_at])?;
             let (n, metadata): (i64, i64) = c.query_row(
@@ -987,8 +987,8 @@ impl Store {
 
     /// The end of transaction `t` in one write: a commit's offsets become its groups', whatever
     /// was staged goes, and `t` is saved as complete. Returns the groups that got offsets.
-    pub fn complete_txn(&self, t: &TxnRow, commit: bool) -> anyhow::Result<Vec<String>> {
-        self.fenced(&t.stream_id, |c| {
+    pub fn complete_txn(&self, t: &TxnRow, tenure: Option<i64>, commit: bool) -> anyhow::Result<Vec<String>> {
+        self.fenced_by(&t.stream_id, tenure, |c| {
             let mut groups = vec![];
             if commit {
                 groups = c.query(
@@ -1030,8 +1030,8 @@ impl Store {
         self.read(|c| c.query(&format!("SELECT {TXN_COLS} FROM txns WHERE stream_id = ?1"), [stream], txn_row))
     }
 
-    pub fn delete_txn(&self, stream: &str, txn_id: &str) -> anyhow::Result<()> {
-        self.fenced(stream, |c| {
+    pub fn delete_txn(&self, stream: &str, tenure: Option<i64>, txn_id: &str) -> anyhow::Result<()> {
+        self.fenced_by(stream, tenure, |c| {
             c.execute("DELETE FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2", [stream, txn_id])?;
             c.execute("DELETE FROM txns WHERE stream_id = ?1 AND txn_id = ?2", [stream, txn_id]).map(drop)
         })
@@ -1223,41 +1223,41 @@ mod tests {
         };
         let open = |started_at| {
             let t = at("Ongoing", started_at);
-            s.save_txn(&t).unwrap();
+            s.save_txn(&t, None).unwrap();
             t
         };
         let left = || s.read(|c| c.query_row("SELECT COUNT(*) FROM txn_offsets", (), |r| r.get::<_, i64>(0))).unwrap();
 
         // A commit's go to their groups, the last of each partition.
         let t = open(10);
-        assert!(s.stage_offsets(&t, "g", &[row(0, 1), row(1, 5)]).unwrap() && s.stage_offsets(&t, "g", &[row(0, 2)]).unwrap() && s.stage_offsets(&t, "h", &[row(0, 7)]).unwrap());
+        assert!(s.stage_offsets(&t, None, "g", &[row(0, 1), row(1, 5)]).unwrap() && s.stage_offsets(&t, None, "g", &[row(0, 2)]).unwrap() && s.stage_offsets(&t, None, "h", &[row(0, 7)]).unwrap());
         assert_eq!(s.unstable_offsets("st_a", "g").unwrap().len(), 2);
         assert!(s.offsets("st_a", "g").unwrap().is_empty());
-        assert_eq!(s.complete_txn(&at("CompleteCommit", 10), true).unwrap().len(), 2);
+        assert_eq!(s.complete_txn(&at("CompleteCommit", 10), None, true).unwrap().len(), 2);
         assert_eq!((s.offsets("st_a", "g").unwrap(), s.offsets("st_a", "h").unwrap()), (vec![row(0, 2), row(1, 5)], vec![row(0, 7)]));
         assert!(left() == 0 && s.unstable_offsets("st_a", "g").unwrap().is_empty());
 
         // An abort's go nowhere.
-        assert!(s.stage_offsets(&open(20), "g", &[row(0, 9)]).unwrap());
-        assert!(s.complete_txn(&at("CompleteAbort", 20), false).unwrap().is_empty());
+        assert!(s.stage_offsets(&open(20), None, "g", &[row(0, 9)]).unwrap());
+        assert!(s.complete_txn(&at("CompleteAbort", 20), None, false).unwrap().is_empty());
         assert_eq!((s.offsets("st_a", "g").unwrap()[0].offset, left()), (2, 0));
 
         // A server from before ended one and left its rows: nobody waits for them, and the next one doesn't commit them.
-        assert!(s.stage_offsets(&open(30), "g", &[row(0, 1), row(1, 1)]).unwrap());
+        assert!(s.stage_offsets(&open(30), None, "g", &[row(0, 1), row(1, 1)]).unwrap());
         s.write(|c| c.execute("UPDATE txns SET state = 'CompleteCommit', updated_at = 31", ()).map(drop)).unwrap();
         assert!(s.unstable_offsets("st_a", "g").unwrap().is_empty());
         assert!(s.txns_of("st_a").unwrap()[0].offsets_missing);
-        assert!(s.stage_offsets(&open(40), "g", &[row(0, 3)]).unwrap());
-        s.complete_txn(&at("CompleteCommit", 40), true).unwrap();
+        assert!(s.stage_offsets(&open(40), None, "g", &[row(0, 3)]).unwrap());
+        s.complete_txn(&at("CompleteCommit", 40), None, true).unwrap();
         assert_eq!(s.offsets("st_a", "g").unwrap(), vec![row(0, 3), row(1, 5)]);
         assert!(!s.txns_of("st_a").unwrap()[0].offsets_missing);
 
         // One transaction has room for so many, and a refused commit changes nothing.
         let (t, long) = (open(50), |p| OffsetRow { metadata: Some("m".repeat(4096)), ..row(p, 1) });
-        assert!(s.stage_offsets(&t, "g", &(0..4000).map(long).collect::<Vec<_>>()).unwrap());
-        assert!(!s.stage_offsets(&t, "g", &(4000..4200).map(long).collect::<Vec<_>>()).unwrap());
+        assert!(s.stage_offsets(&t, None, "g", &(0..4000).map(long).collect::<Vec<_>>()).unwrap());
+        assert!(!s.stage_offsets(&t, None, "g", &(4000..4200).map(long).collect::<Vec<_>>()).unwrap());
         assert_eq!(left(), 4000);
-        s.delete_txn("st_a", "x").unwrap();
+        s.delete_txn("st_a", None, "x").unwrap();
         assert_eq!(left(), 0);
     }
 

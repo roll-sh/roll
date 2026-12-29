@@ -149,6 +149,8 @@ impl Member {
 }
 
 struct Group {
+    /// Under which tenure of its stream it was made: what it stores counts under that one.
+    tenure: Option<i64>,
     state: State,
     protocol_type: Option<String>,
     protocol: Option<String>,
@@ -165,8 +167,9 @@ struct Group {
 }
 
 impl Group {
-    fn new(generation: i32, protocol_type: Option<String>) -> Self {
+    fn new(tenure: Option<i64>, generation: i32, protocol_type: Option<String>) -> Self {
         Self {
+            tenure,
             state: State::Empty,
             protocol_type,
             protocol: None,
@@ -265,9 +268,20 @@ impl Groups {
             return Ok(g);
         }
         // (Nobody waits for the others' groups meanwhile.)
+        // On the fleet for whoever serves the stream, and still does once that's read: what another owner
+        // stored meanwhile isn't in it.
+        let served = || b.stream_cached(stream).and_then(|s| s.tenure.generation());
+        let tenure = match b.fleet {
+            None => None,
+            Some(_) => Some(served().ok_or(ResponseError::NotCoordinator)?),
+        };
         let stored = b.store.group(stream, group).map_err(|_| ResponseError::CoordinatorNotAvailable)?;
         let (pt, generation) = stored.map(|(p, g)| (Some(p), g)).unwrap_or((None, 0));
-        Ok(code_sql::lock(&self.groups).entry(key(stream, group)).or_insert_with(|| Arc::new(Mutex::new(Group::new(generation, pt)))).clone())
+        let mut groups = code_sql::lock(&self.groups);
+        if b.fleet.is_some() && served() != tenure {
+            return Err(ResponseError::NotCoordinator);
+        }
+        Ok(groups.entry(key(stream, group)).or_insert_with(|| Arc::new(Mutex::new(Group::new(tenure, generation, pt)))).clone())
     }
 
     pub fn drop_stream(&self, stream: &str) {
@@ -479,7 +493,7 @@ impl Groups {
             g.state = State::Empty;
             g.protocol = None;
             g.leader = None;
-            let _ = b.store.save_group(stream, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
+            let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
             debug!(stream, group = group_id, generation = g.generation, "group is empty");
             return;
         }
@@ -519,7 +533,7 @@ impl Groups {
                 let _ = w.send(result);
             }
         }
-        let _ = b.store.save_group(stream, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
+        let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
         debug!(stream, group = group_id, generation = g.generation, members = g.members.len(), "rebalance completed");
     }
 
