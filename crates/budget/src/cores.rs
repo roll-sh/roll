@@ -1124,6 +1124,10 @@ mod tests {
             while !over.load(Relaxed) {
                 let work = std::pin::pin!(async {
                     for _ in 0..ms {
+                        // (What goes on after that would have the thread beside whatever the test does next.)
+                        if over.load(Relaxed) {
+                            break;
+                        }
                         compute(1);
                         mine.fetch_add(1, Relaxed);
                         tokio::task::yield_now().await;
