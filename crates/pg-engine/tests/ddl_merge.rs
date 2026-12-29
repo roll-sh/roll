@@ -1223,3 +1223,63 @@ fn changes_of_tables_that_share_only_a_name_go_together() {
         run(c, "do $$ begin if exists (select from t) then raise 'the rule left the row'; end if; end $$");
     }
 }
+
+/// While ALTER TABLE .. DETACH PARTITION .. CONCURRENTLY waits for an old reader, statements read a catalog without the partition, made
+/// for them. Each one made was of a new version: a command that looks again until the catalog stands still never ended where sessions
+/// had begun over different catalogs. DROP did that by calling itself, until the thread's stack was full and the server gone.
+#[test]
+fn ddl_beside_a_pending_detach_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    run(&mut ctl, "CREATE TABLE pd (k int) PARTITION BY LIST (k); CREATE TABLE pd1 PARTITION OF pd FOR VALUES IN (1); CREATE TABLE pd2 PARTITION OF pd FOR VALUES IN (2)");
+    let mut reader = srv.connect("postgres");
+    run(&mut reader, "BEGIN; SELECT * FROM pd");
+    let mut detaches = srv.connect("postgres");
+    let detach = std::thread::spawn(move || ask(&mut detaches, "ALTER TABLE pd DETACH PARTITION pd1 CONCURRENTLY"));
+    let begun = Instant::now();
+    while ask(&mut ctl, "SELECT count(*) FROM pg_inherits WHERE inhdetachpending") != "1" {
+        assert!(begun.elapsed() < Duration::from_secs(20), "the detach isn't pending");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // (Each in a transaction of its own, with a catalog of its own then, and all drop at once.)
+    let together = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (mut c, together) = (srv.connect("postgres"), &together);
+            s.spawn(move || {
+                run(&mut c, "BEGIN");
+                for _ in 0..20 {
+                    run(&mut c, &format!("CREATE SCHEMA s{i}"));
+                    for t in 0..5 {
+                        run(&mut c, &format!("CREATE TABLE s{i}.a{t} (x int); CREATE VIEW s{i}.v{t} AS SELECT x FROM s{i}.a{t}"));
+                    }
+                    together.wait();
+                    run(&mut c, &format!("DROP SCHEMA s{i} CASCADE"));
+                }
+                run(&mut c, "COMMIT");
+            });
+        }
+    });
+    run(&mut reader, "COMMIT");
+    assert_eq!(detach.join().unwrap(), "");
+    assert_eq!(ask(&mut ctl, "SELECT (SELECT count(*) FROM pg_namespace WHERE nspname ~ '^s[0-9]'), (SELECT count(*) FROM pg_inherits)"), "0|1");
+}
+
+/// What that hung on, for the sessions above meet only sometimes: a catalog without the same partitions has the same version
+/// each time it is made, and no other has it.
+#[test]
+fn a_catalog_without_the_same_partitions_has_the_same_version() {
+    let mut base = pg_engine::catalog::Catalog::bootstrap("postgres");
+    base.freeze();
+    let base = std::sync::Arc::new(base);
+    let made = |cat: &std::sync::Arc<pg_engine::catalog::Catalog>, omitted: &[(u32, u32)], full| cat.detach_view(omitted.to_vec(), full).version;
+    let mut other = (*base).clone();
+    other.bump();
+    let other = std::sync::Arc::new(other);
+    let each = || [made(&base, &[(1, 2)], false), made(&base, &[(1, 2)], true), made(&base, &[(1, 2), (1, 3)], false), made(&other, &[(1, 2)], false)];
+    let first = each();
+    assert_eq!(first, each());
+    let versions: std::collections::HashSet<u64> = first.into_iter().chain([base.version, other.version]).collect();
+    assert_eq!(versions.len(), 6);
+}

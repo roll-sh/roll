@@ -1195,10 +1195,10 @@ impl Ddl<'_, '_> {
                 db.detach_marks.lock().insert(part_oid, ts);
             }
             Ok(None) => {
-                db.detach_marks.lock().remove(&part_oid);
+                db.unmark_detach(part_oid);
             }
             Err(e) => {
-                db.detach_marks.lock().remove(&part_oid);
+                db.unmark_detach(part_oid);
                 return Err(e);
             }
         }
