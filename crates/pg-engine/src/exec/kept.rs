@@ -68,6 +68,12 @@ struct Read {
     ctes: Vec<Rc<RefCell<CteState>>>,
 }
 
+impl Read {
+    fn same(&self, b: &Read) -> bool {
+        self.rows.iter().zip(&b.rows).all(|(a, b)| Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1) && self.ctes.iter().zip(&b.ctes).all(|(a, b)| Rc::ptr_eq(a, b))
+    }
+}
+
 /// Where the values passed to a plan that runs again come from: for each, the enclosing row and
 /// column it is one of unchanged (`Expr::Outer`'s). PostgreSQL passes such a value as the outer
 /// query's own Param, which doesn't change with the row between.
@@ -96,7 +102,82 @@ pub(super) struct Kept {
     made: Option<(Read, Option<Rc<RefCell<Store>>>)>,
 }
 
+/// What a hash join run again keeps of its outer side, by its inner side's plan (`Subplans::outers`).
+pub(super) struct Outer {
+    /// (Held, as `Kept::plan`.)
+    plan: Arc<Plan>,
+    reads: Option<Reads>,
+    /// It had a row in a run before: hj_OuterNotEmpty, with which the inner side is hashed first.
+    seen: bool,
+    /// What the inner side read when it last had no rows. The empty hash table stays as long as that
+    /// doesn't change.
+    empty: Option<Read>,
+}
+
+/// How much of its outer side a hash join without rows on its inner one has read, in 18.6.
+#[derive(PartialEq)]
+pub(super) enum OuterRead {
+    First,
+    /// None: it is known to have rows.
+    Nothing,
+    /// All of it: ExecReScanHashJoin keeps the hash table, and goes on with the next outer row.
+    All,
+}
+
 impl ExecCtx<'_> {
+    fn outer_of<T>(&self, inner: &Arc<Plan>, f: impl FnOnce(&mut Outer) -> T) -> T {
+        let key = Arc::as_ptr(inner) as usize;
+        let mut s = self.subplans();
+        f(s.outers.entry(key).or_insert_with(|| Outer { plan: inner.clone(), reads: Reads::of(inner), seen: false, empty: None }))
+    }
+
+    /// Whether what runs now runs for one row outside after another.
+    pub(super) fn runs_again(&self) -> bool {
+        self.reruns.get()
+    }
+
+    /// The outer side of the join that hashes `inner` has a row.
+    pub(super) fn outer_has_rows(&self, inner: &Arc<Plan>) {
+        if self.reruns.get() {
+            self.outer_of(inner, |o| o.seen = true);
+        }
+    }
+
+    /// Whether it had one in an earlier run.
+    pub(super) fn outer_known(&self, inner: &Arc<Plan>) -> bool {
+        self.reruns.get() && self.outer_of(inner, |o| o.seen)
+    }
+
+    /// `outer`, noting its first row until one is known.
+    pub(super) fn watch_outer(&self, inner: &Arc<Plan>, outer: BoxNode) -> BoxNode {
+        if !self.reruns.get() || self.outer_known(inner) {
+            return outer;
+        }
+        Box::new(Watched { outer, inner: Some(inner.clone()) })
+    }
+
+    /// `inner` had no rows (`kept`: in a table of one batch): what 18.6 has read of the other side.
+    pub(super) fn read_beside_empty(&self, inner: &Arc<Plan>, kept: bool) -> OuterRead {
+        if !self.reruns.get() {
+            return OuterRead::First;
+        }
+        let reads = self.outer_of(inner, |o| {
+            debug_assert!(Arc::ptr_eq(&o.plan, inner));
+            o.reads.take()
+        });
+        let now = reads.as_ref().filter(|_| kept).and_then(|r| self.read_now(r));
+        self.outer_of(inner, |o| {
+            o.reads = reads;
+            let same = matches!((&now, &o.empty), (Some(a), Some(b)) if a.same(b));
+            o.empty = now;
+            match (same, o.seen) {
+                (true, _) => OuterRead::All,
+                (false, true) => OuterRead::Nothing,
+                (false, false) => OuterRead::First,
+            }
+        })
+    }
+
     /// `with_outer` for a plan that runs for one row after another: its nodes keep what
     /// they can from the runs before (`kept`).
     pub(super) fn with_outer_again<T>(&self, row: Rc<Row>, passed: Option<&Rc<Passed>>, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -134,9 +215,7 @@ impl ExecCtx<'_> {
         let k = s.kept.get_mut(&key).expect("the entry");
         debug_assert!(Arc::ptr_eq(&k.plan, plan));
         let same = match (&k.reads, &k.made) {
-            (Some(r), Some((read, _))) => self.read_now(r).is_some_and(|now| {
-                now.rows.iter().zip(&read.rows).all(|(a, b)| Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1) && now.ctes.iter().zip(&read.ctes).all(|(a, b)| Rc::ptr_eq(a, b))
-            }),
+            (Some(r), Some((read, _))) => self.read_now(r).is_some_and(|now| now.same(read)),
             _ => false,
         };
         f(k, same)
@@ -224,6 +303,23 @@ fn hashed(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         }
         Plan::SetOp { .. } => super::pghash::setop_order(plan, ctx).is_none(),
         _ => true,
+    }
+}
+
+struct Watched {
+    outer: BoxNode,
+    inner: Option<Arc<Plan>>,
+}
+
+impl Node for Watched {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let r = self.outer.next(ctx)?;
+        if r.is_some()
+            && let Some(inner) = self.inner.take()
+        {
+            ctx.outer_has_rows(&inner);
+        }
+        Ok(r)
     }
 }
 

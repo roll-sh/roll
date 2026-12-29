@@ -50660,3 +50660,13 @@ ExecHashJoin reads the outer side's first row before it hashes the inner one, wh
 - Counted in 28,000 random joins with sides that fail or are empty: 449 errors of 18.6's were missed, 300 now, none newly; the rows are the same. The price: 43 queries more fail that 18.6 answers, mostly where our plan reads a side that 18.6's doesn't (a WITH computed whole for one row, an incremental sort read whole, a computed column costed at the scan, another plan).
 - Open: the errors still missed, on the same plan as 18.6's too (start costs that differ, so that another side is read first; a column a DELETE computes in 18.6 and not here), and a correlated sub-select whose inner side is empty, which reads the outer row again at every run where 18.6 keeps its empty hash table and reads it once.
 Golden a365_with_fails.
+
+## What a hash join run again reads of its outer side (agent 365, cand/a365-92, 2026-12-29)
+
+A join in a correlated sub-select or under LATERAL runs once for each row outside. 18.6 keeps two things from run to run: that the outer side has had a row (hj_OuterNotEmpty: the inner side is hashed first from then on), and an empty hash table as long as nothing it reads changes (ExecReScanHashJoin, which goes on with the next outer row then, and reads that side to its end each time).
+
+- `kept::Outer`, by the inner side's plan in `Subplans::outers`, for one execution of the statement: `read_beside_empty` says how much 18.6 has read where the inner side has no rows (the first row, nothing, all of it), `Watched` notes the first row, `HashJoinNode::outer_known` turns the order round.
+- A function that writes, on the outer side, ran in no run (before cand/a365-83) or in each (with it): 0 or 5 rows written for 18.6's 1, 0 or 5 for its 8,001. And an error of the inner side was lost in a run whose outer side is empty, though an earlier one wasn't.
+- Left: a sub-select's result is remembered by its parameters where running it can't be seen (`memo_rows`): with values that come again it doesn't run a second time, and an error only that run would have isn't raised.
+- Left: where the kept table is empty and nothing volatile is on the outer side, only its first row is read: an error in a later row is missed.
+Golden a365_join_reruns.

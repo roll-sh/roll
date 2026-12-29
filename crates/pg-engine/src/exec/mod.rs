@@ -1201,6 +1201,8 @@ struct Subplans {
     kept: HashMap<usize, kept::Kept>,
     /// Where each one's parameters come from (`kept::passed`), by subquery id.
     passed: HashMap<usize, Option<Rc<kept::Passed>>>,
+    /// What hash joins run again know of their outer side, by the inner one's address.
+    outers: HashMap<usize, kept::Outer>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of

@@ -1,0 +1,178 @@
+> CREATE TABLE a365jr_a (k int)
+-- CREATE TABLE
+
+> INSERT INTO a365jr_a SELECT g FROM generate_series(1,2000) g
+-- INSERT 0 2000
+
+> CREATE TABLE a365jr_b (k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365jr_b SELECT g, g % 7 FROM generate_series(1,40000) g
+-- INSERT 0 40000
+
+> CREATE TABLE a365jr_o (k int, n int)
+-- CREATE TABLE
+
+> INSERT INTO a365jr_o VALUES (1,-5), (2,3), (3,-5), (4,6), (5,-5)
+-- INSERT 0 5
+
+> ANALYZE a365jr_a, a365jr_b, a365jr_o
+-- ANALYZE
+
+> CREATE TABLE a365jr_log (n serial, x int)
+-- CREATE TABLE
+
+> CREATE FUNCTION a365jr_w(i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN INSERT INTO a365jr_log (x) VALUES (i); RETURN i; END $$
+-- CREATE FUNCTION
+
+> CREATE VIEW a365jr_wrote AS SELECT count(*), (array_agg(x ORDER BY n))[1:6] AS first FROM a365jr_log
+-- CREATE VIEW
+
+> SET enable_memoize = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT k, (SELECT count(*) FROM (SELECT a365jr_w(a.k + 0 * o.k) k FROM a365jr_a a) q JOIN (SELECT k FROM a365jr_b WHERE v < 0 AND k < o.n) z USING (k)) FROM a365jr_o o ORDER BY k
+QUERY PLAN:text
+Sort
+  Sort Key: o.k
+  ->  Seq Scan on a365jr_o o
+        SubPlan 1
+          ->  Aggregate
+                ->  Hash Join
+                      Hash Cond: ((a365jr_w((a.k + (0 * o.k)))) = a365jr_b.k)
+                      ->  Seq Scan on a365jr_a a
+                      ->  Hash
+                            ->  Seq Scan on a365jr_b
+                                  Filter: ((v < 0) AND (k < o.n))
+-- EXPLAIN
+
+> SELECT k, (SELECT count(*) FROM (SELECT a365jr_w(a.k + 0 * o.k) k FROM a365jr_a a) q JOIN (SELECT k FROM a365jr_b WHERE v < 0 AND k < o.n) z USING (k)) FROM a365jr_o o ORDER BY k
+k:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT * FROM a365jr_wrote
+count:int8 | first:int4[]
+1 | {1}
+-- SELECT 1
+
+> TRUNCATE a365jr_log
+-- TRUNCATE TABLE
+
+> SELECT k, (SELECT count(*) FROM (SELECT a365jr_w(a.k + 0 * o.k) k FROM a365jr_a a) q JOIN (SELECT k FROM a365jr_b WHERE v < 0) z USING (k)) FROM a365jr_o o ORDER BY k
+k:int4 | count:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT * FROM a365jr_wrote
+count:int8 | first:int4[]
+8001 | {1,1,2,3,4,5}
+-- SELECT 1
+
+> TRUNCATE a365jr_log
+-- TRUNCATE TABLE
+
+> SELECT k, (SELECT count(*) FROM (SELECT a365jr_w(a.k + 0 * o.k) k FROM a365jr_a a) q JOIN (SELECT k FROM a365jr_b WHERE k < o.n) z USING (k)) FROM a365jr_o o ORDER BY k
+k:int4 | count:int8
+1 | 0
+2 | 2
+3 | 0
+4 | 5
+5 | 0
+-- SELECT 5
+
+> SELECT * FROM a365jr_wrote
+count:int8 | first:int4[]
+4001 | {1,1,2,3,4,5}
+-- SELECT 1
+
+> TRUNCATE a365jr_log
+-- TRUNCATE TABLE
+
+> SELECT o.k, s.c FROM a365jr_o o, LATERAL (SELECT count(*) c FROM (SELECT a365jr_w(a.k + 0 * o.k) k FROM a365jr_a a) q JOIN (SELECT k FROM a365jr_b WHERE v < 0 AND k < o.n) z USING (k)) s ORDER BY 1
+k:int4 | c:int8
+1 | 0
+2 | 0
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 5
+
+> SELECT * FROM a365jr_wrote
+count:int8 | first:int4[]
+1 | {1}
+-- SELECT 1
+
+> TRUNCATE a365jr_log
+-- TRUNCATE TABLE
+
+> PREPARE a365jr_p AS SELECT sum((SELECT count(*) FROM (SELECT a365jr_w(a.k + 0 * o.k) k FROM a365jr_a a) q JOIN (SELECT k FROM a365jr_b WHERE v < 0 AND k < o.n) z USING (k))) FROM a365jr_o o
+-- PREPARE
+
+> EXECUTE a365jr_p
+sum:numeric
+0
+-- SELECT 1
+
+> EXECUTE a365jr_p
+sum:numeric
+0
+-- SELECT 1
+
+> DEALLOCATE a365jr_p
+-- DEALLOCATE
+
+> SELECT * FROM a365jr_wrote
+count:int8 | first:int4[]
+2 | {1,1}
+-- SELECT 1
+
+> TRUNCATE a365jr_log
+-- TRUNCATE TABLE
+
+> UPDATE a365jr_o SET n = -5 - k WHERE n < 0
+-- UPDATE 3
+
+> SELECT k, (SELECT count(*) FROM (SELECT a.k FROM a365jr_a a WHERE 1 / (a.k + o.n + 4) >= 0) q JOIN (SELECT k FROM a365jr_b WHERE k <= o.n) z USING (k)) FROM a365jr_o o ORDER BY k
+ERROR 22012: division by zero
+
+> SELECT k, (SELECT count(*) FROM (SELECT a.k FROM a365jr_a a WHERE 1 / (a.k + o.n + 4) >= 0) q JOIN (SELECT k FROM a365jr_b WHERE k <= o.n) z USING (k)) FROM a365jr_o o WHERE n < 0 ORDER BY k
+k:int4 | count:int8
+1 | 0
+3 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT o.k, s.* FROM a365jr_o o, LATERAL (SELECT z.k, z.v FROM (SELECT a.k FROM a365jr_a a WHERE 1 / (a.k + o.n + 4) >= 0) q JOIN (SELECT k, v FROM a365jr_b WHERE k <= o.n) z USING (k)) s ORDER BY 1, 2
+k:int4 | k:int4 | v:int4
+2 | 1 | 1
+2 | 2 | 2
+2 | 3 | 3
+4 | 1 | 1
+4 | 2 | 2
+4 | 3 | 3
+4 | 4 | 4
+4 | 5 | 5
+4 | 6 | 6
+-- SELECT 9
+
+> RESET enable_memoize
+-- RESET
+
+> DROP VIEW a365jr_wrote
+-- DROP VIEW
+
+> DROP FUNCTION a365jr_w
+-- DROP FUNCTION
+
+> DROP TABLE a365jr_log, a365jr_o, a365jr_b, a365jr_a
+-- DROP TABLE
+

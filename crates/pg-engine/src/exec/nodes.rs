@@ -9704,6 +9704,7 @@ struct HashJoinNode {
     ready: bool,
     /// ExecHashJoin reads an outer row before building (`JoinMeta::outer_first`).
     outer_first: bool,
+    outer_watched: bool,
     /// An inner or semi merge join's end (ExecMergeJoin's MJ_ENDINNER): the merge order's
     /// keys and the last inner row's keys that can match (None: not known yet, or not
     /// such a join).
@@ -10229,6 +10230,7 @@ impl HashJoinNode {
             first: None,
             kbuf: Vec::new(),
             outer_first: meta.outer_first,
+            outer_watched: false,
             merge_end: None,
             outer_tuples: None,
             rare: meta.method == Some(crate::sql::plan::JoinMethod::Merge),
@@ -10256,6 +10258,21 @@ impl HashJoinNode {
         !self.merge
             && !matches!(self.kind, JoinKind::Right | JoinKind::Full)
             && (self.outer_first || matches!(self.kind, JoinKind::Left | JoinKind::Anti))
+    }
+
+    /// Whether an earlier run of it for another row outside saw a row of the outer side (hj_OuterNotEmpty): the inner side
+    /// is hashed first then, whatever the costs. The first time asked, that is watched for.
+    fn outer_known(&mut self, ctx: &ExecCtx) -> bool {
+        if !ctx.runs_again() {
+            return false;
+        }
+        let known = ctx.outer_known(&self.right_plan);
+        if !known && !self.outer_watched {
+            self.outer_watched = true;
+            let left = std::mem::replace(&mut self.left, Box::new(VecNode::new(Vec::new())));
+            self.left = ctx.watch_outer(&self.right_plan, left);
+        }
+        known
     }
 
     /// Whether EXPLAIN shows this join as a Parallel Hash Join: its inner side a Parallel
@@ -11158,7 +11175,7 @@ impl HashJoinNode {
         }
         // ExecHashJoin's first outer row before the build (`build_waits`); otherwise only
         // the build's failure asks whether the outer side has a row.
-        let outer_first = self.table.is_none() && self.reads_outer_first();
+        let outer_first = self.table.is_none() && self.reads_outer_first() && !self.outer_known(ctx);
         if outer_first && self.first.is_none() && self.build_waits(ctx) {
             match self.left.next(ctx)? {
                 None => return Ok(Break(None)),
@@ -11199,7 +11216,8 @@ impl HashJoinNode {
             // (ExecHashJoin has read the outer side's first row by now, where it does that before the build: what comes
             // of it, an error say, comes whatever the inner side has.)
             if self.reads_outer_first() && self.first.is_none() && !self.parallel_aware(ctx) {
-                read_first(&self.left_plan, ctx)?;
+                let kept = !self.batching.as_ref().is_some_and(|b| b.hj.batched());
+                read_beside_empty(&self.left_plan, &self.right_plan, kept, ctx)?;
             }
             return Ok(Break(None));
         }
@@ -11546,12 +11564,16 @@ impl Node for HashJoinNode {
         if self.tried || self.table.is_some() || self.build_waits(ctx) {
             return Ok(None);
         }
+        // (So does one that has yet to see whether that side has rows, for its next runs.)
+        if ctx.runs_again() && self.reads_outer_first() && !self.outer_known(ctx) {
+            return Ok(None);
+        }
         let with_spec = spec.is_some();
         let stage = match self.probe_stage(ctx) {
             // As in start(), ExecHashJoin may read an outer row first.
             // If there is none, the build never ran. Remember the end
             // so the serial fallback cannot try the failed build again.
-            Err(e) if self.reads_outer_first() && self.first.is_none() && !self.parallel_aware(ctx) => {
+            Err(e) if self.reads_outer_first() && !ctx.outer_known(&self.right_plan) && self.first.is_none() && !self.parallel_aware(ctx) => {
                 self.outer_empty_or(e, ctx)?;
                 self.tried = true;
                 self.ready = true;
@@ -11581,17 +11603,33 @@ impl Node for HashJoinNode {
     }
 }
 
-/// Read the first row of an outer side whose join has no more use for it, the inner one having none: ExecHashJoin has read it
-/// before the build. (The scan's: what a sub-select put in place of its name computes of it, no volatile function in it,
-/// PostgreSQL computes above the join.)
-fn read_first(side: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
+/// Read of an outer side what ExecHashJoin has read of it when its join ends, `inner` having no rows: the first row, before the
+/// build, unless an earlier run saw one; every row where the empty hash table is an earlier run's. (Rows of the scan: what a
+/// sub-select put in place of its name computes of it, no volatile function in it, PostgreSQL computes above the join.)
+/// `kept`: the table is one that a next run could use again (of one batch).
+fn read_beside_empty(side: &Arc<Plan>, inner: &Arc<Plan>, kept: bool, ctx: &ExecCtx) -> Result<()> {
+    use super::kept::OuterRead;
+    let read = ctx.read_beside_empty(inner, kept);
+    if read == OuterRead::Nothing {
+        return Ok(());
+    }
     let mut side = side;
     while let Plan::Project { input, exprs } = &**side
         && !exprs.iter().any(crate::sql::paths::expr_volatile_deep)
     {
         side = input;
     }
-    open(side, ctx)?.next(ctx).map(|_| ())
+    let mut node = open(side, ctx)?;
+    if node.next(ctx)?.is_some() {
+        ctx.outer_has_rows(inner);
+        // (Where nothing but time tells whether the others are read, they aren't.)
+        if read == OuterRead::All && crate::sql::explain::plan_observable(side) {
+            while node.next(ctx)?.is_some() {
+                ctx.check()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The right (probing) side's columns a Hash Right Semi / Anti Join reads: its keys' and
@@ -11682,11 +11720,14 @@ impl RightSemiNode {
         let mut out = Vec::new();
         if hj.total_tuples == 0 {
             if self.outer_first {
-                read_first(&self.right, ctx)?;
+                read_beside_empty(&self.right, &self.left, !hj.batched(), ctx)?;
             }
             return Ok(out);
         }
         let mut right = open_need(&self.right, self.rneed.clone(), ctx)?;
+        if self.outer_first {
+            right = ctx.watch_outer(&self.left, right);
+        }
         let mut rtypes = Vec::new();
         let mut probe: Option<super::hashjoin::BatchReader> = None;
         loop {
