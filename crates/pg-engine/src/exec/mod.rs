@@ -774,6 +774,8 @@ pub struct ExecCtx<'a> {
     /// What the statement's rechecks of rows changed meanwhile keep between them (`in_recheck`).
     rechecks: RefCell<Option<Box<Run>>>,
     rechecking: Cell<Rechecking>,
+    /// A recheck runs what the statement joined: its functions give the rows they gave (`kept::call_node`).
+    replays: Cell<bool>,
     /// A data-modifying WITH's statement runs (`in_with`).
     in_with: Cell<bool>,
     pub ctes: RefCell<HashMap<usize, Rc<RefCell<nodes::CteState>>>>,
@@ -1194,6 +1196,8 @@ pub struct Run {
     gate_cache: Gates,
     subplans: SubplansBox,
     rechecks: Option<Box<Run>>,
+    /// What the joined sub-selects without parameters had to be joined with, by id (`epq::Found`; there too).
+    found: HashMap<usize, Option<Rc<epq::Found>>>,
     /// Rows of ANY / ALL sub-selects without parameters the rechecks ran (in `ExecCtx::rechecks` only).
     asked_again: HashMap<usize, Rc<Vec<Row>>>,
     /// The rechecks begun, of one row each (there too).
@@ -1223,6 +1227,8 @@ struct Subplans {
     kept: HashMap<usize, kept::Kept>,
     /// Where each one's parameters come from (`kept::passed`), by subquery id.
     passed: HashMap<usize, Option<Rc<kept::Passed>>>,
+    /// The rows of the user functions called in FROM, by the call (`kept::call_node`); None: they aren't kept (`ExecCtx::keep_calls`).
+    calls: Option<HashMap<usize, Rc<RefCell<kept::Store>>>>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
@@ -1478,6 +1484,7 @@ impl<'a> ExecCtx<'a> {
             subplans: SubplansBox(RefCell::new(None)),
             rechecks: RefCell::new(None),
             rechecking: Cell::new(Rechecking::No),
+            replays: Cell::new(false),
             in_with: Cell::new(false),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
@@ -1602,12 +1609,13 @@ impl<'a> ExecCtx<'a> {
     /// while `f` runs, and its own again after it, however it ends. (`run` is made when there is something to keep:
     /// most calls of a function neither keep anything nor come from a statement that did.)
     pub fn in_run<T>(&self, run: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
-        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool, Rechecking, bool);
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool, Rechecking, bool, bool);
         impl Drop for Back<'_, '_> {
             fn drop(&mut self) {
                 self.0.reruns.set(self.2);
                 self.0.rechecking.set(self.3);
                 self.0.in_with.set(self.4);
+                self.0.replays.set(self.5);
                 if self.1.is_some() || !self.0.keeps_nothing() {
                     self.0.swap_run(self.1.get_or_insert_default());
                 }
@@ -1616,7 +1624,7 @@ impl<'a> ExecCtx<'a> {
         if run.is_some() || !self.keeps_nothing() {
             self.swap_run(run.get_or_insert_default());
         }
-        let _back = Back(self, run, self.reruns.replace(false), self.rechecking.replace(Rechecking::No), self.in_with.replace(false));
+        let _back = Back(self, run, self.reruns.replace(false), self.rechecking.replace(Rechecking::No), self.in_with.replace(false), self.replays.replace(false));
         f()
     }
 
@@ -1659,6 +1667,7 @@ impl<'a> ExecCtx<'a> {
         struct Back<'c, 'a> {
             ctx: &'c ExecCtx<'a>,
             was: Rechecking,
+            replays: bool,
             swapped: bool,
         }
         impl Drop for Back<'_, '_> {
@@ -1667,12 +1676,18 @@ impl<'a> ExecCtx<'a> {
                     self.ctx.swap_rechecks();
                 }
                 self.ctx.rechecking.set(self.was);
+                self.ctx.replays.set(self.replays);
             }
         }
         let was = self.rechecking.get();
         // (What is joined in a plan keeps the statement's rows: a sub-plan alone has a state of its own.)
         let swapped = (was == Rechecking::SubPlan) != (to == Rechecking::SubPlan);
-        let _back = Back { ctx: self, was, swapped };
+        // (Nor does what is joined run its functions again, `to` being the statement's state for it too.)
+        let replays = match to {
+            Rechecking::No => self.replays.get() || was != Rechecking::No,
+            to => to != Rechecking::SubPlan,
+        };
+        let _back = Back { ctx: self, was, replays: self.replays.replace(replays), swapped };
         if swapped {
             self.swap_rechecks();
         }
@@ -1684,6 +1699,23 @@ impl<'a> ExecCtx<'a> {
         let mut other = self.rechecks.borrow_mut().take().unwrap_or_default();
         self.swap_subplans(&mut other);
         *self.rechecks.borrow_mut() = Some(other);
+    }
+
+    /// The statement may ask rows again after a lock wait: the functions of `source` it joins keep their rows for that. Not in a transaction of
+    /// one snapshot, which fails there.
+    pub(super) fn keep_calls(&self, source: &crate::sql::plan::Plan) {
+        if !self.txn.borrow().isolation.txn_snapshot() && crate::sql::explain::plan_observable(source) {
+            self.subplans().calls.get_or_insert_default();
+        }
+    }
+
+    fn calls_kept(&self) -> bool {
+        self.subplans.0.borrow().as_ref().is_some_and(|s| s.calls.is_some())
+    }
+
+    /// The rows of joined sub-select `id` for the rechecks, `make`'s the first time.
+    fn found(&self, id: usize, make: impl FnOnce() -> Option<Rc<epq::Found>>) -> Option<Rc<epq::Found>> {
+        self.rechecks.borrow_mut().get_or_insert_default().found.entry(id).or_insert_with(make).clone()
     }
 
     /// Whether a row is asked again now.
@@ -1794,6 +1826,7 @@ impl<'a> ExecCtx<'a> {
             subplans: SubplansBox(RefCell::new(None)),
             rechecks: RefCell::new(None),
             rechecking: Cell::new(Rechecking::No),
+            replays: Cell::new(false),
             in_with: Cell::new(false),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),

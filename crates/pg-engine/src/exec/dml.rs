@@ -6825,6 +6825,7 @@ impl UpdateNode {
         if plan.inh && reads_transition(&plan.rules.triggers, tt::UPDATE) && plan.members.iter().any(|m| m.rules.table.foreign.is_some()) {
             return Err(crate::ext::postgres_fdw::modify::transition_error());
         }
+        ctx.keep_calls(&plan.source);
         ctx.txn.borrow_mut().output_cid();
         if !plan.rules.view {
             check_replica_identity(&plan.rules.table, crate::catalog::pubsub::RiCmd::Update, ctx)?;
@@ -7954,6 +7955,7 @@ impl DeleteNode {
         if plan.inh && reads_transition(&plan.triggers, tt::DELETE) && plan.members.iter().any(|m| m.table.foreign.is_some()) {
             return Err(crate::ext::postgres_fdw::modify::transition_error());
         }
+        ctx.keep_calls(&plan.source);
         ctx.txn.borrow_mut().output_cid();
         if !plan.view {
             check_replica_identity(&plan.table, crate::catalog::pubsub::RiCmd::Delete, ctx)?;

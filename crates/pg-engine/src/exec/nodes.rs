@@ -64,7 +64,10 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     {
         need = ctx.logical_need.take();
     }
-    let kept = if ctx.reruns.get() { super::kept::node(plan, need.as_deref(), ctx) } else { None };
+    let kept = match super::kept::call_node(plan, ctx)? {
+        None if ctx.reruns.get() => super::kept::node(plan, need.as_deref(), ctx),
+        k => k,
+    };
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut node = match kept {
         Some(k) => k,
@@ -1307,6 +1310,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
         } => {
             // (Row marks: ExecutorStart takes es_output_cid.)
             ctx.txn.borrow_mut().output_cid();
+            ctx.keep_calls(input);
             let (input, copies) = ctx.sess.row_copies.borrow_mut().of(input).unwrap_or_else(|| (input.clone(), Default::default()));
             if let Some(i) = &*ctx.instr.borrow() {
                 i.made_of.borrow_mut().extend(copies.nodes.iter().copied());

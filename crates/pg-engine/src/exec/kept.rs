@@ -79,7 +79,7 @@ pub(super) fn passed(params: &[Expr]) -> Option<Rc<Passed>> {
 }
 
 /// A plan's rows as far as they were asked for, and where the rest come from.
-struct Store {
+pub(super) struct Store {
     node: Option<BoxNode>,
     rows: Vec<Row>,
 }
@@ -225,6 +225,42 @@ fn hashed(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         Plan::SetOp { .. } => super::pghash::setop_order(plan, ctx).is_none(),
         _ => true,
     }
+}
+
+/// A user function's call in FROM, told from every other of the statement by what its clones share: the plan's and a recheck's conditions'
+/// (`Asked`, made as they were bound) are clones of one call.
+fn call(plan: &Plan) -> Option<usize> {
+    match plan {
+        Plan::PlCall { func, .. } => Some(Arc::as_ptr(func) as usize),
+        Plan::Join { meta, .. } => meta.from_call.as_ref().map(|fc| Arc::as_ptr(fc) as usize),
+        // (WITH ORDINALITY, ROWS FROM.)
+        Plan::FunctionScan { calls, .. } => calls.iter().find_map(|c| c.body.as_ref()).map(|b| Arc::as_ptr(b) as usize),
+        _ => None,
+    }
+}
+
+/// `plan`'s node where it is a function's call whose rows a recheck may want (`ExecCtx::keep_calls`): PostgreSQL has a copy of the row of a
+/// function that it joined with (ROW_MARK_COPY), and doesn't run it again. One run, read by the statement as it goes and by its
+/// rechecks from the start.
+pub(super) fn call_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Option<BoxNode>> {
+    if !ctx.calls_kept() {
+        return Ok(None);
+    }
+    let Some(id) = call(plan) else { return Ok(None) };
+    let had = (ctx.replays.get() || ctx.reruns.get()).then(|| ctx.subplans().calls.as_ref().and_then(|c| c.get(&id).cloned())).flatten();
+    let store = match had {
+        Some(s) => s,
+        // (One that reads the rows around has others for each of them.)
+        None if !crate::sql::explain::plan_observable(plan) || !Reads::of(plan).is_some_and(|r| r.rows.is_empty() && r.ctes.is_empty()) => return Ok(None),
+        None => {
+            let s = Rc::new(RefCell::new(Store { node: Some(nodes::open_node(plan, None, ctx)?), rows: Vec::new() }));
+            if let Some(c) = ctx.subplans().calls.as_mut() {
+                c.insert(id, s.clone());
+            }
+            s
+        }
+    };
+    Ok(Some(Box::new(KeptNode { plan: plan.clone(), need: None, store: Some(store), at: 0 })))
 }
 
 struct KeptNode {

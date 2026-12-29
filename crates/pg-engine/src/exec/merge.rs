@@ -69,6 +69,7 @@ pub struct MergeNode {
 
 impl MergeNode {
     pub fn new(plan: Box<MergePlan>, ctx: &ExecCtx) -> Result<Self> {
+        ctx.keep_calls(&plan.source);
         ctx.txn.borrow_mut().output_cid();
         // CheckValidResultRel: each UPDATE / DELETE action, on the target and its members.
         if !plan.rules.view {
