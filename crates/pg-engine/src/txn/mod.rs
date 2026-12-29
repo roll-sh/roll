@@ -256,6 +256,8 @@ pub struct Database {
     /// Held while the database is brought up to this build's formats, before its first session
     /// (`Engine::upgrade_names`, `upgrade_index_keys`): logins of this database wait for it, no other's.
     pub upgrading: Mutex<()>,
+    /// `ddl::ri_oids::checked`.
+    pub ri_oids_checked: AtomicBool,
     catalog: crate::published::Published<Catalog>,
     pub locks: LockManager,
     /// Its serializable transactions' predicate locks and rw-conflicts.
@@ -479,6 +481,7 @@ impl Database {
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             store,
             upgrading: Mutex::new(()),
+            ri_oids_checked: AtomicBool::new(false),
             catalog: crate::published::Published::new(Arc::new(catalog)),
             locks: LockManager::default(),
             ssi: Default::default(),

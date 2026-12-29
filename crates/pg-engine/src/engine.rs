@@ -1802,7 +1802,8 @@ impl Engine {
                 .and_then(|_| self.upgrade_names(&db))
                 .and_then(|_| self.upgrade_index_keys(&db))
                 .and_then(|_| self.upgrade_storage(&db))
-                .and_then(|_| self.repair_tids(&db));
+                .and_then(|_| self.repair_tids(&db))
+                .and_then(|_| self.part_trigger_oids(&db));
             let open = self.open.lock();
             if !open.dbs.get(&entry.oid).is_some_and(|d| Arc::ptr_eq(d, &db)) {
                 continue;
@@ -2803,6 +2804,31 @@ impl Engine {
             info!(database = %db.name, rows = moved, "gave rows stored with another row's TID one of their own");
         }
         sizing::set_tids_checked(db)
+    }
+
+    /// Foreign keys that share trigger oids since a DETACH PARTITION get oids of their own (`ddl::ri_oids`). Once per
+    /// database, before its first session. It waits for prepared transactions, which can have changed the same tables: the
+    /// next login after them does it. What fails keeps nobody out.
+    fn part_trigger_oids(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::session::ddl::ri_oids;
+        if ri_oids::checked(db)? || db.twophase().in_database(db.oid) > 0 {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        if ri_oids::checked(db)? {
+            return Ok(());
+        }
+        let shared = ri_oids::shared(&db.catalog()).len();
+        let done = match shared {
+            0 => Ok(()),
+            _ => Self::change_catalog(db, "the oids of foreign keys' triggers", ri_oids::part),
+        };
+        if let Err(e) = done.and_then(|_| ri_oids::set_checked(db)) {
+            warn!(database = %db.name, error = %e.message, "foreign keys that share the oids of their triggers were not given their own: the next login tries again");
+        } else if shared > 0 {
+            info!(database = %db.name, keys = shared, "gave foreign keys that shared the oids of their triggers their own");
+        }
+        Ok(())
     }
 
     /// Run one batch of the storage upgrade in a transaction of its own (`f` writes it),
