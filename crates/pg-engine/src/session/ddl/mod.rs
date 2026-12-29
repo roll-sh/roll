@@ -161,6 +161,11 @@ pub(crate) fn prevent_in_block(what: &str) -> Result<()> {
 /// Run one DDL (or other utility) statement; returns the command tag.
 /// `sql` is the statement's text, for positions inside function bodies ("" when unknown).
 pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
+    execute_typed(ctx, node, sql, &[])
+}
+
+/// `execute` of an EXECUTE ... USING: the context's parameters have these types.
+pub fn execute_typed(ctx: &ExecCtx, node: &NodeEnum, sql: &str, params: &[crate::types::DataType]) -> Result<String> {
     crate::session::maintain::check_utility(ctx.sess, node)?;
     match node {
         NodeEnum::NotifyStmt(s) => {
@@ -205,6 +210,7 @@ pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
         apply_rewrite_views(ctx, None)?;
     }
     let mut d = Ddl::new(ctx, sql);
+    d.params = params.to_vec();
     // REINDEX rebuilds before its per-table commit. CLUSTER and REFRESH
     // rebuild as the relation owner. VACUUM FULL rebuilds in index order.
     let am_before = match node {
@@ -286,7 +292,7 @@ pub fn ctas_rel_exists(ctx: &ExecCtx, s: &pb::CreateTableAsStmt) -> Result<bool>
     if let Some(q) = s.query.as_deref().filter(|q| !matches!(inner(q), Some(NodeEnum::ExecuteStmt(_))))
         && !matches!(ctx.unheard(|| d.target_exists(rv, true)), Ok(false))
     {
-        let mut b = d.binder();
+        let mut b = d.query_binder();
         b.unplanned = true;
         b.bind_statement(q).map(drop).or_else(|e| if e.code == code::UNDEFINED_PARAMETER { Ok(()) } else { Err(e) })?;
     }
@@ -1646,6 +1652,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
         b.no_params = self.no_params();
         b.path = Some((*self.path).clone());
         b
+    }
+
+    /// `binder` for the query the command itself has: it sees the variables of the function the command runs in.
+    fn query_binder(&self) -> Binder<'c, 'a> {
+        self.binder().of_caller()
     }
 
     fn search_path(&self) -> &crate::catalog::names::SearchPath {
