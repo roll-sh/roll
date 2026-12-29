@@ -609,7 +609,8 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
             self.io.read_exact(&mut p).await.ok()?;
             Some(p)
         };
-        tokio::time::timeout(Duration::from_secs(20), read).await.expect("an answer in time")
+        // (Only so that no test waits for ever: among eighty that compute the last one has its answer after 20 s in a debug build.)
+        tokio::time::timeout(Duration::from_secs(60), read).await.expect("an answer in time")
     }
 
     pub async fn command(&mut self, payload: &[u8]) {
