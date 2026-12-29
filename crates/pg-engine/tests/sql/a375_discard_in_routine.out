@@ -1,0 +1,205 @@
+> create function a375di_f(q text) returns int language plpgsql as $$ begin execute q; return 1; end $$
+-- CREATE FUNCTION
+
+> create procedure a375di_p(q text) language plpgsql as $$ begin insert into t values (9); commit; execute q; commit; end $$
+-- CREATE PROCEDURE
+
+> create function a375di_all() returns int language plpgsql as $$ begin discard all; return 1; end $$
+-- CREATE FUNCTION
+
+> create function a375di_sql() returns void language sql as 'discard temp'
+-- CREATE FUNCTION
+
+> create function a375di_stable() returns int stable language plpgsql as $$ begin discard temp; return 1; end $$
+-- CREATE FUNCTION
+
+> create function a375di_caught() returns bigint language plpgsql as $$
+> begin
+>   begin execute 'discard temp'; raise exception 'undone'; exception when raise_exception then null; end;
+>   return (select count(*) from t);
+> end $$
+-- CREATE FUNCTION
+
+> create temp table t (a int)
+-- CREATE TABLE
+
+> insert into t values (1)
+-- INSERT 0 1
+
+> create temp sequence s
+-- CREATE SEQUENCE
+
+> create type pg_temp.e as enum ('x')
+-- CREATE TYPE
+
+> create table a375di_kept (a int, b pg_temp.e)
+-- CREATE TABLE
+
+> select nextval('s')
+nextval:int8
+1
+-- SELECT 1
+
+> select a375di_f('discard plans')
+a375di_f:int4
+1
+-- SELECT 1
+
+> select a375di_f('discard all')
+ERROR 25001: DISCARD ALL cannot be executed from a function
+CONTEXT: SQL statement "discard all"
+CONTEXT: PL/pgSQL function a375di_f(text) line 1 at EXECUTE
+
+> select a375di_all()
+ERROR 25001: DISCARD ALL cannot be executed from a function
+CONTEXT: SQL statement "discard all"
+CONTEXT: PL/pgSQL function a375di_all() line 1 at SQL statement
+
+> select a375di_stable()
+ERROR 0A000: DISCARD TEMP is not allowed in a non-volatile function
+CONTEXT: SQL statement "discard temp"
+CONTEXT: PL/pgSQL function a375di_stable() line 1 at SQL statement
+
+> select a375di_caught()
+a375di_caught:int8
+1
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> select a375di_f('discard temp')
+a375di_f:int4
+1
+-- SELECT 1
+
+> select to_regclass('t'), to_regtype('pg_temp.e')
+to_regclass:regclass | to_regtype:regtype
+NULL | NULL
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select * from t
+a:int4
+1
+-- SELECT 1
+
+> select lastval()
+lastval:int8
+1
+-- SELECT 1
+
+> select a375di_f('discard sequences')
+a375di_f:int4
+1
+-- SELECT 1
+
+> select lastval()
+ERROR 55000: lastval is not yet defined in this session
+
+> call a375di_p('discard temp')
+-- CALL
+
+> select to_regclass('t'), to_regclass('s'), to_regtype('pg_temp.e')
+to_regclass:regclass | to_regclass:regclass | to_regtype:regtype
+NULL | NULL | NULL
+-- SELECT 1
+
+> select attname, attisdropped from pg_attribute where attrelid = 'a375di_kept'::regclass and attnum > 0 order by attnum
+attname:name | attisdropped:bool
+a | f
+........pg.dropped.2........ | t
+-- SELECT 2
+
+> create temp table t (b text)
+-- CREATE TABLE
+
+> select * from t
+b:text
+-- SELECT 0
+
+> select a375di_sql()
+a375di_sql:void
+NULL
+-- SELECT 1
+
+> create temp table t (c int)
+-- CREATE TABLE
+
+> begin read only
+-- BEGIN
+
+> do $$ begin discard temp; end $$
+-- DO
+
+> commit
+-- COMMIT
+
+> select to_regclass('t')
+to_regclass:regclass
+NULL
+-- SELECT 1
+
+> create role a375di_r
+-- CREATE ROLE
+
+> create temp table t (d int)
+-- CREATE TABLE
+
+> set role a375di_r
+-- SET
+
+> select a375di_f('discard temp')
+a375di_f:int4
+1
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> select to_regclass('t')
+to_regclass:regclass
+NULL
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> create temp table t (d int)
+-- CREATE TABLE
+
+> select a375di_f('discard temp')
+a375di_f:int4
+1
+-- SELECT 1
+
+> select a375di_f('discard temp') from generate_series(1, 2)
+a375di_f:int4
+1
+1
+-- SELECT 2
+
+> create temp table t (e int)
+-- CREATE TABLE
+
+> commit
+-- COMMIT
+
+> select * from t
+e:int4
+-- SELECT 0
+
+> drop table t, a375di_kept
+-- DROP TABLE
+
+> drop function a375di_f, a375di_all, a375di_sql, a375di_stable, a375di_caught
+-- DROP FUNCTION
+
+> drop procedure a375di_p
+-- DROP PROCEDURE
+
+> drop role a375di_r
+-- DROP ROLE
+
