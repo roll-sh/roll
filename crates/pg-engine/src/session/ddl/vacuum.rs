@@ -2229,9 +2229,14 @@ impl Ddl<'_, '_> {
         if let Some(only) = indexes {
             let table = Arc::new(t.clone());
             // (One index built: another whose functions name what isn't found is none of its concern.)
+            // (An ALTER TABLE isn't at its end yet: a function that takes the table's row takes it as it is to be.)
+            let mut b = self.binder();
+            if self.cat.tables.get(&t.oid).is_some_and(|x| !x.columns.iter().map(|c| &c.ty).eq(t.columns.iter().map(|c| &c.ty))) {
+                Arc::make_mut(&mut b.cat).put_table(t.clone());
+            }
             let all = match only {
-                Some(_) => crate::exec::derive::indexes_for_one(&mut self.binder(), &table, self.ctx)?,
-                None => self.binder().bound_indexes(&table)?,
+                Some(_) => crate::exec::derive::indexes_for_one(&mut b, &table, self.ctx)?,
+                None => b.bound_indexes(&table)?,
             };
             for bix in all.iter().cloned() {
                 if only.is_some_and(|o| o != bix.index.oid) {

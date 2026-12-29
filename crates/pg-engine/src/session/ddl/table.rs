@@ -7441,10 +7441,8 @@ impl Ddl<'_, '_> {
         // the types of both as they were; `store_reprints` puts them back.)
         let reprint = |d: &mut Self, at: Reprint, def: &crate::catalog::Def, place: Place| -> bool {
             let print = || {
-                let mut b = d.binder();
-                b.deparse = true;
-                let e = b.bind_def_at(place, def).ok()?;
-                if !e.columns().contains(&idx) || d.reprints.iter().any(|r| r.0 == at) {
+                // (Not one that reads the whole row: that depends on none of its columns.)
+                if !crate::catalog::depend::columns_at(d.binder(), place, def).contains(&(idx as i16 + 1)) || d.reprints.iter().any(|r| r.0 == at) {
                     return None;
                 }
                 crate::sql::ruleutils::def_text(d.ctx, place, def, false).ok()
