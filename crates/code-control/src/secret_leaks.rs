@@ -145,6 +145,8 @@ pub(crate) struct LeakFacts {
     /// Something failed (the diff, or roll secrets' lookup, when every credential counts as
     /// unstored): the next prepare tries again.
     retry: bool,
+    /// roll secrets couldn't say which values it holds.
+    unasked: bool,
     /// Unread because what it changes isn't known ([`crate::review::MergeBase::TooFar`]).
     too_far: bool,
 }
@@ -190,13 +192,25 @@ impl Code {
     /// secret's value. Without roll secrets only the credentials are looked for (none counts as
     /// stored). An error is logged and tried again next time, and fails closed for credentials:
     /// a diff that can't be read is marked unread, and when roll secrets can't say which values
-    /// it holds, every credential counts as unstored.
-    pub(crate) async fn prepare_leaks(&self, r: &RepoRow, c: &Change) {
-        let secrets = self.secret_env.get().cloned();
+    /// it holds, every credential counts as unstored and the change waits until it can.
+    /// `false`: its head couldn't be read, so nothing is known, and it isn't to land.
+    pub(crate) async fn prepare_leaks(&self, r: &RepoRow, c: &Change) -> bool {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
-            return;
+            return true;
         }
-        let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return };
+        match self.store.resolve(&r.id, &c.head) {
+            Ok(Some(head)) => self.look_for_leaks(r, c, head).await,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(change = %c.id, error = %e, "reading a change's head");
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn look_for_leaks(&self, r: &RepoRow, c: &Change, head: ChangesetId) {
+        let secrets = self.secret_env.get().cloned();
         let key = (r.id.clone(), head);
         let unread = |e: &dyn std::fmt::Display, mb: Option<ChangesetId>| {
             tracing::warn!(change = %c.id, error = %e, "checking a change for leaked secrets");
@@ -262,7 +276,7 @@ impl Code {
             Err(e) => {
                 tracing::warn!(change = %c.id, error = %e, "checking a change for leaked secrets");
                 let unstored = added.into_iter().map(|a| a.unstored).collect();
-                self.leak_facts.put(key, (mb, Arc::new(LeakFacts { unstored, retry: true, ..Default::default() })));
+                self.leak_facts.put(key, (mb, Arc::new(LeakFacts { unstored, retry: true, unasked: true, ..Default::default() })));
             }
         }
     }
@@ -302,8 +316,15 @@ impl Code {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || self.secret_env.get().is_none() {
             return Vec::new();
         }
-        let Ok(Some(head)) = reads.head(self, r, c) else { return Vec::new() };
+        let head = match reads.head(self, r, c) {
+            Ok(Some(head)) => head,
+            Ok(None) => return Vec::new(),
+            Err(_) => return vec![crate::review::unread("its head")],
+        };
         let Some((_, leaks)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
+        if leaks.unasked {
+            return vec![Blocker::new(crate::review::UNASKED, "couldn't ask roll secrets whether it adds a secret's value: try again in a moment")];
+        }
         let mut by_key: BTreeMap<&str, Vec<&crate::FoundLeak>> = BTreeMap::new();
         for l in leaks.leaks.iter() {
             by_key.entry(&l.key).or_default().push(l);
@@ -336,7 +357,11 @@ impl Code {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) || (blockers && !block) {
             return Vec::new();
         }
-        let Ok(Some(head)) = reads.head(self, r, c) else { return Vec::new() };
+        let head = match reads.head(self, r, c) {
+            Ok(Some(head)) => head,
+            Err(_) if blockers => return vec![crate::review::unread("its head")],
+            _ => return Vec::new(),
+        };
         let Some((_, facts)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
         if facts.unread {
             let why = if facts.too_far { format!("couldn't check this change for credentials: {}", crate::review::PATHS_UNKNOWN) } else { "couldn't check this change for credentials: try again, or an admin can land it over this".to_string() };

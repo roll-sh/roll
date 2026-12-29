@@ -402,6 +402,20 @@ impl Database {
         (self.kick_from_ms.load(Ordering::SeqCst) + at) as i64
     }
 
+    /// Until client `id` is to go because the database leaves ([`Database::kick_turn`]).
+    pub async fn leaves(&self, id: u64) {
+        // Register before checking the flag so a kick in between isn't missed.
+        let kicked = self.kicked.notified();
+        if !self.evicting.load(Ordering::SeqCst) {
+            kicked.await;
+        }
+        // A gradual disconnect: this connection's moment.
+        let wait = self.kick_turn(id) - redis_engine::util::now_ms();
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+        }
+    }
+
     pub fn shard(&self, i: usize) -> &Shard {
         &self.shards[i]
     }

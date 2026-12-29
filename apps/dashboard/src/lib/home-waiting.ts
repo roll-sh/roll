@@ -299,7 +299,7 @@ export function reviewPills(asks: ReviewAsk[]): Attention[] {
 
 /** What comes from other people: asked again each time somebody comes to it, as it may be done by then, and every five minutes while it's on screen (sooner where it couldn't be read). */
 function useTheirs<T>(path: string) {
-  const ask = { person: true, read: () => callQuiet<T>(path) };
+  const ask = { read: () => callQuiet<T>(path) };
   useKnown<T>(path, ask);
   return useKnown<T>(path, { ...ask, every: 5 * EVERY_MS });
 }

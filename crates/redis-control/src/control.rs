@@ -176,8 +176,8 @@ fn valid_name(n: &str) -> bool {
 struct StoreCatalog(Arc<Store>);
 
 impl Catalog for StoreCatalog {
-    fn lookup(&self, id: &str) -> BoxFuture<'_, Option<DbSpec>> {
-        let spec = spec_for(&self.0, id).ok().flatten();
+    fn lookup(&self, id: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        let spec = spec_for(&self.0, id);
         Box::pin(async move { spec })
     }
 }
@@ -804,7 +804,7 @@ impl Control {
         let at = now();
         for db in self.node.loaded() {
             let cur = (db.commands.load(Ordering::Relaxed), db.net_in.load(Ordering::Relaxed), db.net_out.load(Ordering::Relaxed));
-            let prev = last.insert(db.id.clone(), cur).unwrap_or_default();
+            let prev = last.get(&db.id).copied().unwrap_or_default();
             // A reload resets counters.
             let delta = |c: u64, p: u64| if c >= p { c - p } else { c } as i64;
             // Replicas are metered against their database.
@@ -820,7 +820,9 @@ impl Control {
                 net_in: delta(cur.1, prev.1),
                 net_out: delta(cur.2, prev.2),
             };
+            // What isn't written is in the next sample.
             self.store.record_usage(&owner, &sample)?;
+            last.insert(db.id.clone(), cur);
         }
         Ok(())
     }

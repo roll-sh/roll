@@ -50,6 +50,16 @@ export type DeepLink =
   | { kind: "settings" }
   | { kind: "connect"; code: string };
 
+/** A desk of the dashboard's (docs/desks.md), for the Desks menu. */
+export interface DesktopDesk {
+  id: string;
+  name: string;
+  current: boolean;
+}
+
+/** What was picked in the Desks menu. */
+export type DeskPick = { kind: "desk"; id: string } | { kind: "next" } | { kind: "previous" } | { kind: "all" } | { kind: "new" };
+
 export interface RollDesktop {
   /** The desktop app's version. */
   readonly version: string;
@@ -65,6 +75,10 @@ export interface RollDesktop {
   onDeepLink(listener: (link: DeepLink) => void): () => void;
   /** Open (or focus) the Agents window on `target`. */
   openAgents(target: AgentsTarget): void;
+  /** Fill the Desks menu. Missing in an app from before there were desks, as is `onDesk`. */
+  setDesks?(desks: DesktopDesk[]): void;
+  /** Called for what's picked in the Desks menu. Returns an unsubscribe function. */
+  onDesk?(listener: (pick: DeskPick) => void): () => void;
 }
 
 declare global {

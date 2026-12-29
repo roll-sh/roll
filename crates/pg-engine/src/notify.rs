@@ -15,7 +15,7 @@ pub struct Notification {
     pub payload: String,
 }
 
-/// Writes notifications to a session's client; an error drops them (the client is gone).
+/// Sends notifications to a session's client, without waiting for it (who notifies calls it); an error drops them.
 pub type Sink = Arc<dyn Fn(&[Notification]) -> std::io::Result<()> + Send + Sync>;
 
 #[derive(Default)]

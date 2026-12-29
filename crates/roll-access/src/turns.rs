@@ -105,6 +105,11 @@ pub trait GrantEvents: Send + Sync + 'static {
     fn created(&self, grant: &str, made: &Made);
     /// The flow guard marked the grant: `untrusted` (outside text) or private data, by `what`.
     fn marked(&self, grant: &str, untrusted: bool, what: &str);
+    /// [`GrantEvents::marked`], and whether what heard of it is marked too. `false`: the answer that set the mark is held.
+    fn keeps_mark(&self, grant: &str, untrusted: bool, what: &str) -> bool {
+        self.marked(grant, untrusted, what);
+        true
+    }
     /// A person decided an approval, wherever they did (the approvals page, chat, the CLI): a card
     /// of it follows at once.
     fn decided(&self, approval: &store::Approval);
@@ -218,10 +223,8 @@ impl Access {
         tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, decided).await.unwrap_or(false)
     }
 
-    pub(crate) fn told_marked(&self, grant: &str, untrusted: bool, what: &str) {
-        if let Some(e) = self.grant_events.get() {
-            e.marked(grant, untrusted, what);
-        }
+    pub(crate) fn told_marked(&self, grant: &str, untrusted: bool, what: &str) -> bool {
+        self.grant_events.get().is_none_or(|e| e.keeps_mark(grant, untrusted, what))
     }
 
     /// A bot's turn's grant: `new`'s rules until `until` (unix ms), its person's own (`user`, a

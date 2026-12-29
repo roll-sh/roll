@@ -21,11 +21,11 @@ use crate::control::Control;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use nosql_server::conn::{Accepted, Io};
 use nosql_server::{Located, Node, Residence};
-use roll_cluster::{Cluster, Guard, Ownership, Route};
+use roll_cluster::{Attached, Cluster, Guard, Ownership, Route, while_client_is_there};
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -96,15 +96,17 @@ impl nosql_server::Fleet for NosqlFleet {
     }
 
     fn hand_over(&self, node: String, id: String, mut client: Box<dyn Io>, peer: SocketAddr, sni: Option<String>, first: Bytes, skip: usize) -> BoxFuture<'static, ()> {
-        let connect = self.connect.clone();
+        let (cluster, connect) = (self.cluster.clone(), self.connect.clone());
         Box::pin(async move {
-            let mut owner = match connect(HopTo { node: node.clone(), db: id.clone(), client: peer, sni }).await {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::debug!(db = id, node, error = %e, "nosql: handing a connection to the owner failed");
-                    return;
-                }
+            let mut first = BytesMut::from(first);
+            let to = HopTo { node, db: id.clone(), client: peer, sni };
+            let mut owner = match while_client_is_there(&mut client, &mut first, reach_owner(&cluster, &connect, to)).await {
+                Some(Some(owner)) => owner,
+                // The driver reconnects, to whichever node.
+                Some(None) => return tracing::debug!(db = id, "nosql: a connection closes: no other node took it"),
+                None => return tracing::debug!(db = id, "nosql: a client left before its database had an owner"),
             };
+            // From the first byte on the connection is this owner's: when that fails it closes, and nothing is sent to another.
             if owner.write_all(&first).await.is_err() || owner.flush().await.is_err() {
                 return;
             }
@@ -114,6 +116,37 @@ impl nosql_server::Fleet for NosqlFleet {
             }
             let _ = tokio::io::copy_bidirectional(&mut client, &mut owner).await;
         })
+    }
+}
+
+/// A hop to the owner of `to.db`, which was `to.node`. When that node died its lease names it for some seconds more, and it
+/// doesn't answer: then this asks again until there is another, for about a lease. `None`: nobody took it, or the database is
+/// this node's now, which can't serve a connection that it began to pass on.
+async fn reach_owner(cluster: &Cluster, connect: &Connector, mut to: HopTo) -> Option<Attached<Box<dyn Io>>> {
+    let key = key(&to.db);
+    let deadline = tokio::time::Instant::now() + cluster.ride_out();
+    loop {
+        match connect(to.clone()).await {
+            Ok(io) => return Some(cluster.attach(&to.node, io)),
+            Err(e) => tracing::debug!(db = to.db, node = to.node, error = %e, "nosql: handing a connection to the owner failed"),
+        }
+        cluster.forget(&key);
+        let mut wait = Duration::from_millis(200);
+        to.node = loop {
+            if tokio::time::Instant::now() + wait >= deadline {
+                return None;
+            }
+            tokio::time::sleep(wait).await;
+            wait = match cluster.route_async(&key).await {
+                Ok(Route::Local(_)) => return None,
+                Ok(Route::Forward(n)) => break n.url,
+                Ok(Route::Unavailable { retry_after }) => retry_after.min(cluster.config().max_retry_wait).max(Duration::from_millis(20)),
+                Err(e) => {
+                    tracing::warn!(db = to.db, error = %e, "nosql: routing a database failed");
+                    Duration::from_secs(1)
+                }
+            };
+        };
     }
 }
 
@@ -278,7 +311,8 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
         .and_then(|c| c.split('/').next())
         .map(str::to_string);
     let dir: &dyn nosql_server::Directory = control.node.as_ref();
-    let Some(spec) = dir.route_alternator(host.as_deref(), access_key.as_deref()).await else { return next.run(req).await };
+    // (What can't be looked up is answered there, too.)
+    let Ok(Some(spec)) = dir.route_alternator(host.as_deref(), access_key.as_deref()).await else { return next.run(req).await };
     let original = req.uri().clone();
     // Forwarded to the owner's internal route (the path comes back off there); run here as is.
     let (mut parts, body) = req.into_parts();

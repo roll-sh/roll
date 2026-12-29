@@ -8,6 +8,7 @@
 
 use super::identity::{Identity, Kept, guarded};
 use crate::error::{Error, Result, code, internal};
+use crate::txn::limits::Limits;
 use crate::types::datetime::TimeZone;
 use crate::types::text::{FormatCtx, IntervalStyle};
 use crate::{bail, err};
@@ -433,6 +434,8 @@ pub struct Settings {
     derived: DerivedCache,
     /// Effective stats_fetch_consistency and its assignment generation.
     stats_fetch: (u8, u64),
+    /// The open transaction's (`start_limits`).
+    limits: OwnLimits,
     /// The values `start_transaction` set (of `TXN_START`'s parameters) and its nest level,
     /// while nothing else has needed them in `values` or the stack: the transaction's reads
     /// take them from here (`txn_value`), and its end just clears them. A transaction starts
@@ -497,6 +500,7 @@ impl Default for Settings {
             reported: Default::default(),
             derived: DerivedCache::default(),
             stats_fetch: (1, 0),
+            limits: OwnLimits::default(),
             txn_view: None,
             txn_start: None,
             file: crate::sysconf::Loaded::empty(),
@@ -599,8 +603,8 @@ pub struct Hot {
     pub min_parallel_pages: (f64, f64),
 }
 
-/// A session's search path (`session_search_path`) for a `$user` and backend id: what every
-/// statement looks names up in, worked out once per change of the settings, user or backend.
+/// A session's search path (`session_search_path`) for a `$user` and proc array slot: what every
+/// statement looks names up in, worked out once per change of the settings, user or slot.
 #[derive(Default)]
 struct PathMemo(parking_lot::Mutex<Option<(String, i32, crate::catalog::names::RawPath)>>);
 
@@ -621,6 +625,17 @@ pub struct ValuesKey(Vec<(String, String)>);
 impl std::fmt::Debug for DerivedCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DerivedCache")
+    }
+}
+
+/// The `Limits` these settings write. A copy of the settings has its own: what is tried on it (`set_saved`) isn't the
+/// transaction's.
+#[derive(Debug, Default)]
+struct OwnLimits(Arc<Limits>);
+
+impl Clone for OwnLimits {
+    fn clone(&self) -> Self {
+        OwnLimits::default()
     }
 }
 
@@ -1608,6 +1623,36 @@ impl Settings {
         self.stats_fetch.1
     }
 
+    /// What `name` was given a value for (its assign hook, after it has the value). `running`: see
+    /// `Limits::set_transaction_timeout`.
+    fn assigned(&mut self, name: &str, running: bool) {
+        match name {
+            "lock_timeout" => self.limits.0.set_lock_timeout(self.int(name)),
+            "deadlock_timeout" => self.limits.0.set_deadlock_timeout(self.int(name)),
+            "transaction_timeout" => self.limits.0.set_transaction_timeout(self.int(name), running),
+            "stats_fetch_consistency" => self.stats_fetch_assigned(),
+            _ => {}
+        }
+    }
+
+    /// The open transaction's limits, or its block's before it has one.
+    pub fn limits(&self) -> Arc<Limits> {
+        self.limits.0.clone()
+    }
+
+    /// A transaction or a block starts: its limits, which these settings keep from now on. (The last transaction's object unless
+    /// that is still there: a prepared one, or one ending as a procedure's next begins.)
+    pub fn start_limits(&mut self) -> Arc<Limits> {
+        let hot = self.hot();
+        let new = Limits::new(self.lock_timeout(), hot.deadlock_timeout, hot.transaction_timeout);
+        new.start();
+        match Arc::get_mut(&mut self.limits.0) {
+            Some(l) => *l = new,
+            None => self.limits.0 = Arc::new(new),
+        }
+        self.limits.0.clone()
+    }
+
     fn stats_fetch_assigned(&mut self) {
         let mode = match self.get_str("stats_fetch_consistency") {
             Some("none") => 0,
@@ -1867,6 +1912,8 @@ impl Settings {
             return;
         }
         let before: Vec<String> = REPORTED.iter().map(|n| self.show_value(n)).collect();
+        const LIMITS: [&str; 3] = ["lock_timeout", "deadlock_timeout", "transaction_timeout"];
+        let limits = LIMITS.map(|n| self.int(n));
         let kept: Vec<&'static Def> = table()
             .defs
             .iter()
@@ -1900,6 +1947,11 @@ impl Settings {
         for (n, b) in REPORTED.iter().zip(before) {
             if self.show_value(n) != b {
                 self.changed.push(n.to_string());
+            }
+        }
+        for (n, b) in LIMITS.into_iter().zip(limits) {
+            if self.int(n) != b {
+                self.assigned(n, true);
             }
         }
         self.stats_fetch_assigned();
@@ -2315,10 +2367,10 @@ impl Settings {
                 }
             }
         }
+        self.assigned(&canon, true);
         if REPORTED.contains(&canon.as_str()) {
             self.changed.push(canon);
         }
-        self.stats_fetch_assigned();
         Ok(())
     }
 
@@ -2404,8 +2456,9 @@ impl Settings {
         }
     }
 
-    /// `AtEOXact_GUC`: the (sub)transactions at `nest_level` and deeper end.
-    fn at_eoxact(&mut self, commit: bool, nest_level: usize) {
+    /// `AtEOXact_GUC`: the (sub)transactions at `nest_level` and deeper end. `running`: it's a function or an operation in
+    /// the transaction that does, not a (sub)transaction (`Limits::set_transaction_timeout`).
+    fn at_eoxact(&mut self, commit: bool, nest_level: usize, running: bool) {
         self.stack_txn_start();
         if self.stack.is_empty() {
             return;
@@ -2487,7 +2540,7 @@ impl Settings {
                     self.order.retain(|n| *n != name);
                 }
             }
-            self.stats_fetch_assigned();
+            self.assigned(&name, running);
             if reported && before.as_ref() != self.values.get(&name) {
                 self.changed.push(name);
             }
@@ -2522,10 +2575,10 @@ impl Settings {
                 self.values.remove(&canon);
             }
         }
+        self.assigned(&canon, true);
         if REPORTED.contains(&canon.as_str()) {
             self.changed.push(canon);
         }
-        self.stats_fetch_assigned();
         Ok(())
     }
 
@@ -2547,13 +2600,14 @@ impl Settings {
     /// (`AtEOXact_GUC(false, level)`).
     pub fn pop_restricted(&mut self, level: usize) {
         self.restricted = self.restricted.saturating_sub(1);
-        self.subxact_leave(level, false);
+        self.at_eoxact(false, level, true);
+        self.level = level - 1;
     }
 
     /// The function that pushed `level` ends: its SET clauses' values go; what it SET
     /// itself joins the enclosing level (`AtEOXact_GUC(true, level)`).
     pub fn pop_nest(&mut self, level: usize) {
-        self.at_eoxact(true, level);
+        self.at_eoxact(true, level, true);
         self.level = level - 1;
     }
 
@@ -2564,7 +2618,7 @@ impl Settings {
 
     /// That subtransaction ends (committed, or rolled back).
     pub fn subxact_leave(&mut self, level: usize, commit: bool) {
-        self.at_eoxact(commit, level);
+        self.at_eoxact(commit, level, false);
         self.level = level - 1;
     }
 
@@ -2575,13 +2629,13 @@ impl Settings {
 
     /// Savepoints released (their changes join the enclosing level); `depth`: those left.
     pub fn subxact_commit(&mut self, depth: usize) {
-        self.at_eoxact(true, depth + 2);
+        self.at_eoxact(true, depth + 2, false);
         self.level = depth + 1;
     }
 
     /// Rolled back to a savepoint (or out of one); `depth`: open savepoints now.
     pub fn subxact_abort(&mut self, depth: usize) {
-        self.at_eoxact(false, depth + 1);
+        self.at_eoxact(false, depth + 1, false);
         self.level = depth + 1;
     }
 
@@ -2612,11 +2666,11 @@ impl Settings {
             }
             if self.def(&n).is_some() || self.defaults.contains_key(&n) {
                 self.values.remove(&n);
+                self.assigned(&n, true);
             } else {
                 self.bare(n);
             }
         }
-        self.stats_fetch_assigned();
     }
 
     /// A placeholder without a value stays: its default, which is none (`reserve_prefix`), shows as empty.
@@ -2659,7 +2713,7 @@ impl Settings {
     /// AbortSubTransaction's AtEOXact_GUC(false, level)): its changes are undone now, while
     /// the failed block waits for its ROLLBACK.
     pub fn abort_level(&mut self) {
-        self.at_eoxact(false, self.level);
+        self.at_eoxact(false, self.level, false);
     }
 
     /// Transaction end: undo SET LOCAL, and on abort undo every SET made in the transaction.
@@ -2682,7 +2736,7 @@ impl Settings {
                 }
             }
         } else {
-            self.at_eoxact(committed, 1);
+            self.at_eoxact(committed, 1, false);
         }
         self.level = 1;
     }
@@ -2733,19 +2787,19 @@ impl Settings {
             .collect()
     }
 
-    /// The search path of backend `pid`'s session: `search_path` with `$user` as `user`, and
+    /// The search path of the session in proc array slot `slot`: `search_path` with `$user` as `user`, and
     /// `pg_temp` as the session's temporary schema (`temp`; first when not listed).
     pub fn session_search_path(
         &self,
         user: &str,
-        pid: i32,
+        slot: i32,
         temp: impl FnOnce() -> String,
     ) -> crate::catalog::names::RawPath {
         let d = self.derived();
         let mut memo = d.path_memo.0.lock();
         if let Some((u, p, path)) = &*memo
             && u == user
-            && *p == pid
+            && *p == slot
         {
             return path.clone();
         }
@@ -2756,7 +2810,7 @@ impl Settings {
             None => path.insert(0, temp),
         }
         let path: crate::catalog::names::RawPath = path.into();
-        *memo = Some((user.to_string(), pid, path.clone()));
+        *memo = Some((user.to_string(), slot, path.clone()));
         path
     }
 

@@ -3,7 +3,7 @@
  * notifications make of it together with the daemon's state. The page is remote content, so its
  * payload is parsed and bounded here before anything uses it.
  */
-import type { DesktopNotice, DesktopStatus, PendingRequest } from "../shared/bridge.ts";
+import type { DesktopNotice, DesktopStatus, PendingRequest, DesktopDesk } from "../shared/bridge.ts";
 import type { DaemonState } from "./supervisor.ts";
 
 const MAX_PENDING = 200;
@@ -46,6 +46,16 @@ export function parseStatus(raw: unknown): DesktopStatus | null {
     }
   }
   return status;
+}
+
+/** The dashboard's desks, bounded; anything that isn't one is dropped. */
+export function parseDesks(raw: unknown): DesktopDesk[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 50).flatMap((d: unknown) => {
+    const o = (typeof d === "object" && d !== null ? d : {}) as Record<string, unknown>;
+    const [key, name] = [id(o.id), text(o.name, 60)];
+    return key && name ? [{ id: key, name, current: o.current === true }] : [];
+  });
 }
 
 export function parseNotice(raw: unknown): DesktopNotice | null {
