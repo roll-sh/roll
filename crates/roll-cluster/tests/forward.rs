@@ -89,6 +89,16 @@ async fn handle(s: AppState, req: Request, guard: Guard) -> Response {
         let mut r = Response::new(Body::from_stream(stream));
         r.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
         r
+    } else if path.ends_with("/tail") {
+        // It goes on for good, and has nothing to say for now.
+        let stream = futures::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from("first"))]).chain(futures::stream::pending());
+        Response::new(Body::from_stream(stream))
+    } else if path.ends_with("/waits") {
+        // Only a answers.
+        if me != "a" {
+            std::future::pending::<()>().await;
+        }
+        "answered".into_response()
     } else if path.ends_with("/ws") {
         // An upgrade (a WebSocket, or any protocol): switch, then echo every byte back.
         let mut req = req;
@@ -152,6 +162,39 @@ async fn looping(State(s): State<AppState>, req: Request) -> Response {
 async fn start(env: &Env, id: &str) -> TestNode {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    start_at(env, id, listener, addr).await
+}
+
+/// A node behind something that can fall silent, like a machine that dies: it accepts nothing then, passes nothing on and closes
+/// nothing.
+async fn start_mutable(env: &Env, id: &str) -> (TestNode, tokio::sync::watch::Sender<bool>) {
+    let (listener, door) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let (to, addr) = (listener.local_addr().unwrap(), door.local_addr().unwrap());
+    let (silent, hears) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let falls_silent = |mut hears: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = hears.wait_for(|silent| *silent).await;
+        };
+        loop {
+            let mut from = tokio::select! {
+                c = door.accept() => c.unwrap().0,
+                () = falls_silent(hears.clone()) => return std::future::pending::<()>().await,
+            };
+            let silent = falls_silent(hears.clone());
+            tokio::spawn(async move {
+                let mut there = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut from, &mut there) => {}
+                    () = silent => std::future::pending().await,
+                }
+            });
+        }
+    });
+    (start_at(env, id, listener, addr).await, silent)
+}
+
+/// `addr`: where it says it is.
+async fn start_at(env: &Env, id: &str, listener: tokio::net::TcpListener, addr: SocketAddr) -> TestNode {
     let cfg = env.scaled(ClusterConfig::for_tests(id, format!("http://{addr}"), SECRET));
     let backend = env.backend();
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg).unwrap()).await.unwrap();
@@ -484,4 +527,47 @@ async fn rejects_unsigned_and_tampered_internal_requests() {
     assert_eq!(resp.text().await.unwrap(), "b");
     assert_eq!(a.cluster.ping(&b.cluster.node()).await.unwrap(), "b");
     assert_eq!(b.cluster.ping(&a.cluster.node()).await.unwrap(), "a");
+}
+
+/// The owner's machine dies without a word while requests forwarded to it are open. None is left hanging: a WebSocket and an answer
+/// that is still coming end, a request that may have run fails, and one that may be sent again runs on the next owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new(Kind::Memory, "fwd_gone").unwrap();
+    let a = start(&env, "a").await;
+    let (b, silent) = start_mutable(&env, "b").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while a.cluster.nodes().len() != 2 || b.cluster.nodes().len() != 2 {
+        assert!(Instant::now() < deadline, "they never saw each other");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let key = key_for(&["a", "b"], "b", "gone");
+    let mut ws = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    ws.write_all(format!("GET /r/{key}/ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(read_head(&mut ws).await.starts_with("http/1.1 101"));
+    ws.write_all(b"x").await.unwrap();
+    assert_eq!(ws.read_u8().await.unwrap(), b'x');
+    let mut tail = client().get(a.url(&format!("/r/{key}/tail"))).send().await.unwrap().bytes_stream();
+    assert_eq!(tail.next().await.unwrap().unwrap(), "first");
+    let [get, post] = [Method::GET, Method::POST].map(|m| tokio::spawn(client().request(m, a.url(&format!("/r/{key}/waits"))).send()));
+
+    // While it is there, however long they take, all go on.
+    let cfg = a.cluster.config();
+    tokio::time::sleep(cfg.lease_ttl * 2 + Duration::from_secs(2)).await;
+    assert!(!get.is_finished() && !post.is_finished());
+    ws.write_all(b"y").await.unwrap();
+    assert_eq!(ws.read_u8().await.unwrap(), b'y');
+
+    silent.send_replace(true);
+    b.cluster.fault_kill();
+    let ends = async {
+        assert!(!matches!(ws.read(&mut [0; 9]).await, Ok(n) if n > 0));
+        assert!(tail.next().await.is_none_or(|more| more.is_err()));
+        let (get, post) = (get.await.unwrap().unwrap(), post.await.unwrap().unwrap());
+        assert_eq!((get.status(), post.status()), (StatusCode::OK, StatusCode::BAD_GATEWAY));
+        assert!(post.headers().contains_key(roll_cluster::FORWARD_FAILED));
+        assert_eq!(get.text().await.unwrap(), "answered");
+    };
+    tokio::time::timeout(Duration::from_secs(20), ends).await.expect("something still waits for it");
 }

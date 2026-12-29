@@ -1,6 +1,7 @@
 //! Forwarding requests to a key's owner, and accepting forwarded requests.
 
 use crate::cluster::{Cluster, Guard, Node, Route};
+use crate::hop::answer;
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -519,13 +520,23 @@ impl Cluster {
         let me = &self.inner.cfg;
         headers.extend(sign::sign(&me.secret, &me.node_id, &parts.method, &sent_pq, Some(hops + 1), carry.signed()));
         let req = self.inner.http.request(parts.method.clone(), url).headers(headers).body(body);
-        match req.send().await {
+        // (A node that dies without a word would never answer.)
+        let answered = tokio::select! {
+            biased;
+            r = req.send() => r,
+            () = self.inner.gone(&to.url) => {
+                let why = "it is gone, and hadn't answered";
+                tracing::warn!(to = %to.id, error = why, "forwarded request failed");
+                return if buffered && idempotent(&parts.method) { Err(Failed::Connect(why.into())) } else { Ok(forward_failed(to, why)) };
+            }
+        };
+        match answered {
             Ok(resp) => {
                 let unavailable_ms = (resp.status() == StatusCode::SERVICE_UNAVAILABLE)
                     .then(|| resp.headers().get(UNAVAILABLE_HEADER))
                     .flatten()
                     .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000));
-                let r = into_response(resp);
+                let r = into_response(resp, self.inner.gone(&to.url));
                 match unavailable_ms {
                     Some(ms) => Err(Failed::Unavailable(Duration::from_millis(ms), Box::new(r))),
                     None => Ok(r),
@@ -547,9 +558,7 @@ impl Cluster {
             Err(e) => {
                 let why = chain(&e);
                 tracing::warn!(to = %to.id, error = %why, "forwarded request failed");
-                let mut r = plain(StatusCode::BAD_GATEWAY, format!("forwarding to node {} failed: {why}\n", to.id));
-                r.headers_mut().insert(FORWARD_FAILED, axum::http::HeaderValue::from_static("1"));
-                Ok(r)
+                Ok(forward_failed(to, &why))
             }
         }
     }
@@ -610,7 +619,12 @@ impl Cluster {
         let Ok(req) = req.body(http_body_util::Empty::<Bytes>::new()) else {
             return Ok(plain(StatusCode::BAD_REQUEST, "bad upgrade request\n"));
         };
-        let mut resp = match sender.send_request(req).await {
+        let answered = tokio::select! {
+            biased;
+            r = sender.send_request(req) => r,
+            () = self.inner.gone(&to.url) => return Err(Failed::Connect("it is gone, and hadn't answered".into())),
+        };
+        let mut resp = match answered {
             Ok(r) => r,
             Err(e) => return Err(Failed::Connect(e.to_string())),
         };
@@ -641,11 +655,13 @@ impl Cluster {
         if let Some(u) = resp.headers().get(header::UPGRADE) {
             out.headers_mut().insert(header::UPGRADE, u.clone());
         }
-        let to_id = to.id.clone();
+        let (to_id, to_url, inner) = (to.id.clone(), to.url.clone(), self.inner.clone());
         tokio::spawn(async move {
             match tokio::join!(client_side, node_side) {
                 (Ok(c), Ok(n)) => {
-                    let (mut c, mut n) = (hyper_util::rt::TokioIo::new(c), hyper_util::rt::TokioIo::new(n));
+                    let (mut c, mut n) = (hyper_util::rt::TokioIo::new(c), inner.attach(&to_url, hyper_util::rt::TokioIo::new(n)));
+                    // (The cluster is left when nobody has it any more, not when the last of these ends.)
+                    drop(inner);
                     if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut n).await {
                         tracing::debug!(to = %to_id, error = %e, "forwarded upgrade ended");
                     }
@@ -726,14 +742,21 @@ pub fn is_upgrade(h: &HeaderMap) -> bool {
         && h.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-fn into_response(resp: reqwest::Response) -> Response {
+fn forward_failed(to: &Node, why: &str) -> Response {
+    let mut r = plain(StatusCode::BAD_GATEWAY, format!("forwarding to node {} failed: {why}\n", to.id));
+    r.headers_mut().insert(FORWARD_FAILED, HeaderValue::from_static("1"));
+    r
+}
+
+/// `gone` returns when the node that answers is.
+fn into_response(resp: reqwest::Response, gone: impl Future<Output = ()> + Send + 'static) -> Response {
     let mut out = Response::new(Body::empty());
     *out.status_mut() = resp.status();
     copy_headers(resp.headers(), out.headers_mut(), false, false);
     if out.headers_mut().remove(INDEXING_HEADER).is_some() {
         out.extensions_mut().insert(Indexing);
     }
-    *out.body_mut() = Body::from_stream(resp.bytes_stream());
+    *out.body_mut() = answer(Body::from_stream(resp.bytes_stream()), gone);
     out
 }
 
