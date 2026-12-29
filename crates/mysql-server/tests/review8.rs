@@ -684,7 +684,8 @@ async fn beside_calls_of_minutes(databases: usize, each: usize, after: u64, sql:
     }
     // One that has had a turn when they come.
     let mut before = Client::connect(addr, &format!("app.my-{}", databases + 1)).await;
-    let calls = format!("SELECT COUNT(*) FROM d.s a JOIN d.s b JOIN d.s c WHERE {long} > 0");
+    // (Of all three tables' columns, or it's computed three times and not twenty-seven.)
+    let calls = format!("SELECT COUNT(*) FROM d.s a JOIN d.s b JOIN d.s c WHERE {} > 0", long.replace("a.n", "a.n + b.n + c.n"));
     let began = Instant::now();
     before.query(&calls).await.unwrap();
     let (alone_before, began) = (began.elapsed(), Instant::now());
@@ -698,6 +699,11 @@ async fn beside_calls_of_minutes(databases: usize, each: usize, after: u64, sql:
     }
     tokio::time::sleep(Duration::from_secs(after)).await;
     let mut out = vec![];
+    let mut errors = vec![];
+    for _ in 0..if each > 32 { 20 } else { 0 } {
+        errors.extend(PATIENCE.scope(Duration::from_secs(120), other.query(&asks[1].1)).await.err());
+    }
+    println!("MINUTES of twenty that can't begin again {} have an error: {:?}", errors.len(), errors.first());
     for ((what, ask), alone) in asks.iter().zip(alone) {
         if what.starts_with("changes") {
             other.query("BEGIN").await.unwrap();
@@ -714,6 +720,14 @@ async fn beside_calls_of_minutes(databases: usize, each: usize, after: u64, sql:
         };
         out.push((*what, answer, alone, began.elapsed()));
     }
+    // Whether there were as many as may wait: the rest has heard so.
+    let mut refused = 0;
+    for c in &mut many {
+        if tokio::time::timeout(Duration::from_millis(1), c.io.peek(&mut [0; 1])).await.is_ok() {
+            refused += matches!(c.result().await.last(), Some(p) if p[0] == 0xff && error(p).0 == 1041) as usize;
+        }
+    }
+    println!("MINUTES {refused} of the {} have heard 1041", many.len());
     let (answer, took) = had.await.unwrap();
     out.push(("had a turn before they came, with 27 calls", answer, alone_before, took));
     out
