@@ -243,6 +243,13 @@ impl Names {
         Names(Mutex::default(), state)
     }
 
+    /// Whether anybody waits for a name that `owner` has now.
+    pub fn is_wanted(&self, owner: u32) -> bool {
+        let all = self.0.lock().unwrap();
+        // (Each name once, however many wait for it.)
+        !all.waiting.is_empty() && all.names.values().any(|e| !e.queue.is_empty() && e.held.iter().any(|(o, _)| *o == owner))
+    }
+
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.
     pub fn all(&self) -> Vec<(Name, u32, Mode, bool)> {
         let all = self.0.lock().unwrap();
