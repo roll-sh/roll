@@ -306,6 +306,46 @@ async fn who_takes_no_more_is_let_go() {
     }
 }
 
+/// A replica from outside is let go when its database leaves, whether it takes what it's sent or not; and one that takes nothing
+/// more can be killed in the middle of a write.
+#[tokio::test]
+async fn a_replica_is_let_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (plain, node) = start(None).await;
+    let connect = async || {
+        let mut c = RespClient::connect(plain).await.unwrap();
+        assert_eq!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
+        c
+    };
+    for (reads, killed) in [(true, false), (false, false), (false, true)] {
+        let mut other = connect().await;
+        let (mut c, theirs) = tokio::io::duplex(64);
+        let (dir, at) = (node.clone(), SocketAddr::from(([127, 0, 0, 1], 1)));
+        let served = tokio::spawn(redis_server::conn::serve_with(redis_server::conn::Fixed(theirs), at, at, dir, None, -1));
+        c.write_all(b"AUTH alpha_pa\r\n").await.unwrap();
+        c.read_exact(&mut [0; 5]).await.unwrap();
+        c.write_all(b"PSYNC ? -1\r\n").await.unwrap();
+        let mut begins = [0; 11];
+        c.read_exact(&mut begins).await.unwrap();
+        assert_eq!(&begins, b"+FULLRESYNC");
+        let _reader = if reads {
+            tokio::spawn(async move { tokio::io::copy(&mut c, &mut tokio::io::sink()).await.map(|_| ()) })
+        } else {
+            tokio::spawn(async move {
+                let _c = c;
+                std::future::pending().await
+            })
+        };
+        assert_eq!(other.cmd(["SET", "k", &"v".repeat(100_000)]).await.unwrap(), Reply::Ok);
+        if killed {
+            assert_eq!(other.cmd(["CLIENT", "KILL", "TYPE", "replica"]).await.unwrap(), Reply::Int(1));
+        } else {
+            assert!(node.evict("alpha").await.unwrap(), "unloaded");
+        }
+        tokio::time::timeout(Duration::from_secs(2), served).await.unwrap_or_else(|_| panic!("still there: reads {reads}, killed {killed}")).unwrap();
+    }
+}
+
 /// The same over TLS, with a socket that is full while an answer is written.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_is_flushed_over_tls() {
