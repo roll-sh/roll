@@ -555,19 +555,12 @@ impl Ddl<'_, '_> {
             }
         }
         let of = |t: &DataType| has(t, ty.oid);
-        let funcs = self.cat.functions.values().filter(|f| {
-            let agg = f.agg.as_ref().is_some_and(|a| of(&a.transtype) || a.mtranstype.as_ref().is_some_and(of));
-            agg || of(&f.ret) || f.args.iter().any(|a| of(&a.1)) || f.out_cols.iter().any(|a| of(&a.1))
-        });
+        let funcs = self.cat.functions.values().filter(|f| of(&f.ret) || f.args.iter().any(|a| of(&a.1)) || f.out_cols.iter().any(|a| of(&a.1)));
         for f in funcs.cloned().collect::<Vec<_>>() {
             let mut f = (*f).clone();
             fix(&mut f.ret, ty);
             f.args.iter_mut().for_each(|a| fix(&mut a.1, ty));
             f.out_cols.iter_mut().for_each(|a| fix(&mut a.1, ty));
-            if let Some(a) = f.agg.as_mut() {
-                fix(&mut a.transtype, ty);
-                a.mtranstype.iter_mut().for_each(|t| fix(t, ty));
-            }
             self.cat.functions.insert(f.oid, Arc::new(f));
         }
         let ops = self.cat.operators.values().filter(|o| of(&o.right) || o.left.as_ref().is_some_and(of) || o.result.as_ref().is_some_and(of));
