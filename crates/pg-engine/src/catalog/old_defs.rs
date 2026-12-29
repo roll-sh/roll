@@ -602,6 +602,21 @@ impl Upgrade<'_, '_> {
         out
     }
 
+    /// The collations `uses` names that were another one to the builds before, which took a name for the oldest collation of a
+    /// user's that has it, whatever schema stood before it (`old_collations::meant`), and which.
+    fn namesakes(&self, uses: &Decisions) -> Vec<String> {
+        let first = |name: &str| self.cat.collations.values().find(|d| d.name == name);
+        let shown = |d: &crate::types::collation::CollationDef| format!("{}.{}", super::quote_ident(self.cat.schema_name(d.namespace)), super::quote_ident(&d.name));
+        let mut out: Vec<String> = (uses.objects().filter(|o| o.0 == super::depend::COLLATION))
+            .filter_map(|o| self.cat.collations.get(&o.1))
+            .filter_map(|d| first(&d.name).filter(|f| f.oid != d.oid).map(|f| format!("{} was {}", shown(d), shown(f))))
+            .collect();
+        out.extend(uses.builtin_collations().filter_map(|name| first(name).map(|f| format!("pg_catalog.{} was {}", super::quote_ident(name), shown(f)))));
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// The dates of `uses` that are others by the order of day, month and year, the intervals that are by the IntervalStyle, and
     /// which: '03/04/2026', '-1 2:00:00'.
     fn by_order(&self, uses: &Decisions, under: &FormatCtx) -> Vec<String> {
@@ -1070,6 +1085,12 @@ impl Upgrade<'_, '_> {
         };
         if !of_others.is_empty() {
             self.said.push((what(&self.cat), format!("goes on using {}: make it again if that isn't meant", of_others.join(", "))));
+        }
+        // (What was computed under another collation is looked at.)
+        let collations = self.namesakes(&uses);
+        if !collations.is_empty() {
+            self.doubted = true;
+            self.said.push((what(&self.cat), format!("was read under the first collation of a name for every one that has it ({}), and values stored so may be left: make it again if that isn't meant", collations.join(", "))));
         }
         // (The builds before found a built-in by the path of whoever wrote a row: what theirs would have done is looked at.)
         self.doubted |= uses.builtins().any(|a| self.shadowed(a));

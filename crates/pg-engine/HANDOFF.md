@@ -50666,3 +50666,8 @@ A catalog stored before format 7 counts no words of view columns' defaults (`rel
 Builds before format 7 called, at each use, what fitted a definition's names best by then: also a function, an operator or a cast made after it. The upgrade gives it back what it was made with, and `old_defs::Upgrade::called_since` counts it as in doubt: its index is built again, its CHECK's rows and its partitions are looked at (`Catalog::recollated`), a stored column's values stay and a warning says so. Without it an index was valid with the other's values: no rows found, a duplicate let in.
 An index such a build opened before is mended by REINDEX. A definition that means something younger than itself was made with something else, dropped or renamed since (18.6 refuses that DROP): `younger`, in doubt too.
 Not to be seen: a cast that was called and dropped again before the upgrade (that build refused to drop a function or an operator in use). For the release note: REINDEX an index over a conversion that ever had a cast of its own. Upgrade data `old_later`, `old_replaced`.
+
+### Collations of one name at an upgrade (agent 367, cand/a367-74, 2026-12-29)
+
+Builds before format 7 took the oldest collation of a name for every one that has it, also where a definition wrote the schema. Indexes and partitions were looked at already (`old_collations::in_doubt`); a CHECK stayed valid though a row may break it, and a stored column kept its value without a word. `old_defs::Upgrade::namesakes` counts such a definition as in doubt. Upgrade data `old_namesakes`.
+Open, older: the planner proves nothing from a CHECK under a user's collation (constraint_exclusion), 18.6 does.

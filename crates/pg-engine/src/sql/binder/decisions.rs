@@ -490,6 +490,15 @@ impl Decisions {
         self.answers.iter().filter(|(a, x)| matches!(a, Ask::Routine { .. } | Ask::Operator { .. }) && matches!(x, Answer::Builtin(..))).map(|(a, _)| a)
     }
 
+    /// The names of the built-in collations it means.
+    pub fn builtin_collations(&self) -> impl Iterator<Item = &str> {
+        self.answers.iter().filter_map(|(a, x)| match (a, x) {
+            (_, Answer::User(_)) => None,
+            (Ask::Collation { name, .. }, _) if name != "default" => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// Whether a new definition can have it.
     pub fn storable(&self) -> Result<()> {
         for (ask, answer) in &self.answers {

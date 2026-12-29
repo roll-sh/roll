@@ -293,6 +293,19 @@ fn what_was_replaced_since_a_definition_was_made_is_looked_at() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Two collations of one name, which older builds took for the first of them: each definition means its own, and what was
+/// computed under the other is looked at: a CHECK that a row breaks is NOT VALID, those that hold stay valid.
+#[test]
+fn collations_of_one_name_are_each_its_own() {
+    let dir = unpack("old_namesakes");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_namesakes_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    let valid = "SELECT string_agg(conname || ' ' || convalidated, ', ' ORDER BY conname) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0";
+    assert_eq!(ask(&mut s, valid), "breaks false, first true, holds true");
+}
+
 /// Older builds stored a user's aggregate by its bare name and found it by the path of whoever used the view: citext's `max`,
 /// one on its owner's path, and, in a superuser's view, another role's in `public` (made after it). The first two stay.
 #[test]
