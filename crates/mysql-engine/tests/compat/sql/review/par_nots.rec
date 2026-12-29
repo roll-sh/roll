@@ -1931,6 +1931,14 @@
   rows 2
 >>> dd529370 s1 ROLLBACK
   ok 0
+>>> b308d0b3 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> 379f175e s1 BEGIN
   ok 0
 >>> 59a28f79 s1 DELETE FROM t WHERE NOT s = 4
@@ -1946,6 +1954,14 @@
   rows 5
 >>> de529503 s1 ROLLBACK
   ok 0
+>>> b408d246 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> 4c76fc3d s1 SELECT x.id, y.id FROM t x LEFT JOIN t y ON NOT x.a = y.a ORDER BY 1, 2
 # id long(11) charset 63 not_null no_default_value from test.x (t.id)
 # id long(11) charset 63 no_default_value from test.y (t.id)

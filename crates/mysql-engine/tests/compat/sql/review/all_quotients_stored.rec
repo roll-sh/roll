@@ -419,6 +419,16 @@
   rows 2
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> 7a8d1f70 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> f971dbde s1 BEGIN
   ok 0
 >>> fce5211d s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a) t)
@@ -430,6 +440,16 @@
   rows 1
 >>> 3300e595 s1 ROLLBACK
   ok 0
+>>> 7b8d2103 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> f1da18f8 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a) t
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -873,6 +893,16 @@
   rows 2
 >>> 3d0333ea s1 ROLLBACK
   ok 0
+>>> 7c8d2296 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> ee6f8bf6 s1 BEGIN
   ok 0
 >>> 4aeba510 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a WHERE id < 9) t)
@@ -884,6 +914,16 @@
   rows 1
 >>> 3e03357d s1 ROLLBACK
   ok 0
+>>> 7d8d2429 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> af46a327 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a WHERE id
   ok 8 Records: 8  Duplicates: 0  Warnings: 12
   note 1265 Data truncated for column 'x' at row 1
@@ -1348,6 +1388,16 @@
   rows 2
 >>> 4407bc1d s1 ROLLBACK
   ok 0
+>>> 7e8d25bc s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 777ddb2b s1 BEGIN
   ok 0
 >>> 225c95a8 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a ORDER BY id DESC) t)
@@ -1359,6 +1409,16 @@
   rows 1
 >>> 3d07b118 s1 ROLLBACK
   ok 0
+>>> 7f8d274f s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3f965157 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a ORDER BY
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -1824,6 +1884,16 @@
   rows 1
 >>> bf0abc55 s1 ROLLBACK
   ok 0
+>>> 808d28e2 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 6e7b8e69 s1 BEGIN
   ok 0
 >>> ac311a07 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a ORDER BY id LIMIT 9) t)
@@ -1835,6 +1905,16 @@
   rows 1
 >>> be0abac2 s1 ROLLBACK
   ok 0
+>>> 818d2a75 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 25a3bbc6 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a ORDER BY
   ok 9 Records: 9  Duplicates: 0  Warnings: 0
 >>> 8a7f7179 s1 SELECT * FROM mk ORDER BY id
@@ -2293,6 +2373,16 @@
   rows 1
 >>> b40f2832 s1 ROLLBACK
   ok 0
+>>> 828d2c08 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 65770310 s1 BEGIN
   ok 0
 >>> 70ad3d0d s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT DISTINCT id, g, n / k x FROM a) t)
@@ -2304,6 +2394,16 @@
   rows 1
 >>> af0f2053 s1 ROLLBACK
   ok 0
+>>> 838d2d9b s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 23e6c968 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT DISTINCT id, g, n / k x FROM a
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 8b7f730c s1 SELECT * FROM mk ORDER BY id
@@ -2655,6 +2755,16 @@
   rows 3
 >>> 31122b90 s1 ROLLBACK
   ok 0
+>>> b22b4349 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> ea607b20 s1 BEGIN
   ok 0
 >>> 7db3f00e s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT MIN(id) id, g, SUM(n) / SUM(k) x FROM a GROUP BY g) 
@@ -2668,6 +2778,16 @@
   rows 3
 >>> 32122d23 s1 ROLLBACK
   ok 0
+>>> b12b41b6 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 0a450b99 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT MIN(id) id, g, SUM(n) / SUM(k)
   ok 3 Records: 3  Duplicates: 0  Warnings: 0
 >>> 8c7f749f s1 SELECT * FROM mk ORDER BY id
@@ -3015,6 +3135,16 @@
   rows 6
 >>> 785fcd0e s1 ROLLBACK
   ok 0
+>>> b02b4023 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 1846f53a s1 BEGIN
   ok 0
 >>> 334c096d s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT MIN(id) id, g, AVG(n / k) x FROM a GROUP BY g) t)
@@ -3031,6 +3161,16 @@
   rows 6
 >>> 7b5fd1c7 s1 ROLLBACK
   ok 0
+>>> af2b3e90 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 67dfeda8 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT MIN(id) id, g, AVG(n / k) x FR
   ok 3 Records: 3  Duplicates: 0  Warnings: 0
 >>> 8d7f7632 s1 SELECT * FROM mk ORDER BY id
@@ -3439,6 +3579,16 @@
   rows 3
 >>> f95cc68a s1 ROLLBACK
   ok 0
+>>> b62b4995 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 114928cc s1 BEGIN
   ok 0
 >>> 9f722330 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a HAVING x > 0) t)
@@ -3452,6 +3602,16 @@
   rows 3
 >>> fa5cc81d s1 ROLLBACK
   ok 0
+>>> b52b4802 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> b66114f7 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a HAVING x
   ok 7 Records: 7  Duplicates: 0  Warnings: 0
 >>> 8e7f77c5 s1 SELECT * FROM mk ORDER BY id
@@ -3906,6 +4066,16 @@
   rows 1
 >>> e8582e99 s1 ROLLBACK
   ok 0
+>>> b42b466f s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 0a44a099 s1 BEGIN
   ok 0
 >>> 5352e5df s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a WHERE id < 5 UNION ALL SELECT 
@@ -3917,6 +4087,16 @@
   rows 1
 >>> e958302c s1 ROLLBACK
   ok 0
+>>> b32b44dc s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 916e9ca6 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a WHERE id
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 8f7f7958 s1 SELECT * FROM mk ORDER BY id
@@ -4395,6 +4575,16 @@
   rows 1
 >>> f7698f57 s1 ROLLBACK
   ok 0
+>>> ba2b4fe1 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 953d2ca5 s1 BEGIN
   ok 0
 >>> 18af9762 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x FROM a UNION SELECT 99, 9, 1 / 7) t)
@@ -4406,6 +4596,16 @@
   rows 1
 >>> f6698dc4 s1 ROLLBACK
   ok 0
+>>> b92b4e4e s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 1f9d8d9d s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x FROM a UNION SE
   ok 11 Records: 11  Duplicates: 0  Warnings: 0
 >>> 907f7aeb s1 SELECT * FROM mk ORDER BY id
@@ -4864,6 +5064,16 @@
   rows 2
 >>> 806456d4 s1 ROLLBACK
   ok 0
+>>> b82d8b52 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 1437e464 s1 BEGIN
   ok 0
 >>> d0d381a0 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, y x FROM (SELECT id, g, n / k y FROM a) z) t)
@@ -4875,6 +5085,16 @@
   rows 1
 >>> 7f645541 s1 ROLLBACK
   ok 0
+>>> b92d8ce5 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> baaf05e3 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, y x FROM (SELECT id, g,
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -5349,6 +5569,16 @@
   rows 5
 >>> 756206ec s1 ROLLBACK
   ok 0
+>>> b62d882c s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 8d3ae176 s1 BEGIN
   ok 0
 >>> 3073d407 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, y * 3 x FROM (SELECT id, g, n / k y FROM a) z
@@ -5364,6 +5594,16 @@
   rows 5
 >>> 7662087f s1 ROLLBACK
   ok 0
+>>> b72d89bf s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> daa6bac6 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, y * 3 x FROM (SELECT id
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -5827,6 +6067,16 @@
   rows 5
 >>> 807122c7 s1 ROLLBACK
   ok 0
+>>> b42d8506 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 06358fc3 s1 BEGIN
   ok 0
 >>> bd2f6cf1 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, y * 3 x FROM (SELECT id, g, n / k y FROM a OR
@@ -5842,6 +6092,16 @@
   rows 5
 >>> 7d711e0e s1 ROLLBACK
   ok 0
+>>> b52d8699 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 1db9ad6c s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, y * 3 x FROM (SELECT id
   ok 9 Records: 9  Duplicates: 0  Warnings: 0
 >>> 419ac2b3 s1 SELECT * FROM mk ORDER BY id
@@ -6296,6 +6556,16 @@
   rows 2
 >>> ddf70bde s1 ROLLBACK
   ok 0
+>>> b22d81e0 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 9caf93c8 s1 BEGIN
   ok 0
 >>> 62268b62 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT a.id, a.g, a.n / b.k x FROM a JOIN a b ON a.id = b.i
@@ -6307,6 +6577,16 @@
   rows 1
 >>> def70d71 s1 ROLLBACK
   ok 0
+>>> b32d8373 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> c5e29bf9 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT a.id, a.g, a.n / b.k x FROM a 
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -6754,6 +7034,16 @@
   rows 3
 >>> 6cf1dccd s1 ROLLBACK
   ok 0
+>>> c02d97ea s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 2daa67dd s1 BEGIN
   ok 0
 >>> 06174ae6 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT b.id, b.g, a.n / a.k x FROM a b LEFT JOIN a ON a.id 
@@ -6767,6 +7057,16 @@
   rows 3
 >>> 65f1d1c8 s1 ROLLBACK
   ok 0
+>>> c12d997d s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> b7549cad s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT b.id, b.g, a.n / a.k x FROM a 
   ok 10 Records: 10  Duplicates: 0  Warnings: 9
   note 1265 Data truncated for column 'x' at row 1
@@ -7236,6 +7536,16 @@
   rows 1
 >>> 67f41385 s1 ROLLBACK
   ok 0
+>>> be2fd35b s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 1ca80e83 s1 BEGIN
   ok 0
 >>> c38b81ba s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, (SELECT b.n / b.k FROM a b WHERE b.id = a.id)
@@ -7247,6 +7557,16 @@
   rows 1
 >>> 66f411f2 s1 ROLLBACK
   ok 0
+>>> bd2fd1c8 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> b45a95d5 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, (SELECT b.n / b.k FROM 
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 469aca92 s1 SELECT * FROM mk ORDER BY id
@@ -7707,6 +8027,16 @@
   rows 1
 >>> 64ef919e s1 ROLLBACK
   ok 0
+>>> c02fd681 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 2bb730aa s1 BEGIN
   ok 0
 >>> 58b2bf44 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, (SELECT MAX(b.g) FROM a b WHERE b.id = a.id) g, 
@@ -7718,6 +8048,16 @@
   rows 1
 >>> 67ef9657 s1 ROLLBACK
   ok 0
+>>> bf2fd4ee s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 48e5b3eb s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, (SELECT MAX(b.g) FROM a b 
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 459ac8ff s1 SELECT * FROM mk ORDER BY id
@@ -8178,6 +8518,16 @@
   rows 1
 >>> d9e7fb08 s1 ROLLBACK
   ok 0
+>>> c22fd9a7 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 28b4ed5a s1 BEGIN
   ok 0
 >>> ac7732f8 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k x, ROW_NUMBER() OVER (ORDER BY id) w FR
@@ -8189,6 +8539,16 @@
   rows 1
 >>> dae7fc9b s1 ROLLBACK
   ok 0
+>>> c12fd814 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3d19ced3 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k x, ROW_NUMBER() O
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 449ac76c s1 SELECT * FROM mk ORDER BY id
@@ -8670,6 +9030,16 @@
   rows 6
 >>> e50a9e9b s1 ROLLBACK
   ok 0
+>>> c42fdccd s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> a99c2087 s1 BEGIN
   ok 0
 >>> 31b3cbcd s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, AVG(n / k) OVER (PARTITION BY g) x FROM a) t)
@@ -8686,6 +9056,16 @@
   rows 6
 >>> ea0aa67a s1 ROLLBACK
   ok 0
+>>> c32fdb3a s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> ef839e84 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, AVG(n / k) OVER (PARTIT
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 4b9ad271 s1 SELECT * FROM mk ORDER BY id
@@ -9140,6 +9520,16 @@
   rows 2
 >>> e40cdb9f s1 ROLLBACK
   ok 0
+>>> b62fc6c3 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 289916dd s1 BEGIN
   ok 0
 >>> 043826d2 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, IFNULL(n / k, 0) x FROM a) t)
@@ -9151,6 +9541,16 @@
   rows 1
 >>> e30cda0c s1 ROLLBACK
   ok 0
+>>> b52fc530 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 953f0f15 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, IFNULL(n / k, 0) x FROM
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -9592,6 +9992,16 @@
   rows 4
 >>> 518c2221 s1 ROLLBACK
   ok 0
+>>> c4321b64 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3fdd6ecd s1 BEGIN
   ok 0
 >>> b5768f37 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, CASE WHEN id < 5 THEN n / k ELSE 0.5 END x FR
@@ -9605,6 +10015,16 @@
   rows 3
 >>> 528c23b4 s1 ROLLBACK
   ok 0
+>>> c5321cf7 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> dd45fb3a s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, CASE WHEN id < 5 THEN n
   ok 10 Records: 10  Duplicates: 0  Warnings: 9
   note 1265 Data truncated for column 'x' at row 1
@@ -10073,6 +10493,16 @@
   rows 4
 >>> c893993b s1 ROLLBACK
   ok 0
+>>> c6321e8a s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3adfa585 s1 BEGIN
   ok 0
 >>> 2d80861f s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, -(n / k) x FROM a) t)
@@ -10085,6 +10515,16 @@
   rows 2
 >>> c79397a8 s1 ROLLBACK
   ok 0
+>>> c732201d s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 5cf710c2 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, -(n / k) x FROM a) t
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -10561,6 +11001,16 @@
   rows 6
 >>> c99817fc s1 ROLLBACK
   ok 0
+>>> c0321518 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> a9e4d170 s1 BEGIN
   ok 0
 >>> 9a4a1219 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, n / k + 0.1 x FROM a) t)
@@ -10577,6 +11027,16 @@
   rows 6
 >>> c8981669 s1 ROLLBACK
   ok 0
+>>> c13216ab s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> e349432c s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, n / k + 0.1 x FROM a) t
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -11043,6 +11503,16 @@
   rows 2
 >>> ce95e144 s1 ROLLBACK
   ok 0
+>>> c232183e s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> bae72aca s1 BEGIN
   ok 0
 >>> 475a4d9e s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, CAST(n / k AS DECIMAL(20,9)) x FROM a) t)
@@ -11055,6 +11525,16 @@
   rows 2
 >>> cf95e2d7 s1 ROLLBACK
   ok 0
+>>> c33219d1 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 20f14afd s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, CAST(n / k AS DECIMAL(2
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 489d0c4f s1 SELECT * FROM mk ORDER BY id
@@ -11534,6 +12014,16 @@
   rows 6
 >>> d19a632b s1 ROLLBACK
   ok 0
+>>> bc320ecc s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3bec730b s1 BEGIN
   ok 0
 >>> 468f4e26 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, 1 / 3 x FROM a) t)
@@ -11550,6 +12040,16 @@
   rows 6
 >>> d69a6b0a s1 ROLLBACK
   ok 0
+>>> bd32105f s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 21fa39a9 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, 1 / 3 x FROM a) t
   ok 10 Records: 10  Duplicates: 0  Warnings: 30
   note 1265 Data truncated for column 'x' at row 1
@@ -11904,6 +12404,16 @@
   rows 6
 >>> 4c7ad121 s1 ROLLBACK
   ok 0
+>>> 4a352ced s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 2ec78dbb s1 BEGIN
   ok 0
 >>> 97672737 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT 1 id, 1 g, 1 / 3 x) t)
@@ -11920,6 +12430,16 @@
   rows 6
 >>> 4b7acf8e s1 ROLLBACK
   ok 0
+>>> 49352b5a s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 930117ca s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT 1 id, 1 g, 1 / 3 x) t
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 469d0929 s1 SELECT * FROM mk ORDER BY id
@@ -12245,6 +12765,16 @@
   rows 6
 >>> b6259df5 s1 ROLLBACK
   ok 0
+>>> 483529c7 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> aa299c79 s1 BEGIN
   ok 0
 >>> 4ba275ff s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT column_0 id, column_1 g, column_2 / 3 x FROM (VALUES
@@ -12261,6 +12791,16 @@
   rows 6
 >>> af2592f0 s1 ROLLBACK
   ok 0
+>>> 47352834 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3ab9a34e s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT column_0 id, column_1 g, colum
   ok 2 Records: 2  Duplicates: 0  Warnings: 6
   note 1265 Data truncated for column 'x' at row 1
@@ -12726,6 +13266,16 @@
   rows 1
 >>> c127eddd s1 ROLLBACK
   ok 0
+>>> 463526a1 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> b12768e7 s1 BEGIN
   ok 0
 >>> 885c2755 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT id, g, @q := n / k x FROM a) t)
@@ -12738,6 +13288,16 @@
   rows 1
 >>> c027ec4a s1 ROLLBACK
   ok 0
+>>> 4535250e s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> bbba71bc s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT id, g, @q := n / k x FROM a) t
   ok 10 Records: 10  Duplicates: 0  Warnings: 1
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
@@ -13196,6 +13756,16 @@
   rows 2
 >>> 462d3c6a s1 ROLLBACK
   ok 0
+>>> 4435237b s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 382cba9a s1 BEGIN
   ok 0
 >>> 02f42b41 s1 DELETE FROM r WHERE c IN (SELECT x FROM (SELECT /*+ NO_MERGE() */ id, g, n / k x FROM a) t)
@@ -13207,6 +13777,16 @@
   rows 1
 >>> 412d348b s1 ROLLBACK
   ok 0
+>>> 433521e8 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 94cfb124 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM (SELECT /*+ NO_MERGE() */ id, g, n / k
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -13668,18 +14248,37 @@
   rows 2
 >>> 331bd560 s1 ROLLBACK
   ok 0
+>>> 42352055 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 2d1fdd56 s1 BEGIN
   ok 0
 >>> a2c39f50 s1 DELETE FROM r WHERE c IN (SELECT x FROM vm t)
-  ok 4
+  ok 5
 >>> 4a1608bb s1 SELECT id FROM r ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
   = id
   5
-  6
-  rows 2
+  rows 1
 >>> 341bd6f3 s1 ROLLBACK
   ok 0
+>>> 41351ec2 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 3396c593 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM vm t
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -14155,6 +14754,16 @@
   rows 1
 >>> 46207077 s1 ROLLBACK
   ok 0
+>>> 30374296 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> a62518ff s1 BEGIN
   ok 0
 >>> e073b645 s1 DELETE FROM r WHERE c IN (SELECT x FROM vt t)
@@ -14166,6 +14775,16 @@
   rows 1
 >>> 43206bbe s1 ROLLBACK
   ok 0
+>>> 31374429 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> e5ee9a98 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM vt t
   ok 10 Records: 10  Duplicates: 0  Warnings: 0
 >>> 4f9f55eb s1 SELECT * FROM mk ORDER BY id
@@ -14615,6 +15234,16 @@
   rows 5
 >>> b5235dcb s1 ROLLBACK
   ok 0
+>>> 2e373f70 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 35222885 s1 BEGIN
   ok 0
 >>> 5d83b1f3 s1 DELETE FROM r WHERE c IN (SELECT x FROM vv t)
@@ -14630,6 +15259,16 @@
   rows 5
 >>> b4235c38 s1 ROLLBACK
   ok 0
+>>> 2f374103 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> 0ab8623e s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM vv t
   ok 10 Records: 10  Duplicates: 0  Warnings: 15
   note 1265 Data truncated for column 'x' at row 1
@@ -15006,6 +15645,16 @@
   rows 6
 >>> c6146e04 s1 ROLLBACK
   ok 0
+>>> 343748e2 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> b413e5e8 s1 BEGIN
   ok 0
 >>> 66383e16 s1 DELETE FROM r WHERE c IN (SELECT x FROM vg t)
@@ -15022,6 +15671,16 @@
   rows 6
 >>> c5146c71 s1 ROLLBACK
   ok 0
+>>> 35374a75 s1 ANALYZE TABLE a, r, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.r | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 3
 >>> fbd48af1 s1 CREATE TABLE mk AS SELECT id, x, x * 3 y, IFNULL(x, 0) z FROM vg t
   ok 3 Records: 3  Duplicates: 0  Warnings: 0
 >>> 519f5911 s1 SELECT * FROM mk ORDER BY id

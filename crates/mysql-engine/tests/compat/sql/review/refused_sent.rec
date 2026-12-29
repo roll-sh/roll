@@ -75,6 +75,17 @@
   ok 7
 >>> df529696 s1 ROLLBACK
   ok 0
+>>> 328c5b74 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> a66de8f2 s1 PREPARE p FROM 'DELETE FROM t WHERE t.id = 99 AND (SELECT MAX(q.en) FROM o q) <> (? + ?)'
   ok 0 Statement prepared
 >>> 359f1438 s1 BEGIN
@@ -83,6 +94,17 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '10:00:00'
 >>> e0529829 s1 ROLLBACK
   ok 0
+>>> 338c5d07 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 4683855a s1 PREPARE p FROM 'DELETE FROM t WHERE t.w >= GREATEST((? + t.y), ?)'
   ok 0 Statement prepared
 >>> 3c9f1f3d s1 BEGIN
@@ -91,6 +113,17 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2024-13-01'
 >>> e15299bc s1 ROLLBACK
   ok 0
+>>> 348c5e9a s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 697c80f1 s1 PREPARE p FROM 'DELETE FROM t WHERE t.id = 99 AND t.da NOT IN (NULL, ?, ?)'
   ok 0 Statement prepared
 >>> 3b9f1daa s1 BEGIN
@@ -99,6 +132,17 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> e2529b4f s1 ROLLBACK
   ok 0
+>>> 358c602d s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 7309d275 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE ? IN (SELECT q.da FROM o q) ORDER BY t.d, t.id LIMIT
   ok 0 Statement prepared
 >>> 3a9f1c17 s1 BEGIN
@@ -115,6 +159,17 @@
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> e4529e75 s1 ROLLBACK
   ok 0
+>>> 2e8c5528 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 1492577f s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.y BETWEEN ? AND CAST(-1 AS DATE) ORDER BY t.v, t.i
   error 1292 22007 Incorrect datetime value: '-1'
 >>> 7cfc5ca5 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE (t.i, t.da) = (?, -1)'
@@ -137,6 +192,17 @@
   ok 4
 >>> e652a19b s1 ROLLBACK
   ok 0
+>>> 2f8c56bb s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 00c6142a s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.ti BETWEEN CURDATE() - INTERVAL 1000 DAY AND NULLI
   ok 0 Statement prepared
 >>> fd71e22a s1 BEGIN
@@ -171,6 +237,17 @@
   error 1243 HY000 Unknown prepared statement handler (p) given to EXECUTE
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> 308c584e s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 1d69ce37 s1 PREPARE p FROM 'UPDATE t SET vb = ''hit'' WHERE t.y <> ?'
   ok 0 Statement prepared
 >>> f971dbde s1 BEGIN

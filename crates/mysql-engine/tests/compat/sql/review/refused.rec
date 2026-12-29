@@ -53,12 +53,34 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
 >>> dd529370 s1 ROLLBACK
   ok 0
+>>> 328c5b74 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 379f175e s1 BEGIN
   ok 0
 >>> e8d051a9 s1 DELETE FROM e WHERE 20241345 NOT BETWEEN 'abc' AND @s
   error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
 >>> de529503 s1 ROLLBACK
   ok 0
+>>> 338c5d07 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 369f15cb s1 BEGIN
   ok 0
 >>> 80bcbaaf s1 UPDATE e SET vb = 'hit' WHERE 2.5 NOT BETWEEN 0 AND @s
@@ -83,6 +105,17 @@
   error 1292 22007 Truncated incorrect time value: '2024-02-29'
 >>> e2529b4f s1 ROLLBACK
   ok 0
+>>> 348c5e9a s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> 39d6aa54 s1 UPDATE t SET vb = 'hit' WHERE TIME '10:00:00' IN ('2024-01-01', t.ti, t.dt, @s)
@@ -95,12 +128,34 @@
   ok 2
 >>> e4529e75 s1 ROLLBACK
   ok 0
+>>> 358c602d s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 309f0c59 s1 BEGIN
   ok 0
 >>> 98b5097e s1 DELETE FROM t WHERE t.ti NOT BETWEEN t.i AND (t.i + t.u)
   error 1690 22003 BIGINT UNSIGNED value is out of range in '(`test`.`t`.`i` + `test`.`t`.`u`)'
 >>> e552a008 s1 ROLLBACK
   ok 0
+>>> 2e8c5528 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 2f9f0ac6 s1 BEGIN
   ok 0
 >>> 7665f166 s1 UPDATE t JOIN o ON (SELECT MAX(q.ti) FROM o q) > t.ts SET t.vb = 'hit'
@@ -119,18 +174,51 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
 >>> 2e00ddb6 s1 ROLLBACK
   ok 0
+>>> 2f8c56bb s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> fb71df04 s1 BEGIN
   ok 0
 >>> ce86edaa s1 DELETE FROM t WHERE (t.u LIKE 1 AND t.da IN (SELECT q.i FROM o q))
   ok 0
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
+>>> 308c584e s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> 0a94868e s1 DELETE FROM e WHERE e.da <=> CAST(1/0 AS CHAR)
   error 1365 22012 Division by 0
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> 318c59e1 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f971dbde s1 BEGIN
   ok 0
 >>> 43a1d1c8 s1 UPDATE t SET vb = 'hit' WHERE COALESCE(t.w, TIME '10:00:00') IN (t.w, 'abc', t.ti, t.da)
@@ -143,18 +231,51 @@
   error 1292 22007 Incorrect datetime value: ' 1' for column 'ts' at row 1
 >>> 3200e402 s1 ROLLBACK
   ok 0
+>>> 2a8c4edc s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f771d8b8 s1 BEGIN
   ok 0
 >>> d5899210 s1 DELETE FROM t WHERE t.id = 99 AND t.ti < CAST(CAST(CAST('abc' AS CHAR) AS SIGNED) AS SIGNED)
   error 1292 22007 Truncated incorrect INTEGER value: 'abc'
 >>> 3100e26f s1 ROLLBACK
   ok 0
+>>> 2b8c506f s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f871da4b s1 BEGIN
   ok 0
 >>> 68e87705 s1 DELETE FROM t WHERE t.dt IN (t.dt, t.en, t.vb)
   error 1292 22007 Incorrect datetime value: 'a' for column 'dt' at row 1
 >>> 3000e0dc s1 ROLLBACK
   ok 0
+>>> 5cf6bd95 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f571d592 s1 BEGIN
   ok 0
 >>> 5ae05dd1 s1 UPDATE t SET vb = 'hit' WHERE t.id = 99 AND t.u BETWEEN '2024-13-45' AND t.ts
@@ -173,18 +294,51 @@
   error 1292 22007 Incorrect datetime value: '2abc' for column 'ti' at row 1
 >>> 35032752 s1 ROLLBACK
   ok 0
+>>> 5bf6bc02 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f66f988e s1 BEGIN
   ok 0
 >>> e2475345 s1 DELETE FROM t WHERE t.id <= 7 AND t.u IN (SELECT q.da FROM o q)
   error 1292 22007 Incorrect date value: '18446744073709551615' for column 'da' at row 1
 >>> 360328e5 s1 ROLLBACK
   ok 0
+>>> 5af6ba6f s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f56f96fb s1 BEGIN
   ok 0
 >>> 7795a27a s1 DELETE FROM e WHERE NOT ('10:00:00' < 2)
   error 1292 22007 Truncated incorrect DOUBLE value: '10:00:00'
 >>> 3303242c s1 ROLLBACK
   ok 0
+>>> 59f6b8dc s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f46f9568 s1 BEGIN
   ok 0
 >>> e529a443 s1 UPDATE t SET vb = 'hit' WHERE (t.en <=> '1 ' OR NULLIF(t.da, 2) <> t.v)
@@ -203,18 +357,51 @@
   error 1292 22007 Incorrect date value: '1' for column 'da' at row 1
 >>> 32032299 s1 ROLLBACK
   ok 0
+>>> 58f6b749 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f96f9d47 s1 BEGIN
   ok 0
 >>> 07862fed s1 DELETE FROM t WHERE TRUE BETWEEN TIME '10:00:00' AND 1/0
   error 1365 22012 Division by 0
 >>> 2f031de0 s1 ROLLBACK
   ok 0
+>>> 57f6b5b6 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> f86f9bb4 s1 BEGIN
   ok 0
 >>> 0c67c6d0 s1 DELETE t FROM t LEFT JOIN o ON o.id = t.id WHERE t.y BETWEEN CAST(NULL AS SIGNED) AND GREATEST(t.u, 
   error 1292 22007 Incorrect date value: '18446744073709551615' for column 'da' at row 1
 >>> 30031f73 s1 ROLLBACK
   ok 0
+>>> 56f6b423 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> ef6f8d89 s1 BEGIN
   ok 0
 >>> b3b08460 s1 UPDATE t SET vb = 'hit' WHERE (SELECT MAX(q.y) FROM o q) BETWEEN 100000 AND CAST(t.vb AS CHAR)
@@ -227,6 +414,17 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '10:00:00'
 >>> 3e03357d s1 ROLLBACK
   ok 0
+>>> 55f6b290 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 716c8898 s1 BEGIN
   ok 0
 >>> 5c1aac31 s1 UPDATE t SET vb = 'hit' WHERE t.id = 99 AND '2024' IN (SELECT q.ts FROM o q)
@@ -245,24 +443,68 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 3d057281 s1 ROLLBACK
   ok 0
+>>> 64f6ca2d s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 746c8d51 s1 BEGIN
   ok 0
 >>> ee73f7f8 s1 DELETE t FROM t LEFT JOIN o ON o.id = t.id WHERE o.w = CAST((NULL + ' 1') AS SIGNED)
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> 3c0570ee s1 ROLLBACK
   ok 0
+>>> 63f6c89a s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 756c8ee4 s1 BEGIN
   ok 0
 >>> 8102741b s1 DELETE t FROM t LEFT JOIN o ON o.id = t.id WHERE o.vb NOT IN (t.en, t.ts)
   error 1292 22007 Incorrect datetime value: '1' for column 'ts' at row 1
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
+>>> 62f9059e s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 766c9077 s1 BEGIN
   ok 0
 >>> 5c5ab3fc s1 DELETE FROM t WHERE '2024-01-01' IN (SELECT q.ti FROM o q)
   error 1292 22007 Incorrect time value: '2024-01-01' for column 'ti' at row 1
 >>> 3e057414 s1 ROLLBACK
   ok 0
+>>> 63f90731 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 776c920a s1 BEGIN
   ok 0
 >>> 4a7332e7 s1 UPDATE t SET vb = 'hit' WHERE t.bi IN (SELECT q.da FROM o q)
@@ -275,6 +517,17 @@
   error 1292 22007 Incorrect datetime value: '2x'
 >>> 4005773a s1 ROLLBACK
   ok 0
+>>> 60f90278 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 696c7c00 s1 BEGIN
   ok 0
 >>> bb7696bb s1 UPDATE e SET vb = 'hit' WHERE EXISTS (SELECT 1 FROM o q WHERE q.v = e.dt)
@@ -287,6 +540,17 @@
   error 1292 22007 Truncated incorrect time value: ''
 >>> 32056130 s1 ROLLBACK
   ok 0
+>>> 61f9040b s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 7b7de177 s1 BEGIN
   ok 0
 >>> 77ac2599 s1 UPDATE t SET vb = 'hit' WHERE t.w IN (t.v, t.ti, '2abc', t.da)
@@ -311,12 +575,34 @@
   error 1292 22007 Incorrect datetime value: '' for column 'dt' at row 1
 >>> 4407bc1d s1 ROLLBACK
   ok 0
+>>> 66f90bea s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 777ddb2b s1 BEGIN
   ok 0
 >>> 4d48b1a9 s1 DELETE t FROM t LEFT JOIN o ON o.id = t.id WHERE 1 IN (t.y)
   ok 1
 >>> 3d07b118 s1 ROLLBACK
   ok 0
+>>> 67f90d7d s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4
 >>> 767dd998 s1 BEGIN
   ok 0
 >>> 21522609 s1 UPDATE t SET vb = 'hit' WHERE t.vb NOT IN (t.dt, t.vb)
@@ -329,3 +615,14 @@
   error 1292 22007 Truncated incorrect time value: '2abc'
 >>> 3f07b43e s1 ROLLBACK
   ok 0
+>>> 64f908c4 s1 ANALYZE TABLE t, o, e, x
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  test.e | analyze | status | OK
+  test.x | analyze | status | OK
+  rows 4

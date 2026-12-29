@@ -10685,6 +10685,15 @@
   rows 3
 >>> 61f1cb7c s1 ROLLBACK
   ok 0
+>>> 4a8d2ece s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 090f7397 s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 20aa5366 s1 BEGIN
@@ -10703,6 +10712,15 @@
   rows 3
 >>> 62f1cd0f s1 ROLLBACK
   ok 0
+>>> 4b8d3061 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 0a0f752a s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 23a81988 s1 BEGIN
@@ -10721,6 +10739,15 @@
   rows 3
 >>> 6ff4201d s1 ROLLBACK
   ok 0
+>>> 488d2ba8 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 0b0f76bd s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 24a81b1b s1 BEGIN
@@ -10739,6 +10766,15 @@
   rows 3
 >>> 6ef41e8a s1 ROLLBACK
   ok 0
+>>> 498d2d3b s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 040f6bb8 s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 25a81cae s1 BEGIN
@@ -10757,6 +10793,15 @@
   rows 3
 >>> 6df41cf7 s1 ROLLBACK
   ok 0
+>>> 4e8d351a s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 050f6d4b s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 26a81e41 s1 BEGIN
@@ -10775,6 +10820,15 @@
   rows 3
 >>> 6cf41b64 s1 ROLLBACK
   ok 0
+>>> 4f8d36ad s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 060f6ede s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 27a81fd4 s1 BEGIN
@@ -10793,6 +10847,15 @@
   rows 3
 >>> 6bf419d1 s1 ROLLBACK
   ok 0
+>>> 4c8d31f4 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 070f7071 s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 28a82167 s1 BEGIN
@@ -10811,6 +10874,15 @@
   rows 3
 >>> 6af4183e s1 ROLLBACK
   ok 0
+>>> 4d8d3387 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 000f656c s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 29a822fa s1 BEGIN
@@ -10829,6 +10901,15 @@
   rows 3
 >>> 69f416ab s1 ROLLBACK
   ok 0
+>>> 428d2236 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 010f66ff s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 2aa8248d s1 BEGIN
@@ -10847,6 +10928,15 @@
   rows 3
 >>> 68f41518 s1 ROLLBACK
   ok 0
+>>> 438d23c9 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> ea530fe5 s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 1ba80cf0 s1 BEGIN
@@ -10865,6 +10955,15 @@
   rows 3
 >>> 67f41385 s1 ROLLBACK
   ok 0
+>>> 40430f83 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> e9530e52 s1 PREPARE p FROM 'DELETE FROM q WHERE COALESCE(n, ?) = v'
   ok 0 Statement prepared
 >>> 1ca80e83 s1 BEGIN
@@ -10883,6 +10982,15 @@
   rows 3
 >>> 66f411f2 s1 ROLLBACK
   ok 0
+>>> 3f430df0 s1 ANALYZE TABLE a, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
 >>> 9d1037d4 s1 PREPARE p FROM 'UPDATE q SET v = CASE id WHEN 1 THEN ? ELSE n END WHERE id = 1'
   ok 0 Statement prepared
 >>> 2db97267 s1 BEGIN

@@ -3087,6 +3087,14 @@
   rows 13
 >>> de529503 s1 ROLLBACK
   ok 0
+>>> b308d0b3 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> 369f15cb s1 BEGIN
   ok 0
 >>> eeacb484 s1 DELETE FROM t WHERE b <> 9007199254740992e0
@@ -3103,6 +3111,14 @@
   rows 5
 >>> df529696 s1 ROLLBACK
   ok 0
+>>> b408d246 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> 359f1438 s1 BEGIN
   ok 0
 >>> 38c7ea9c s1 DELETE FROM t WHERE NOT b = 9007199254740992e0
@@ -3119,6 +3135,14 @@
   rows 5
 >>> e0529829 s1 ROLLBACK
   ok 0
+>>> b508d3d9 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> 3c9f1f3d s1 BEGIN
   ok 0
 >>> 18c090a7 s1 DELETE FROM t WHERE b IN (9007199254740992e0, 1)
@@ -3142,6 +3166,14 @@
   rows 12
 >>> e15299bc s1 ROLLBACK
   ok 0
+>>> b608d56c s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> 3b9f1daa s1 BEGIN
   ok 0
 >>> d614ff31 s1 UPDATE t SET i = IF(b = 9007199254740992e0, 50, 60)
@@ -3193,3 +3225,11 @@
   rows 14
 >>> e3529ce2 s1 ROLLBACK
   ok 0
+>>> b708d6ff s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1

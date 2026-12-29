@@ -1442,6 +1442,14 @@
   rows 1
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
+>>> b208cf20 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> ed96afb1 s1 PREPARE p FROM 'DELETE FROM t WHERE b - ? = 0'
   ok 0 Statement prepared
 >>> fc71e097 s1 BEGIN
@@ -1459,6 +1467,14 @@
   rows 2
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> b308d0b3 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> e2371661 s1 PREPARE p FROM 'DELETE FROM t WHERE ? IN (b, 7)'
   ok 0 Statement prepared
 >>> f971dbde s1 BEGIN
@@ -1475,6 +1491,14 @@
   rows 1
 >>> 3300e595 s1 ROLLBACK
   ok 0
+>>> b408d246 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
 >>> e13714ce s1 PREPARE p FROM 'DELETE FROM t WHERE ? IN (b, 7)'
   ok 0 Statement prepared
 >>> fa71dd71 s1 BEGIN
@@ -1492,3 +1516,11 @@
   rows 2
 >>> 3200e402 s1 ROLLBACK
   ok 0
+>>> b508d3d9 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1

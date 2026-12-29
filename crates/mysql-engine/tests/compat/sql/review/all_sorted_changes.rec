@@ -47,6 +47,16 @@
   rows 1
 >>> dd529370 s1 ROLLBACK
   ok 0
+>>> 1ae49c8c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 379f175e s1 BEGIN
   ok 0
 >>> 14af79b0 s1 UPDATE s SET g = 9 ORDER BY n / k, id LIMIT 2
@@ -93,6 +103,16 @@
   rows 1
 >>> df529696 s1 ROLLBACK
   ok 0
+>>> 1be49e1f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 359f1438 s1 BEGIN
   ok 0
 >>> ea045d67 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k DESC, id LIMIT 5
@@ -143,6 +163,16 @@
   rows 1
 >>> e15299bc s1 ROLLBACK
   ok 0
+>>> 1ce49fb2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3b9f1daa s1 BEGIN
   ok 0
 >>> eea8a59b s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k, id DESC LIMIT 7
@@ -297,7 +327,7 @@
   9
   rows 3
 >>> 95345007 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k DESC, id LIMIT 6) t) O
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -475,6 +505,16 @@
   rows 1
 >>> e552a008 s1 ROLLBACK
   ok 0
+>>> 1de4a145 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2f9f0ac6 s1 BEGIN
   ok 0
 >>> a8b0a94b s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY -(n / k), id LIMIT 4
@@ -521,6 +561,16 @@
   rows 1
 >>> 2f00df49 s1 ROLLBACK
   ok 0
+>>> 16e49640 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> fe71e3bd s1 BEGIN
   ok 0
 >>> 71b63821 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY -(n / k) DESC, id LIMIT 7
@@ -571,6 +621,16 @@
   rows 1
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
+>>> 17e497d3 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> 8cd112ba s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY -(n / k), id DESC LIMIT 4
@@ -725,7 +785,7 @@
   9
   rows 3
 >>> 0494b5ed s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY -(n / k) DESC, id LIMIT 6) t
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   3
@@ -900,6 +960,16 @@
   rows 1
 >>> 3100e26f s1 ROLLBACK
   ok 0
+>>> 18e49966 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f871da4b s1 BEGIN
   ok 0
 >>> 3e22a23c s1 UPDATE s SET g = 9 ORDER BY n / k * 1, id LIMIT 5
@@ -947,6 +1017,16 @@
   rows 1
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
+>>> 19e49af9 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f671d725 s1 BEGIN
   ok 0
 >>> 0a9ce5b0 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * 1 DESC, id LIMIT 5
@@ -995,6 +1075,16 @@
   rows 1
 >>> 35032752 s1 ROLLBACK
   ok 0
+>>> 22e4a924 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f66f988e s1 BEGIN
   ok 0
 >>> 86bba622 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * 1, id DESC LIMIT 1
@@ -1149,7 +1239,7 @@
   9
   rows 3
 >>> 3f16c460 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k * 1 DESC, id LIMIT 6) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -1327,6 +1417,16 @@
   rows 1
 >>> 31032106 s1 ROLLBACK
   ok 0
+>>> 23e4aab7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> fa6f9eda s1 BEGIN
   ok 0
 >>> 94fdb5f3 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k + 0, id LIMIT 3
@@ -1375,6 +1475,16 @@
   rows 1
 >>> 2f031de0 s1 ROLLBACK
   ok 0
+>>> 17e503fd s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f86f9bb4 s1 BEGIN
   ok 0
 >>> 7bb37139 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k + 0 DESC, id LIMIT 2
@@ -1422,6 +1532,16 @@
   rows 1
 >>> 3d0333ea s1 ROLLBACK
   ok 0
+>>> 16e5026a s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> ee6f8bf6 s1 BEGIN
   ok 0
 >>> e8cef9a4 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k + 0, id DESC LIMIT 3
@@ -1576,7 +1696,7 @@
   9
   rows 3
 >>> 4b65e738 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k + 0 DESC, id LIMIT 6) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -1752,6 +1872,16 @@
   rows 1
 >>> 3d057281 s1 ROLLBACK
   ok 0
+>>> 15e500d7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 746c8d51 s1 BEGIN
   ok 0
 >>> abe1e66f s1 UPDATE s SET g = 9 ORDER BY ABS(n / k), id LIMIT 2
@@ -1798,6 +1928,16 @@
   rows 1
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
+>>> 14e4ff44 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 766c9077 s1 BEGIN
   ok 0
 >>> 6b57e470 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY ABS(n / k) DESC, id LIMIT 1
@@ -1848,6 +1988,16 @@
   rows 1
 >>> 410578cd s1 ROLLBACK
   ok 0
+>>> 13e4fdb1 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 786c939d s1 BEGIN
   ok 0
 >>> b2382e92 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY ABS(n / k), id DESC LIMIT 5
@@ -2002,7 +2152,7 @@
   9
   rows 3
 >>> a0d8abc2 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY ABS(n / k) DESC, id LIMIT 6)
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -2176,6 +2326,16 @@
   rows 1
 >>> 4107b764 s1 ROLLBACK
   ok 0
+>>> 12e4fc1e s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 7a7ddfe4 s1 BEGIN
   ok 0
 >>> 8edfe8d4 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY COALESCE(n / k, 0), id LIMIT 3
@@ -2222,6 +2382,16 @@
   rows 1
 >>> 4307ba8a s1 ROLLBACK
   ok 0
+>>> 11e4fa8b s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 7c7de30a s1 BEGIN
   ok 0
 >>> cf9376cb s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY COALESCE(n / k, 0) DESC, id LIMIT 3
@@ -2272,6 +2442,16 @@
   rows 1
 >>> 3d07b118 s1 ROLLBACK
   ok 0
+>>> 10e4f8f8 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 767dd998 s1 BEGIN
   ok 0
 >>> 537e3f4f s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY COALESCE(n / k, 0), id DESC LIMIT 5
@@ -2426,7 +2606,7 @@
   11
   rows 3
 >>> 5b81a893 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY COALESCE(n / k, 0) DESC, id 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -2602,6 +2782,16 @@
   rows 1
 >>> 3907aacc s1 ROLLBACK
   ok 0
+>>> 0fe4f765 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 727dd34c s1 BEGIN
   ok 0
 >>> a0eeba2a s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY IF(n > 0, n / k, 0), id LIMIT 5
@@ -2649,6 +2839,16 @@
   rows 1
 >>> c70ac8ed s1 ROLLBACK
   ok 0
+>>> 0ee4f5d2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 767b9b01 s1 BEGIN
   ok 0
 >>> 4ca25b45 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY IF(n > 0, n / k, 0) DESC, id LIMIT 5
@@ -2696,6 +2896,16 @@
   rows 1
 >>> c50ac5c7 s1 ROLLBACK
   ok 0
+>>> fde719a6 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 747b97db s1 BEGIN
   ok 0
 >>> d660d6bb s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY IF(n > 0, n / k, 0), id DESC LIMIT 1
@@ -2850,7 +3060,7 @@
   6
   rows 3
 >>> 2561469d s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY IF(n > 0, n / k, 0) DESC, id
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -3023,6 +3233,16 @@
   rows 1
 >>> c10abf7b s1 ROLLBACK
   ok 0
+>>> fee71b39 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 787b9e27 s1 BEGIN
   ok 0
 >>> 257f960b s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY CASE WHEN n > 0 THEN n / k ELSE -1 END, id LIMIT 7
@@ -3070,6 +3290,16 @@
   rows 1
 >>> bf0abc55 s1 ROLLBACK
   ok 0
+>>> fbe71680 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 6e7b8e69 s1 BEGIN
   ok 0
 >>> e0cd9d15 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY CASE WHEN n > 0 THEN n / k ELSE -1 END DESC, id LIMI
@@ -3117,6 +3347,16 @@
   rows 1
 >>> ad0cde96 s1 ROLLBACK
   ok 0
+>>> fce71813 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 6e794fd2 s1 BEGIN
   ok 0
 >>> 1aabf6fb s1 UPDATE s SET g = 9 ORDER BY CASE WHEN n > 0 THEN n / k ELSE -1 END, id DESC LIMIT 1
@@ -3271,7 +3511,7 @@
   6
   rows 3
 >>> 5e9ff7da s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY CASE WHEN n > 0 THEN n / k E
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -3443,6 +3683,16 @@
   rows 1
 >>> b10ce4e2 s1 ROLLBACK
   ok 0
+>>> 01e71ff2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 6a794986 s1 BEGIN
   ok 0
 >>> 1d9b431c s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY GREATEST(n / k, 0), id LIMIT 7
@@ -3491,6 +3741,16 @@
   rows 1
 >>> af0ce1bc s1 ROLLBACK
   ok 0
+>>> 02e72185 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 68794660 s1 BEGIN
   ok 0
 >>> c9701491 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY GREATEST(n / k, 0) DESC, id LIMIT 1
@@ -3537,6 +3797,16 @@
   rows 1
 >>> b50ceb2e s1 ROLLBACK
   ok 0
+>>> ffe71ccc s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 76795c6a s1 BEGIN
   ok 0
 >>> c305f523 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY GREATEST(n / k, 0), id DESC LIMIT 5
@@ -3691,7 +3961,7 @@
   9
   rows 3
 >>> 0bae289f s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY GREATEST(n / k, 0) DESC, id 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -3864,6 +4134,16 @@
   rows 1
 >>> b50f29c5 s1 ROLLBACK
   ok 0
+>>> 00e71e5f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 6c770e15 s1 BEGIN
   ok 0
 >>> c148ba9e s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY ROUND(n / k, 7), id LIMIT 3
@@ -3911,6 +4191,16 @@
   rows 1
 >>> af0f2053 s1 ROLLBACK
   ok 0
+>>> 05e7263e s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 667704a3 s1 BEGIN
   ok 0
 >>> 2ae8a3ce s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY ROUND(n / k, 7) DESC, id LIMIT 2
@@ -3961,6 +4251,16 @@
   rows 1
 >>> b10f2379 s1 ROLLBACK
   ok 0
+>>> 06e727d1 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 687707c9 s1 BEGIN
   ok 0
 >>> 0fb0b2ce s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY ROUND(n / k, 7), id DESC LIMIT 4
@@ -4115,7 +4415,7 @@
   9
   rows 3
 >>> 1a21333b s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY ROUND(n / k, 7) DESC, id LIM
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -4290,6 +4590,16 @@
   rows 1
 >>> 39123828 s1 ROLLBACK
   ok 0
+>>> 83ea2b2f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f26087b8 s1 BEGIN
   ok 0
 >>> f26165e1 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY TRUNCATE(n / k, 7), id LIMIT 2
@@ -4338,6 +4648,16 @@
   rows 1
 >>> 3b123b4e s1 ROLLBACK
   ok 0
+>>> 82ea299c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f4608ade s1 BEGIN
   ok 0
 >>> b856b77d s1 UPDATE s SET g = 9 ORDER BY TRUNCATE(n / k, 7) DESC, id LIMIT 4
@@ -4384,6 +4704,16 @@
   rows 1
 >>> 3d123e74 s1 ROLLBACK
   ok 0
+>>> 85ea2e55 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f6608e04 s1 BEGIN
   ok 0
 >>> 0060c290 s1 UPDATE s SET g = 9 ORDER BY TRUNCATE(n / k, 7), id DESC LIMIT 5
@@ -4538,7 +4868,7 @@
   9
   rows 3
 >>> 043d8b45 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY TRUNCATE(n / k, 7) DESC, id 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -4714,6 +5044,16 @@
   rows 1
 >>> 31122b90 s1 ROLLBACK
   ok 0
+>>> 84ea2cc2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> ea607b20 s1 BEGIN
   ok 0
 >>> 8384513e s1 UPDATE s SET g = 9 ORDER BY CAST(n / k AS DOUBLE), id LIMIT 7
@@ -4761,6 +5101,16 @@
   rows 1
 >>> 3f148031 s1 ROLLBACK
   ok 0
+>>> 7fea24e3 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> ee5e42d5 s1 BEGIN
   ok 0
 >>> 6469c86f s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY CAST(n / k AS DOUBLE) DESC, id LIMIT 4
@@ -4811,6 +5161,16 @@
   rows 1
 >>> 3d147d0b s1 ROLLBACK
   ok 0
+>>> 7eea2350 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> ec5e3faf s1 BEGIN
   ok 0
 >>> 68771da6 s1 UPDATE s SET g = 9 ORDER BY CAST(n / k AS DOUBLE), id DESC LIMIT 4
@@ -4965,7 +5325,7 @@
   11
   rows 3
 >>> 53613de4 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY CAST(n / k AS DOUBLE) DESC, 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -5144,6 +5504,16 @@
   rows 1
 >>> 41148357 s1 ROLLBACK
   ok 0
+>>> 81ea2809 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> e85e3963 s1 BEGIN
   ok 0
 >>> 9c6b4f81 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY CAST(n / k AS DECIMAL(20,8)), id LIMIT 2
@@ -5192,6 +5562,16 @@
   rows 1
 >>> 37147399 s1 ROLLBACK
   ok 0
+>>> 80ea2676 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> f65e4f6d s1 BEGIN
   ok 0
 >>> d77dc3b8 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY CAST(n / k AS DECIMAL(20,8)) DESC, id LIMIT 4
@@ -5240,6 +5620,16 @@
   rows 1
 >>> 775fcb7b s1 ROLLBACK
   ok 0
+>>> 8bea37c7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1546f081 s1 BEGIN
   ok 0
 >>> 1904b114 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY CAST(n / k AS DECIMAL(20,8)), id DESC LIMIT 2
@@ -5394,7 +5784,7 @@
   11
   rows 3
 >>> f7e8f2dd s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY CAST(n / k AS DECIMAL(20,8))
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -5575,6 +5965,16 @@
   rows 1
 >>> 7b5fd1c7 s1 ROLLBACK
   ok 0
+>>> 8aea3634 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1946f6cd s1 BEGIN
   ok 0
 >>> 2c673bdb s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * 3, id LIMIT 1
@@ -5621,6 +6021,16 @@
   rows 1
 >>> 7d5fd4ed s1 ROLLBACK
   ok 0
+>>> 79d8d250 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1746f3a7 s1 BEGIN
   ok 0
 >>> 1250abce s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k * 3 DESC, id LIMIT 5
@@ -5671,6 +6081,16 @@
   rows 1
 >>> 6f5fbee3 s1 ROLLBACK
   ok 0
+>>> 7ad8d3e3 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0d46e3e9 s1 BEGIN
   ok 0
 >>> fd71ad76 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * 3, id DESC LIMIT 7
@@ -5825,7 +6245,7 @@
   11
   rows 3
 >>> ff310646 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k * 3 DESC, id LIMIT 6) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -6004,6 +6424,16 @@
   rows 1
 >>> ef5cb6cc s1 ROLLBACK
   ok 0
+>>> 7bd8d576 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1b49388a s1 BEGIN
   ok 0
 >>> 524f2e36 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k / 1, id LIMIT 5
@@ -6050,6 +6480,16 @@
   rows 1
 >>> ed5cb3a6 s1 ROLLBACK
   ok 0
+>>> 7cd8d709 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 15492f18 s1 BEGIN
   ok 0
 >>> 7d8537b1 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k / 1 DESC, id LIMIT 1
@@ -6100,6 +6540,16 @@
   rows 1
 >>> eb5cb080 s1 ROLLBACK
   ok 0
+>>> 7dd8d89c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1749323e s1 BEGIN
   ok 0
 >>> 4eade702 s1 UPDATE s SET g = 9 ORDER BY n / k / 1, id DESC LIMIT 3
@@ -6254,7 +6704,7 @@
   11
   rows 3
 >>> 85f4ad35 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k / 1 DESC, id LIMIT 6) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -6433,6 +6883,16 @@
   rows 1
 >>> eb5a71e9 s1 ROLLBACK
   ok 0
+>>> 7ed8da2f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0942606f s1 BEGIN
   ok 0
 >>> 45c646e3 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k / 3, id LIMIT 4
@@ -6483,6 +6943,16 @@
   rows 1
 >>> e95a6ec3 s1 ROLLBACK
   ok 0
+>>> 7fd8dbc2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0b426395 s1 BEGIN
   ok 0
 >>> 80565ef7 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k / 3 DESC, id LIMIT 5
@@ -6529,6 +6999,16 @@
   rows 1
 >>> ef5a7835 s1 ROLLBACK
   ok 0
+>>> 80d8dd55 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 05425a23 s1 BEGIN
   ok 0
 >>> 3856b8d7 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k / 3, id DESC LIMIT 7
@@ -6683,7 +7163,7 @@
   11
   rows 3
 >>> c1ae0b2b s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k / 3 DESC, id LIMIT 6) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -6866,6 +7346,16 @@
   rows 1
 >>> f35a7e81 s1 ROLLBACK
   ok 0
+>>> 81d8dee8 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 11426d07 s1 BEGIN
   ok 0
 >>> 9a2d01fb s1 UPDATE s SET g = 9 ORDER BY CONCAT(n / k), id LIMIT 2
@@ -6913,6 +7403,16 @@
   rows 1
 >>> e55829e0 s1 ROLLBACK
   ok 0
+>>> 82d8e07b s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0d44a552 s1 BEGIN
   ok 0
 >>> a3d54d22 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY CONCAT(n / k) DESC, id LIMIT 1
@@ -6960,6 +7460,16 @@
   rows 1
 >>> e7582d06 s1 ROLLBACK
   ok 0
+>>> 7fdb1a59 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0b44a22c s1 BEGIN
   ok 0
 >>> ca98bbeb s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY CONCAT(n / k), id DESC LIMIT 4
@@ -7094,7 +7604,7 @@
   9
   rows 3
 >>> 6289107a s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY CONCAT(n / k) DESC, id LIMIT
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -7269,6 +7779,16 @@
   rows 1
 >>> eb583352 s1 ROLLBACK
   ok 0
+>>> 7edb18c6 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 07449be0 s1 BEGIN
   ok 0
 >>> 2508e331 s1 UPDATE s SET g = 9 ORDER BY n / k * z, id LIMIT 1
@@ -7315,6 +7835,16 @@
   rows 1
 >>> ed583678 s1 ROLLBACK
   ok 0
+>>> 7ddb1733 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1544b1ea s1 BEGIN
   ok 0
 >>> bb46759d s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * z DESC, id LIMIT 7
@@ -7363,6 +7893,16 @@
   rows 1
 >>> ef6982bf s1 ROLLBACK
   ok 0
+>>> 7cdb15a0 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 9d3d393d s1 BEGIN
   ok 0
 >>> 40895811 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * z, id DESC LIMIT 5
@@ -7517,7 +8057,7 @@
   11
   rows 3
 >>> 9f658347 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k * z DESC, id LIMIT 6) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -7697,6 +8237,16 @@
   rows 1
 >>> eb697c73 s1 ROLLBACK
   ok 0
+>>> 83db20a5 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 993d32f1 s1 BEGIN
   ok 0
 >>> 9de7a96e s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k - 0.333333, id LIMIT 2
@@ -7745,6 +8295,16 @@
   rows 1
 >>> ed697f99 s1 ROLLBACK
   ok 0
+>>> 82db1f12 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 973d2fcb s1 BEGIN
   ok 0
 >>> fe1d0a54 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k - 0.333333 DESC, id LIMIT 3
@@ -7791,6 +8351,16 @@
   rows 1
 >>> f7698f57 s1 ROLLBACK
   ok 0
+>>> 81db1d7f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 953d2ca5 s1 BEGIN
   ok 0
 >>> 7e84b6a5 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k - 0.333333, id DESC LIMIT 2
@@ -7945,7 +8515,7 @@
   9
   rows 3
 >>> 2f8a0dd0 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k - 0.333333 DESC, id LI
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -8121,6 +8691,16 @@
   rows 1
 >>> e7673790 s1 ROLLBACK
   ok 0
+>>> 80db1bec s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 833f4ee6 s1 BEGIN
   ok 0
 >>> 7460a33f s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY IFNULL(NULLIF(n / k, 0), 9), id LIMIT 3
@@ -8171,6 +8751,16 @@
   rows 1
 >>> ed674102 s1 ROLLBACK
   ok 0
+>>> 87db26f1 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 853f520c s1 BEGIN
   ok 0
 >>> 6b475e2f s1 UPDATE s SET g = 9 ORDER BY IFNULL(NULLIF(n / k, 0), 9) DESC, id LIMIT 1
@@ -8218,6 +8808,16 @@
   rows 1
 >>> eb673ddc s1 ROLLBACK
   ok 0
+>>> 86db255e s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 873f5532 s1 BEGIN
   ok 0
 >>> e42b3c46 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY IFNULL(NULLIF(n / k, 0), 9), id DESC LIMIT 5
@@ -8372,7 +8972,7 @@
   11
   rows 3
 >>> 12a5de64 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY IFNULL(NULLIF(n / k, 0), 9) 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   2
   3
@@ -8549,6 +9149,16 @@
   rows 1
 >>> 83645b8d s1 ROLLBACK
   ok 0
+>>> 85dd6262 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1137dfab s1 BEGIN
   ok 0
 >>> ba81edad s1 UPDATE s SET g = 9 ORDER BY n / k * 1e0, id LIMIT 1
@@ -8599,6 +9209,16 @@
   rows 1
 >>> 81645867 s1 ROLLBACK
   ok 0
+>>> 86dd63f5 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1337e2d1 s1 BEGIN
   ok 0
 >>> 571f1f88 s1 UPDATE s SET g = 9 ORDER BY n / k * 1e0 DESC, id LIMIT 5
@@ -8646,6 +9266,16 @@
   rows 1
 >>> 7f645541 s1 ROLLBACK
   ok 0
+>>> 83dd5f3c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1537e5f7 s1 BEGIN
   ok 0
 >>> 1c1b5ac1 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k * 1e0, id DESC LIMIT 1
@@ -8800,7 +9430,7 @@
   11
   rows 3
 >>> 34fe5337 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k * 1e0 DESC, id LIMIT 6
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -8980,6 +9610,16 @@
   rows 1
 >>> 7b644ef5 s1 ROLLBACK
   ok 0
+>>> 84dd60cf s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0937d313 s1 BEGIN
   ok 0
 >>> ee37710a s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k > 0.333333, id LIMIT 3
@@ -9026,6 +9666,16 @@
   rows 1
 >>> 7d621384 s1 ROLLBACK
   ok 0
+>>> 81dd5c16 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 953aee0e s1 BEGIN
   ok 0
 >>> e4d83031 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k > 0.333333 DESC, id LIMIT 3
@@ -9073,6 +9723,16 @@
   rows 1
 >>> 7f6216aa s1 ROLLBACK
   ok 0
+>>> 82dd5da9 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 933aeae8 s1 BEGIN
   ok 0
 >>> 85534cc7 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k > 0.333333, id DESC LIMIT 3
@@ -9227,7 +9887,7 @@
   9
   rows 3
 >>> 2f5d8401 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k > 0.333333 DESC, id LI
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -9391,6 +10051,16 @@
   rows 1
 >>> 7b62105e s1 ROLLBACK
   ok 0
+>>> 7fdd58f0 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 973af134 s1 BEGIN
   ok 0
 >>> d3ec9335 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k = 0.333333, id LIMIT 7
@@ -9441,6 +10111,16 @@
   rows 1
 >>> 756206ec s1 ROLLBACK
   ok 0
+>>> 80dd5a83 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 8d3ae176 s1 BEGIN
   ok 0
 >>> 9e1acdbb s1 UPDATE s SET g = 9 ORDER BY n / k = 0.333333 DESC, id LIMIT 1
@@ -9487,6 +10167,16 @@
   rows 1
 >>> 67733a03 s1 ROLLBACK
   ok 0
+>>> 8ddd6efa s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 05334f99 s1 BEGIN
   ok 0
 >>> 73373c6a s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n / k = 0.333333, id DESC LIMIT 3
@@ -9641,7 +10331,7 @@
   9
   rows 3
 >>> d1f04040 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k = 0.333333 DESC, id LI
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   3
@@ -9806,6 +10496,16 @@
   rows 1
 >>> 6b73404f s1 ROLLBACK
   ok 0
+>>> 8edd708d s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 093355e5 s1 BEGIN
   ok 0
 >>> 9aa498b8 s1 UPDATE s SET g = 9 ORDER BY NULLIF(n / k, 0.333333), id LIMIT 1
@@ -9852,6 +10552,16 @@
   rows 1
 >>> 6d734375 s1 ROLLBACK
   ok 0
+>>> 8bdfaa6b s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 073352bf s1 BEGIN
   ok 0
 >>> b68a5f0b s1 UPDATE s SET g = 9 ORDER BY NULLIF(n / k, 0.333333) DESC, id LIMIT 5
@@ -9899,6 +10609,16 @@
   rows 1
 >>> 6f73469b s1 ROLLBACK
   ok 0
+>>> 8adfa8d8 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0d335c31 s1 BEGIN
   ok 0
 >>> 46253be3 s1 UPDATE s SET g = 9 ORDER BY NULLIF(n / k, 0.333333), id DESC LIMIT 3
@@ -10053,7 +10773,7 @@
   9
   rows 3
 >>> d13c8690 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY NULLIF(n / k, 0.333333) DESC
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -10230,6 +10950,16 @@
   rows 1
 >>> 7f712134 s1 ROLLBACK
   ok 0
+>>> 8ddfad91 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 0b3597a2 s1 BEGIN
   ok 0
 >>> 0b2fb35f s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY (SELECT n / k), id LIMIT 3
@@ -10280,6 +11010,16 @@
   rows 1
 >>> 7d711e0e s1 ROLLBACK
   ok 0
+>>> 8cdfabfe s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 05358e30 s1 BEGIN
   ok 0
 >>> 52fc08f9 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY (SELECT n / k) DESC, id LIMIT 2
@@ -10327,6 +11067,16 @@
   rows 1
 >>> 7b711ae8 s1 ROLLBACK
   ok 0
+>>> 8fdfb0b7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 07359156 s1 BEGIN
   ok 0
 >>> 6259afdc s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY (SELECT n / k), id DESC LIMIT 3
@@ -10481,7 +11231,7 @@
   9
   rows 3
 >>> 97810b2a s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY (SELECT n / k) DESC, id LIMI
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -10655,6 +11405,16 @@
   rows 1
 >>> d5f6ff46 s1 ROLLBACK
   ok 0
+>>> 8edfaf24 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 94af8730 s1 BEGIN
   ok 0
 >>> c1551b39 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n * 1.0 / k, id LIMIT 3
@@ -10701,6 +11461,16 @@
   rows 1
 >>> d3f6fc20 s1 ROLLBACK
   ok 0
+>>> 91dfb3dd s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 96af8a56 s1 BEGIN
   ok 0
 >>> 4102ad1d s1 UPDATE s SET g = 9 ORDER BY n * 1.0 / k DESC, id LIMIT 5
@@ -10747,6 +11517,16 @@
   rows 1
 >>> d9f70592 s1 ROLLBACK
   ok 0
+>>> 90dfb24a s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 98af8d7c s1 BEGIN
   ok 0
 >>> 56ec2e24 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY n * 1.0 / k, id DESC LIMIT 1
@@ -10901,7 +11681,7 @@
   11
   rows 3
 >>> 85f7ec3a s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n * 1.0 / k DESC, id LIMIT 6
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -11083,6 +11863,16 @@
   rows 1
 >>> ddf70bde s1 ROLLBACK
   ok 0
+>>> 83df9dd3 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 9caf93c8 s1 BEGIN
   ok 0
 >>> e546effa s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY k / n, id LIMIT 3
@@ -11132,6 +11922,16 @@
   rows 1
 >>> dbf9474f s1 ROLLBACK
   ok 0
+>>> 82df9c40 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> b0ad74ad s1 BEGIN
   ok 0
 >>> 4401c9ea s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY k / n DESC, id LIMIT 2
@@ -11182,6 +11982,16 @@
   rows 1
 >>> ddf94a75 s1 ROLLBACK
   ok 0
+>>> 01f62a7c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aead7187 s1 BEGIN
   ok 0
 >>> 08e3d6ec s1 UPDATE s SET g = 9 ORDER BY k / n, id DESC LIMIT 7
@@ -11356,7 +12166,7 @@
   rows 3
   warning 1365 Division by 0
 >>> 2005c377 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY k / n DESC, id LIMIT 6) t) O
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   5
@@ -11513,6 +12323,16 @@
   rows 1
 >>> d9f94429 s1 ROLLBACK
   ok 0
+>>> 02f62c0f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aaad6b3b s1 BEGIN
   ok 0
 >>> bd178d98 s1 UPDATE s SET g = 9 ORDER BY SQRT(n / k), id LIMIT 5
@@ -11559,6 +12379,16 @@
   rows 1
 >>> e3f953e7 s1 ROLLBACK
   ok 0
+>>> 03f62da2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a8ad6815 s1 BEGIN
   ok 0
 >>> 158f5b5c s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY SQRT(n / k) DESC, id LIMIT 1
@@ -11609,6 +12439,16 @@
   rows 1
 >>> 69f1d814 s1 ROLLBACK
   ok 0
+>>> 04f62f35 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 28aa5ffe s1 BEGIN
   ok 0
 >>> 9551d56d s1 UPDATE s SET g = 9 ORDER BY SQRT(n / k), id DESC LIMIT 1
@@ -11763,7 +12603,7 @@
   9
   rows 3
 >>> 50ce1358 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY SQRT(n / k) DESC, id LIMIT 6
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   8
   rows 1
@@ -11939,6 +12779,16 @@
   rows 1
 >>> 65f1d1c8 s1 ROLLBACK
   ok 0
+>>> fdf62430 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2caa664a s1 BEGIN
   ok 0
 >>> a3e19cb9 s1 UPDATE s SET g = 9 WHERE n > 0 ORDER BY FLOOR(n / k * 1000000), id LIMIT 2
@@ -11985,6 +12835,16 @@
   rows 1
 >>> 67f1d4ee s1 ROLLBACK
   ok 0
+>>> fef625c3 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2aaa6324 s1 BEGIN
   ok 0
 >>> 5c655b2e s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY FLOOR(n / k * 1000000) DESC, id LIMIT 2
@@ -12035,6 +12895,16 @@
   rows 1
 >>> 61f1cb7c s1 ROLLBACK
   ok 0
+>>> fff62756 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 20aa5366 s1 BEGIN
   ok 0
 >>> 3ce8feea s1 UPDATE s SET g = 9 ORDER BY FLOOR(n / k * 1000000), id DESC LIMIT 3
@@ -12189,7 +13059,7 @@
   11
   rows 3
 >>> d0767521 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY FLOOR(n / k * 1000000) DESC,
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -12367,6 +13237,16 @@
   rows 1
 >>> 6df41cf7 s1 ROLLBACK
   ok 0
+>>> 00f628e9 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 26a81e41 s1 BEGIN
   ok 0
 >>> f903b4a5 s1 UPDATE s SET g = 9 ORDER BY n / k DIV 0.000001, id LIMIT 1
@@ -12414,6 +13294,16 @@
   rows 1
 >>> 6bf419d1 s1 ROLLBACK
   ok 0
+>>> 09f63714 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 28a82167 s1 BEGIN
   ok 0
 >>> a3cbc90e s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY n / k DIV 0.000001 DESC, id LIMIT 4
@@ -12464,6 +13354,16 @@
   rows 1
 >>> 69f416ab s1 ROLLBACK
   ok 0
+>>> 0af638a7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2aa8248d s1 BEGIN
   ok 0
 >>> fdc57862 s1 UPDATE s SET g = 9 ORDER BY n / k DIV 0.000001, id DESC LIMIT 1
@@ -12618,7 +13518,7 @@
   9
   rows 3
 >>> 60f34c5f s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY n / k DIV 0.000001 DESC, id 
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -12792,6 +13692,16 @@
   rows 1
 >>> 5ded4802 s1 ROLLBACK
   ok 0
+>>> 07f87285 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2cb970d4 s1 BEGIN
   ok 0
 >>> 53cf2fcf s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY MOD(n / k, 0.1), id LIMIT 4
@@ -12839,6 +13749,16 @@
   rows 1
 >>> 5bed44dc s1 ROLLBACK
   ok 0
+>>> 06f870f2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2eb973fa s1 BEGIN
   ok 0
 >>> 3a219622 s1 UPDATE s SET g = 9 WHERE n IS NOT NULL ORDER BY MOD(n / k, 0.1) DESC, id LIMIT 2
@@ -12887,6 +13807,16 @@
   rows 1
 >>> 59ed41b6 s1 ROLLBACK
   ok 0
+>>> 05f86f5f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 28b96a88 s1 BEGIN
   ok 0
 >>> 9b773224 s1 UPDATE s SET g = 9 ORDER BY MOD(n / k, 0.1), id DESC LIMIT 3
@@ -13041,7 +13971,7 @@
   9
   rows 3
 >>> d421b783 s1 SELECT id FROM j WHERE id IN (SELECT id FROM (SELECT id FROM s ORDER BY MOD(n / k, 0.1) DESC, id LIM
-# id long(11) charset 63 not_null no_default_value from test.j
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
   = id
   1
   8
@@ -13222,6 +14152,16 @@
   rows 3
 >>> 65ed549a s1 ROLLBACK
   ok 0
+>>> 04f86dcc s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 24b9643c s1 BEGIN
   ok 0
 >>> 2a2aa852 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / SUM(k) FROM s GROUP BY g ORDER BY SUM(n) / SUM(k), 1 
@@ -13290,6 +14230,16 @@
   rows 4
 >>> 63ef900b s1 ROLLBACK
   ok 0
+>>> 03f86c39 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 28b72bf1 s1 BEGIN
   ok 0
 >>> 58e3610e s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / SUM(k) FROM s GROUP BY k ORDER BY SUM(n) / SUM(k), 1 
@@ -13348,6 +14298,16 @@
   rows 3
 >>> 65ef9331 s1 ROLLBACK
   ok 0
+>>> 02f86aa6 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 26b728cb s1 BEGIN
   ok 0
 >>> 4991b10b s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / SUM(k) FROM s GROUP BY id % 4 ORDER BY SUM(n) / SUM(k
@@ -13435,6 +14395,16 @@
   rows 4
 >>> 67ef9657 s1 ROLLBACK
   ok 0
+>>> 01f86913 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2cb7323d s1 BEGIN
   ok 0
 >>> 538a6eb4 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / SUM(k) FROM s GROUP BY id ORDER BY SUM(n) / SUM(k), 1
@@ -13514,6 +14484,16 @@
   rows 4
 >>> 69ef997d s1 ROLLBACK
   ok 0
+>>> 00f86780 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2ab72f17 s1 BEGIN
   ok 0
 >>> 9bb22213 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / SUM(k) FROM s GROUP BY g, k ORDER BY SUM(n) / SUM(k),
@@ -13571,6 +14551,16 @@
   rows 3
 >>> 5bef8373 s1 ROLLBACK
   ok 0
+>>> 0ff87f1d s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 20b71f59 s1 BEGIN
   ok 0
 >>> d7ad380c s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) FROM s GROUP BY g ORDER BY AVG(n), 1 LIMIT 3
@@ -13641,6 +14631,16 @@
   rows 4
 >>> d1e7ee70 s1 ROLLBACK
   ok 0
+>>> 0ef87d8a s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 20b4e0c2 s1 BEGIN
   ok 0
 >>> bd72c678 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) FROM s GROUP BY k ORDER BY AVG(n), 1 LIMIT 3
@@ -13700,6 +14700,16 @@
   rows 3
 >>> d3e7f196 s1 ROLLBACK
   ok 0
+>>> 6a84fbb7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1eb4dd9c s1 BEGIN
   ok 0
 >>> 24fa5e11 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) FROM s GROUP BY id % 4 ORDER BY AVG(n), 1 LIMIT 3
@@ -13790,6 +14800,16 @@
   rows 5
 >>> d5e7f4bc s1 ROLLBACK
   ok 0
+>>> 6984fa24 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1cb4da76 s1 BEGIN
   ok 0
 >>> fbeb7afc s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) FROM s GROUP BY id ORDER BY AVG(n), 1 LIMIT 3
@@ -13872,6 +14892,16 @@
   rows 5
 >>> d7e7f7e2 s1 ROLLBACK
   ok 0
+>>> 6c84fedd s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1ab4d750 s1 BEGIN
   ok 0
 >>> 8c0935ed s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) FROM s GROUP BY g, k ORDER BY AVG(n), 1 LIMIT 3
@@ -13927,6 +14957,16 @@
   rows 3
 >>> d9e7fb08 s1 ROLLBACK
   ok 0
+>>> 6b84fd4a s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 28b4ed5a s1 BEGIN
   ok 0
 >>> 23e649dc s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) FROM s GROUP BY g ORDER BY AVG(n / k), 1 LIMIT 3
@@ -13993,6 +15033,16 @@
   rows 4
 >>> d7ea3679 s1 ROLLBACK
   ok 0
+>>> 6684f56b s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 9cb1d25f s1 BEGIN
   ok 0
 >>> 38c56398 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) FROM s GROUP BY k ORDER BY AVG(n / k), 1 LIMIT 3
@@ -14051,6 +15101,16 @@
   rows 3
 >>> d5ea3353 s1 ROLLBACK
   ok 0
+>>> 6584f3d8 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 9eb1d585 s1 BEGIN
   ok 0
 >>> 87a1a7c1 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) FROM s GROUP BY id % 4 ORDER BY AVG(n / k), 1 LIMIT
@@ -14138,6 +15198,16 @@
   rows 4
 >>> dbea3cc5 s1 ROLLBACK
   ok 0
+>>> 6884f891 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 98b1cc13 s1 BEGIN
   ok 0
 >>> 5dc549e4 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) FROM s GROUP BY id ORDER BY AVG(n / k), 1 LIMIT 3
@@ -14214,6 +15284,16 @@
   rows 4
 >>> d9ea399f s1 ROLLBACK
   ok 0
+>>> 6784f6fe s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 9ab1cf39 s1 BEGIN
   ok 0
 >>> 96b88f6d s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) FROM s GROUP BY g, k ORDER BY AVG(n / k), 1 LIMIT 3
@@ -14270,6 +15350,16 @@
   rows 3
 >>> dfea4311 s1 ROLLBACK
   ok 0
+>>> 6284ef1f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a4b1def7 s1 BEGIN
   ok 0
 >>> 8e88d42c s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) / 3 FROM s GROUP BY g ORDER BY AVG(n) / 3, 1 LIMIT 3
@@ -14339,6 +15429,16 @@
   rows 4
 >>> e60aa02e s1 ROLLBACK
   ok 0
+>>> 6184ed8c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a49c18a8 s1 BEGIN
   ok 0
 >>> 6f422be8 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) / 3 FROM s GROUP BY k ORDER BY AVG(n) / 3, 1 LIMIT 3
@@ -14397,6 +15497,16 @@
   rows 3
 >>> e40a9d08 s1 ROLLBACK
   ok 0
+>>> 6482b3ae s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a69c1bce s1 BEGIN
   ok 0
 >>> 0ace5121 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) / 3 FROM s GROUP BY id % 4 ORDER BY AVG(n) / 3, 1 LIMIT
@@ -14487,6 +15597,16 @@
   rows 5
 >>> ea0aa67a s1 ROLLBACK
   ok 0
+>>> 6582b541 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a89c1ef4 s1 BEGIN
   ok 0
 >>> 6e5e3c04 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) / 3 FROM s GROUP BY id ORDER BY AVG(n) / 3, 1 LIMIT 3
@@ -14568,6 +15688,16 @@
   rows 5
 >>> e80aa354 s1 ROLLBACK
   ok 0
+>>> 6282b088 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aa9c221a s1 BEGIN
   ok 0
 >>> 8ed46e9d s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n) / 3 FROM s GROUP BY g, k ORDER BY AVG(n) / 3, 1 LIMIT 3
@@ -14625,6 +15755,16 @@
   rows 3
 >>> de0a9396 s1 ROLLBACK
   ok 0
+>>> 6382b21b s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 9c9c0c10 s1 BEGIN
   ok 0
 >>> 2074acac s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n / k) FROM s GROUP BY g ORDER BY SUM(n / k), 1 LIMIT 3
@@ -14692,6 +15832,16 @@
   rows 4
 >>> ec0ce837 s1 ROLLBACK
   ok 0
+>>> 6882b9fa s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 20990a45 s1 BEGIN
   ok 0
 >>> 6e14abd8 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n / k) FROM s GROUP BY k ORDER BY SUM(n / k), 1 LIMIT 3
@@ -14751,6 +15901,16 @@
   rows 3
 >>> ee0ceb5d s1 ROLLBACK
   ok 0
+>>> 6982bb8d s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1e99071f s1 BEGIN
   ok 0
 >>> 4df93f13 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n / k) FROM s GROUP BY id % 4 ORDER BY SUM(n / k), 1 LIMIT
@@ -14834,6 +15994,16 @@
   rows 4
 >>> e80ce1eb s1 ROLLBACK
   ok 0
+>>> 6682b6d4 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1c9903f9 s1 BEGIN
   ok 0
 >>> 306feab6 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n / k) FROM s GROUP BY id ORDER BY SUM(n / k), 1 LIMIT 3
@@ -14911,6 +16081,16 @@
   rows 4
 >>> ea0ce511 s1 ROLLBACK
   ok 0
+>>> 6782b867 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 1a9900d3 s1 BEGIN
   ok 0
 >>> 50e159eb s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n / k) FROM s GROUP BY g, k ORDER BY SUM(n / k), 1 LIMIT 3
@@ -14968,6 +16148,16 @@
   rows 3
 >>> e40cdb9f s1 ROLLBACK
   ok 0
+>>> 5c82a716 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 289916dd s1 BEGIN
   ok 0
 >>> a788a514 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / COUNT(*) FROM s GROUP BY g ORDER BY SUM(n) / COUNT(*)
@@ -15038,6 +16228,16 @@
   rows 4
 >>> 548e6571 s1 ROLLBACK
   ok 0
+>>> 5d82a8a9 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 36db220b s1 BEGIN
   ok 0
 >>> bb84a3d8 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / COUNT(*) FROM s GROUP BY k ORDER BY SUM(n) / COUNT(*)
@@ -15097,6 +16297,16 @@
   rows 3
 >>> 528e624b s1 ROLLBACK
   ok 0
+>>> 5e806ba5 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 38db2531 s1 BEGIN
   ok 0
 >>> 27a94a4b s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / COUNT(*) FROM s GROUP BY id % 4 ORDER BY SUM(n) / COU
@@ -15187,6 +16397,16 @@
   rows 5
 >>> 588e6bbd s1 ROLLBACK
   ok 0
+>>> 5d806a12 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3adb2857 s1 BEGIN
   ok 0
 >>> c578b3e4 s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / COUNT(*) FROM s GROUP BY id ORDER BY SUM(n) / COUNT(*
@@ -15269,6 +16489,16 @@
   rows 5
 >>> 568e6897 s1 ROLLBACK
   ok 0
+>>> 5c80687f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3cdb2b7d s1 BEGIN
   ok 0
 >>> 30c54f5f s1 INSERT INTO q (id, v) SELECT MIN(id), SUM(n) / COUNT(*) FROM s GROUP BY g, k ORDER BY SUM(n) / COUNT
@@ -15325,6 +16555,16 @@
   rows 3
 >>> 4c8e58d9 s1 ROLLBACK
   ok 0
+>>> 5b8066ec s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 2edb1573 s1 BEGIN
   ok 0
 >>> 7debf670 s1 INSERT INTO q (id, v) SELECT MIN(id), STD(n / k) FROM s GROUP BY g ORDER BY STD(n / k), 1 LIMIT 3
@@ -15392,6 +16632,16 @@
   rows 4
 >>> 4e8c1d68 s1 ROLLBACK
   ok 0
+>>> 5a806559 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3add66ee s1 BEGIN
   ok 0
 >>> ca428a34 s1 INSERT INTO q (id, v) SELECT MIN(id), STD(n / k) FROM s GROUP BY k ORDER BY STD(n / k), 1 LIMIT 3
@@ -15450,6 +16700,16 @@
   rows 4
 >>> 508c208e s1 ROLLBACK
   ok 0
+>>> 598063c6 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 38dd63c8 s1 BEGIN
   ok 0
 >>> 8f7d2553 s1 INSERT INTO q (id, v) SELECT MIN(id), STD(n / k) FROM s GROUP BY id % 4 ORDER BY STD(n / k), 1 LIMIT
@@ -15529,6 +16789,16 @@
   rows 4
 >>> 528c23b4 s1 ROLLBACK
   ok 0
+>>> 58806233 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3edd6d3a s1 BEGIN
   ok 0
 >>> 00a271ba s1 INSERT INTO q (id, v) SELECT MIN(id), STD(n / k) FROM s GROUP BY id ORDER BY STD(n / k), 1 LIMIT 3
@@ -15603,6 +16873,16 @@
   rows 4
 >>> 548c26da s1 ROLLBACK
   ok 0
+>>> 578060a0 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3cdd6a14 s1 BEGIN
   ok 0
 >>> a6f95b8b s1 INSERT INTO q (id, v) SELECT MIN(id), STD(n / k) FROM s GROUP BY g, k ORDER BY STD(n / k), 1 LIMIT 3
@@ -15658,6 +16938,16 @@
   rows 3
 >>> 468c10d0 s1 ROLLBACK
   ok 0
+>>> 6680783d s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 32dd5a56 s1 BEGIN
   ok 0
 >>> ae00cb6c s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) / 1 FROM s GROUP BY g ORDER BY AVG(n / k) / 1, 1 LI
@@ -15724,6 +17014,16 @@
   rows 4
 >>> c0938ca3 s1 ROLLBACK
   ok 0
+>>> 658076aa s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 42dfb21d s1 BEGIN
   ok 0
 >>> fe2e82d8 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) / 1 FROM s GROUP BY k ORDER BY AVG(n / k) / 1, 1 LI
@@ -15782,6 +17082,16 @@
   rows 3
 >>> c2938fc9 s1 ROLLBACK
   ok 0
+>>> 587e239c s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 40dfaef7 s1 BEGIN
   ok 0
 >>> db975351 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) / 1 FROM s GROUP BY id % 4 ORDER BY AVG(n / k) / 1,
@@ -15869,6 +17179,16 @@
   rows 4
 >>> c49392ef s1 ROLLBACK
   ok 0
+>>> 597e252f s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3edfabd1 s1 BEGIN
   ok 0
 >>> 61a395b4 s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) / 1 FROM s GROUP BY id ORDER BY AVG(n / k) / 1, 1 L
@@ -15945,6 +17265,16 @@
   rows 4
 >>> c6939615 s1 ROLLBACK
   ok 0
+>>> 5a7e26c2 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3cdfa8ab s1 BEGIN
   ok 0
 >>> f246861d s1 INSERT INTO q (id, v) SELECT MIN(id), AVG(n / k) / 1 FROM s GROUP BY g, k ORDER BY AVG(n / k) / 1, 1
@@ -16002,6 +17332,16 @@
   rows 3
 >>> c893993b s1 ROLLBACK
   ok 0
+>>> 5b7e2855 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> 3adfa585 s1 BEGIN
   ok 0
 >>> dac257c0 s1 INSERT INTO q (id, v) SELECT MIN(id), MAX(n / k) FROM s GROUP BY g ORDER BY MAX(n / k), 1 LIMIT 3
@@ -16069,6 +17409,16 @@
   rows 4
 >>> 5a90ad7a s1 ROLLBACK
   ok 0
+>>> 547e1d50 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a6e28e20 s1 BEGIN
   ok 0
 >>> 85193004 s1 INSERT INTO q (id, v) SELECT MIN(id), MAX(n / k) FROM s GROUP BY k ORDER BY MAX(n / k), 1 LIMIT 3
@@ -16128,6 +17478,16 @@
   rows 3
 >>> 5890aa54 s1 ROLLBACK
   ok 0
+>>> 557e1ee3 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> a8e29146 s1 BEGIN
   ok 0
 >>> 4ea374f5 s1 INSERT INTO q (id, v) SELECT MIN(id), MAX(n / k) FROM s GROUP BY id % 4 ORDER BY MAX(n / k), 1 LIMIT
@@ -16211,6 +17571,16 @@
   rows 4
 >>> 5690a72e s1 ROLLBACK
   ok 0
+>>> 567e2076 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aae2946c s1 BEGIN
   ok 0
 >>> 31824130 s1 INSERT INTO q (id, v) SELECT MIN(id), MAX(n / k) FROM s GROUP BY id ORDER BY MAX(n / k), 1 LIMIT 3
@@ -16288,6 +17658,16 @@
   rows 4
 >>> 5490a408 s1 ROLLBACK
   ok 0
+>>> 577e2209 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> ace29792 s1 BEGIN
   ok 0
 >>> 089f3ae9 s1 INSERT INTO q (id, v) SELECT MIN(id), MAX(n / k) FROM s GROUP BY g, k ORDER BY MAX(n / k), 1 LIMIT 3
@@ -16342,6 +17722,16 @@
   rows 3
 >>> 5290a0e2 s1 ROLLBACK
   ok 0
+>>> 607e3034 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aee29ab8 s1 BEGIN
   ok 0
 >>> eea5ac8e s1 INSERT INTO q (id, v) SELECT MIN(id), MIN(n) / MAX(k) FROM s GROUP BY g ORDER BY MIN(n) / MAX(k), 1 
@@ -16409,6 +17799,16 @@
   rows 4
 >>> cc981cb5 s1 ROLLBACK
   ok 0
+>>> 617e31c7 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aee4d94f s1 BEGIN
   ok 0
 >>> f6c5652a s1 INSERT INTO q (id, v) SELECT MIN(id), MIN(n) / MAX(k) FROM s GROUP BY k ORDER BY MIN(n) / MAX(k), 1 
@@ -16465,6 +17865,16 @@
   rows 3
 >>> ca98198f s1 ROLLBACK
   ok 0
+>>> d27b1213 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> b0e4dc75 s1 BEGIN
   ok 0
 >>> ef582f4f s1 INSERT INTO q (id, v) SELECT MIN(id), MIN(n) / MAX(k) FROM s GROUP BY id % 4 ORDER BY MIN(n) / MAX(k
@@ -16552,6 +17962,16 @@
   rows 4
 >>> c8981669 s1 ROLLBACK
   ok 0
+>>> d17b1080 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> aae4d303 s1 BEGIN
   ok 0
 >>> 2d65c2c4 s1 INSERT INTO q (id, v) SELECT MIN(id), MIN(n) / MAX(k) FROM s GROUP BY id ORDER BY MIN(n) / MAX(k), 1
@@ -16630,6 +18050,16 @@
   rows 4
 >>> c6981343 s1 ROLLBACK
   ok 0
+>>> d47b1539 s1 ANALYZE TABLE s, j, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.s | analyze | status | OK
+  test.j | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
 >>> ace4d629 s1 BEGIN
   ok 0
 >>> 1299dcaf s1 INSERT INTO q (id, v) SELECT MIN(id), MIN(n) / MAX(k) FROM s GROUP BY g, k ORDER BY MIN(n) / MAX(k),

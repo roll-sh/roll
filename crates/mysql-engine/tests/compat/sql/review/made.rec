@@ -2129,6 +2129,15 @@
   rows 4
 >>> df529696 s1 ROLLBACK
   ok 0
+>>> 7dc1d9b3 s1 ANALYZE TABLE t, u
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.u | analyze | status | OK
+  rows 2
 >>> 359f1438 s1 BEGIN
   ok 0
 >>> b1c8fa51 s1 INSERT INTO t (id, n) WITH a AS (SELECT COUNT(*) AS c FROM t) SELECT id + 10, (SELECT c FROM a) FROM
