@@ -201,7 +201,8 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
     }
     let mut kills = vec![connect(1).await, connect(2).await, connect(3).await, connect(4).await];
     let mut late = vec![];
-    let after = |what: &str| format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND IF(a.n = 1, {long}, {what}) WHERE a.n < 3");
+    // (Between the two it may have a turn.)
+    let after = |what: &str| format!("SELECT {long} FROM d.s a JOIN d.s b WHERE a.n = 1 AND b.n < 2 UNION ALL SELECT {what} FROM d.s b WHERE b.n < 2");
     for (what, hold, wait, gives) in [
         ("SLEEP", "SELECT 1", after("SLEEP(60 * b.n) = 0"), "SELECT 1"),
         ("GET_LOCK", "SELECT GET_LOCK('l', 0)", after("GET_LOCK('l', 60 * b.n) = 1"), "SELECT RELEASE_LOCK('l')"),
