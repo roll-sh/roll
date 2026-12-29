@@ -470,7 +470,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
   `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
-  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each, and from a
+  megabyte on it leaves its thread to others first. (16 MB took `QUOTE` 0.3 s, `CONVERT` 0.5 s and `WEIGHT_STRING` 1 s on GitHub's
+  machines, 29 December 2026.) Meanwhile it keeps its place on the cores.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.

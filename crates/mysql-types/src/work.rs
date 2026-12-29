@@ -80,15 +80,15 @@ impl Work {
         self.host.as_ref().map_or(Ok(()), |h| h.tick())
     }
 
-    /// Before a call that is given so many bytes of text, which it goes through in one piece. One of many megabytes takes
-    /// long by itself: others have the thread meanwhile.
+    /// Before a call that is given so many bytes of text, which it goes through in one piece. A megabyte takes 1 to 75 ms
+    /// (`QUOTE` 15 to 25, `WEIGHT_STRING` most), and 16 a second: others have the thread meanwhile.
     #[inline]
     pub fn before(&mut self, bytes: usize) -> Result<()> {
         if bytes < 1 << 20 {
             return self.step(1 + bytes / 64);
         }
         self.ask()?;
-        if bytes < 16 << 20 { Ok(()) } else { self.aside() }
+        self.aside()
     }
 
     pub fn aside(&self) -> Result<()> {

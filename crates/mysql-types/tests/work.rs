@@ -134,6 +134,39 @@ fn nothing_large_is_built_that_there_is_no_memory_for() {
     }
 }
 
+/// A call that goes through a megabyte in one piece lets others have its thread before it begins, whatever it is.
+#[test]
+fn others_have_the_thread_before_a_long_text() {
+    #[derive(Default)]
+    struct Aside(AtomicUsize);
+    impl Host for Aside {
+        fn take(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn give(&self, _: usize) {}
+        fn taken(&self) -> usize {
+            0
+        }
+        fn tick(&self) -> Result<()> {
+            Ok(())
+        }
+        fn aside(&self) -> Result<()> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(())
+        }
+    }
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    for (bytes, times) in [(MB, 1), (MB / 2, 0)] {
+        let host = Arc::new(Aside::default());
+        let mut env = Env { work: Work::on(host.clone()), max_allowed_packet: 1 << 30, ..Env::default() };
+        call("quote", &[text("'".repeat(bytes))], &mut env).unwrap();
+        assert_eq!(host.0.swap(0, Relaxed), times, "QUOTE of {bytes}");
+        let from = Type::varchar(bytes as u32, Collation::DEFAULT);
+        mysql_types::cast::convert_lossy(&text("x".repeat(bytes)), &from, Collation::by_name("latin1_swedish_ci").unwrap(), &mut env).unwrap();
+        assert_eq!(host.0.load(Relaxed), times, "CONVERT of {bytes}");
+    }
+}
+
 #[test]
 fn a_value_holds_its_memory_until_its_last_copy_is_gone() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
