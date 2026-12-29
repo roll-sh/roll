@@ -105,6 +105,8 @@ struct Ctx {
     again: tokio::sync::Semaphore,
     /// Records copied at a time, of all logs.
     copies: tokio::sync::Semaphore,
+    /// Turns to read heads: a restart opens hundreds of logs at once, and none waits for copies.
+    looks: tokio::sync::Semaphore,
     sweeps: std::sync::Once,
 }
 
@@ -122,7 +124,7 @@ impl S3ExpressStore {
         let streams = streams_root(&cfg.prefix);
         let requests = Arc::new(Requests::default());
         let group = cfg.group.clone().map(|g| Group::new(g, cfg.store.clone(), streams.clone(), requests.clone()));
-        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), sweeps: std::sync::Once::new() });
+        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), looks: tokio::sync::Semaphore::new(HEADS), sweeps: std::sync::Once::new() });
         Arc::new(S3ExpressStore { ctx, open: Mutex::new(HashMap::new()), shared: Mutex::new(HashMap::new()) })
     }
 
@@ -508,28 +510,40 @@ async fn look_at(ctx: &Ctx, dir: &Path, heads: &Heads) -> anyhow::Result<Seen> {
         let merged = listing.segs.values().map(|(b, _, _)| *b).max().unwrap_or(0);
         let last = listing.batches.keys().next_back().copied();
         // (Without a stream only the owner writes, one object after the other.)
-        let unknown: Vec<(u64, Path)> = listing
+        let mut wanted: Vec<(u64, Path)> = listing
             .batches
             .range(if ctx.group.is_some() { 0 } else { merged }..)
-            .filter(|(i, (_, size))| Some(**i) == last || ctx.group.is_some() && *size as usize != HEADER_LEN)
-            .filter(|(i, _)| !heads.lock().contains_key(i))
+            .filter(|(i, (_, size))| Some(**i) == last || ctx.group.is_some() && ![HEADER_LEN, LINK_LEN].contains(&(*size as usize)))
             .map(|(i, (path, _))| (*i, path.clone()))
             .collect();
-        let mut gets = futures_util::stream::iter(unknown.into_iter().map(|(i, path)| async move {
-            let _turn = ctx.copies.acquire().await;
-            ctx.requests.get();
-            (i, read_header(store, &path).await)
-        }))
-        .buffer_unordered(COPIES);
-        while let Some((i, head)) = gets.next().await {
-            match head {
-                Ok(head) => heads.lock().insert(i, head),
-                // Its last owner still runs, and has just merged it.
-                Err(e) if is_gone(&e) => continue 'look,
-                Err(e) => return Err(e),
-            };
+        while !wanted.is_empty() {
+            wanted.retain(|(i, _)| !heads.lock().contains_key(i));
+            let mut gets = futures_util::stream::iter(wanted.drain(..).map(|(i, path)| async move {
+                let _turn = ctx.looks.acquire().await;
+                ctx.requests.get();
+                (i, read_header(store, &path).await)
+            }))
+            .buffer_unordered(COPIES);
+            while let Some((i, head)) = gets.next().await {
+                match head {
+                    Ok(head) => heads.lock().insert(i, head),
+                    // Its last owner still runs, and has just merged it.
+                    Err(e) if is_gone(&e) => continue 'look,
+                    Err(e) => return Err(e),
+                };
+            }
+            drop(gets);
+            // What's as long as a link is one, or has one short entry. It goes to the next index either way,
+            // and which of the two it is matters only within another object.
+            let (heads, mut to) = (heads.lock(), 0);
+            for (i, (path, size)) in &listing.batches {
+                match heads.get(i) {
+                    Some((_, _, n)) => to = to.max(i + (*n as u64).max(1)),
+                    None if ctx.group.is_some() && *size as usize == LINK_LEN && *i < to.max(listing.merged_to(*i)) => wanted.push((*i, path.clone())),
+                    None => {}
+                }
+            }
         }
-        drop(gets);
         let (mut end, mut epoch, mut hidden) = (merged, 0, Vec::new());
         let mut to = 0;
         listing.segs.retain(|_, (b, path, _)| {
@@ -584,18 +598,24 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     }
     let store = ctx.cfg.store.clone();
     let dir = tier::log_dir(&ctx.cfg.prefix, key)?;
-    let (marker, mut version) = read_marker(&ctx, &dir).await?;
     if lease >= 1 << 47 {
         bail!("lease epoch {lease} is too large");
     }
+    let heads = Heads::default();
+    // Side by side. An object that goes meanwhile has the log looked at again.
+    let ((marker, mut version), seen) = tokio::try_join!(read_marker(&ctx, &dir), look_at(&ctx, &dir, &heads))?;
+    // The older of the two answers doesn't count: then the log is listed once more.
+    let mut seen = Some(seen).filter(|s| s.end >= marker.first);
     let writer = mq_core::rand_u64();
     let mut last_epoch = marker.epoch;
     let mut claimed = None;
     let mut copied = None;
-    let heads = Heads::default();
     // The last writer may still run: look again as long as it goes on.
     'look: for _ in 0..LOOKS {
-        let Seen { listing, end, epoch, .. } = look_at(&ctx, &dir, &heads).await?;
+        let Seen { listing, end, epoch, .. } = match seen.take() {
+            Some(seen) => seen,
+            None => look_at(&ctx, &dir, &heads).await?,
+        };
         // Entries may be waiting in the stream the last writer linked: drain it first. Not a later
         // owner's: then it's this open that comes too late.
         if let Some(link) = last_link(&ctx, &listing).await?
@@ -626,6 +646,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
             let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
             match store.put_opts(&path, encode_batch(epoch, writer, &[]).into(), opts).await {
                 Ok(_) => {
+                    heads.lock().insert(tail, (epoch, writer, 0));
                     claimed = Some((tail, epoch));
                     break 'look;
                 }
@@ -643,15 +664,20 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         }
     }
     let Some((tail, epoch)) = claimed else { bail!("could not claim the tail of {key}") };
-    let marker = match write_marker(&ctx, &dir, &mut version, Marker { epoch, first: marker.first }).await? {
+    // Everything up to our claim is final now, so it's listed again while the start is written down.
+    let (marker, seen) = tokio::try_join!(write_marker(&ctx, &dir, &mut version, Marker { epoch, first: marker.first }), look_at(&ctx, &dir, &heads))?;
+    let marker = match marker {
         Ok(m) => m,
         Err(current) => return Err(FencedError { log: key.to_string(), epoch, current }.into()),
     };
     if marker.first > tail {
         bail!("{key} was cut at {} while it was opened at {tail}", marker.first);
     }
-    // Re-list: everything up to our marker is now final.
-    let Seen { listing, hidden: mut stale, gap, .. } = look_at(&ctx, &dir, &heads).await?;
+    // Behind our claim only a later owner writes: the log is theirs.
+    if seen.end > tail + 1 {
+        bail!("{key} was taken over while it was opened at {tail}");
+    }
+    let Seen { listing, hidden: mut stale, gap, .. } = seen;
     if let Some((from, to)) = gap.filter(|(_, to)| *to > marker.first) {
         error!(log = key, from, to, "entries of a log are missing");
     }
@@ -962,6 +988,8 @@ const ENTRY: usize = 64;
 const AGAIN_PARALLEL: usize = 2;
 /// Every put has a connection of its own, and a dead node's logs have tens of thousands of records.
 const COPIES: usize = 64;
+/// Reads of 24 bytes at a time.
+const HEADS: usize = 256;
 
 /// Copy a log's share of a stream into its own objects, unless that's done. `linked`: only if this
 /// stream is still the one its last link names. If not, it has another owner by now, and that one

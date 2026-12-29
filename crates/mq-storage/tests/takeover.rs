@@ -446,3 +446,44 @@ async fn a_new_owner_that_dies_too() {
         assert_eq!(read_all(store.open_owned(9, 3).await.as_ref()).await, entries(9, 12), "{at}");
     }
 }
+
+/// A node that stops hands over all its logs at once, each closed. Opening one takes a handful of steps,
+/// however many come together and however many objects each has.
+#[tokio::test(start_paused = true)]
+async fn logs_that_were_handed_over_open_in_a_few_steps() {
+    let bucket = Arc::new(InMemory::new());
+    let first = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
+    let mut logs = futures::future::join_all((0..200).map(|l| first.open_owned(l, 1))).await;
+    // Handed on a few times, and written to by each owner: links, batches and markers.
+    let mut owner = first;
+    for lease in 2..5 {
+        for (l, log) in logs.iter().enumerate() {
+            log.append(vec![entry(l, lease as usize - 2).into()]).await.unwrap();
+        }
+        drop(logs);
+        for l in 0..200 {
+            owner.released(&format!("log{l}")).await;
+        }
+        owner = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
+        logs = futures::future::join_all((0..200).map(|l| owner.open_owned(l, lease))).await;
+    }
+    drop(logs);
+    for l in 0..200 {
+        owner.released(&format!("log{l}")).await;
+    }
+    let wire = Wire::new(&bucket, 5);
+    let store = S3ExpressStore::new(config(&wire));
+    let began = Instant::now();
+    let logs = futures::future::join_all((0..200).map(|l| store.open_owned(l, 9))).await;
+    let steps = began.elapsed().as_millis() / 10;
+    println!("200 logs open after {steps} steps, {} gets, {} puts, {} lists", wire.made(Op::Get), wire.made(Op::Put), wire.made(Op::List));
+    // (A step is there and back. One after the other, and in line with copies, it would be 16.)
+    assert!(steps <= 5, "{steps} steps");
+    for (l, log) in logs.iter().enumerate() {
+        assert_eq!(read_all(log.as_ref()).await, entries(l, 3));
+    }
+    // One nobody has opened yet, too.
+    let began = Instant::now();
+    store.open_owned(200, 9).await;
+    println!("a new one after {} steps", began.elapsed().as_millis() / 10);
+}
