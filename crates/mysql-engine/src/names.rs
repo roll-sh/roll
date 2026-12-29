@@ -246,7 +246,8 @@ impl Names {
     /// Whether anybody waits for a name that `owner` has now.
     pub fn is_wanted(&self, owner: u32) -> bool {
         let all = self.0.lock().unwrap();
-        all.waiting.values().any(|(name, ..)| all.names.get(name).is_some_and(|e| e.held.iter().any(|(o, _)| *o == owner)))
+        // (Each name once, however many wait for it.)
+        !all.waiting.is_empty() && all.names.values().any(|e| !e.queue.is_empty() && e.held.iter().any(|(o, _)| *o == owner))
     }
 
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.
@@ -321,6 +322,25 @@ mod tests {
 
     async fn lock(n: &Arc<Names>, owner: u32, on: &str, mode: Mode, ms: u64) -> Result<Held> {
         n.lock(owner, name(on), mode, Duration::from_millis(ms), &Killer::default()).await
+    }
+
+    #[tokio::test]
+    async fn zz_cost() {
+        let n = Arc::new(Names::new(""));
+        let mut held = Vec::new();
+        for o in 1..=500 { held.push(lock(&n, o, "t", Mode::Use, 10).await.unwrap()); held.push(lock(&n, o, &format!("own{o}"), Mode::Use, 10).await.unwrap()); }
+        for o in 1000..1999 { let n = n.clone(); tokio::spawn(async move { let _ = lock(&n, o, "t", if o == 1000 { Mode::Alone } else { Mode::Use }, 600_000).await; }); }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let old = |owner: u32| { let all = n.0.lock().unwrap(); all.waiting.values().any(|(name, ..)| all.names.get(name).is_some_and(|e| e.held.iter().any(|(o, _)| *o == owner))) };
+        println!("COST waiting {}", n.0.lock().unwrap().waiting.len());
+        for owner in [500, 7777] {
+            assert_eq!((old(owner), n.is_wanted(owner)), (owner == 500, owner == 500));
+            for (what, f) in [("old", &old as &dyn Fn(u32) -> bool), ("new", &|o| n.is_wanted(o))] {
+                let t = std::time::Instant::now();
+                for _ in 0..200 { std::hint::black_box(f(std::hint::black_box(owner))); }
+                println!("COST owner {owner} {what}: {:?} each", t.elapsed() / 200);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
