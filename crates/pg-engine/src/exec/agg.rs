@@ -5042,20 +5042,21 @@ fn unmarked(g: &crate::sql::expr::Expr) -> &crate::sql::expr::Expr {
 /// groups come in that order, a group's rows in the sort's, and a group of values a
 /// nondeterministic collation finds equal shows the first of them so. The collation is the
 /// one the binder marked `e` with (a nondeterministic one, `sort_collations`), or, of a
-/// column of the plan `below` (the grouping's input), that column's as far as the planner
-/// traces it (`optimize::output_collation`: through projections, groupings, joins, a set
-/// operation's first arm, to a table's column). A computed key that isn't marked has none
-/// here. An enum orders by its labels' places, not their names, a composite by its fields under
+/// column of the plan `below` (the grouping's input) or a value computed of them, what that
+/// derives as far as it is found (`paths::colls`). An enum orders by its labels' places, not their names, a composite by its fields under
 /// theirs (`collation::for_type`), as the binder gives an ORDER BY key of one. None: by the
 /// values' own order (`SortKey::using` unset, the sorts' packed keys).
 pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::plan::Plan>, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
     use crate::sql::expr::Expr as E;
     let ty = e.ty();
     let c = match e {
+        E::Collate(..) => sort_collations(std::slice::from_ref(e), ctx).pop()??,
         E::Col(j, _) if ty.collatable() => {
-            let name = crate::sql::binder::optimize::output_collation(below?, *j);
+            let below = below?;
+            let name = super::nodes::column_collation(below, *j, ctx).or_else(|| crate::sql::binder::optimize::output_collation(below, *j));
             string_order(&ctx.catalog(), name.as_deref(), &ty)?
         }
+        e if ty.collatable() => string_order(&ctx.catalog(), crate::sql::paths::colls::run_expr_collation(below?, e, ctx).as_deref(), &ty)?,
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
     let lt = crate::sql::func::family_op("<", &ty).ok()?.def;

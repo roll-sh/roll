@@ -4,7 +4,6 @@ use super::{BoxNode, ExecCtx, Node, Row, collect, eval_all};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::func::{FnCtx, SrfIter, call2};
-use crate::sql::paths::analyzejoins::row_types;
 use crate::sql::plan::{JoinKind, Plan, SetOpKind, SortKey, SrfCall};
 use crate::types::Value;
 use std::cell::RefCell;
@@ -1029,7 +1028,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             right,
             nondet,
             ..
-        } => match SortedSetOpNode::of(*kind, *all, left, right, nondet, plan) {
+        } => match SortedSetOpNode::of(*kind, *all, left, right, nondet, plan, ctx) {
             Some(n) => n,
             None => Box::new(SetOpNode::new(*kind, *all, left.clone(), right.clone()).nondet(nondet).planned(plan.clone())),
         },
@@ -6263,7 +6262,7 @@ impl Node for ConstFalseFullNode {
 fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
     let Plan::Sort { input, keys } = &**plan else { return None };
     let Plan::Distinct { input: below, on: None, nondet, .. } = &**input else { return None };
-    let types = row_types(below);
+    let types = crate::sql::paths::colls::run_types(below, ctx);
     // (Values a nondeterministic collation finds equal differ as much as `1.0` and `1.00`.)
     if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !super::pghash::sort_is_unique(plan, ctx) {
         return None;
@@ -6630,7 +6629,7 @@ fn hashed_input<K: DistinctKey + 'static>(
 /// asked once a column here), as the Sort PostgreSQL puts under the Unique or SetOp orders
 /// them.
 fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) -> Result<()> {
-    let types = row_types(plan);
+    let types = crate::sql::paths::colls::run_types(plan, ctx);
     let keys: Vec<SortKey> = cols
         .iter()
         .map(|&c| {
@@ -6720,7 +6719,7 @@ impl Node for DistinctNode {
             };
             // (Whole rows compare as their columns do: bpchar without trailing spaces, a
             // column under a nondeterministic collation by what it finds equal.)
-            let types = row_types(&input);
+            let types = crate::sql::paths::colls::run_types(&input, ctx);
             let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() && !types.iter().any(|t| t.own_order()) {
                 true => Vec::new(),
                 false => {
@@ -6772,7 +6771,7 @@ impl Node for DistinctNode {
             // (Over the ORDER BY's own Sort: in its order, whatever an estimate of the DISTINCT
             // alone makes of it.)
             } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { super::pghash::distinct_order(&plan, ctx) } {
-                let ties = !self.nondet.is_empty() || row_types(&input).iter().any(|t| !equal_is_identical(t));
+                let ties = !self.nondet.is_empty() || crate::sql::paths::colls::run_types(&input, ctx).iter().any(|t| !equal_is_identical(t));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 let mut out: Vec<Row> = Vec::new();
                 if ties {
@@ -6870,7 +6869,7 @@ impl UniqueNode {
         if !plain {
             return Ok(None);
         }
-        let types = row_types(input);
+        let types = crate::sql::paths::colls::run_types(input, ctx);
         if types.is_empty() || types.iter().any(|t| *t == crate::types::DataType::Unknown || !equal_is_identical(t)) {
             return Ok(None);
         }
@@ -7012,7 +7011,7 @@ struct SortedSetOpNode {
 
 impl SortedSetOpNode {
     #[inline(never)]
-    fn of(kind: SetOpKind, all: bool, left: &Arc<Plan>, right: &Arc<Plan>, nondet: &[Option<String>], plan: &Arc<Plan>) -> Option<BoxNode> {
+    fn of(kind: SetOpKind, all: bool, left: &Arc<Plan>, right: &Arc<Plan>, nondet: &[Option<String>], plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
         if !matches!(kind, SetOpKind::Intersect | SetOpKind::Except) {
             return None;
         }
@@ -7022,7 +7021,7 @@ impl SortedSetOpNode {
         // (Values that can be equal and differ, and nondeterministic collations, too: the keys
         // compare as the columns' types and collations do, `sort_keys`, and a group's row is
         // the first input's first in its Sort's order.)
-        let types = row_types(left);
+        let types = crate::sql::paths::colls::run_types(left, ctx);
         if types.is_empty() || types.contains(&crate::types::DataType::Unknown) {
             return None;
         }
@@ -7407,14 +7406,14 @@ impl SetOpNode {
     /// Whether two of its rows can be equal and differ (`1.0` and `1.00`, a bpchar's trailing
     /// spaces, a nondeterministic collation's strings): the row a sorted form keeps of a group
     /// then shows, and follows the order PostgreSQL's plan reads them in (`setop_sorted`).
-    fn ties_differ(&self) -> bool {
-        self.nondet.iter().any(Option::is_some) || self.col_types().iter().any(|t| !equal_is_identical(t))
+    fn ties_differ(&self, ctx: &ExecCtx) -> bool {
+        self.nondet.iter().any(Option::is_some) || self.col_types(ctx).iter().any(|t| !equal_is_identical(t))
     }
 
     /// Its columns' types: its first arm's (its left input may be a set operation itself), as
     /// `sort_rows_by` types them.
-    fn col_types(&self) -> Vec<crate::types::DataType> {
-        row_types(&self.left)
+    fn col_types(&self, ctx: &ExecCtx) -> Vec<crate::types::DataType> {
+        crate::sql::paths::colls::run_types(&self.left, ctx)
     }
 
     fn nondet(mut self, nondet: &[Option<String>]) -> Self {
@@ -7489,13 +7488,13 @@ impl SetOpNode {
     /// hashed form reads its arms, then sorted on every column (no two of them tie, so that is
     /// the Unique's output).
     fn sorted_union(&self, o: &crate::sql::explain::SetOpOrder, plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<Box<dyn HashedRows>> {
-        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(ctx), plan, ctx);
         // (Every arm comes in the form's order, an index's, `SetOpOrder::presorted`: merged
         // as they are read, the first row of each run kept; nothing is hashed, sorted or
         // held. The planner orders arms only where equal rows are the same row, so which is
         // kept doesn't show; under EXPLAIN ANALYZE the form runs with its figures.)
         if !ctx.instrumented()
-            && !self.ties_differ()
+            && !self.ties_differ(ctx)
             && !o.presorted.is_empty()
             && o.presorted.iter().all(|p| *p)
             && self.key_norms(ctx).iter().all(Option::is_none)
@@ -7505,7 +7504,7 @@ impl SetOpNode {
                 return Ok(Box::new(super::setop_sorted::union_merged(&list, order, ctx)?));
             }
         }
-        if self.ties_differ() || ctx.instrumented() {
+        if self.ties_differ(ctx) || ctx.instrumented() {
             let list = self.union_arms();
             // (The Sort over the arms, or their Merge Append, is counted at the set
             // operation's address + 1: a key of its own, apart from the Unique's, which is
@@ -7577,7 +7576,7 @@ impl SetOpNode {
         plan: &Arc<Plan>,
         ctx: &ExecCtx,
     ) -> Result<Vec<(Row, usize)>> {
-        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+        let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(ctx), plan, ctx);
         let norms = self.key_norms(ctx);
         let (intersect, all) = (self.kind == SetOpKind::Intersect, self.all);
         let mut n = 0usize;
@@ -7622,7 +7621,7 @@ impl SetOpNode {
             }
             // (A sorted one of rows that can be equal and differ, as composites can: its
             // second input counted into the first's groups.)
-            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
+            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ(ctx)) {
                 return Ok(SetOut::Groups(self.sorted_groups(a, second, o, plan, ctx)?));
             }
             let b = collect(second, ctx, None)?;
@@ -7639,7 +7638,7 @@ impl SetOpNode {
     fn key_norms(&self, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
         // (The first arm's: a three-arm UNION's left is a set operation, whose own types
         // aren't known, and its bpchar columns were then grouped with their trailing spaces.)
-        let types = self.col_types();
+        let types = self.col_types(ctx);
         let width = types.len().max(self.nondet.len());
         let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.own_order())).then(|| ctx.catalog());
         (0..width)
@@ -7691,11 +7690,11 @@ impl SetOpNode {
             SetOpKind::Intersect | SetOpKind::Except => {
                 // (Rows that can be equal and differ: a group's row is the first of the input
                 // read first, in its Sort's order.)
-                if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
+                if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ(ctx)) {
                     let intersect = self.kind == SetOpKind::Intersect;
                     let swapped = intersect && super::pghash::setop_shape(&self.left, &self.right, true, ctx).0;
                     let (first, second) = if swapped { (right, left) } else { (left, right) };
-                    let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+                    let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(ctx), plan, ctx);
                     let mut second = second.into_iter();
                     let groups = super::setop_sorted::nonunion(intersect, self.all, first, &mut || Ok(second.next()), &order, &colls, ctx)?;
                     for (row, n) in groups {
@@ -9980,7 +9979,16 @@ fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
     })
 }
 
-/// Whether the rows of `p` may come in the order a merge join below has its outer side in. (Of every kind of node, each by name: one
+/// Whether nobody can say how `p`'s output column `c` sorts.
+fn blind(p: &Plan, c: usize, ctx: &ExecCtx) -> bool {
+    let ty = match p {
+        Plan::Agg { groups, .. } => groups[c].ty(),
+        _ => crate::sql::paths::colls::run_types(p, ctx).get(c).cloned().unwrap_or(crate::types::DataType::Unknown),
+    };
+    (ty.collatable() || ty == crate::types::DataType::Unknown) && column_collation(p, c, ctx).is_none()
+}
+
+/// Whether the rows of `p` may come in the order a merge join below has its outer side in, or a grouping in one it couldn't name. (Of every kind of node, each by name: one
 /// that hands on its input's rows and isn't followed here is taken for sorted by whoever asks, and loses rows.)
 fn over_merge(p: &Plan, ctx: &ExecCtx) -> bool {
     over_merge_in(p, &mut Vec::new(), ctx)
@@ -9998,9 +10006,11 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
         | Plan::Context { input, .. }
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
-        | Plan::Distinct { input, .. }
-        | Plan::Window { input, .. }
-        | Plan::Agg { input, .. } => over(input),
+        | Plan::Distinct { input, on: Some(_), .. }
+        | Plan::Window { input, .. } => over(input),
+        // (Sorted by keys whose collation it may not have found, either.)
+        Plan::Distinct { input, on: None, .. } => over(input) || (0..crate::sql::binder::plan_width(p)).any(|c| blind(p, c, ctx)),
+        Plan::Agg { input, groups, .. } => over(input) || (0..groups.len()).any(|c| blind(p, c, ctx)),
         Plan::Append { inputs, .. } => inputs.iter().any(|i| over(i)),
         Plan::SetOp { left, right, .. } => over(left) || over(right),
         Plan::Recursive { base, recursive, .. } => over(base) || over(recursive),
@@ -10078,14 +10088,16 @@ fn column_order(plan: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<Option<Arc<crate
     match (ty.collatable(), e) {
         (false, _) => Some(crate::types::collation::for_type(&cat, &ty)),
         (true, Expr::Col(c, _)) => column_collation(plan, *c, ctx).map(|n| super::agg::string_order(&cat, Some(&n), &ty)),
-        (true, _) => by_bytes(plan, e, ctx).then_some(None),
+        (true, _) => match crate::sql::paths::colls::run_expr_collation(plan, e, ctx) {
+            Some(n) => Some(super::agg::string_order(&cat, Some(&n), &ty)),
+            None => by_bytes(plan, e, ctx).then_some(None),
+        },
     }
 }
 
-/// The name of the collation of `p`'s output column `c`: a table's column's, or "C" of a computed one that no other one can reach.
-fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
-    match p {
-        Plan::Scan(s) => s.table.columns.get(c).map(|x| x.collation.clone().unwrap_or_else(|| x.ty.default_collation().unwrap_or("default").into())),
+/// The name of the collation of `p`'s output column `c` (`colls`), or "C" of a computed one that no other one can reach.
+pub(super) fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
+    crate::sql::paths::colls::run_col_collation(p, c, ctx).or_else(|| match p {
         Plan::Project { input, exprs } => match exprs.get(c)? {
             Expr::Col(j, _) => column_collation(input, *j, ctx),
             e => by_bytes(input, e, ctx).then(|| "C".into()),
@@ -10095,24 +10107,9 @@ fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
         | Plan::Distinct { input, .. }
         | Plan::Limit { input, .. }
         | Plan::LockRows { input, .. }
-        | Plan::Barrier { input, .. }
-        | Plan::Context { input, .. } => column_collation(input, c, ctx),
-        // (Its input's columns, then its calls'.)
-        Plan::Window { input, .. } if c < crate::sql::binder::plan_width(input) => column_collation(input, c, ctx),
-        Plan::With { body, .. } => column_collation(body, c, ctx),
-        Plan::Agg { input, groups, .. } => match groups.get(c)? {
-            Expr::Col(j, _) => column_collation(input, *j, ctx),
-            _ => None,
-        },
-        Plan::Join { left, right, nleft, .. } => match c.checked_sub(*nleft) {
-            None => column_collation(left, c, ctx),
-            Some(c) => column_collation(right, c, ctx),
-        },
-        Plan::SetOp { left, right, .. } => column_collation(left, c, ctx).filter(|l| column_collation(right, c, ctx).as_ref() == Some(l)),
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| column_collation(p.plan(), c, ctx)),
-        Plan::SysScan { .. } => Some("C".into()),
+        | Plan::Barrier { input, .. } => column_collation(input, c, ctx),
         _ => None,
-    }
+    })
 }
 
 /// Whether `e` over `p`'s rows sorts by bytes whatever collation it derives: the database's default does, and every one in it.
@@ -12065,7 +12062,7 @@ impl Drop for CteScanNode {
 /// when every column's are.
 fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
     use super::agg::KeyNorm;
-    let types = crate::sql::paths::analyzejoins::col_types(plan);
+    let types = crate::sql::paths::colls::run_types(plan, ctx);
     if !types.iter().any(|t| t.collatable() || t.own_order()) {
         return Vec::new();
     }
@@ -12073,7 +12070,7 @@ fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> 
     let norms: Vec<_> = (types.iter().enumerate())
         .map(|(i, t)| {
             let c = match t.collatable() {
-                true => super::agg::string_order(&cat, crate::sql::binder::optimize::output_collation(plan, i).as_deref(), t),
+                true => super::agg::string_order(&cat, column_collation(plan, i, ctx).as_deref(), t),
                 false => crate::types::collation::for_type(&cat, t),
             }
             .filter(|c| if matches!(t, crate::types::DataType::Bpchar(_)) { !c.exact() } else { !c.deterministic });
