@@ -316,9 +316,10 @@ impl Typing<'_> {
 
     /// Whether a name is a built-in's, as a call may have it.
     pub fn is_builtin(name: &str) -> bool {
-        // Operators have names in the registry that no call can have.
+        // Operators have names in the registry that no call can have, and CAST and CASE have a grammar of their own: in quotes
+        // each is a stored function's name.
         let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg")
+        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg" | "cast" | "case")
     }
 
     /// A constant that is no date is like none here: where it is an error, [`Typing::literal`] said so.
