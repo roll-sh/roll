@@ -547,13 +547,13 @@ pub async fn with_tls<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(i
     c
 }
 
-/// A client by hand.
 tokio::task_local! {
     /// So long this task's clients wait for a packet, if it isn't [`IN_TIME`].
     pub static PATIENCE: Duration;
 }
 const IN_TIME: Duration = Duration::from_secs(20);
 
+/// A client by hand.
 pub struct Client<S = TcpStream> {
     pub io: S,
     pub seq: u8,
