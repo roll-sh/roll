@@ -877,8 +877,9 @@ impl Store {
 
     // ── offsets ──
 
-    pub fn commit_offsets(&self, stream: &str, group: &str, rows: &[OffsetRow]) -> anyhow::Result<()> {
-        self.fenced(stream, |c| {
+    /// Under the tenure the request began in: an earlier one's positions may be behind by now.
+    pub fn commit_offsets(&self, stream: &str, tenure: Option<i64>, group: &str, rows: &[OffsetRow]) -> anyhow::Result<()> {
+        self.fenced_by(stream, tenure, |c| {
             for r in rows {
                 c.execute(
                     &format!("INSERT INTO offsets (stream_id, group_id, {OFFSET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) {LAST_OFFSET_WINS}"),
@@ -922,14 +923,44 @@ impl Store {
         })
     }
 
-    /// Delete offsets committed before `cutoff` for the given (empty) groups.
-    pub fn expire_offsets(&self, stream: &str, groups: &[String], cutoff: i64) -> anyhow::Result<usize> {
-        self.fenced(stream, |c| {
+    /// Delete offsets committed before `cutoff` for the given (empty) groups, unless the group was in
+    /// use since.
+    pub fn expire_offsets(&self, stream: &str, tenure: Option<i64>, groups: &[String], cutoff: i64) -> anyhow::Result<usize> {
+        self.fenced_by(stream, tenure, |c| {
             let mut n = 0;
             for g in groups {
-                n += c.execute("DELETE FROM offsets WHERE stream_id = ?1 AND group_id = ?2 AND committed_at < ?3", params![stream, g, cutoff])?;
+                n += c.execute(
+                    "DELETE FROM offsets WHERE stream_id = ?1 AND group_id = ?2 AND committed_at < ?3
+                       AND NOT EXISTS (SELECT 1 FROM groups WHERE stream_id = ?1 AND group_id = ?2 AND updated_at >= ?3)",
+                    params![stream, g, cutoff],
+                )?;
+                c.execute(
+                    "DELETE FROM groups WHERE stream_id = ?1 AND group_id = ?2 AND updated_at < ?3
+                       AND NOT EXISTS (SELECT 1 FROM offsets WHERE stream_id = ?1 AND group_id = ?2)",
+                    params![stream, g, cutoff],
+                )?;
             }
             Ok(n)
+        })
+    }
+
+    /// Record that `groups` are in use, for those last recorded before `before`.
+    pub fn groups_in_use(&self, stream: &str, tenure: Option<i64>, groups: &[String], before: i64, now: i64) -> anyhow::Result<()> {
+        let recent: std::collections::HashSet<String> =
+            self.read(|c| c.query("SELECT group_id FROM groups WHERE stream_id = ?1 AND updated_at >= ?2", params![stream, before], |r| r.get(0)))?.into_iter().collect();
+        let due: Vec<&String> = groups.iter().filter(|g| !recent.contains(*g)).collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        self.fenced_by(stream, tenure, |c| {
+            for g in &due {
+                c.execute(
+                    "INSERT INTO groups (stream_id, group_id, protocol_type, generation, updated_at) VALUES (?1, ?2, '', 0, ?3)
+                     ON CONFLICT (stream_id, group_id) DO UPDATE SET updated_at = excluded.updated_at WHERE groups.updated_at < ?4",
+                    params![stream, g, now, before],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -1194,11 +1225,11 @@ mod tests {
         let (s, _d) = store();
         stream(&s, "st_a");
         let row = |p, o, at| OffsetRow { topic: "t".into(), partition: p, offset: o, leader_epoch: 0, metadata: Some("m".into()), committed_at: at };
-        s.commit_offsets("st_a", "g", &[row(0, 10, 100), row(1, 20, 200)]).unwrap();
-        s.commit_offsets("st_a", "g", &[row(0, 11, 300)]).unwrap();
+        s.commit_offsets("st_a", None, "g", &[row(0, 10, 100), row(1, 20, 200)]).unwrap();
+        s.commit_offsets("st_a", None, "g", &[row(0, 11, 300)]).unwrap();
         assert_eq!(s.offsets("st_a", "g").unwrap(), vec![row(0, 11, 300), row(1, 20, 200)]);
         assert_eq!(s.offset_groups("st_a").unwrap(), vec!["g".to_string()]);
-        assert_eq!(s.expire_offsets("st_a", &["g".into()], 250).unwrap(), 1);
+        assert_eq!(s.expire_offsets("st_a", None, &["g".into()], 250).unwrap(), 1);
         s.delete_offsets("st_a", "g", Some(&[("t".into(), 0)])).unwrap();
         assert!(s.offsets("st_a", "g").unwrap().is_empty());
     }
