@@ -928,11 +928,11 @@ async fn what_postgres_counted_is_read_while_its_compute_sleeps() {
          INSERT INTO orders (customer_id) SELECT 1 FROM generate_series(1, 20000);
          CREATE INDEX orders_noted ON orders (note) WHERE note <> 'index-s3cret';
          COMMENT ON TABLE orders IS 'comment-s3cret'; ANALYZE orders;
-         SELECT count(*) AS noted FROM orders WHERE note = 'value-s3cret'; SELECT 'x' AS password;
-         BEGIN; SELECT 'session-s3cret' AS seen",
+         SELECT count(*) AS noted FROM orders WHERE note = 'value-s3cret'; SELECT 'x' AS password",
     )
     .await
     .unwrap();
+    a.batch_execute("BEGIN; SELECT 'session-s3cret' AS seen").await.unwrap();
 
     let (status, facts) = h.get(&at(&db.ep.id, "advice?")).await;
     let orders = |v: &Value| v["tables"].as_array().unwrap_or_else(|| panic!("{v}")).iter().find(|t| t["name"] == "orders").unwrap().clone();
