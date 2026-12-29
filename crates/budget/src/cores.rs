@@ -1551,6 +1551,34 @@ mod tests {
         runtime.shutdown_background();
     }
 
+    /// The runtime is asked again for a late place while a thread of it sleeps, long before the place goes to the next one without it.
+    #[tokio::test]
+    async fn a_late_place_is_asked_for_again() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        // (On a busy machine the thread that looks may be late itself.)
+        let mut took = vec![];
+        for _ in 0..5 {
+            let cores = Cores::new(1);
+            cores.state.lock().free.clear();
+            let next = cores.runs(&who("a", "d"));
+            let mut waits = std::pin::pin!(next.beside());
+            assert!(tokio::time::timeout(10 * MS, &mut waits).await.is_err());
+            let began = Instant::now();
+            {
+                // It set out, and its task is stuck.
+                let mut state = cores.state.lock();
+                (state.numbers, state.passed, state.watched) = (1, began, true);
+                state.passing.push_back(Passing { n: 1, since: began, runtime: Some(runtime.handle().clone()) });
+            }
+            Watch::over(&cores);
+            drop(waits.await);
+            took.push(began.elapsed());
+        }
+        took.sort();
+        assert!(took[0] >= LATE && took[1] < LOST / 2, "{took:?}");
+        runtime.shutdown_background();
+    }
+
     /// A place that is on its way when its runtime ends isn't lost.
     #[tokio::test]
     async fn a_place_outlives_the_runtime_it_was_given_back_in() {
