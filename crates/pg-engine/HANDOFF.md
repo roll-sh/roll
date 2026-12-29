@@ -51043,3 +51043,9 @@ conversion through text two, a cast to a length of a string's own type one. Gold
 
 `ALTER TABLE c ALTER a TYPE text COLLATE "C"`, a in a foreign key to a column under a collation that isn't deterministic, was accepted: a child row could be left without a parent, and a dump's `ADD CONSTRAINT` failed. 42P21 now, from the rule that
 ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a row is converted; an ALTER TABLE with several ALTER COLUMN TYPE looked at neither types nor collations (`fks_still_fit` in `combined_rewrite`). Golden a371_fk_collation.
+
+### A cast to name has its input's collation (a371-81c)
+
+`SELECT d::name k FROM t EXCEPT SELECT k FROM (SELECT k, rank() OVER (ORDER BY k) FROM (SELECT d::name k FROM t) q) m` left rows in an ICU database (rv-a371-5's nest79.py): paths/colls.rs gave the cast name's own "C", where the binder sorts it by its
+input's, the default. A type's own collation counts only where nothing collatable goes in (`common`, `unsaid_collation`). Test locale a371_order_over_joins. **Not copied**: 18.6 finds no row for `name = text` under a collation that isn't
+deterministic, joined by hash or nested loop (its FULL JOIN too), though 'a' equals 'a' there; we find them. **Open, only shown**: 18.6's EXPLAIN has COLLATE "default" on a sort of such a name.

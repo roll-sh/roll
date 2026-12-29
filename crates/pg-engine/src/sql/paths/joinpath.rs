@@ -1081,10 +1081,21 @@ fn clause_collation(colls: &[Option<String>], a: &Expr, b: &Expr) -> Option<Stri
         match result_collation(colls, e) {
             Some((c, true)) => return Some(c),
             Some((c, false)) => implicit = implicit.or(Some(c)),
-            None => {}
+            None => implicit = implicit.or(Some(unsaid_collation(colls, e)).filter(|c| c != "default")),
         }
     }
-    Some(implicit.unwrap_or_else(|| a.ty().default_collation().unwrap_or("default").to_string()))
+    Some(implicit.unwrap_or_else(|| "default".into()))
+}
+
+/// The collation of `e`, over columns of the collations `colls`, where `result_collation` says none: a column's (the default, if
+/// it is known), the default of a `name` made of something collatable (`t::name`: that one's), else its type's own.
+pub(crate) fn unsaid_collation(colls: &[Option<String>], e: &Expr) -> String {
+    let own = e.ty().default_collation().unwrap_or("default");
+    match e {
+        Expr::Col(g, _) => colls.get(*g).cloned().flatten().unwrap_or_else(|| own.to_string()),
+        e if e.children().iter().any(|x| x.ty().collatable()) => "default".into(),
+        _ => own.to_string(),
+    }
 }
 
 /// The collation equality `c` compares under, by name: its operator's (the binder derived it), else, where that has none (the
@@ -1651,7 +1662,7 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         })?;
         let under = self.clause_coll(c)?;
         let lt = order_under(&self.pl.cat, &e.ty(), &under)?;
-        let own = result_collation(&self.col_coll, uncollated(e)).map(|c| c.0).unwrap_or_else(|| e.ty().default_collation().unwrap_or("default").to_string());
+        let own = result_collation(&self.col_coll, uncollated(e)).map(|c| c.0).unwrap_or_else(|| unsaid_collation(&self.col_coll, uncollated(e)));
         (own != under || by_order(&lt)).then_some(lt)
     }
 

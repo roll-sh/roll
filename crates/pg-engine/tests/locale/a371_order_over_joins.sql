@@ -50,5 +50,12 @@ explain (costs off) select x.e from p x join q y on x.e = y.e order by x.e;
 explain (costs off) select x.c from r x full join s y on x.c = y.c left join s j on j.c = x.c order by x.c;
 create table v(b char(3) collate "C", v varchar(5) collate "C", x text collate "de-x-icu"); insert into v select d, d, d from r; vacuum analyze v;
 select x.b, x.v, x.x from v x join v y on x.b = y.b order by x.b; select x.v from v x join v y on x.v = y.v order by x.v; explain (costs off) select x.v from v x join v y on x.v = y.v order by x.v; explain (costs off) select x.b from v x join v y on x.b = y.b order by x.b; explain (costs off) select x.x from v x join v y on x.x = y.x order by x.x;
+-- a cast to name has its input's collation, not name's own "C"
+reset all; set enable_hashagg = off;
+select d::name k from r except select k from (select k, rank() over (order by k) from (select d::name k from r) q) m;
+select count(*) from (select k from (select k, row_number() over (order by k) from (select d::name k from r) q) m intersect all select d::name k from r) z;
+select distinct k from (select d::name k from r offset 0) l; select d::name k from r group by 1; select k from (select d::name k from r) l order by k; create table nn as select d::name nm from r; vacuum analyze nn;
+set enable_hashjoin = off; set enable_nestloop = off;
+select l.k from (select d::name k from r) l join (select d::name k from r) m on l.k = m.k; select l.k from (select d::name k from r) l join nn m on l.k = m.nm; select l.k from (select d::name k from r) l join nn m on l.k = m.nm order by l.k; select l.k from (select d::name k from r) l join (select d::name k from r) m on l.k = m.k order by l.k; select l.k from (select d::name k from r) l where l.k = 'a'::name;
 \c postgres
 DROP DATABASE locale_oj;

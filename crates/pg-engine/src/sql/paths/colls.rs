@@ -110,11 +110,14 @@ fn ty_of(p: &Plan, c: usize, around: Around) -> Option<DataType> {
 }
 
 /// select_common_collation, and what assign_collations_walker makes of a node's inputs: a written one, else the first that
-/// isn't the default. (Not known once one of them isn't.)
-fn common(all: impl Iterator<Item = Found>, ty: &str) -> Found {
+/// isn't the default, else the default; `own` only where nothing goes in (`'a'::name` is under "C", `t::name` of a text under
+/// that one's). Not known once one of them isn't.
+fn common(all: impl Iterator<Item = Found>, own: &str) -> Found {
     let mut found: Option<(String, bool)> = None;
     let mut sure = true;
+    let mut any = false;
     for f in all {
+        any = true;
         match (f, &found) {
             (Some((c, true)), _) => return Some((c, true)),
             (Some((c, false)), None) if c != "default" => found = Some((c, false)),
@@ -124,7 +127,7 @@ fn common(all: impl Iterator<Item = Found>, ty: &str) -> Found {
             (None, _) => sure = false,
         }
     }
-    sure.then(|| found.unwrap_or_else(|| (ty.to_string(), false)))
+    sure.then(|| found.unwrap_or_else(|| (if any { "default" } else { own }.to_string(), false)))
 }
 
 fn column(p: &Plan, c: usize, around: Around) -> Found {
