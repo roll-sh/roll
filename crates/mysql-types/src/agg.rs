@@ -143,9 +143,15 @@ impl Aggregate {
         }
     }
 
-    /// What a row adds to a text, about: a number takes some digits, and another character set may take more.
+    /// What a row adds to a text, about: a document is written anew, and another character set may take more.
     pub fn adds(&self, args: &[Value]) -> usize {
-        self.separator.len() + args.iter().map(|v| v.heap_size().max(24)).sum::<usize>()
+        let long = |v: &Value| match v {
+            Value::Bytes(b) => b.len(),
+            Value::Json(j) => j.heap_size(),
+            Value::Decimal(_) => 68,
+            _ => 26,
+        };
+        self.separator.len() + args.iter().map(long).sum::<usize>()
     }
 }
 
@@ -364,11 +370,11 @@ impl State {
         }
     }
 
-    /// A text that has no room for the next row: what its buffer has, and what it's to have.
-    pub fn grows(&self, f: &Aggregate, args: &[Value], env: &Env) -> Option<(usize, usize)> {
+    /// A text that has no room for the next row: what its buffer is to have.
+    pub fn grows(&self, f: &Aggregate, args: &[Value], env: &Env) -> Option<usize> {
         let State::Text { text, cut: false, .. } = self else { return None };
         let need = text.len() + f.adds(args);
-        (need > text.capacity()).then(|| (text.capacity(), need.max((2 * text.capacity()).min(env.group_concat_max_len))))
+        (need > text.capacity()).then(|| need.max((2 * text.capacity()).min(env.group_concat_max_len)))
     }
 
     /// Give a text's buffer room for `bytes` in all.

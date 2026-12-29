@@ -12,7 +12,7 @@
 use crate::error::Result;
 use crate::json::Doc;
 use crate::value::Value;
-use crate::held_text::Text;
+use crate::held_text::{BLOCK, Text};
 use bytes::Bytes;
 use std::fmt;
 use std::sync::Arc;
@@ -154,7 +154,14 @@ impl Work {
 
     /// The function is done: its result holds what it takes, and the rest goes back. One that is a part
     /// of an argument holds nothing more: they share their bytes.
-    pub fn done(&mut self, v: Value, args: &[Value]) -> Result<Value> {
+    pub fn done(&mut self, mut v: Value, args: &[Value]) -> Result<Value> {
+        // A little of something large that the function made on the way, or was given: that goes with it.
+        if let Value::Bytes(b) = &mut v
+            && b.len() < LARGE
+            && b.holds() > BLOCK
+        {
+            b.keep();
+        }
         let large = match &v {
             Value::Bytes(b) => b.holds() >= LARGE,
             v => matches!(v, Value::Json(_)),
