@@ -719,6 +719,15 @@ fn user_abroad(cat: &Catalog, sess: &SessionState) -> Option<u32> {
     (!cat.servers.is_empty()).then(|| sess.current_role(cat))
 }
 
+/// `ExecCtx::converted_once`: the constant, the cast, and what came of it.
+struct Converted {
+    v: Value,
+    from: DataType,
+    to: DataType,
+    explicit: bool,
+    made: Value,
+}
+
 /// Everything a statement's execution needs.
 pub struct ExecCtx<'a> {
     pub txn: &'a RefCell<Txn>,
@@ -737,6 +746,8 @@ pub struct ExecCtx<'a> {
     /// The rows of `outer` some of whose values are a row's further out (`kept::Passed`).
     passed: RefCell<Vec<(Rc<Row>, Rc<kept::Passed>)>>,
     case_vals: RefCell<Vec<Value>>,
+    /// Constants converted to or from a date or time type, a cast that is left to run (`converted_once`).
+    converted: RefCell<Vec<Converted>>,
     subq_cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// STABLE calls a scan's run-time keys ran as it bound them (`bind_call`), by subquery id:
     /// the value its conditions are checked with on each row until it binds again.
@@ -1467,6 +1478,7 @@ impl<'a> ExecCtx<'a> {
             reruns: Default::default(),
             passed: RefCell::default(),
             case_vals: RefCell::new(Vec::new()),
+            converted: RefCell::default(),
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
@@ -1700,6 +1712,7 @@ impl<'a> ExecCtx<'a> {
             reruns: Default::default(),
             passed: RefCell::default(),
             case_vals: RefCell::new(Vec::new()),
+            converted: RefCell::default(),
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
@@ -2117,6 +2130,37 @@ impl<'a> ExecCtx<'a> {
     }
 
     /// Cast errors keep their own message (Postgres reports the input function's error).
+    /// Whether a constant's cast is one of `converted_once`: it goes by a setting, which `fmt` has for as long as
+    /// this context is, and by nothing else.
+    pub fn converts_once(from: &DataType, to: &DataType) -> bool {
+        use DataType as T;
+        let time = |t: &DataType| {
+            matches!(t, T::Date | T::Time(_) | T::Timetz(_) | T::Timestamp(_) | T::Timestamptz(_) | T::Interval(_))
+        };
+        let text = |t: &DataType| matches!(t, T::Text | T::Varchar(_) | T::Bpchar(_));
+        time(from) && (time(to) || text(to)) || text(from) && time(to)
+    }
+
+    /// Constant `v` cast from `from` to `to`, computed for the first row that asks (each row did, at several times the
+    /// cost of the rest of a filter). An error is every row's.
+    pub fn converted_once(&self, v: &Value, from: &DataType, to: &DataType, explicit: bool) -> Result<Value> {
+        if v.is_null() {
+            return Ok(Value::Null);
+        }
+        let same = |c: &&Converted| c.explicit == explicit && c.v == *v && c.to == *to && c.from == *from && c.to.typmod() == to.typmod();
+        if let Some(c) = self.converted.borrow().iter().find(same) {
+            return Ok(c.made.clone());
+        }
+        let made = crate::types::cast::cast_value(v.clone(), from, to, self.fmt(), explicit).map_err(|e| self.cast_error(e, from, to))?;
+        let mut kept = self.converted.borrow_mut();
+        // (A statement has few: a list is looked through faster than a map.)
+        if kept.len() >= 8 {
+            kept.clear();
+        }
+        kept.push(Converted { v: v.clone(), from: from.clone(), to: to.clone(), explicit, made: made.clone() });
+        Ok(made)
+    }
+
     pub fn cast_error(&self, e: Error, _from: &DataType, _to: &DataType) -> Error {
         e
     }

@@ -1671,6 +1671,11 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
             Ok(v)
         }
         Expr::Cast(inner, from, to, explicit) => {
+            if let Expr::Const(v, _) = &**inner
+                && ExecCtx::converts_once(from, to)
+            {
+                return ctx.converted_once(v, from, to, *explicit);
+            }
             let v = eval(inner, row, ctx)?;
             if v.is_null() {
                 return Ok(Value::Null);
