@@ -189,16 +189,19 @@ fn words_set(m: &mut PHash<String, Counts>, texts: &[&str], member: u32, up: boo
 pub fn table_texts(t: &Table) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for c in &t.columns {
-        out.extend(c.default.as_deref());
-        out.extend(c.generated.as_deref());
+        out.extend(c.default.as_ref().map(super::Def::text));
+        out.extend(c.generated.as_ref().map(super::Def::text));
     }
     for c in &t.constraints {
         if let super::ConstraintKind::Check { expr, .. } = &c.kind {
-            out.push(expr);
+            out.push(&expr.sql);
+        }
+        if let super::ConstraintKind::Exclusion { ops, .. } = &c.kind {
+            out.extend(ops.iter().map(super::Def::text));
         }
     }
     if let Some(p) = &t.partkey {
-        out.extend(p.cols.iter().filter_map(|k| k.expr.as_deref()));
+        out.extend(p.cols.iter().filter_map(|k| k.expr.as_ref().map(super::Def::text)));
     }
     out
 }
@@ -207,11 +210,11 @@ pub fn table_texts(t: &Table) -> Vec<&str> {
 pub fn index_texts(ix: &Index) -> Vec<&str> {
     let mut out: Vec<&str> = (ix.columns.iter())
         .filter_map(|c| match &c.key {
-            super::IndexKey::Expr(e) => Some(e.as_str()),
+            super::IndexKey::Expr(e) => Some(e.text()),
             _ => None,
         })
         .collect();
-    out.extend(ix.predicate.as_deref());
+    out.extend(ix.predicate.as_ref().map(super::Def::text));
     out
 }
 
@@ -518,7 +521,8 @@ impl ViewIx {
                 }
             }
         }
-        words_set(&mut self.words, &[v.query.as_str()], v.oid, up);
+        let texts: Vec<&str> = std::iter::once(&v.query).chain(v.defaults.iter().flatten()).map(super::Def::text).collect();
+        words_set(&mut self.words, &texts, v.oid, up);
         let mut used = Vec::new();
         for (_, t) in &v.columns {
             rows_in(t, &mut used);

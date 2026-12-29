@@ -1,0 +1,52 @@
+> select * from v1
+15|5
+> select * from v2 order by id
+1|1
+2|3
+3|6
+4|10
+5|15
+> select p::text from v3
+(15,15)
+> select f1()
+15
+> set timezone = 'UTC'; select count(*) from pl where ts > '2026-05-31 21:00+00'::timestamptz
+14
+> select pg_get_functiondef('n1'::regproc) || pg_get_functiondef('n2'::regproc) || pg_get_functiondef('n3'::regproc)
+CREATE OR REPLACE PROCEDURE public.n1()
+ LANGUAGE sql
+BEGIN ATOMIC
+ DELETE FROM c m
+    USING (a s
+      JOIN a s2 USING (id, x))
+   WHERE ((m.id = s.id) AND (s.id = 1));
+END
+CREATE OR REPLACE PROCEDURE public.n2()
+ LANGUAGE sql
+BEGIN ATOMIC
+ UPDATE c m SET x = s.x
+    FROM (a s
+      JOIN a s2 USING (id, x))
+   WHERE (m.id = s.id);
+END
+CREATE OR REPLACE PROCEDURE public.n3()
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO c m
+    USING (a s
+      JOIN a s2 USING (id, x))
+    ON (m.id = s.id)
+    WHEN MATCHED
+     THEN UPDATE SET x = (s2.x + 1);
+END
+
+> select definition from pg_rules where rulename = 'r'
+CREATE RULE r AS
+    ON INSERT TO public.l DO  DELETE FROM c
+   USING (a s
+     JOIN a s2 USING (id, x))
+  WHERE (c.id = s.id);
+> call n2(); call n3(); call n1(); select string_agg(id || ':' || x, ',' order by id) from c
+2:3,3:0
+> insert into l values (1); select string_agg(id || ':' || x, ',' order by id) from c
+3:0

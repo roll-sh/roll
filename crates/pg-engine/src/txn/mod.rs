@@ -254,7 +254,7 @@ pub struct Database {
     pub instance: u64,
     pub store: Arc<Store>,
     /// Held while the database is brought up to this build's formats, before its first session
-    /// (`Engine::upgrade_index_keys`): logins of this database wait for it, no other's.
+    /// (`Engine::upgrade_names`, `upgrade_index_keys`): logins of this database wait for it, no other's.
     pub upgrading: Mutex<()>,
     catalog: crate::published::Published<Catalog>,
     pub locks: LockManager,
@@ -431,7 +431,7 @@ impl Database {
         let mut catalog = catalog;
         catalog.oids = Some(Arc::new(crate::catalog::shared::OidGen::new(
             catalog.next_oid,
-            |_| {},
+            |_| true,
         )));
         catalog.freeze();
         let version = catalog.version;
