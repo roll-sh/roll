@@ -1731,7 +1731,8 @@ impl Engine {
                 .and_then(|_| self.upgrade_names(&db))
                 .and_then(|_| self.upgrade_index_keys(&db))
                 .and_then(|_| self.upgrade_storage(&db))
-                .and_then(|_| self.repair_tids(&db));
+                .and_then(|_| self.repair_tids(&db))
+                .and_then(|_| self.part_trigger_oids(&db));
             let open = self.open.lock();
             if !open.dbs.get(&entry.oid).is_some_and(|d| Arc::ptr_eq(d, &db)) {
                 continue;
@@ -2833,6 +2834,45 @@ impl Engine {
             info!(database = %db.name, rows = moved, "gave rows stored with another row's TID one of their own");
         }
         sizing::set_tids_checked(db)
+    }
+
+    /// Foreign keys that older builds left broken are mended (`ddl::ri_oids`). Once per
+    /// database, before its first session. It waits for prepared transactions, which can have changed the same tables: the
+    /// next login after them does it. Beside other sessions it is done again by the next login (one can have an oid that
+    /// nobody sees yet). What fails keeps nobody out.
+    fn part_trigger_oids(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::session::ddl::ri_oids;
+        if ri_oids::checked(db)? || db.twophase().in_database(db.oid) > 0 {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        if ri_oids::checked(db)? {
+            return Ok(());
+        }
+        let alone = db.sessions.load(Ordering::Acquire) == 0;
+        let look = || ri_oids::mend(&mut (*db.catalog()).clone());
+        let found = look();
+        let done = match found.count() {
+            0 => Ok(()),
+            _ => Self::change_catalog(db, "what its foreign keys are made of", |c| {
+                ri_oids::mend(c);
+            }),
+        };
+        let done = done.and_then(|_| match found.count() {
+            0 => Ok(()),
+            _ if look().count() == 0 => Ok(()),
+            _ => Err(internal("some still are")),
+        });
+        let done = done.and_then(|_| if alone { ri_oids::set_checked(db) } else { Ok(()) });
+        if let Err(e) = done {
+            warn!(database = %db.name, error = %e.message, "foreign keys that an older version left broken were not mended: the next login tries again");
+        } else if found.count() > 0 {
+            info!(database = %db.name, oids = found.parted, parts = found.gathered, "mended foreign keys that an older version left without oids of their own for their triggers, or without what they have for the partitions they refer to");
+            for key in &found.unsure {
+                warn!(database = %db.name, %key, "an older version's DETACH PARTITION had cut this foreign key off from what keeps the rows it refers to: some may be gone. It is NOT VALID until ALTER TABLE ... VALIDATE CONSTRAINT has checked its rows");
+            }
+        }
+        Ok(())
     }
 
     /// Run one batch of the storage upgrade in a transaction of its own (`f` writes it),

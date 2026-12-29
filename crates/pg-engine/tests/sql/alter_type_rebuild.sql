@@ -46,9 +46,10 @@ create index ix on t (a) where b > 0;
 create table mk1 ();
 alter table t alter column a type bigint, alter column id type bigint, add column z int default 3, alter column b type bigint;
 create table mk2 ();
-select case when n ~ '^pg_toast' then 'toast' else regexp_replace(n, '_\d+$', '') end, o::int8 - 'mk1'::regclass::oid::int8 from (
+-- (How far mk2 is isn't shown: a key that isn't enforced takes the oids for its triggers here, 18.6 gives them out as they are made.)
+select case when n ~ '^pg_toast' then 'toast' else regexp_replace(n, '_\d+$', '') end, case when n !~ 'mk2$' then o::int8 - 'mk1'::regclass::oid::int8 end from (
 select relname::text n, oid o from pg_class union all select 'con ' || conname::text || ' ' || conrelid::regclass, oid from pg_constraint union all select 'def ' || adrelid::regclass::text, oid from pg_attrdef union all select 'type ' || typname::text, oid from pg_type
-union all select 'trig ' || tgname, oid from pg_trigger) s where o >= 'mk1'::regclass order by 2;
+union all select 'trig ' || tgname, oid from pg_trigger) s where o >= 'mk1'::regclass order by 2, 1;
 select conname, conindid::regclass, contype, condeferrable from pg_constraint where conrelid = 't'::regclass order by 1;
 drop table t, mk1, mk2;
 -- inherited check constraints come back with the parent's, depth first
