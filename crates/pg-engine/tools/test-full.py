@@ -25,7 +25,7 @@ checked once only while marks/flaky is.
 - origin moves while the suite runs: the revert is made again on the new head and pushed;
 - one at a time: with the lock held by a live process it leaves word and goes;
 - random queries: both generators run once a head on its checked build, with new seeds; some that differ are in
-  the result's first line and the report, and revert nothing;
+  the result's first line and the report, and revert nothing; so do definitions made by the build before;
 - measurements: the train is told to wait for them before crash and power stages
   (TRAIN_MEASURE_YIELD), a waiting one goes before the suite's next head (also while a batch
   train runs; not for longer than FS_YIELD_MAX), and none starts
@@ -236,20 +236,30 @@ if n: print('-- query 7\\nSELECT the_query;')
 sys.exit(n > 0)
 ''')
         (s.root / 'queries.py').write_text((s.root / 'joins.py').read_text().replace('the_query', 'another_query'))
+        # (The build before, which made definitions: the last sync's in one, which stays, else the last green head's.)
+        maker = s.bt / 'full/maker'
+        maker.parent.mkdir(parents=True, exist_ok=True)
+        maker.write_text('the build before')
+        maker.chmod(0o755)
+        (s.bt / 'full/maker.head').write_text('0123456789abcdef\n')
+        if differ:
+            (s.bt / 'full/maker.synced').touch()
         head = s.origin()
-        code = s.run(STUB_ENGINE='1', FS_RANDOM_TOOL=str(s.root / 'joins.py'), FS_RANDOM_QUERIES_TOOL=str(s.root / 'queries.py'), FS_SERIALIZABLE_TOOL=str(s.root / 'queries.py'))
+        code = s.run(STUB_ENGINE='1', FS_RANDOM_TOOL=str(s.root / 'joins.py'), FS_RANDOM_QUERIES_TOOL=str(s.root / 'queries.py'), FS_SERIALIZABLE_TOOL=str(s.root / 'queries.py'), FS_ACROSS_TOOL=str(s.root / 'queries.py'))
         ran = [l.split() for l in (s.root / 'joins').read_text().splitlines()]
         lo, hi = map(int, ran[0][1].split('-'))
         engine = str(s.bt / 'full/wt/target/verify-checked/roll-engine')
-        expect((code, [r[0] for r in ran], hi - lo, ran[0][2:4], ran[1][1:6], ran[2][1:5], ran[3][1:], ran[4][1:5]),
-               (0, [engine] * 5, 1, ['--n', '2500'], [str(lo), '--n', '2500', '--shapes', 'wide'], ['--seed', str(lo), '--seconds', '120'],
-                ['--seed', str(lo), '--seconds', '60', '--areas', 'pulled,selfjoins', *ran[3][-2:]], ['--seed', str(lo), '--seconds', '90']), 'random queries: five runs, their build, new seeds')
-        first = f'full {head[0]} green' + (f'; random joins: {differ} differ (seeds {lo}-{hi}); random queries: {differ} differ (seeds {lo}); pulled-up queries: {differ} differ (seeds {lo}); random serializable: {differ} differ (seeds {lo})' if differ else '')
+        expect((code, [r[0] for r in ran], hi - lo, ran[0][2:4], ran[1][1:6], ran[2][1:5], ran[3][1:], ran[4][1:5], ran[5][1:3]),
+               (0, [engine] * 6, 1, ['--n', '2500'], [str(lo), '--n', '2500', '--shapes', 'wide'], ['--seed', str(lo), '--seconds', '120'],
+                ['--seed', str(lo), '--seconds', '60', '--areas', 'pulled,selfjoins', *ran[3][-2:]], ['--seed', str(lo), '--seconds', '90'], ['--maker', str(maker)]), 'random queries: five runs and the definitions of the build before, their build, new seeds')
+        kept = (maker.read_bytes() == b'the build before', (s.bt / 'full/maker.head').read_text().strip())
+        expect(kept, (True, '0123456789abcdef') if differ else (False, head[0]), 'the build before: the green head is it next, unless a sync said which')
+        first = f'full {head[0]} green' + (f'; random joins: {differ} differ (seeds {lo}-{hi}); random queries: {differ} differ (seeds {lo}); pulled-up queries: {differ} differ (seeds {lo}); random serializable: {differ} differ (seeds {lo}); definitions of the build before: {differ} differ (seeds 012345678)' if differ else '')
         expect((s.result()[0], s.green(), len(s.passes()), s.origin()), (first, head[0], 1, head), 'random queries: the result, the head green, one pass, nothing pushed')
         text = '\n'.join(s.result())
         expect(('SELECT the_query;' in text, 'SELECT another_query;' in text), (bool(differ),) * 2, 'random queries: the queries in the report')
         expect([l.split('\t')[2:] for l in (s.bt / 'random-joins.tsv').read_text().splitlines()],
-               [[f'{lo}-{hi}', f'{differ} differ', 'random joins'], [str(lo), '0 differ', 'wide joins'], [str(lo), f'{differ} differ', 'random queries'], [str(lo), f'{differ} differ', 'pulled-up queries'], [str(lo), f'{differ} differ', 'random serializable']], 'random queries: the ledger')
+               [[f'{lo}-{hi}', f'{differ} differ', 'random joins'], [str(lo), '0 differ', 'wide joins'], [str(lo), f'{differ} differ', 'random queries'], [str(lo), f'{differ} differ', 'pulled-up queries'], [str(lo), f'{differ} differ', 'random serializable'], ['012345678', f'{differ} differ', 'definitions of the build before']], 'random queries: the ledger')
         s.close()
     # A fetch that fails twice (another fetch held a lock): the suite tries again and judges the head.
     s = Scratch(script, {'c1': [DOCS]})
