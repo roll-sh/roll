@@ -104,7 +104,7 @@ async fn it_may_write_once_its_history_is_over_though_it_is_open() {
     c.catalog.sql().execute("UPDATE databases SET history_days = 0", ()).unwrap();
     c.log.set_retention(&format!("sqlite/{}", w.id), Duration::ZERO).await.unwrap();
     assert_eq!(w.sql("SELECT length(a) FROM t").await, StatusCode::OK);
-    let now = c.engine().size_now(&w.id, Duration::ZERO);
+    let now = c.engine().size_now(&w.id, &format!("sqlite/{}", w.id), Duration::ZERO);
     w.minute().await;
     assert_eq!(w.sql(REWRITE).await, StatusCode::OK, "it needs {now:?}, and counts as {:?}", w.held());
 }

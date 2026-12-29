@@ -1,26 +1,24 @@
 import type { CSSProperties } from "react";
-import { languageColor } from "@/lib/language-colors";
-import { portraitDots } from "@/lib/portrait";
+import { blocksOf, blocksPath } from "@/lib/portrait";
 
 /**
- * An owner's picture: their dot portrait (lib/portrait.ts), the same for a name everywhere. A
- * person's is round, an organisation's a rounded square of fewer, bolder dots. `size` picks how many dots it has and how
- * big it is; with a `className` the class sizes it (a portrait that grows with the screen). On a
- * repository's pages a person's is in a colour from their name (`--who`, globals.css `[data-repo-page]`).
+ * An owner's picture: their name as a solid block figure in its own colour (lib/portrait.ts), the
+ * same for a name everywhere. A person's is round, its figure small enough
+ * that the circle cuts no corner; an organisation's is a rounded square. With a
+ * `className` the class sizes it (a portrait that grows with the screen). `color` is one somebody
+ * picked instead of the name's.
  */
-export function Portrait({ name, size = 40, org = false, className }: { name: string; size?: number; org?: boolean; className?: string }) {
-  const dots = portraitDots(name, size < 28 || (org && size < 72) ? 5 : size < 72 ? 7 : 9, !org);
+export function Portrait({ name, size = 40, org = false, color, className }: { name: string; size?: number; org?: boolean; color?: string; className?: string }) {
+  const { cells, hue } = blocksOf(name);
   return (
     <span
       aria-hidden
       data-portrait={org ? "org" : "person"}
-      className={`block shrink-0 overflow-hidden border border-line-2 bg-panel text-fg ${org ? "rounded-[24%]" : "rounded-full"} ${className ?? ""}`}
-      style={{ "--who": org ? undefined : languageColor(name), ...(className ? null : { width: size, height: size }) } as CSSProperties}
+      className={`block shrink-0 overflow-hidden ${org ? "rounded-[24%]" : "rounded-full"} ${className ?? ""}`}
+      style={{ "--who": color ?? `oklch(var(--lang-l) 0.15 ${hue})`, ...(className ? null : { width: size, height: size }) } as CSSProperties}
     >
-      <svg viewBox="0 0 1 1" className="block size-full" fill="currentColor">
-        {dots.map((d, i) => (
-          <circle key={i} cx={d.x.toFixed(4)} cy={d.y.toFixed(4)} r={d.r.toFixed(4)} opacity={d.opacity} />
-        ))}
+      <svg viewBox={org ? "-1 -1 7 7" : "-1.2 -1.2 7.4 7.4"} className="block size-full" fill="currentColor">
+        <path d={blocksPath(cells)} />
       </svg>
     </span>
   );

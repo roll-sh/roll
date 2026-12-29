@@ -38,12 +38,18 @@ impl Binder<'_> {
             d.takes(e)?;
         }
         self.work.step(EXPRESSION)?;
-        walk::deeper(|| self.expr_here(e))
+        // What goes on with a text, a truth or a query of its own doesn't hand digits on.
+        let kept = self.types.kept;
+        self.types.kept = kept && params::hands_on(e);
+        let bound = walk::deeper(|| self.expr_here(e));
+        self.types.kept = kept;
+        bound
     }
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
         use ast::ExprKind as A;
         let (wanted, sits) = (self.wanted.take(), std::mem::take(&mut self.sits));
+        let stands = std::mem::take(&mut self.stands);
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
         }
@@ -99,9 +105,19 @@ impl Binder<'_> {
                 e
             }
 
-            A::And(list) => logic(ExprKind::And, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
-            A::Or(list) => logic(or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
-            A::Not(a) => self.not(a)?,
+            A::And(list) => logic(ExprKind::And, list.iter().map(|e| {
+                self.stands = if stands == Stands::Itself { stands } else { Stands::Within };
+                self.truth(e)
+            }).collect::<Bound<_>>()?),
+            // (`NOT (a OR b)` is `NOT a AND NOT b`.)
+            A::Or(list) => logic(or, list.iter().map(|e| {
+                self.stands = if stands == Stands::Not { stands } else { Stands::Within };
+                self.truth(e)
+            }).collect::<Bound<_>>()?),
+            A::Not(a) => {
+                self.stands = stands.turned();
+                self.not(a)?
+            }
             A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
                 // The one integer whose positive half doesn't fit.
                 A::Literal(Literal::Int(n)) if *n == 1 << 63 => typing::constant(Value::Int(i64::MIN), typing::int_type(20)),
@@ -124,6 +140,8 @@ impl Binder<'_> {
                         BinaryOp::Shl | BinaryOp::Shr => vec![self.expr(left)?, self.expr_as(right, &params::whole(false))?],
                         BinaryOp::BitOr | BinaryOp::BitAnd | BinaryOp::BitXor => { let (a, b) = self.pair(left, right)?; vec![a, b] }
                         BinaryOp::IntDiv => self.open_operands(&both, wanted, params::whole(false), By::First)?,
+                        // A quotient's digits are by those its operands have.
+                        BinaryOp::Div => self.keeping(true, |s| s.open_operands(&both, wanted, params::double(), By::First))?,
                         _ => self.open_operands(&both, wanted, params::double(), By::First)?,
                     };
                     self.types.call(operator(*op), args)?
@@ -133,12 +151,12 @@ impl Binder<'_> {
                 let op = comparison(*op).ok_or_else(|| Error::unsupported("this operator before ANY or ALL"))?;
                 match (op, all) {
                     // `NOT IN`.
-                    (Compare::Ne, true) => negate(self.quantified(Compare::Eq, false, left, query, true)?, true),
-                    _ => self.quantified(op, *all, left, query, false)?,
+                    (Compare::Ne, true) => negate(self.quantified(Compare::Eq, false, left, query, true, stands.turned())?, true),
+                    _ => self.quantified(op, *all, left, query, false, stands)?,
                 }
             }
             A::InQuery { expr, query, not } => {
-                let found = self.quantified(Compare::Eq, false, expr, query, *not)?;
+                let found = self.quantified(Compare::Eq, false, expr, query, *not, if *not { stands.turned() } else { stands })?;
                 negate(found, *not)
             }
             A::IsNull { expr, not } => {
@@ -146,6 +164,9 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
+                if *value == Some(true) && !*not && stands == Stands::Itself {
+                    self.stands = stands;
+                }
                 let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
@@ -235,9 +256,9 @@ impl Binder<'_> {
                 self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
-                self.exists = matches!(self.changes, None | Some(Privileges::INSERT));
+                self.exists = if self.asks_anew() { Stands::Within } else { stands };
                 let found = self.subquery(q);
-                self.exists = false;
+                self.exists = Stands::Within;
                 let (n, _) = found?;
                 let asked = &mut self.block().subqueries[n].query;
                 if let Some(root) = asked.root.any_row(asked.columns.len()) {
@@ -261,8 +282,13 @@ impl Binder<'_> {
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
-                let a = self.cast_operand(expr, ty)?;
-                self.types.cast(a, self.types.cast_type(ty)?)?
+                let mut a = self.cast_operand(expr, ty)?;
+                let ty = self.types.cast_type(ty)?;
+                // (Also to the type it has: a quotient has no more digits than that says then.)
+                if a.ty == ty {
+                    self.cut(&mut a);
+                }
+                self.types.cast(a, ty)?
             }
             A::ConvertUsing { expr, charset } => {
                 let a = self.expr(expr)?;
@@ -444,8 +470,8 @@ impl Binder<'_> {
     #[allow(clippy::type_complexity)]
     fn cases(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], otherwise: Option<&ast::Expr>, wanted: Option<Type>) -> Bound<(Option<Expr>, Vec<(Expr, Expr)>, Option<Expr>)> {
         if !self.has_params {
-            let of = operand.map(|o| self.expr(o)).transpose()?;
-            let asked = |s: &mut Self, a| if operand.is_some() { s.expr(a) } else { s.truth(a) };
+            let of = operand.map(|o| self.keeping(false, |s| s.expr(o))).transpose()?;
+            let asked = |s: &mut Self, a| s.keeping(false, |s| if operand.is_some() { s.expr(a) } else { s.truth(a) });
             let made = whens.iter().map(|(a, b)| Ok((asked(self, a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
             return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
         }
@@ -455,10 +481,11 @@ impl Binder<'_> {
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
-            None => (None, whens.iter().map(|(a, _)| self.truth(a)).collect::<Bound<Vec<_>>>()?),
+            None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
             Some(o) => {
                 self.sits = self.judged(Sits::Among);
-                let mut all = self.operands(&std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect::<Vec<_>>(), text, By::First)?;
+                let list: Vec<_> = std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect();
+                let mut all = self.keeping(false, |s| s.operands(&list, text, By::First))?;
                 (Some(all.remove(0)), all)
             }
         };
@@ -712,7 +739,7 @@ impl Binder<'_> {
     /// `not`: of `NOT IN`. What a strict change makes of a text there that is no number, beside a column of numbers: MySQL
     /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
     /// index, and always for `NOT IN`.
-    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool) -> Bound<Expr> {
+    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool, stands: Stands) -> Bound<Expr> {
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
@@ -731,31 +758,102 @@ impl Binder<'_> {
         }
         // (A table of its own is made of one.)
         let is_union = !matches!(query.body, ast::QueryBody::Select(_));
+        // Of `= ANY` and `<> ALL`: see `digits`.
+        // (What reads no row MySQL takes into the subquery, but not in the select list of a table. A parameter that has no type yet is one
+        // of these.)
+        let b = self.block();
+        let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
+        let (is_found, anew) = (op == Compare::Eq && !all, is_union || is_fixed || self.asks_anew());
+        self.unwritten = is_found && anew;
         let (query, columns) = self.subquery(query)?;
-        // `= ANY` and `<> ALL`, as MySQL has it for large tables: see `digits`.
-        let keeps = op == Compare::Eq && !all && !is_union && self.keeps_found && !(not && self.changes == Some(Privileges::DELETE));
+        let (reads_only, row_by_row) = (self.only_reads(), self.asks_anew());
         let its = &mut self.block().subqueries[query];
-        its.shown = keeps && its.once;
+        // (A row by its key: that is a join.)
+        let itself = stands == Stands::Itself && !its.query.gathers;
+        let joins = is_found && !anew && itself && (its.query.by_key || its.query.otherwise);
+        let hashed = joins && !its.query.by_key && reads_only;
+        its.shown = is_found && !anew && !joins && (its.once || itself);
+        if is_found && !its.shown && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+            crate::digits::with_all(Arc::make_mut(&mut its.query), is_fixed && itself && !row_by_row);
+        }
+        let as_text = is_found && !its.shown && !joins;
+        let both = its.shown && itself && !crate::digits::is_from_apart(&its.query) && reads_only;
+        // `? / ? IN (…)` that is a join is compared as `column = ? / ?` is, and so are `> ALL` and its like in a condition. Everywhere else it
+        // is calculated with what was sent, a text as a double.
+        let by_column = match op {
+            Compare::Eq | Compare::Ne => is_found && itself && !is_union && !row_by_row,
+            _ => self.block().clause != "field list",
+        };
         let mut types = columns.iter().map(|c| &c.ty);
         let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
-            (None, Some(ty)) => self.expr_as(w, ty),
+            (None, Some(ty)) if by_column => self.expr_as(w, ty),
+            (None, Some(ty)) => self.expr_as_sent(w, ty),
             (None, None) => self.expr(w),
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
+        // (An ENUM is the number of its member beside what is kept.)
+        let is_member = as_text && matches!((&left[..], &columns[..]), ([e], [c]) if matches!(e.ty.kind, Kind::Enum | Kind::Set) && c.ty.is_numeric());
+        let mut left = match is_member {
+            true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
+            false => left,
+        };
+        if both || hashed {
+            for (e, c) in left.iter_mut().zip(&columns) {
+                self.shows_of_derived(e);
+                crate::digits::as_shown_beside(e, &c.ty);
+            }
+        }
+        // (Where the left side shows more, the subquery's keeps all.)
+        if hashed && let ([e], [c]) = (&left[..], &columns[..]) {
+            self.block().subqueries[query].shown = c.ty.kind == Kind::Decimal && (e.ty.is_integer() || e.ty.kind == Kind::Decimal && e.ty.scale <= c.ty.scale);
+        }
         let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
         let indexed = self.block().subqueries[query].query.indexed;
         let words = match &right[..] {
             [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match indexed {
-                _ if not || is_union => plan::Words::Never,
+                _ if not || is_union || is_member => plan::Words::Never,
                 true => plan::Words::Found,
                 false => plan::Words::Compared,
             },
+            _ if is_member => plan::Words::Never,
             _ => plan::Words::Compared,
         };
         Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
+    }
+
+    /// A condition of WHERE that is bound now asks its subquery anew for each row of the change.
+    fn asks_anew(&self) -> bool {
+        self.row_by_row && self.asked == 0
+    }
+
+    /// A calculated column of a derived table, which may become a part of this query, has the digits it shows.
+    fn shows_of_derived(&self, e: &mut Expr) {
+        let ExprKind::Slot(n) = e.kind else { return };
+        let its = |t: &&Table| (t.first_slot..t.first_slot + t.columns.len()).contains(&n) && t.merged.is_none();
+        if e.ty.kind == Kind::Decimal && self.blocks.last().and_then(|b| b.tables.iter().find(its)).is_some_and(|t| t.of.is_none() && t.schema.is_none()) {
+            *e = Expr { kind: ExprKind::Cast(Box::new(e.clone())), ..e.clone() };
+        }
+    }
+
+    /// Whatever it is, it has no more digits than its type says from here on.
+    fn cut(&self, e: &mut Expr) {
+        let b = self.blocks.last();
+        let is_stored = |n: usize| b.is_some_and(|b| b.phase != Phase::Group && b.tables.iter().any(|t| t.of.is_some() && (t.first_slot..t.first_slot + t.columns.len()).contains(&n)));
+        match &mut e.kind {
+            ExprKind::Const(v) => crate::exec::stored(v, &e.ty),
+            ExprKind::Slot(n) if is_stored(*n) => {}
+            ExprKind::Cast(_) => {}
+            _ if e.ty.kind != Kind::Decimal => {}
+            _ => *e = Expr { kind: ExprKind::Cast(Box::new(e.clone())), ..e.clone() },
+        }
+    }
+
+    /// It changes no rows that are there.
+    pub(super) fn only_reads(&self) -> bool {
+        matches!(self.changes, None | Some(Privileges::INSERT))
     }
 
     /// Bind a query inside this block's expression: its place, and what it answers.
@@ -924,7 +1022,7 @@ impl Binder<'_> {
         let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), grouping: vec![], distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
-        let found = typing::weighing(typing::column(n, ty, nullable), weight);
+        let found = typing::weighing(self.types.of_aggregate(typing::column(n, ty, nullable))?, weight);
         Ok(match own {
             Some(ty) => typing::weighing(Expr { nullable, ..self.types.cast(found, ty)? }, weight),
             None => found,

@@ -236,8 +236,8 @@ function Chosen({ branch: b, parent, busy }: { branch: Branch; parent?: Branch; 
         )}
       </div>
       {parent && !!b.storage_bytes && !!parent.storage_bytes && <p>{against(b.storage_bytes, parent.storage_bytes, parent.name)}</p>}
-      {/* Neither is woken for it. */}
-      {parent && b.endpoint?.state === "running" && parent.endpoint?.state === "running" && <Differs branch={b} parent={parent} />}
+      {/* Neither is woken for it: what's in one that sleeps is known. */}
+      {parent && b.endpoint && parent.endpoint && <Differs branch={b} parent={parent} />}
     </div>
   );
 }

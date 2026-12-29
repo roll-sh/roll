@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count};
+use tenant_control::{Catalog, Closed, Control, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count};
 use tenant_log::At;
 use tokio::sync::Notify;
 
@@ -377,7 +377,7 @@ impl Engine {
             return;
         }
         let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
-        self.usage.add(id, Used { size_bytes, stored_bytes, ..Default::default() });
+        self.usage.add(id, Used { closed: vec![Closed { tenant: o.tenant, size_bytes, stored_bytes }], ..Default::default() });
     }
 }
 
@@ -455,8 +455,12 @@ impl tenant_control::Engine for Engine {
         });
     }
 
-    fn size_now(&self, id: &str, keeps: Duration) -> Option<SizeNow> {
+    fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {
+        let lease = self.lease(id)?;
         self.look(id, |o| {
+            if o.lease != lease || o.tenant != tenant {
+                return None;
+            }
             let size = size_of(o.db.store())?;
             Some(SizeNow { size, grown: size - o.was, own: o.db.store().own_now(keeps).map(count) })
         })

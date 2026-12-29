@@ -280,6 +280,14 @@
   rows 5
 >>> e2529b4f s1 ROLLBACK
   ok 0
+>>> fb4de73d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> 28be77ce s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k) s)
@@ -292,6 +300,14 @@
   rows 2
 >>> e3529ce2 s1 ROLLBACK
   ok 0
+>>> fa4de5aa s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 399f1a84 s1 BEGIN
   ok 0
 >>> 8dc8b281 s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k) s ON c.v = s.x
@@ -304,6 +320,14 @@
   rows 2
 >>> e4529e75 s1 ROLLBACK
   ok 0
+>>> f94de417 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 6a0a74d6 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -446,17 +470,17 @@
 >>> 8fc984e8 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT s.x FROM (SELE
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> b7737dd7 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> f1ca6502 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> c6c13607 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v = (SELECT MIN(s.x) FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -570,6 +594,14 @@
   rows 5
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> f84de284 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f971dbde s1 BEGIN
   ok 0
 >>> 1e2ca0cb s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 9) s)
@@ -582,6 +614,14 @@
   rows 2
 >>> 3300e595 s1 ROLLBACK
   ok 0
+>>> f74de0f1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> fa71dd71 s1 BEGIN
   ok 0
 >>> e6552adc s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k WHERE id < 9) s ON c.v = s.x
@@ -594,6 +634,14 @@
   rows 2
 >>> 3200e402 s1 ROLLBACK
   ok 0
+>>> f64ddf5e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> cea40ed4 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k ORDER B
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -741,7 +789,7 @@
 >>> c9bc4ecd s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> afafc992 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -860,6 +908,14 @@
   rows 5
 >>> 360328e5 s1 ROLLBACK
   ok 0
+>>> f54dddcb s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f56f96fb s1 BEGIN
   ok 0
 >>> a06142b9 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k ORDER BY i DESC) s)
@@ -872,6 +928,14 @@
   rows 2
 >>> 3303242c s1 ROLLBACK
   ok 0
+>>> f44ddc38 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f46f9568 s1 BEGIN
   ok 0
 >>> 7d83646e s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k ORDER BY i DESC) s ON c.v = s.x
@@ -884,6 +948,14 @@
   rows 2
 >>> 340325bf s1 ROLLBACK
   ok 0
+>>> f34ddaa5 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 48838469 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, x FROM (SELECT id, g, 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -1031,7 +1103,7 @@
 >>> 4adb1526 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> 5d7f1a13 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -1150,6 +1222,14 @@
   rows 5
 >>> 3e03357d s1 ROLLBACK
   ok 0
+>>> f24dd912 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 716c8898 s1 BEGIN
   ok 0
 >>> 5798d66a s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, x FROM (SELECT id, g, i / 3 x FROM k) q) s)
@@ -1162,6 +1242,14 @@
   rows 2
 >>> 3b056f5b s1 ROLLBACK
   ok 0
+>>> a2a0716e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 726c8a2b s1 BEGIN
   ok 0
 >>> 533fc20d s1 DELETE c FROM c JOIN (SELECT id, g, x FROM (SELECT id, g, i / 3 x FROM k) q) s ON c.v = s.x
@@ -1174,6 +1262,14 @@
   rows 2
 >>> 3a056dc8 s1 ROLLBACK
   ok 0
+>>> a3a07301 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> a7d15950 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT a.id, b.g, a.i / 3 x FROM k a
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -1316,17 +1412,17 @@
 >>> a4419578 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT s.x FROM (SELE
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> 007dfd71 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> 4fcbf692 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> bb902021 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v = (SELECT MIN(s.x) FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -1440,6 +1536,14 @@
   rows 5
 >>> 4005773a s1 ROLLBACK
   ok 0
+>>> a0a06e48 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 696c7c00 s1 BEGIN
   ok 0
 >>> 90855cb5 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT a.id, b.g, a.i / 3 x FROM k a JOIN k b ON a.id = b
@@ -1452,6 +1556,14 @@
   rows 2
 >>> 330562c3 s1 ROLLBACK
   ok 0
+>>> a1a06fdb s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 6a6c7d93 s1 BEGIN
   ok 0
 >>> 494938a2 s1 DELETE c FROM c JOIN (SELECT a.id, b.g, a.i / 3 x FROM k a JOIN k b ON a.id = b.id) s ON c.v = s.x
@@ -1464,6 +1576,14 @@
   rows 2
 >>> 32056130 s1 ROLLBACK
   ok 0
+>>> a6a077ba s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 51960805 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vm s WHERE s.x = 0.333333333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -1611,7 +1731,7 @@
 >>> eb3217be s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM v
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> b718bfd1 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM vm s WH
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -1730,6 +1850,14 @@
   rows 5
 >>> 3e07b2ab s1 ROLLBACK
   ok 0
+>>> a7a0794d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 797dde51 s1 BEGIN
   ok 0
 >>> 44b612e2 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vm s)
@@ -1742,6 +1870,14 @@
   rows 2
 >>> 3f07b43e s1 ROLLBACK
   ok 0
+>>> a4a07494 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 787ddcbe s1 BEGIN
   ok 0
 >>> 8eba8e45 s1 DELETE c FROM c JOIN vm s ON c.v = s.x
@@ -1754,6 +1890,14 @@
   rows 2
 >>> 4007b5d1 s1 ROLLBACK
   ok 0
+>>> a5a07627 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 36303cce s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vt s WHERE s.x = 0.333333333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -2023,6 +2167,14 @@
   rows 5
 >>> c40ac434 s1 ROLLBACK
   ok 0
+>>> 9aa064d6 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 797b9fba s1 BEGIN
   ok 0
 >>> f100bda7 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vt s)
@@ -2035,6 +2187,14 @@
   rows 2
 >>> c30ac2a1 s1 ROLLBACK
   ok 0
+>>> 9ba06669 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 7a7ba14d s1 BEGIN
   ok 0
 >>> e31d3bd8 s1 DELETE c FROM c JOIN vt s ON c.v = s.x
@@ -2047,6 +2207,14 @@
   rows 2
 >>> c20ac10e s1 ROLLBACK
   ok 0
+>>> 9c9e2965 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 62a9a9de s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vd s WHERE s.x = 0.333333333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -2316,6 +2484,14 @@
   rows 5
 >>> ae0ce029 s1 ROLLBACK
   ok 0
+>>> 9b9e27d2 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 6d794e3f s1 BEGIN
   ok 0
 >>> 8a378b17 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vd s)
@@ -2328,6 +2504,14 @@
   rows 2
 >>> ab0cdb70 s1 ROLLBACK
   ok 0
+>>> 9a9e263f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 6c794cac s1 BEGIN
   ok 0
 >>> 5374e6e8 s1 DELETE c FROM c JOIN vd s ON c.v = s.x
@@ -2340,6 +2524,14 @@
   rows 2
 >>> ac0cdd03 s1 ROLLBACK
   ok 0
+>>> 999e24ac s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> b8a02599 s1 SELECT /*+ NO_MERGE(s) */ GROUP_CONCAT(s.id ORDER BY s.id) FROM (SELECT id, g, i / 3 x FROM k) s WHE
 # GROUP_CONCAT(s.id ORDER BY s.id) long_blob(65536,31) charset 255
   = GROUP_CONCAT(s.id ORDER BY s.id)
@@ -2488,7 +2680,7 @@
 >>> c015fca2 s1 SELECT /*+ NO_MERGE(s) */ GROUP_CONCAT(c.id ORDER BY c.id) FROM c WHERE c.v NOT IN (SELECT s.x FROM 
 # GROUP_CONCAT(c.id ORDER BY c.id) long_blob(65536,31) charset 255
   = GROUP_CONCAT(c.id ORDER BY c.id)
-  1,4
+  2,5
   rows 1
   warning 3128 Unresolved name `s`@`select#1` for NO_MERGE hint
 >>> 40862e4d s1 SELECT /*+ NO_MERGE(s) */ GROUP_CONCAT(c.id ORDER BY c.id) FROM c WHERE EXISTS (SELECT 1 FROM (SELEC
@@ -2602,6 +2794,14 @@
   rows 5
 >>> b50ceb2e s1 ROLLBACK
   ok 0
+>>> 989e2319 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 76795c6a s1 BEGIN
   ok 0
 >>> 794532f7 s1 DELETE /*+ NO_MERGE(s) */ FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k) s)
@@ -2615,6 +2815,14 @@
   rows 2
 >>> b60cecc1 s1 ROLLBACK
   ok 0
+>>> 979e2186 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 6977095c s1 BEGIN
   ok 0
 >>> f096ee76 s1 DELETE /*+ NO_MERGE(s) */ c FROM c JOIN (SELECT id, g, i / 3 x FROM k) s ON c.v = s.x
@@ -2627,6 +2835,14 @@
   rows 2
 >>> b30f269f s1 ROLLBACK
   ok 0
+>>> 969e1ff3 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 84a347b1 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k LIMIT 9
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -2901,6 +3117,14 @@
   rows 4
 >>> b10f2379 s1 ROLLBACK
   ok 0
+>>> 959e1e60 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 687707c9 s1 BEGIN
   ok 0
 >>> b6e08a4e s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k LIMIT 9) s)
@@ -2913,6 +3137,14 @@
   rows 2
 >>> b00f21e6 s1 ROLLBACK
   ok 0
+>>> a49e35fd s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 717715f4 s1 BEGIN
   ok 0
 >>> affc9bf9 s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k LIMIT 9) s ON c.v = s.x
@@ -2925,6 +3157,14 @@
   rows 2
 >>> bb0f3337 s1 ROLLBACK
   ok 0
+>>> a39e346a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3a73b593 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k ORDER B
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -3199,6 +3439,14 @@
   rows 4
 >>> 3d123e74 s1 ROLLBACK
   ok 0
+>>> 969be15c s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f6608e04 s1 BEGIN
   ok 0
 >>> f196d43c s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k ORDER BY id LIMIT 9) s)
@@ -3211,6 +3459,14 @@
   rows 2
 >>> 3e124007 s1 ROLLBACK
   ok 0
+>>> 979be2ef s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f96092bd s1 BEGIN
   ok 0
 >>> 81677c7b s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k ORDER BY id LIMIT 9) s ON c.v = s.x
@@ -3223,6 +3479,14 @@
   rows 2
 >>> 3f12419a s1 ROLLBACK
   ok 0
+>>> 989be482 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0b7559db s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT DISTINCT id, g, i / 3 x FROM 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -3492,6 +3756,14 @@
   rows 5
 >>> 3d147d0b s1 ROLLBACK
   ok 0
+>>> 999be615 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ec5e3faf s1 BEGIN
   ok 0
 >>> 3229144c s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT DISTINCT id, g, i / 3 x FROM k) s)
@@ -3504,6 +3776,14 @@
   rows 2
 >>> 3c147b78 s1 ROLLBACK
   ok 0
+>>> 929bdb10 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> e95e3af6 s1 BEGIN
   ok 0
 >>> 744c655b s1 DELETE c FROM c JOIN (SELECT DISTINCT id, g, i / 3 x FROM k) s ON c.v = s.x
@@ -3516,6 +3796,14 @@
   rows 2
 >>> 4314867d s1 ROLLBACK
   ok 0
+>>> 939bdca3 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> acb7b7eb s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT DISTINCT i id, 1 g, i / 3 x F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -3787,6 +4075,14 @@
   rows 5
 >>> 775fcb7b s1 ROLLBACK
   ok 0
+>>> 949bde36 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1546f081 s1 BEGIN
   ok 0
 >>> a7a0b244 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT DISTINCT i id, 1 g, i / 3 x FROM k) s)
@@ -3799,6 +4095,14 @@
   rows 2
 >>> 765fc9e8 s1 ROLLBACK
   ok 0
+>>> 959bdfc9 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1246ebc8 s1 BEGIN
   ok 0
 >>> 7048aca3 s1 DELETE c FROM c JOIN (SELECT DISTINCT i id, 1 g, i / 3 x FROM k) s ON c.v = s.x
@@ -3811,6 +4115,14 @@
   rows 2
 >>> 795fcea1 s1 ROLLBACK
   ok 0
+>>> 9e9bedf4 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ac3b0a6a s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, i / 3 x FROM k 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -4080,6 +4392,14 @@
   rows 5
 >>> 6f5fbee3 s1 ROLLBACK
   ok 0
+>>> 9f9bef87 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0d46e3e9 s1 BEGIN
   ok 0
 >>> 738c6c77 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id) s)
@@ -4092,6 +4412,14 @@
   rows 2
 >>> 6e5fbd50 s1 ROLLBACK
   ok 0
+>>> 1098cfd3 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1a4936f7 s1 BEGIN
   ok 0
 >>> b2f59918 s1 DELETE c FROM c JOIN (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id) s ON c.v = s.x
@@ -4104,6 +4432,14 @@
   rows 2
 >>> f15cb9f2 s1 ROLLBACK
   ok 0
+>>> 0f98ce40 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 7c48e512 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT MIN(id) id, MIN(g) g, i / 3 x
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -4378,6 +4714,14 @@
   rows 4
 >>> eb5cb080 s1 ROLLBACK
   ok 0
+>>> 1298d2f9 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1749323e s1 BEGIN
   ok 0
 >>> ab3b94d7 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT MIN(id) id, MIN(g) g, i / 3 x FROM k GROUP BY i) s
@@ -4390,6 +4734,14 @@
   rows 2
 >>> ec5cb213 s1 ROLLBACK
   ok 0
+>>> 1198d166 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 12492a5f s1 BEGIN
   ok 0
 >>> b43cd2e0 s1 DELETE c FROM c JOIN (SELECT MIN(id) id, MIN(g) g, i / 3 x FROM k GROUP BY i) s ON c.v = s.x
@@ -4402,6 +4754,14 @@
   rows 2
 >>> f95cc68a s1 ROLLBACK
   ok 0
+>>> 1498d61f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 5d4ce080 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT MIN(id) id, g, SUM(i) / 3 x F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -4689,6 +5049,14 @@
   rows 5
 >>> ef5a7835 s1 ROLLBACK
   ok 0
+>>> 1398d48c s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 05425a23 s1 BEGIN
   ok 0
 >>> 798f30e5 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT MIN(id) id, g, SUM(i) / 3 x FROM k WHERE id IN (1,
@@ -4703,6 +5071,14 @@
   rows 3
 >>> ee5a76a2 s1 ROLLBACK
   ok 0
+>>> 1698d945 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 06425bb6 s1 BEGIN
   ok 0
 >>> 9b4314a2 s1 DELETE c FROM c JOIN (SELECT MIN(id) id, g, SUM(i) / 3 x FROM k WHERE id IN (1, 2) GROUP BY g, id) s
@@ -4717,6 +5093,14 @@
   rows 3
 >>> ed5a750f s1 ROLLBACK
   ok 0
+>>> 1598d7b2 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 29f81ba9 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, AVG(i / 3) x FR
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -4986,6 +5370,14 @@
   rows 5
 >>> e7582d06 s1 ROLLBACK
   ok 0
+>>> 1898dc6b s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0b44a22c s1 BEGIN
   ok 0
 >>> eff3bc6e s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, AVG(i / 3) x FROM k GROUP BY id) s)
@@ -5000,6 +5392,14 @@
   rows 4
 >>> e8582e99 s1 ROLLBACK
   ok 0
+>>> 1798dad8 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0a44a099 s1 BEGIN
   ok 0
 >>> f0cc8e19 s1 DELETE c FROM c JOIN (SELECT id, MIN(g) g, AVG(i / 3) x FROM k GROUP BY id) s ON c.v = s.x
@@ -5014,6 +5414,14 @@
   rows 4
 >>> e958302c s1 ROLLBACK
   ok 0
+>>> 2a96ba2a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> b621bba9 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT 1 id, 1 g, SUM(i) / 3 x FROM 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -5253,6 +5661,14 @@
   rows 5
 >>> ef6982bf s1 ROLLBACK
   ok 0
+>>> 2b96bbbd s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9d3d393d s1 BEGIN
   ok 0
 >>> 6658bbba s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT 1 id, 1 g, SUM(i) / 3 x FROM k WHERE id = 1) s)
@@ -5267,6 +5683,14 @@
   rows 4
 >>> ee69812c s1 ROLLBACK
   ok 0
+>>> 2896b704 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9a3d3484 s1 BEGIN
   ok 0
 >>> c1b6d3b5 s1 DELETE c FROM c JOIN (SELECT 1 id, 1 g, SUM(i) / 3 x FROM k WHERE id = 1) s ON c.v = s.x
@@ -5281,6 +5705,14 @@
   rows 4
 >>> f16985e5 s1 ROLLBACK
   ok 0
+>>> 2996b897 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 40924f06 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k HAVING 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -5550,6 +5982,14 @@
   rows 5
 >>> f7698f57 s1 ROLLBACK
   ok 0
+>>> 2696b3de s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 953d2ca5 s1 BEGIN
   ok 0
 >>> d83b4f13 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k HAVING x > 0) s)
@@ -5562,6 +6002,14 @@
   rows 2
 >>> f6698dc4 s1 ROLLBACK
   ok 0
+>>> 2796b571 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 823f4d53 s1 BEGIN
   ok 0
 >>> cd43a08c s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k HAVING x > 0) s ON c.v = s.x
@@ -5574,6 +6022,14 @@
   rows 2
 >>> e9673ab6 s1 ROLLBACK
   ok 0
+>>> 2496b0b8 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0bb4571f s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, i / 3 x FROM k 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -5843,6 +6299,14 @@
   rows 5
 >>> eb673ddc s1 ROLLBACK
   ok 0
+>>> 2596b24b s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 873f5532 s1 BEGIN
   ok 0
 >>> 6cdfe5c8 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id HAVING x 
@@ -5855,6 +6319,14 @@
   rows 2
 >>> ec673f6f s1 ROLLBACK
   ok 0
+>>> 2296ad92 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 8a3f59eb s1 BEGIN
   ok 0
 >>> 3c734cb7 s1 DELETE c FROM c JOIN (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id HAVING x > 0) s ON c.v = s.x
@@ -5867,6 +6339,14 @@
   rows 2
 >>> f167474e s1 ROLLBACK
   ok 0
+>>> 2396af25 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> e8d80346 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -6136,6 +6616,14 @@
   rows 5
 >>> 7f645541 s1 ROLLBACK
   ok 0
+>>> 24947221 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1537e5f7 s1 BEGIN
   ok 0
 >>> 761243bf s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION ALL SELEC
@@ -6148,6 +6636,14 @@
   rows 2
 >>> 7e6453ae s1 ROLLBACK
   ok 0
+>>> 2394708e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1637e78a s1 BEGIN
   ok 0
 >>> 8fd91368 s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION ALL SELECT id, g, i / 3 FROM k
@@ -6160,6 +6656,14 @@
   rows 2
 >>> 7d64521b s1 ROLLBACK
   ok 0
+>>> 22946efb s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 28f1819f s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -6429,6 +6933,14 @@
   rows 5
 >>> 7f6216aa s1 ROLLBACK
   ok 0
+>>> 21946d68 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 933aeae8 s1 BEGIN
   ok 0
 >>> 33d9ad78 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION SELECT id
@@ -6441,6 +6953,14 @@
   rows 2
 >>> 8062183d s1 ROLLBACK
   ok 0
+>>> 2894786d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9a3af5ed s1 BEGIN
   ok 0
 >>> 3830b9a7 s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION SELECT id, g, i / 3 FROM k WHE
@@ -6453,6 +6973,14 @@
   rows 2
 >>> 79620d38 s1 ROLLBACK
   ok 0
+>>> 279476da s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 5a4488b1 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, (SELECT q.i / 3 FROM k
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -6721,6 +7249,14 @@
   rows 4
 >>> 67733a03 s1 ROLLBACK
   ok 0
+>>> 26947547 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 05334f99 s1 BEGIN
   ok 0
 >>> 7a63adee s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, (SELECT q.i / 3 FROM k q WHERE q.id = k.id)
@@ -6733,6 +7269,14 @@
   rows 2
 >>> 66733870 s1 ROLLBACK
   ok 0
+>>> 259473b4 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 02334ae0 s1 BEGIN
   ok 0
 >>> 8fad5c51 s1 DELETE c FROM c JOIN (SELECT id, g, (SELECT q.i / 3 FROM k q WHERE q.id = k.id) x FROM k) s ON c.v =
@@ -6745,6 +7289,14 @@
   rows 2
 >>> 69733d29 s1 ROLLBACK
   ok 0
+>>> 1c946589 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 268558d5 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, (SELECT MAX(q.g) FROM k q
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -7014,6 +7566,14 @@
   rows 5
 >>> 6f73469b s1 ROLLBACK
   ok 0
+>>> 1b9463f6 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0d335c31 s1 BEGIN
   ok 0
 >>> 9b50a382 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, (SELECT MAX(q.g) FROM k q WHERE q.id = k.id) g
@@ -7026,6 +7586,14 @@
   rows 2
 >>> 6e734508 s1 ROLLBACK
   ok 0
+>>> 9e916098 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 0a35960f s1 BEGIN
   ok 0
 >>> aca11dcd s1 DELETE c FROM c JOIN (SELECT id, (SELECT MAX(q.g) FROM k q WHERE q.id = k.id) g, i / 3 x FROM k) s O
@@ -7038,6 +7606,14 @@
   rows 2
 >>> 8171245a s1 ROLLBACK
   ok 0
+>>> 9f91622b s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 65733253 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -7111,8 +7687,8 @@
   \N
   rows 1
 >>> c0cbc4ab s1 SELECT s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k WHERE id IN (SELECT id FROM c)) s ORDER BY s
-# id long(11) charset 63 not_null no_default_value
-# s.x * 3 newdecimal(17,4) charset 63
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s (k.id)
+# s.x * 3 newdecimal(17,4) charset 63 binary
   = id | s.x * 3
   1 | 1.0000
   2 | 7.0000
@@ -7120,8 +7696,8 @@
   4 | 6.0000
   rows 4
 >>> f60dabaa s1 SELECT s.id, s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id IN (SELECT id FROM c)) s ORDER BY s.id
-# id long(11) charset 63 not_null no_default_value
-# x newdecimal(16,4) charset 63
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s (k.id)
+# x newdecimal(16,4) charset 63 binary
   = id | x
   1 | 0.3333
   2 | 2.3333
@@ -7169,8 +7745,8 @@
   4 | 5.3333
   rows 4
 >>> 0914622c s1 SELECT s.id, IFNULL(s.x, 0) * 3 FROM (SELECT id, g, i / 3 x FROM k WHERE id IN (SELECT id FROM c)) s
-# id long(11) charset 63 not_null no_default_value
-# IFNULL(s.x, 0) * 3 newdecimal(17,4) charset 63 not_null
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s (k.id)
+# IFNULL(s.x, 0) * 3 newdecimal(17,4) charset 63 not_null binary
   = id | IFNULL(s.x, 0) * 3
   1 | 1.0000
   2 | 7.0000
@@ -7180,17 +7756,17 @@
 >>> d9356fbf s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT s.x FROM (SELE
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> 6d815e00 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> 51f60259 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> 948f6ed0 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v = (SELECT MIN(s.x) FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -7304,6 +7880,14 @@
   rows 5
 >>> 7b711ae8 s1 ROLLBACK
   ok 0
+>>> a09163be s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 07359156 s1 BEGIN
   ok 0
 >>> 759a0e54 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id IN (SELECT id FROM 
@@ -7316,6 +7900,14 @@
   rows 2
 >>> 7c711c7b s1 ROLLBACK
   ok 0
+>>> a1916551 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1235a2a7 s1 BEGIN
   ok 0
 >>> 0114e3eb s1 DELETE c FROM c JOIN (SELECT id, g, i / 3 x FROM k WHERE id IN (SELECT id FROM c)) s ON c.v = s.x
@@ -7328,6 +7920,14 @@
   rows 2
 >>> 797117c2 s1 ROLLBACK
   ok 0
+>>> a29166e4 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> c84ffcda s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, @v := i / 3 x FROM k) 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -7637,6 +8237,14 @@
   rows 4
 >>> d9f70592 s1 ROLLBACK
   ok 0
+>>> a3916877 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 98af8d7c s1 BEGIN
   ok 0
 >>> 356b967b s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, @v := i / 3 x FROM k) s)
@@ -7650,6 +8258,14 @@
   rows 2
 >>> daf70725 s1 ROLLBACK
   ok 0
+>>> a4916a0a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9baf9235 s1 BEGIN
   ok 0
 >>> cbc0c03c s1 DELETE c FROM c JOIN (SELECT id, g, @v := i / 3 x FROM k) s ON c.v = s.x
@@ -7663,6 +8279,14 @@
   rows 2
 >>> d7f7026c s1 ROLLBACK
   ok 0
+>>> a5916b9d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 968f366f s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, @v := g g, i / 3 x FROM k
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -7972,6 +8596,14 @@
   rows 4
 >>> ddf94a75 s1 ROLLBACK
   ok 0
+>>> 96915400 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> aead7187 s1 BEGIN
   ok 0
 >>> 745df0fc s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, @v := g g, i / 3 x FROM k) s)
@@ -7985,6 +8617,14 @@
   rows 2
 >>> dcf948e2 s1 ROLLBACK
   ok 0
+>>> 97915593 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> abad6cce s1 BEGIN
   ok 0
 >>> b458138b s1 DELETE c FROM c JOIN (SELECT id, @v := g g, i / 3 x FROM k) s ON c.v = s.x
@@ -7998,6 +8638,14 @@
   rows 2
 >>> d7f94103 s1 ROLLBACK
   ok 0
+>>> 988f188f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 13073dde s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, @w g, i / 3 x FROM k) s W
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -8264,6 +8912,14 @@
   rows 5
 >>> 69f1d814 s1 ROLLBACK
   ok 0
+>>> 978f16fc s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 28aa5ffe s1 BEGIN
   ok 0
 >>> 52b69f7f s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, @w g, i / 3 x FROM k) s)
@@ -8276,6 +8932,14 @@
   rows 2
 >>> 6af1d9a7 s1 ROLLBACK
   ok 0
+>>> 9a8f1bb5 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 27aa5e6b s1 BEGIN
   ok 0
 >>> 45b849e0 s1 DELETE c FROM c JOIN (SELECT id, @w g, i / 3 x FROM k) s ON c.v = s.x
@@ -8288,6 +8952,14 @@
   rows 2
 >>> 6bf1db3a s1 ROLLBACK
   ok 0
+>>> 998f1a22 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> cae0734a s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT 1 id, 1 g, 1 / 3 x) s WHERE s
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -8527,6 +9199,14 @@
   rows 5
 >>> 61f1cb7c s1 ROLLBACK
   ok 0
+>>> 948f1243 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 20aa5366 s1 BEGIN
   ok 0
 >>> 85a63497 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT 1 id, 1 g, 1 / 3 x) s)
@@ -8541,6 +9221,14 @@
   rows 4
 >>> 62f1cd0f s1 ROLLBACK
   ok 0
+>>> 938f10b0 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 23a81988 s1 BEGIN
   ok 0
 >>> 9f92e4f8 s1 DELETE c FROM c JOIN (SELECT 1 id, 1 g, 1 / 3 x) s ON c.v = s.x
@@ -8555,6 +9243,14 @@
   rows 4
 >>> 6ff4201d s1 ROLLBACK
   ok 0
+>>> 968f1569 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9a9ef729 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, 1 / 3 x FROM k) s WHER
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -8696,7 +9392,7 @@
 >>> 6c20a782 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,3,4,5
+  2,3,4,5
   rows 1
 >>> 1e6dde5d s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -8812,6 +9508,14 @@
   rows 5
 >>> 69f416ab s1 ROLLBACK
   ok 0
+>>> 958f13d6 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2aa8248d s1 BEGIN
   ok 0
 >>> 8bc389c6 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, 1 / 3 x FROM k) s)
@@ -8826,6 +9530,14 @@
   rows 4
 >>> 68f41518 s1 ROLLBACK
   ok 0
+>>> a08f2527 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1ba80cf0 s1 BEGIN
   ok 0
 >>> de437919 s1 DELETE c FROM c JOIN (SELECT id, g, 1 / 3 x FROM k) s ON c.v = s.x
@@ -8840,6 +9552,14 @@
   rows 4
 >>> 67f41385 s1 ROLLBACK
   ok 0
+>>> 9f8f2394 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> adb807df s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, ROW_NUMBER() OVER (ORDER 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -9114,6 +9834,14 @@
   rows 4
 >>> 59ed41b6 s1 ROLLBACK
   ok 0
+>>> 928cd086 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 28b96a88 s1 BEGIN
   ok 0
 >>> 1f682a38 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) g, i / 3 x FRO
@@ -9126,6 +9854,14 @@
   rows 2
 >>> 5aed4349 s1 ROLLBACK
   ok 0
+>>> 938cd219 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2bb96f41 s1 BEGIN
   ok 0
 >>> 55da6faf s1 DELETE c FROM c JOIN (SELECT id, ROW_NUMBER() OVER (ORDER BY id) g, i / 3 x FROM k) s ON c.v = s.x
@@ -9138,6 +9874,14 @@
   rows 2
 >>> 57ed3e90 s1 ROLLBACK
   ok 0
+>>> 908ccd60 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 16e9244b s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, MAX(i / 3) OVER (PARTI
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -9406,6 +10150,14 @@
   rows 4
 >>> 65ef9331 s1 ROLLBACK
   ok 0
+>>> 918ccef3 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 26b728cb s1 BEGIN
   ok 0
 >>> 9f34c3e0 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, MAX(i / 3) OVER (PARTITION BY id) x FROM k)
@@ -9418,6 +10170,14 @@
   rows 2
 >>> 64ef919e s1 ROLLBACK
   ok 0
+>>> 968cd6d2 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2bb730aa s1 BEGIN
   ok 0
 >>> c83e46df s1 DELETE c FROM c JOIN (SELECT id, g, MAX(i / 3) OVER (PARTITION BY id) x FROM k) s ON c.v = s.x
@@ -9430,6 +10190,14 @@
   rows 2
 >>> 67ef9657 s1 ROLLBACK
   ok 0
+>>> 978cd865 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f2a07021 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, RAND() > 2 g, i / 3 x FRO
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -9696,6 +10464,14 @@
   rows 5
 >>> d1e7ee70 s1 ROLLBACK
   ok 0
+>>> 948cd3ac s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 20b4e0c2 s1 BEGIN
   ok 0
 >>> cf8f3d3a s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, RAND() > 2 g, i / 3 x FROM k) s)
@@ -9708,6 +10484,14 @@
   rows 2
 >>> d2e7f003 s1 ROLLBACK
   ok 0
+>>> 958cd53f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1fb4df2f s1 BEGIN
   ok 0
 >>> a488353d s1 DELETE c FROM c JOIN (SELECT id, RAND() > 2 g, i / 3 x FROM k) s ON c.v = s.x
@@ -9720,6 +10504,14 @@
   rows 2
 >>> d3e7f196 s1 ROLLBACK
   ok 0
+>>> 9a8cdd1e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3fab48ec s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT STRAIGHT_JOIN id, g, i / 3 x 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -9867,7 +10659,7 @@
 >>> d0debaa1 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v NOT IN (SELECT s.x FROM (
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> 927a9fce s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -9986,6 +10778,14 @@
   rows 5
 >>> d9e7fb08 s1 ROLLBACK
   ok 0
+>>> 9b8cdeb1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 28b4ed5a s1 BEGIN
   ok 0
 >>> dcfed4a5 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT STRAIGHT_JOIN id, g, i / 3 x FROM k) s)
@@ -9998,6 +10798,14 @@
   rows 2
 >>> dae7fc9b s1 ROLLBACK
   ok 0
+>>> 609276fa s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9bb1d0cc s1 BEGIN
   ok 0
 >>> c4d22cb2 s1 DELETE c FROM c JOIN (SELECT STRAIGHT_JOIN id, g, i / 3 x FROM k) s ON c.v = s.x
@@ -10010,6 +10818,14 @@
   rows 2
 >>> d7ea3679 s1 ROLLBACK
   ok 0
+>>> 6192788d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 5e108189 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (VALUES ROW(1, 1, 1 / 3), ROW(2, 1, 7
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -10263,6 +11079,14 @@
   rows 4
 >>> d9ea399f s1 ROLLBACK
   ok 0
+>>> 5e9273d4 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 9ab1cf39 s1 BEGIN
   ok 0
 >>> 078d571e s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (VALUES ROW(1, 1, 1 / 3), ROW(2, 1, 7 / 3)) s (id, g, x))
@@ -10276,6 +11100,14 @@
   rows 3
 >>> d8ea380c s1 ROLLBACK
   ok 0
+>>> 5f927567 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> a3b1dd64 s1 BEGIN
   ok 0
 >>> 73100301 s1 DELETE c FROM c JOIN (VALUES ROW(1, 1, 1 / 3), ROW(2, 1, 7 / 3)) s (id, g, x) ON c.v = s.x
@@ -10289,6 +11121,14 @@
   rows 3
 >>> dfea4311 s1 ROLLBACK
   ok 0
+>>> 5c9270ae s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ab0378ef s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -10436,7 +11276,7 @@
 >>> 8cdd49c0 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  1,4
+  2,5
   rows 1
 >>> b1142315 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -10558,6 +11398,14 @@
   rows 5
 >>> ea0aa67a s1 ROLLBACK
   ok 0
+>>> 5d927241 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> a89c1ef4 s1 BEGIN
   ok 0
 >>> f04917f4 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -10570,6 +11418,14 @@
   rows 2
 >>> eb0aa80d s1 ROLLBACK
   ok 0
+>>> 5a926d88 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ab9c23ad s1 BEGIN
   ok 0
 >>> b6e4c71b s1 WITH w AS (SELECT id, g, i / 3 x FROM k) DELETE c FROM c JOIN w s ON c.v = s.x
@@ -10582,6 +11438,14 @@
   rows 2
 >>> e80aa354 s1 ROLLBACK
   ok 0
+>>> 5b926f1b s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 4d9a4949 s1 WITH w AS (SELECT DISTINCT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CH
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -10854,6 +11718,14 @@
   rows 5
 >>> ee0ceb5d s1 ROLLBACK
   ok 0
+>>> 58926a62 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1e99071f s1 BEGIN
   ok 0
 >>> 4a13575a s1 WITH w AS (SELECT DISTINCT id, g, i / 3 x FROM k) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -10866,6 +11738,14 @@
   rows 2
 >>> ed0ce9ca s1 ROLLBACK
   ok 0
+>>> 59926bf5 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 1b990266 s1 BEGIN
   ok 0
 >>> 5f3bddb5 s1 WITH w AS (SELECT DISTINCT id, g, i / 3 x FROM k) DELETE c FROM c JOIN w s ON c.v = s.x
@@ -10878,6 +11758,14 @@
   rows 2
 >>> e80ce1eb s1 ROLLBACK
   ok 0
+>>> c6955623 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> a44af477 s1 WITH w AS (SELECT id, g, i / 3 x FROM k LIMIT 9) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHA
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11149,6 +12037,14 @@
   rows 4
 >>> 548e6571 s1 ROLLBACK
   ok 0
+>>> c5955490 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 36db220b s1 BEGIN
   ok 0
 >>> 2a039c1c s1 WITH w AS (SELECT id, g, i / 3 x FROM k LIMIT 9) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -11161,6 +12057,14 @@
   rows 2
 >>> 538e63de s1 ROLLBACK
   ok 0
+>>> c8955949 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 37db239e s1 BEGIN
   ok 0
 >>> 64b5a633 s1 WITH w AS (SELECT id, g, i / 3 x FROM k LIMIT 9) DELETE c FROM c JOIN w s ON c.v = s.x
@@ -11173,6 +12077,14 @@
   rows 2
 >>> 528e624b s1 ROLLBACK
   ok 0
+>>> c79557b6 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 500c1ace s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM k z JOIN LATERAL (SELECT z.id, z.g, z
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11442,6 +12354,14 @@
   rows 5
 >>> 4c8e58d9 s1 ROLLBACK
   ok 0
+>>> ca955c6f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2edb1573 s1 BEGIN
   ok 0
 >>> 82560c97 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM k z JOIN LATERAL (SELECT z.id, z.g, z.i / 3 x) s)
@@ -11454,6 +12374,14 @@
   rows 2
 >>> 4b8e5746 s1 ROLLBACK
   ok 0
+>>> c9955adc s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3bdd6881 s1 BEGIN
   ok 0
 >>> b2825a68 s1 DELETE c FROM c JOIN k z JOIN LATERAL (SELECT z.id, z.g, z.i / 3 x) s ON c.v = s.x
@@ -11466,6 +12394,14 @@
   rows 2
 >>> 4e8c1d68 s1 ROLLBACK
   ok 0
+>>> cc955f95 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 50d9588d s1 SET SESSION optimizer_switch = 'derived_merge=off'
   ok 0
 >>> cf319a57 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k) s WHER
@@ -11541,6 +12477,14 @@
   rows 5
 >>> 508c208e s1 ROLLBACK
   ok 0
+>>> cb955e02 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 38dd63c8 s1 BEGIN
   ok 0
 >>> 29be7961 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k) s)
@@ -11553,6 +12497,14 @@
   rows 2
 >>> 518c2221 s1 ROLLBACK
   ok 0
+>>> ce9562bb s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 64260e53 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vm s WHERE s.x = 0.3333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11626,6 +12578,14 @@
   rows 5
 >>> 538c2547 s1 ROLLBACK
   ok 0
+>>> cd956128 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3ddd6ba7 s1 BEGIN
   ok 0
 >>> 45b61475 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vm s)
@@ -11638,6 +12598,14 @@
   rows 2
 >>> 548c26da s1 ROLLBACK
   ok 0
+>>> 548de6e8 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 025d4629 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT DISTINCT id, g, i / 3 x FROM 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11711,6 +12679,14 @@
   rows 5
 >>> 468c10d0 s1 ROLLBACK
   ok 0
+>>> 558de87b s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 32dd5a56 s1 BEGIN
   ok 0
 >>> 332915df s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT DISTINCT id, g, i / 3 x FROM k) s)
@@ -11723,6 +12699,14 @@
   rows 2
 >>> 478c1263 s1 ROLLBACK
   ok 0
+>>> 568dea0e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 7abd8e0e s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, i / 3 x FROM k 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11796,6 +12780,14 @@
   rows 5
 >>> bf938b10 s1 ROLLBACK
   ok 0
+>>> 578deba1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3fdfad64 s1 BEGIN
   ok 0
 >>> 728c6ae4 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id) s)
@@ -11808,6 +12800,14 @@
   rows 2
 >>> c2938fc9 s1 ROLLBACK
   ok 0
+>>> 588ded34 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ae7be282 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11881,6 +12881,14 @@
   rows 5
 >>> c49392ef s1 ROLLBACK
   ok 0
+>>> 598deec7 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3edfabd1 s1 BEGIN
   ok 0
 >>> 7512422c s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION ALL SELEC
@@ -11893,6 +12901,14 @@
   rows 2
 >>> c393915c s1 ROLLBACK
   ok 0
+>>> 5a8df05a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 86a68b77 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k LIMIT 9
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -11965,6 +12981,14 @@
   rows 4
 >>> c5939482 s1 ROLLBACK
   ok 0
+>>> 5b8df1ed s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 39dfa3f2 s1 BEGIN
   ok 0
 >>> b7e08be1 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k LIMIT 9) s)
@@ -11977,6 +13001,14 @@
   rows 2
 >>> c893993b s1 ROLLBACK
   ok 0
+>>> 4c8dda50 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> bf165265 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12050,6 +13082,14 @@
   rows 5
 >>> 5a90ad7a s1 ROLLBACK
   ok 0
+>>> 4d8ddbe3 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> a6e28e20 s1 BEGIN
   ok 0
 >>> f1491987 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -12062,6 +13102,14 @@
   rows 2
 >>> 5b90af0d s1 ROLLBACK
   ok 0
+>>> 5a902ef1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3ce76bc2 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k HAVING 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12135,6 +13183,14 @@
   rows 5
 >>> 5990abe7 s1 ROLLBACK
   ok 0
+>>> 59902d5e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> abe295ff s1 BEGIN
   ok 0
 >>> d73b4d80 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k HAVING x > 0) s)
@@ -12147,6 +13203,14 @@
   rows 2
 >>> 5690a72e s1 ROLLBACK
   ok 0
+>>> 58902bcb s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 248c115a s1 SET SESSION optimizer_switch = DEFAULT
   ok 0
 >>> 771a53a3 s1 SET SESSION optimizer_switch = 'derived_condition_pushdown=off'
@@ -12223,6 +13287,14 @@
   rows 4
 >>> 5490a408 s1 ROLLBACK
   ok 0
+>>> 57902a38 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ace29792 s1 BEGIN
   ok 0
 >>> 26be74a8 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k) s)
@@ -12235,6 +13307,14 @@
   rows 2
 >>> 5590a59b s1 ROLLBACK
   ok 0
+>>> 5e90353d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 65260fe6 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vm s WHERE s.x = 0.3333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12308,6 +13388,14 @@
   rows 5
 >>> 5390a275 s1 ROLLBACK
   ok 0
+>>> 5d9033aa s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ade4d7bc s1 BEGIN
   ok 0
 >>> 42b60fbc s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vm s)
@@ -12320,6 +13408,14 @@
   rows 2
 >>> cc981cb5 s1 ROLLBACK
   ok 0
+>>> 5c903217 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ff5d4170 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT DISTINCT id, g, i / 3 x FROM 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12392,6 +13488,14 @@
   rows 4
 >>> ca98198f s1 ROLLBACK
   ok 0
+>>> 5b903084 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> b0e4dc75 s1 BEGIN
   ok 0
 >>> 34291772 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT DISTINCT id, g, i / 3 x FROM k) s)
@@ -12404,6 +13508,14 @@
   rows 2
 >>> c99817fc s1 ROLLBACK
   ok 0
+>>> 52902259 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 79bd8c7b s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, i / 3 x FROM k 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12476,6 +13588,14 @@
   rows 4
 >>> c79814d6 s1 ROLLBACK
   ok 0
+>>> 519020c6 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> abe4d496 s1 BEGIN
   ok 0
 >>> 758c6f9d s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id) s)
@@ -12488,6 +13608,14 @@
   rows 2
 >>> c6981343 s1 ROLLBACK
   ok 0
+>>> d89c2e3e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ad7be0ef s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12560,6 +13688,14 @@
   rows 4
 >>> d498294d s1 ROLLBACK
   ok 0
+>>> d99c2fd1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> b6e4e5e7 s1 BEGIN
   ok 0
 >>> 781246e5 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION ALL SELEC
@@ -12572,6 +13708,14 @@
   rows 2
 >>> d39827ba s1 ROLLBACK
   ok 0
+>>> d69c2b18 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 87a68d0a s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k LIMIT 9
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12644,6 +13788,14 @@
   rows 4
 >>> c795d63f s1 ROLLBACK
   ok 0
+>>> d79c2cab s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> b1e71c9f s1 BEGIN
   ok 0
 >>> b4e08728 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k LIMIT 9) s)
@@ -12656,6 +13808,14 @@
   rows 2
 >>> c895d7d2 s1 ROLLBACK
   ok 0
+>>> dc9c348a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> bc164dac s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12728,6 +13888,14 @@
   rows 4
 >>> c295ce60 s1 ROLLBACK
   ok 0
+>>> dd9c361d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> aee717e6 s1 BEGIN
   ok 0
 >>> f2491b1a s1 WITH w AS (SELECT id, g, i / 3 x FROM k) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -12740,6 +13908,14 @@
   rows 2
 >>> c395cff3 s1 ROLLBACK
   ok 0
+>>> da9c3164 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3be76a2f s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k HAVING 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12812,6 +13988,14 @@
   rows 4
 >>> c595d319 s1 ROLLBACK
   ok 0
+>>> db9c32f7 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> bbe72c5d s1 BEGIN
   ok 0
 >>> da3b5239 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k HAVING x > 0) s)
@@ -12824,6 +14008,14 @@
   rows 2
 >>> ce95e144 s1 ROLLBACK
   ok 0
+>>> d09c21a6 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 258c12ed s1 SET SESSION optimizer_switch = DEFAULT
   ok 0
 >>> 1ee452d5 s1 SET SESSION optimizer_switch = 'semijoin=off'
@@ -12862,7 +14054,7 @@
 >>> 000eb266 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT s.x FROM (SELE
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> aca2275c s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM (SELECT
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -12901,6 +14093,14 @@
   rows 5
 >>> 589d7647 s1 ROLLBACK
   ok 0
+>>> d19c2339 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3aea32e1 s1 BEGIN
   ok 0
 >>> 27be763b s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k) s)
@@ -12913,6 +14113,14 @@
   rows 2
 >>> 579d74b4 s1 ROLLBACK
   ok 0
+>>> 5e9f3fc7 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 66261179 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vm s WHERE s.x = 0.3333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -12947,7 +14155,7 @@
 >>> cea8095a s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT s.x FROM vm s)
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> b418bb18 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE EXISTS (SELECT 1 FROM vm s WH
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -12986,6 +14194,14 @@
   rows 5
 >>> 599d77da s1 ROLLBACK
   ok 0
+>>> 5d9f3e34 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3dea379a s1 BEGIN
   ok 0
 >>> 43b6114f s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vm s)
@@ -12993,11 +14209,19 @@
 >>> d80df951 s1 SELECT id FROM c ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
   = id
-  1
-  4
+  2
+  5
   rows 2
 >>> 549d6ffb s1 ROLLBACK
   ok 0
+>>> 609f42ed s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 005d4303 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT DISTINCT id, g, i / 3 x FROM 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13071,6 +14295,14 @@
   rows 5
 >>> 569d7321 s1 ROLLBACK
   ok 0
+>>> 5f9f415a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3cea3607 s1 BEGIN
   ok 0
 >>> 35291905 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT DISTINCT id, g, i / 3 x FROM k) s)
@@ -13083,6 +14315,14 @@
   rows 2
 >>> 559d718e s1 ROLLBACK
   ok 0
+>>> 5a9f397b s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 78bd8ae8 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, i / 3 x FROM k 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13156,6 +14396,14 @@
   rows 5
 >>> 4f9d681c s1 ROLLBACK
   ok 0
+>>> 599f37e8 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3fec7957 s1 BEGIN
   ok 0
 >>> 748c6e0a s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id) s)
@@ -13168,6 +14416,14 @@
   rows 2
 >>> d29a64be s1 ROLLBACK
   ok 0
+>>> 5c9f3ca1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ac7bdf5c s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13241,6 +14497,14 @@
   rows 5
 >>> d09a6198 s1 ROLLBACK
   ok 0
+>>> 5b9f3b0e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 40ec7aea s1 BEGIN
   ok 0
 >>> 77124552 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION ALL SELEC
@@ -13253,6 +14517,14 @@
   rows 2
 >>> d19a632b s1 ROLLBACK
   ok 0
+>>> 569f332f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 88a68e9d s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k LIMIT 9
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13325,6 +14597,14 @@
   rows 4
 >>> d79a6c9d s1 ROLLBACK
   ok 0
+>>> 559f319c s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3dec7631 s1 BEGIN
   ok 0
 >>> b5e088bb s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k LIMIT 9) s)
@@ -13337,6 +14617,14 @@
   rows 2
 >>> d49a67e4 s1 ROLLBACK
   ok 0
+>>> cc979e2c s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> bd164f3f s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13371,7 +14659,7 @@
 >>> 9271f6a6 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> ae141e5c s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
@@ -13410,6 +14698,14 @@
   rows 5
 >>> ca9a5826 s1 ROLLBACK
   ok 0
+>>> cd979fbf s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 36ec6b2c s1 BEGIN
   ok 0
 >>> f3491cad s1 WITH w AS (SELECT id, g, i / 3 x FROM k) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -13422,6 +14718,14 @@
   rows 2
 >>> cb9a59b9 s1 ROLLBACK
   ok 0
+>>> ce97a152 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3ae7689c s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k HAVING 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13495,6 +14799,14 @@
   rows 5
 >>> 437ac2f6 s1 ROLLBACK
   ok 0
+>>> cf97a2e5 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 27c782b6 s1 BEGIN
   ok 0
 >>> d93b50a6 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k HAVING x > 0) s)
@@ -13507,6 +14819,14 @@
   rows 2
 >>> 427ac163 s1 ROLLBACK
   ok 0
+>>> c89797e0 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 228c0e34 s1 SET SESSION optimizer_switch = DEFAULT
   ok 0
 >>> 402e687e s1 SET SESSION optimizer_switch = 'materialization=off'
@@ -13584,6 +14904,14 @@
   rows 5
 >>> 487acad5 s1 ROLLBACK
   ok 0
+>>> c9979973 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2ac7876f s1 BEGIN
   ok 0
 >>> 2cbe7e1a s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k) s)
@@ -13596,6 +14924,14 @@
   rows 2
 >>> 477ac942 s1 ROLLBACK
   ok 0
+>>> ca979b06 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 6726130c s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM vm s WHERE s.x = 0.3333
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13669,6 +15005,14 @@
   rows 5
 >>> 457ac61c s1 ROLLBACK
   ok 0
+>>> cb979c99 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2dc78c28 s1 BEGIN
   ok 0
 >>> 40b60c96 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM vm s)
@@ -13681,6 +15025,14 @@
   rows 2
 >>> 4c7ad121 s1 ROLLBACK
   ok 0
+>>> d497aac4 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 055d4ae2 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT DISTINCT id, g, i / 3 x FROM 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13754,6 +15106,14 @@
   rows 5
 >>> be77b300 s1 ROLLBACK
   ok 0
+>>> d597ac57 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2ac9c606 s1 BEGIN
   ok 0
 >>> 2e290e00 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT DISTINCT id, g, i / 3 x FROM k) s)
@@ -13766,6 +15126,14 @@
   rows 2
 >>> bf77b493 s1 ROLLBACK
   ok 0
+>>> d299e635 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 7fbd95ed s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, MIN(g) g, i / 3 x FROM k 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13839,6 +15207,14 @@
   rows 5
 >>> c177b7b9 s1 ROLLBACK
   ok 0
+>>> d199e4a2 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2fc9cde5 s1 BEGIN
   ok 0
 >>> 6f8c662b s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, MIN(g) g, i / 3 x FROM k GROUP BY id) s)
@@ -13851,6 +15227,14 @@
   rows 2
 >>> c277b94c s1 ROLLBACK
   ok 0
+>>> d099e30f s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ab7bddc9 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k WHERE i
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -13924,6 +15308,14 @@
   rows 5
 >>> c477bc72 s1 ROLLBACK
   ok 0
+>>> cf99e17c s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2cc9c92c s1 BEGIN
   ok 0
 >>> 72123d73 s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k WHERE id < 3 UNION ALL SELEC
@@ -13936,6 +15328,14 @@
   rows 2
 >>> c577be05 s1 ROLLBACK
   ok 0
+>>> ce99dfe9 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 81a68398 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k LIMIT 9
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -14008,6 +15408,14 @@
   rows 4
 >>> c777c12b s1 ROLLBACK
   ok 0
+>>> cd99de56 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ae29a2c5 s1 BEGIN
   ok 0
 >>> bae0909a s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k LIMIT 9) s)
@@ -14020,6 +15428,14 @@
   rows 2
 >>> b325993c s1 ROLLBACK
   ok 0
+>>> cc99dcc3 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ba164a86 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) F
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -14093,6 +15509,14 @@
   rows 5
 >>> b5259c62 s1 ROLLBACK
   ok 0
+>>> cb99db30 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> ab299e0c s1 BEGIN
   ok 0
 >>> ec4911a8 s1 WITH w AS (SELECT id, g, i / 3 x FROM k) DELETE FROM c WHERE v IN (SELECT s.x FROM w s)
@@ -14105,6 +15529,14 @@
   rows 2
 >>> b6259df5 s1 ROLLBACK
   ok 0
+>>> da99f2cd s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 39e76709 s1 SELECT CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) FROM (SELECT id, g, i / 3 x FROM k HAVING 
 # CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(s.id ORDER BY s.id) AS CHAR(99))
@@ -14178,6 +15610,14 @@
   rows 5
 >>> b0259483 s1 ROLLBACK
   ok 0
+>>> d999f13a s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> a8299953 s1 BEGIN
   ok 0
 >>> dc3b555f s1 DELETE FROM c WHERE v IN (SELECT s.x FROM (SELECT id, g, i / 3 x FROM k HAVING x > 0) s)
@@ -14190,6 +15630,14 @@
   rows 2
 >>> b1259616 s1 ROLLBACK
   ok 0
+>>> 507ed612 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 238c0fc7 s1 SET SESSION optimizer_switch = DEFAULT
   ok 0
 >>> bb29ee74 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT i / 3 FROM k)
@@ -14215,7 +15663,7 @@
 >>> eab9251e s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v IN (SELECT i / 3 FROM k) 
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255
   = CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99))
-  2,3,5
+  1,3,4
   rows 1
 >>> 92806d92 s1 SELECT CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) FROM c WHERE c.v = ANY (SELECT i / 3 FROM 
 # CAST(GROUP_CONCAT(c.id ORDER BY c.id) AS CHAR(99)) var_string(396,31) charset 255

@@ -91,6 +91,14 @@
   ok 1
 >>> dd529370 s1 ROLLBACK
   ok 0
+>>> 8b8d6898 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 379f175e s1 BEGIN
   ok 0
 >>> 8b3b71ed s1 UPDATE blue LEFT JOIN p o ON blue.v = o.k SET blue.z = 1
@@ -109,24 +117,56 @@
   ok 1
 >>> e0529829 s1 ROLLBACK
   ok 0
+>>> 8c8d6a2b s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 3c9f1f3d s1 BEGIN
   ok 0
 >>> 814d4d0d s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = blue.v)
   ok 1
 >>> e15299bc s1 ROLLBACK
   ok 0
+>>> 8d8d6bbe s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 3b9f1daa s1 BEGIN
   ok 0
 >>> e204f2c8 s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM p)
   ok 1
 >>> e2529b4f s1 ROLLBACK
   ok 0
+>>> 8e8d6d51 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> 1a988907 s1 DELETE FROM blue WHERE v IN (SELECT k FROM p)
   ok 1
 >>> e3529ce2 s1 ROLLBACK
   ok 0
+>>> 8f8d6ee4 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 399f1a84 s1 BEGIN
   ok 0
 >>> 2eac0566 s1 UPDATE blue SET z = (SELECT x FROM p o WHERE o.k = blue.v)
@@ -139,6 +179,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> e552a008 s1 ROLLBACK
   ok 0
+>>> 908d7077 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 2f9f0ac6 s1 BEGIN
   ok 0
 >>> 59a0b0e5 s1 UPDATE blue LEFT JOIN p0 o ON blue.v = o.k SET blue.z = 1
@@ -157,24 +205,56 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 2e00ddb6 s1 ROLLBACK
   ok 0
+>>> 918d720a s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> fb71df04 s1 BEGIN
   ok 0
 >>> 11570d83 s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = blue.v)
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
+>>> 928d739d s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> 501e5c5e s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM p0)
   ok 0
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> 838d5c00 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> f971dbde s1 BEGIN
   ok 0
 >>> 9e6fb8ef s1 DELETE FROM blue WHERE v IN (SELECT k FROM p0)
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 3300e595 s1 ROLLBACK
   ok 0
+>>> 848d5d93 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> fa71dd71 s1 BEGIN
   ok 0
 >>> 53ce9862 s1 UPDATE blue SET z = (SELECT x FROM p0 o WHERE o.k = blue.v)
@@ -187,6 +267,14 @@
   ok 1
 >>> 3100e26f s1 ROLLBACK
   ok 0
+>>> 79158e2a s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> f871da4b s1 BEGIN
   ok 0
 >>> cda54e2f s1 UPDATE x99 LEFT JOIN p o ON x99.v = o.k SET x99.z = 1
@@ -205,24 +293,56 @@
   ok 1
 >>> 3600ea4e s1 ROLLBACK
   ok 0
+>>> 7a158fbd s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> f76f9a21 s1 BEGIN
   ok 0
 >>> 9cb220df s1 DELETE FROM x99 WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = x99.v)
   ok 1
 >>> 35032752 s1 ROLLBACK
   ok 0
+>>> 77158b04 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> f66f988e s1 BEGIN
   ok 0
 >>> aeb22f54 s1 DELETE FROM x99 WHERE v NOT IN (SELECT k FROM p)
   ok 1
 >>> 360328e5 s1 ROLLBACK
   ok 0
+>>> 78158c97 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> f56f96fb s1 BEGIN
   ok 0
 >>> c484fefb s1 DELETE FROM x99 WHERE v IN (SELECT k FROM p)
   ok 1
 >>> 3303242c s1 ROLLBACK
   ok 0
+>>> 751587de s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> f46f9568 s1 BEGIN
   ok 0
 >>> 57c323ae s1 UPDATE x99 SET z = (SELECT x FROM p o WHERE o.k = x99.v)
@@ -235,6 +355,14 @@
   ok 1
 >>> 31032106 s1 ROLLBACK
   ok 0
+>>> 76158971 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> fa6f9eda s1 BEGIN
   ok 0
 >>> 77d284df s1 UPDATE x99 LEFT JOIN p0 o ON x99.v = o.k SET x99.z = 1
@@ -253,24 +381,56 @@
   ok 1
 >>> 30031f73 s1 ROLLBACK
   ok 0
+>>> 731584b8 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> ef6f8d89 s1 BEGIN
   ok 0
 >>> 1a8e23ad s1 DELETE FROM x99 WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = x99.v)
   ok 1
 >>> 3d0333ea s1 ROLLBACK
   ok 0
+>>> 7415864b s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> ee6f8bf6 s1 BEGIN
   ok 0
 >>> e81e0b12 s1 DELETE FROM x99 WHERE v NOT IN (SELECT k FROM p0)
   ok 1
 >>> 3e03357d s1 ROLLBACK
   ok 0
+>>> 71158192 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> 716c8898 s1 BEGIN
   ok 0
 >>> e341ce9b s1 DELETE FROM x99 WHERE v IN (SELECT k FROM p0)
   ok 1
 >>> 3b056f5b s1 ROLLBACK
   ok 0
+>>> 72158325 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> 726c8a2b s1 BEGIN
   ok 0
 >>> 3179fa82 s1 UPDATE x99 SET z = (SELECT x FROM p0 o WHERE o.k = x99.v)
@@ -283,6 +443,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 3d057281 s1 ROLLBACK
   ok 0
+>>> eb2f88d2 s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 746c8d51 s1 BEGIN
   ok 0
 >>> 52b1ba23 s1 UPDATE x2 LEFT JOIN p o ON x2.v = o.k SET x2.z = 1
@@ -301,24 +469,56 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 3e057414 s1 ROLLBACK
   ok 0
+>>> ec2f8a65 s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 776c920a s1 BEGIN
   ok 0
 >>> 753eba55 s1 DELETE FROM x2 WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = x2.v)
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 410578cd s1 ROLLBACK
   ok 0
+>>> e92f85ac s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 786c939d s1 BEGIN
   ok 0
 >>> 5b51542e s1 DELETE FROM x2 WHERE v NOT IN (SELECT k FROM p)
   ok 0
 >>> 4005773a s1 ROLLBACK
   ok 0
+>>> ea2f873f s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 696c7c00 s1 BEGIN
   ok 0
 >>> dcd88a55 s1 DELETE FROM x2 WHERE v IN (SELECT k FROM p)
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 330562c3 s1 ROLLBACK
   ok 0
+>>> e72f8286 s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 6a6c7d93 s1 BEGIN
   ok 0
 >>> 9b553ad2 s1 UPDATE x2 SET z = (SELECT x FROM p o WHERE o.k = x2.v)
@@ -331,6 +531,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 4107b764 s1 ROLLBACK
   ok 0
+>>> e82f8419 s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 7a7ddfe4 s1 BEGIN
   ok 0
 >>> a546e6d7 s1 UPDATE x2 LEFT JOIN p0 o ON x2.v = o.k SET x2.z = 1
@@ -349,24 +557,56 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 4407bc1d s1 ROLLBACK
   ok 0
+>>> e52f7f60 s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 777ddb2b s1 BEGIN
   ok 0
 >>> e1e7e20f s1 DELETE FROM x2 WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = x2.v)
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 3d07b118 s1 ROLLBACK
   ok 0
+>>> e62f80f3 s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 767dd998 s1 BEGIN
   ok 0
 >>> b5689920 s1 DELETE FROM x2 WHERE v NOT IN (SELECT k FROM p0)
   ok 0
 >>> 3e07b2ab s1 ROLLBACK
   ok 0
+>>> f32f956a s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 797dde51 s1 BEGIN
   ok 0
 >>> 3b5f3869 s1 DELETE FROM x2 WHERE v IN (SELECT k FROM p0)
   error 1292 22007 Truncated incorrect DOUBLE value: '2x'
 >>> 3f07b43e s1 ROLLBACK
   ok 0
+>>> f42f96fd s1 ANALYZE TABLE x2
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x2 | analyze | status | OK
+  rows 1
 >>> 787ddcbe s1 BEGIN
   ok 0
 >>> 4c906b32 s1 UPDATE x2 SET z = (SELECT x FROM p0 o WHERE o.k = x2.v)
@@ -379,6 +619,14 @@
   ok 1
 >>> 3907aacc s1 ROLLBACK
   ok 0
+>>> 8102773e s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 727dd34c s1 BEGIN
   ok 0
 >>> 149bbd8b s1 UPDATE emp LEFT JOIN p o ON emp.v = o.k SET emp.z = 1
@@ -397,24 +645,56 @@
   ok 1
 >>> c60ac75a s1 ROLLBACK
   ok 0
+>>> 820278d1 s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 737b9648 s1 BEGIN
   ok 0
 >>> 23d713af s1 DELETE FROM emp WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = emp.v)
   ok 1
 >>> c50ac5c7 s1 ROLLBACK
   ok 0
+>>> 7f027418 s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 747b97db s1 BEGIN
   ok 0
 >>> 05848318 s1 DELETE FROM emp WHERE v NOT IN (SELECT k FROM p)
   ok 1
 >>> c40ac434 s1 ROLLBACK
   ok 0
+>>> 800275ab s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 797b9fba s1 BEGIN
   ok 0
 >>> 667619b7 s1 DELETE FROM emp WHERE v IN (SELECT k FROM p)
   ok 1
 >>> c30ac2a1 s1 ROLLBACK
   ok 0
+>>> 85027d8a s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 7a7ba14d s1 BEGIN
   ok 0
 >>> f6f73f66 s1 UPDATE emp SET z = (SELECT x FROM p o WHERE o.k = emp.v)
@@ -427,6 +707,14 @@
   ok 0
 >>> c10abf7b s1 ROLLBACK
   ok 0
+>>> 86027f1d s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 787b9e27 s1 BEGIN
   ok 0
 >>> ee7322e3 s1 UPDATE emp LEFT JOIN p0 o ON emp.v = o.k SET emp.z = 1
@@ -445,24 +733,56 @@
   ok 0
 >>> be0abac2 s1 ROLLBACK
   ok 0
+>>> 83027a64 s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 6f795165 s1 BEGIN
   ok 0
 >>> 80ade495 s1 DELETE FROM emp WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = emp.v)
   ok 2
 >>> ad0cde96 s1 ROLLBACK
   ok 0
+>>> 84027bf7 s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 6e794fd2 s1 BEGIN
   ok 0
 >>> 1cb5c2ee s1 DELETE FROM emp WHERE v NOT IN (SELECT k FROM p0)
   ok 0
 >>> ae0ce029 s1 ROLLBACK
   ok 0
+>>> 79026aa6 s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 6d794e3f s1 BEGIN
   ok 0
 >>> ddf3195f s1 DELETE FROM emp WHERE v IN (SELECT k FROM p0)
   ok 2
 >>> ab0cdb70 s1 ROLLBACK
   ok 0
+>>> 7a026c39 s1 ANALYZE TABLE emp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.emp | analyze | status | OK
+  rows 1
 >>> 6c794cac s1 BEGIN
   ok 0
 >>> faca3142 s1 UPDATE emp SET z = (SELECT x FROM p0 o WHERE o.k = emp.v)
@@ -475,6 +795,14 @@
   ok 1
 >>> b10ce4e2 s1 ROLLBACK
   ok 0
+>>> e028a27c s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 6a794986 s1 BEGIN
   ok 0
 >>> 2fc5ca19 s1 UPDATE frac LEFT JOIN p o ON frac.v = o.k SET frac.z = 1
@@ -493,24 +821,56 @@
   ok 1
 >>> b00ce34f s1 ROLLBACK
   ok 0
+>>> e128a40f s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 77795dfd s1 BEGIN
   ok 0
 >>> b3c9f7a5 s1 DELETE FROM frac WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = frac.v)
   ok 1
 >>> b50ceb2e s1 ROLLBACK
   ok 0
+>>> e228a5a2 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 76795c6a s1 BEGIN
   ok 0
 >>> e165a364 s1 DELETE FROM frac WHERE v NOT IN (SELECT k FROM p)
   ok 1
 >>> b60cecc1 s1 ROLLBACK
   ok 0
+>>> e328a735 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 6977095c s1 BEGIN
   ok 0
 >>> 53efba6b s1 DELETE FROM frac WHERE v IN (SELECT k FROM p)
   ok 1
 >>> b30f269f s1 ROLLBACK
   ok 0
+>>> dc289c30 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 6a770aef s1 BEGIN
   ok 0
 >>> d85289ce s1 UPDATE frac SET z = (SELECT x FROM p o WHERE o.k = frac.v)
@@ -523,6 +883,14 @@
   ok 1
 >>> b50f29c5 s1 ROLLBACK
   ok 0
+>>> dd289dc3 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 6c770e15 s1 BEGIN
   ok 0
 >>> 0cfab949 s1 UPDATE frac LEFT JOIN p0 o ON frac.v = o.k SET frac.z = 1
@@ -541,24 +909,56 @@
   ok 1
 >>> ae0f1ec0 s1 ROLLBACK
   ok 0
+>>> de289f56 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 67770636 s1 BEGIN
   ok 0
 >>> e0d001e3 s1 DELETE FROM frac WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = frac.v)
   ok 1
 >>> b10f2379 s1 ROLLBACK
   ok 0
+>>> df28a0e9 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 687707c9 s1 BEGIN
   ok 0
 >>> 1d11cba2 s1 DELETE FROM frac WHERE v NOT IN (SELECT k FROM p0)
   ok 1
 >>> b00f21e6 s1 ROLLBACK
   ok 0
+>>> e828af14 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 717715f4 s1 BEGIN
   ok 0
 >>> f44bb1cb s1 DELETE FROM frac WHERE v IN (SELECT k FROM p0)
   ok 1
 >>> bb0f3337 s1 ROLLBACK
   ok 0
+>>> e928b0a7 s1 ANALYZE TABLE frac
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.frac | analyze | status | OK
+  rows 1
 >>> 72771787 s1 BEGIN
   ok 0
 >>> df48a342 s1 UPDATE frac SET z = (SELECT x FROM p0 o WHERE o.k = frac.v)
@@ -571,6 +971,14 @@
   ok 1
 >>> 39123828 s1 ROLLBACK
   ok 0
+>>> 413aadaf s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> f26087b8 s1 BEGIN
   ok 0
 >>> 057316a8 s1 UPDATE nul LEFT JOIN p o ON nul.v = o.k SET nul.z = 1
@@ -589,24 +997,56 @@
   ok 1
 >>> 3c123ce1 s1 ROLLBACK
   ok 0
+>>> 403aac1c s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> f7608f97 s1 BEGIN
   ok 0
 >>> a307e15b s1 DELETE FROM nul WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = nul.v)
   ok 1
 >>> 3d123e74 s1 ROLLBACK
   ok 0
+>>> 433ab0d5 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> f6608e04 s1 BEGIN
   ok 0
 >>> 77a4761f s1 DELETE FROM nul WHERE v NOT IN (SELECT k FROM p)
   ok 0
 >>> 3e124007 s1 ROLLBACK
   ok 0
+>>> 423aaf42 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> f96092bd s1 BEGIN
   ok 0
 >>> 5cfb43a4 s1 DELETE FROM nul WHERE v IN (SELECT k FROM p)
   ok 1
 >>> 3f12419a s1 ROLLBACK
   ok 0
+>>> 3d3aa763 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> f860912a s1 BEGIN
   ok 0
 >>> 689b1a1c s1 UPDATE nul SET z = (SELECT x FROM p o WHERE o.k = nul.v)
@@ -619,6 +1059,14 @@
   ok 1
 >>> 31122b90 s1 ROLLBACK
   ok 0
+>>> 3c3aa5d0 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> ea607b20 s1 BEGIN
   ok 0
 >>> 7e718582 s1 UPDATE nul LEFT JOIN p0 o ON nul.v = o.k SET nul.z = 1
@@ -637,24 +1085,56 @@
   ok 1
 >>> 3e147e9e s1 ROLLBACK
   ok 0
+>>> 3f3aaa89 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> eb5e3e1c s1 BEGIN
   ok 0
 >>> 6d064db3 s1 DELETE FROM nul WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = nul.v)
   ok 1
 >>> 3d147d0b s1 ROLLBACK
   ok 0
+>>> 3e3aa8f6 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> ec5e3faf s1 BEGIN
   ok 0
 >>> a092ba77 s1 DELETE FROM nul WHERE v NOT IN (SELECT k FROM p0)
   ok 0
 >>> 3c147b78 s1 ROLLBACK
   ok 0
+>>> 493aba47 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> e95e3af6 s1 BEGIN
   ok 0
 >>> e99d1062 s1 DELETE FROM nul WHERE v IN (SELECT k FROM p0)
   ok 1
 >>> 4314867d s1 ROLLBACK
   ok 0
+>>> 483ab8b4 s1 ANALYZE TABLE nul
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.nul | analyze | status | OK
+  rows 1
 >>> ea5e3c89 s1 BEGIN
   ok 0
 >>> 6cce21e6 s1 UPDATE nul SET z = (SELECT x FROM p0 o WHERE o.k = nul.v)
@@ -667,6 +1147,14 @@
   ok 0
 >>> 41148357 s1 ROLLBACK
   ok 0
+>>> fc851947 s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> e85e3963 s1 BEGIN
   ok 0
 >>> d7fec42a s1 UPDATE sp LEFT JOIN p o ON sp.v = o.k SET sp.z = 1
@@ -685,24 +1173,56 @@
   ok 0
 >>> 36147206 s1 ROLLBACK
   ok 0
+>>> fb8517b4 s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 1446eeee s1 BEGIN
   ok 0
 >>> a4df6cbf s1 DELETE FROM sp WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = sp.v)
   ok 2
 >>> 775fcb7b s1 ROLLBACK
   ok 0
+>>> fe851c6d s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 1546f081 s1 BEGIN
   ok 0
 >>> a929df1d s1 DELETE FROM sp WHERE v NOT IN (SELECT k FROM p)
   ok 0
 >>> 765fc9e8 s1 ROLLBACK
   ok 0
+>>> fd851ada s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 1246ebc8 s1 BEGIN
   ok 0
 >>> e5c74112 s1 DELETE FROM sp WHERE v IN (SELECT k FROM p)
   ok 2
 >>> 795fcea1 s1 ROLLBACK
   ok 0
+>>> f88512fb s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 1346ed5b s1 BEGIN
   ok 0
 >>> b87e9736 s1 UPDATE sp SET z = (SELECT x FROM p o WHERE o.k = sp.v)
@@ -715,6 +1235,14 @@
   ok 0
 >>> 7b5fd1c7 s1 ROLLBACK
   ok 0
+>>> f7851168 s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 1946f6cd s1 BEGIN
   ok 0
 >>> a06d0b38 s1 UPDATE sp LEFT JOIN p0 o ON sp.v = o.k SET sp.z = 1
@@ -733,24 +1261,56 @@
   ok 0
 >>> 7c5fd35a s1 ROLLBACK
   ok 0
+>>> fa851621 s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 0c46e256 s1 BEGIN
   ok 0
 >>> bec6c5ab s1 DELETE FROM sp WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = sp.v)
   ok 2
 >>> 6f5fbee3 s1 ROLLBACK
   ok 0
+>>> f985148e s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 0d46e3e9 s1 BEGIN
   ok 0
 >>> 7c0fb8c1 s1 DELETE FROM sp WHERE v NOT IN (SELECT k FROM p0)
   ok 0
 >>> 6e5fbd50 s1 ROLLBACK
   ok 0
+>>> f4850caf s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 1a4936f7 s1 BEGIN
   ok 0
 >>> f217103c s1 DELETE FROM sp WHERE v IN (SELECT k FROM p0)
   ok 2
 >>> f15cb9f2 s1 ROLLBACK
   ok 0
+>>> f3850b1c s1 ANALYZE TABLE sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.sp | analyze | status | OK
+  rows 1
 >>> 19493564 s1 BEGIN
   ok 0
 >>> abd17970 s1 UPDATE sp SET z = (SELECT x FROM p0 o WHERE o.k = sp.v)
@@ -763,6 +1323,14 @@
   ok 2
 >>> ef5cb6cc s1 ROLLBACK
   ok 0
+>>> 5d9e0881 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 1b49388a s1 BEGIN
   ok 0
 >>> 858f6f88 s1 UPDATE blue LEFT JOIN pe o ON blue.v = o.k SET blue.z = 1
@@ -781,24 +1349,56 @@
   ok 2
 >>> ee5cb539 s1 ROLLBACK
   ok 0
+>>> 5c9e06ee s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 184933d1 s1 BEGIN
   ok 0
 >>> 0482c0cc s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM pe o WHERE o.k = blue.v)
   ok 0
 >>> eb5cb080 s1 ROLLBACK
   ok 0
+>>> 5b9e055b s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 1749323e s1 BEGIN
   ok 0
 >>> 77b2b6c7 s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM pe)
   ok 2
 >>> ec5cb213 s1 ROLLBACK
   ok 0
+>>> 5a9e03c8 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 12492a5f s1 BEGIN
   ok 0
 >>> 4e29e5c6 s1 DELETE FROM blue WHERE v IN (SELECT k FROM pe)
   ok 0
 >>> f95cc68a s1 ROLLBACK
   ok 0
+>>> 619e0ecd s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 114928cc s1 BEGIN
   ok 0
 >>> 4ab92b09 s1 UPDATE blue SET z = (SELECT x FROM pe o WHERE o.k = blue.v)
@@ -811,6 +1411,14 @@
   ok 1
 >>> eb5a71e9 s1 ROLLBACK
   ok 0
+>>> 609e0d3a s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 0942606f s1 BEGIN
   ok 0
 >>> 51597e34 s1 UPDATE blue LEFT JOIN q o ON blue.v = o.k SET blue.z = 1
@@ -829,24 +1437,56 @@
   ok 1
 >>> e85a6d30 s1 ROLLBACK
   ok 0
+>>> 5f9e0ba7 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 04425890 s1 BEGIN
   ok 0
 >>> 5137931a s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM q o WHERE o.k = blue.v)
   ok 1
 >>> ef5a7835 s1 ROLLBACK
   ok 0
+>>> 5e9e0a14 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 05425a23 s1 BEGIN
   ok 0
 >>> 7a49507d s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM q)
   ok 1
 >>> ee5a76a2 s1 ROLLBACK
   ok 0
+>>> 559dfbe9 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 06425bb6 s1 BEGIN
   ok 0
 >>> 6d95fbc2 s1 DELETE FROM blue WHERE v IN (SELECT k FROM q)
   ok 1
 >>> ed5a750f s1 ROLLBACK
   ok 0
+>>> 549dfa56 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 07425d49 s1 BEGIN
   ok 0
 >>> a010dd69 s1 UPDATE blue SET z = (SELECT x FROM q o WHERE o.k = blue.v)
@@ -859,6 +1499,14 @@
   ok 1
 >>> f35a7e81 s1 ROLLBACK
   ok 0
+>>> 63a0508a s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 11426d07 s1 BEGIN
   ok 0
 >>> ac7063c0 s1 UPDATE blue LEFT JOIN u o ON blue.v = o.k SET blue.z = 1
@@ -877,24 +1525,56 @@
   ok 1
 >>> e6582b73 s1 ROLLBACK
   ok 0
+>>> 64a0521d s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 0c44a3bf s1 BEGIN
   ok 0
 >>> 0c84a30e s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM u o WHERE o.k = blue.v)
   ok 1
 >>> e7582d06 s1 ROLLBACK
   ok 0
+>>> 61a04d64 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 0b44a22c s1 BEGIN
   ok 0
 >>> 5b991961 s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM u)
   ok 1
 >>> e8582e99 s1 ROLLBACK
   ok 0
+>>> 62a04ef7 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 0a44a099 s1 BEGIN
   ok 0
 >>> db4fcf6e s1 DELETE FROM blue WHERE v IN (SELECT k FROM u)
   ok 1
 >>> e958302c s1 ROLLBACK
   ok 0
+>>> 5fa04a3e s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 09449f06 s1 BEGIN
   ok 0
 >>> f4f46165 s1 UPDATE blue SET z = (SELECT x FROM u o WHERE o.k = blue.v)
@@ -907,6 +1587,14 @@
   ok 1
 >>> eb583352 s1 ROLLBACK
   ok 0
+>>> 60a04bd1 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 07449be0 s1 BEGIN
   ok 0
 >>> 784c20ff s1 UPDATE blue LEFT JOIN f o ON blue.v = o.k SET blue.z = 1
@@ -925,24 +1613,56 @@
   ok 1
 >>> ee58380b s1 ROLLBACK
   ok 0
+>>> 5da04718 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 9c3d37aa s1 BEGIN
   ok 0
 >>> 45854807 s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM f o WHERE o.k = blue.v)
   ok 1
 >>> ef6982bf s1 ROLLBACK
   ok 0
+>>> 5ea048ab s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 9d3d393d s1 BEGIN
   ok 0
 >>> 7946b75a s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM f)
   ok 1
 >>> ee69812c s1 ROLLBACK
   ok 0
+>>> 5ba043f2 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 9a3d3484 s1 BEGIN
   ok 0
 >>> 0b6e9985 s1 DELETE FROM blue WHERE v IN (SELECT k FROM f)
   ok 1
 >>> f16985e5 s1 ROLLBACK
   ok 0
+>>> 5ca04585 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 9b3d3617 s1 BEGIN
   ok 0
 >>> e5c27310 s1 UPDATE blue SET z = (SELECT x FROM f o WHERE o.k = blue.v)
@@ -955,6 +1675,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> eb697c73 s1 ROLLBACK
   ok 0
+>>> c9a32fb3 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 993d32f1 s1 BEGIN
   ok 0
 >>> 919ff06e s1 UPDATE blue LEFT JOIN w o ON blue.v = o.k SET blue.z = 1
@@ -973,24 +1701,56 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> ec697e06 s1 ROLLBACK
   ok 0
+>>> c8a32e20 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 943d2b12 s1 BEGIN
   ok 0
 >>> 2155315c s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM w o WHERE o.k = blue.v)
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> f7698f57 s1 ROLLBACK
   ok 0
+>>> cba332d9 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 953d2ca5 s1 BEGIN
   ok 0
 >>> 6f6062ef s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM w)
   ok 1
 >>> f6698dc4 s1 ROLLBACK
   ok 0
+>>> caa33146 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 823f4d53 s1 BEGIN
   ok 0
 >>> 32f17980 s1 DELETE FROM blue WHERE v IN (SELECT k FROM w)
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> e9673ab6 s1 ROLLBACK
   ok 0
+>>> cda335ff s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 813f4bc0 s1 BEGIN
   ok 0
 >>> f60834db s1 UPDATE blue SET z = (SELECT x FROM w o WHERE o.k = blue.v)
@@ -1003,6 +1763,14 @@
   error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
 >>> e7673790 s1 ROLLBACK
   ok 0
+>>> cca3346c s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 833f4ee6 s1 BEGIN
   ok 0
 >>> 8b29bad9 s1 UPDATE blue LEFT JOIN d o ON blue.v = o.k SET blue.z = 1
@@ -1021,24 +1789,56 @@
   error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
 >>> ee674295 s1 ROLLBACK
   ok 0
+>>> cfa33925 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 883f56c5 s1 BEGIN
   ok 0
 >>> 5bd15281 s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM d o WHERE o.k = blue.v)
   error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
 >>> eb673ddc s1 ROLLBACK
   ok 0
+>>> cea33792 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 873f5532 s1 BEGIN
   ok 0
 >>> d0e8616c s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM d)
   error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
 >>> ec673f6f s1 ROLLBACK
   ok 0
+>>> d1a33c4b s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 8a3f59eb s1 BEGIN
   ok 0
 >>> 52081543 s1 DELETE FROM blue WHERE v IN (SELECT k FROM d)
   error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
 >>> f167474e s1 ROLLBACK
   ok 0
+>>> d0a33ab8 s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 893f5858 s1 BEGIN
   ok 0
 >>> 2794bb82 s1 UPDATE blue SET z = (SELECT x FROM d o WHERE o.k = blue.v)
@@ -1048,7 +1848,7 @@
 >>> 1037de18 s1 BEGIN
   ok 0
 >>> 7d16e7a3 s1 UPDATE blue LEFT JOIN p o ON o.k = blue.v AND o.x > 0 SET blue.z = 1
-  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 83645b8d s1 ROLLBACK
   ok 0
 >>> 1137dfab s1 BEGIN
@@ -1081,12 +1881,28 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 7e6453ae s1 ROLLBACK
   ok 0
+>>> 6da3378c s1 ANALYZE TABLE p
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.p | analyze | status | OK
+  rows 1
 >>> 1637e78a s1 BEGIN
   ok 0
 >>> 74c466f6 s1 DELETE FROM p WHERE NOT EXISTS (SELECT 1 FROM blue WHERE blue.v = p.k)
   error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 7d64521b s1 ROLLBACK
   ok 0
+>>> 6ea3391f s1 ANALYZE TABLE p
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.p | analyze | status | OK
+  rows 1
 >>> 1737e91d s1 BEGIN
   ok 0
 >>> ca2c8c53 s1 INSERT INTO pe SELECT m.id, 1 FROM blue m LEFT JOIN p o ON o.k = m.v WHERE o.k IS NULL
@@ -1099,10 +1915,18 @@
   ok 0
 >>> 7b644ef5 s1 ROLLBACK
   ok 0
+>>> cfa577bc s1 ANALYZE TABLE blue
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.blue | analyze | status | OK
+  rows 1
 >>> 0937d313 s1 BEGIN
   ok 0
 >>> b40b5fdf s1 UPDATE x99 LEFT JOIN p o ON o.k = x99.v AND o.x > 0 SET x99.z = 1
-  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
 >>> 7a644d62 s1 ROLLBACK
   ok 0
 >>> 963aefa1 s1 BEGIN
@@ -1135,12 +1959,28 @@
   error 1292 22007 Truncated incorrect DOUBLE value: '99x'
 >>> 79620d38 s1 ROLLBACK
   ok 0
+>>> 6fa33ab2 s1 ANALYZE TABLE p
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.p | analyze | status | OK
+  rows 1
 >>> 993af45a s1 BEGIN
   ok 0
 >>> 71850e68 s1 DELETE FROM p WHERE NOT EXISTS (SELECT 1 FROM x99 WHERE x99.v = p.k)
   error 1292 22007 Truncated incorrect DOUBLE value: '99x'
 >>> 7a620ecb s1 ROLLBACK
   ok 0
+>>> 70a33c45 s1 ANALYZE TABLE p
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.p | analyze | status | OK
+  rows 1
 >>> 983af2c7 s1 BEGIN
   ok 0
 >>> 67d9a5df s1 INSERT INTO pe SELECT m.id, 1 FROM x99 m LEFT JOIN p o ON o.k = m.v WHERE o.k IS NULL
@@ -1153,12 +1993,28 @@
   ok 0
 >>> 7c6211f1 s1 ROLLBACK
   ok 0
+>>> bcf0faf7 s1 ANALYZE TABLE x99
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x99 | analyze | status | OK
+  rows 1
 >>> 8e3ae309 s1 BEGIN
   ok 0
 >>> cff16b93 s1 DELETE lots FROM lots LEFT JOIN p o ON o.k = lots.v WHERE o.k IS NULL
   ok 1498
 >>> 756206ec s1 ROLLBACK
   ok 0
+>>> 03156e10 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 8d3ae176 s1 BEGIN
   ok 0
 >>> dccb5045 s1 UPDATE lots LEFT JOIN p o ON lots.v = o.k SET lots.z = 1
@@ -1177,24 +2033,56 @@
   ok 1498
 >>> 66733870 s1 ROLLBACK
   ok 0
+>>> 04156fa3 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 02334ae0 s1 BEGIN
   ok 0
 >>> 7a2b1621 s1 DELETE FROM lots WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = lots.v)
-  ok 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 69733d29 s1 ROLLBACK
   ok 0
+>>> 05157136 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 03334c73 s1 BEGIN
   ok 0
 >>> f4c9bb40 s1 DELETE FROM lots WHERE v NOT IN (SELECT k FROM p)
   ok 1498
 >>> 68733b96 s1 ROLLBACK
   ok 0
+>>> 061572c9 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 08335452 s1 BEGIN
   ok 0
 >>> 308122ff s1 DELETE FROM lots WHERE v IN (SELECT k FROM p)
-  ok 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 6b73404f s1 ROLLBACK
   ok 0
+>>> 0715745c s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 093355e5 s1 BEGIN
   ok 0
 >>> 174bdc46 s1 UPDATE lots SET z = (SELECT x FROM p o WHERE o.k = lots.v)
@@ -1207,6 +2095,14 @@
   ok 1498
 >>> 6d734375 s1 ROLLBACK
   ok 0
+>>> 081575ef s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 073352bf s1 BEGIN
   ok 0
 >>> c7d2ed30 s1 UPDATE lots LEFT JOIN q o ON lots.v = o.k SET lots.z = 1
@@ -1216,7 +2112,7 @@
 >>> 0c335a9e s1 BEGIN
   ok 0
 >>> 31ac9285 s1 UPDATE lots JOIN q o ON o.k = lots.v SET lots.z = 1
-  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 6f73469b s1 ROLLBACK
   ok 0
 >>> 0d335c31 s1 BEGIN
@@ -1225,24 +2121,56 @@
   ok 1498
 >>> 6e734508 s1 ROLLBACK
   ok 0
+>>> 09157782 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 0a35960f s1 BEGIN
   ok 0
 >>> 0822f02a s1 DELETE FROM lots WHERE EXISTS (SELECT 1 FROM q o WHERE o.k = lots.v)
-  ok 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 8171245a s1 ROLLBACK
   ok 0
+>>> 0a157915 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 0935947c s1 BEGIN
   ok 0
 >>> f17548d5 s1 DELETE FROM lots WHERE v NOT IN (SELECT k FROM q)
   ok 1498
 >>> 827125ed s1 ROLLBACK
   ok 0
+>>> 0b157aa8 s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 0c359935 s1 BEGIN
   ok 0
 >>> 22e02dda s1 DELETE FROM lots WHERE v IN (SELECT k FROM q)
-  ok 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
 >>> 7f712134 s1 ROLLBACK
   ok 0
+>>> 0c157c3b s1 ANALYZE TABLE lots
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  rows 1
 >>> 0b3597a2 s1 BEGIN
   ok 0
 >>> eef8ab2d s1 UPDATE lots SET z = (SELECT x FROM q o WHERE o.k = lots.v)

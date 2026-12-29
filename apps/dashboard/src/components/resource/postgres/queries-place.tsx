@@ -64,7 +64,7 @@ export function Queries() {
   const runSays = useTexts(id, runSaid);
   const slowSays = useTexts(id, slowSaid);
   const path = branchPath(card.ref, branch.id);
-  const now = useAsked<Session[]>("running", async (endpoint) => sessionsOf(await api.activity(endpoint, false)), live ? 3000 : 0);
+  const now = useAsked<Session[]>("running", async (endpoint) => sessionsOf(await api.activity(endpoint, false)), { every: live ? 3000 : 0 });
   const slow = useAsked<Slow[] | "uncounted">("slow", async (endpoint) => {
     try {
       return slowOf(await api.slowQueries(endpoint, false));
