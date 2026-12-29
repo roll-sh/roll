@@ -356,7 +356,7 @@ async fn a_drain_hands_a_busy_database_over_losing_nothing(kind: Kind) {
         assert!(owner.drain.is_draining());
         assert_eq!(client(owner.resp, &token).await.cmd(["PING"]).await.unwrap(), pong());
     };
-    let stopped = owner.drain.stop(delay, async {
+    let stopped = owner.drain.stop(delay, Duration::ZERO, async {
         // Then it takes none (they go to another node), and what's connected is still served
         // until its product lets it go.
         assert!(tokio::net::TcpStream::connect(owner.resp).await.is_err(), "the front door still accepts during the products' drain");

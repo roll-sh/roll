@@ -2335,7 +2335,7 @@ impl Store {
         for t in ["saved_queries", "saved_query_versions", "query_results", "query_history"] {
             db.add_column(t, "source", "TEXT NOT NULL DEFAULT 'template'")?;
         }
-        db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)")?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
             // Project-level entries written before named their project in their data only.
@@ -2364,7 +2364,7 @@ impl Store {
         // At every start, not once: an older binary run in between (a rollback) makes
         // `notify_once (target, event)` again, and it would refuse every escalated copy.
         db.execute("DROP INDEX IF EXISTS notify_once", ())?;
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)", ())?;
+        db.ensure_schema("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)")?;
         // A link revocation that failed waits until `next_at` (doubling, an hour at most); one
         // failing an hour is said once (`reported`).
         db.add_column("link_revocations", "next_at", "INTEGER NOT NULL DEFAULT 0")?;

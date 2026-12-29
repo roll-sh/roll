@@ -1,6 +1,6 @@
 mod common;
 
-use code_store::{CommitFault, Expect};
+use code_store::{Asker, CommitFault, Expect};
 use code_store::{ConflictKind, LandError, NewChangeset};
 use common::*;
 
@@ -298,6 +298,142 @@ async fn a_batch_is_rebuilt_when_another_lander_moved_the_ref() {
     let log: Vec<String> = a.land_log(0, 100).unwrap().into_iter().map(|(_, l)| l.summary).collect();
     assert_eq!(log, ["x", "y", "z", "v", "u", "t"]);
     assert_eq!(a.stats(REPO).unwrap().landed_total, 6);
+}
+
+/// A commit landed as a rebased copy, and its push is sent again (a client that got no answer does that). It's answered with what the
+/// first got and nothing lands, whatever happened since its client last looked: in the same batch, afterwards, on the node that has
+/// the repository next, once others changed the same lines, and once it was reverted.
+#[tokio::test]
+async fn a_push_that_is_sent_again_lands_once() {
+    let (dir, a, root) = setup().await;
+    let mut events = a.subscribe(REPO);
+    let other = commit(&a, REPO, Some(root), "other", vec![write("o.txt", "o\n")]).await;
+    a.land(REPO, "main", other).await.unwrap();
+    let x = commit(&a, REPO, Some(root), "x", vec![write("src/lib.rs", &edit(2, "X"))]).await;
+    let push = Asker::Push { saw: Some(root) };
+    let (first, same_batch) = tokio::join!(a.land_for(REPO, "main", x, push), a.land_for(REPO, "main", x, push));
+    let (first, same_batch) = (first.unwrap(), same_batch.unwrap());
+    assert!(!first.already && !first.fast_forward);
+    let is_the_first = |l: code_store::Landed, when: &str| {
+        assert!(l.already, "{when}: {l:?}");
+        assert_eq!((l.source, l.changeset, l.git_commit, l.previous, l.count), (x, first.changeset, first.git_commit, Some(other), 1), "{when}");
+    };
+    is_the_first(same_batch, "in the same batch");
+    is_the_first(a.land_for(REPO, "main", x, push).await.unwrap(), "afterwards");
+    is_the_first(a.land_for(REPO, "main", x, Asker::Push { saw: None }).await.unwrap(), "not knowing what it saw");
+    is_the_first(a.land(REPO, "main", x).await.unwrap(), "as a change that is all there");
+    let b = second(dir.path(), &a);
+    is_the_first(b.land_for(REPO, "main", x, push).await.unwrap(), "on another node");
+    let later = commit(&b, REPO, Some(first.changeset), "later", vec![write("src/lib.rs", &edit(2, "LATER"))]).await;
+    b.land(REPO, "main", later).await.unwrap();
+    is_the_first(b.land_for(REPO, "main", x, push).await.unwrap(), "once its lines changed");
+    is_the_first(a.land_for(REPO, "main", x, Asker::Push { saw: None }).await.unwrap(), "once its lines changed, not knowing what it saw");
+    let back = commit(&b, REPO, Some(later), "back", vec![write("src/lib.rs", &lines(30, |i| format!("line {i}")))]).await;
+    b.land(REPO, "main", back).await.unwrap();
+    is_the_first(a.land_for(REPO, "main", x, push).await.unwrap(), "once it was reverted");
+    assert!(!read(&a, REPO, "main", "src/lib.rs").await.unwrap().contains("X 2\n"));
+
+    let head = a.get_ref(REPO, "main").unwrap().unwrap();
+    let log = a.log(REPO, &head, &Default::default()).unwrap();
+    assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["back", "later", "x", "other", "initial"]);
+    assert_eq!(a.land_log(0, 100).unwrap().len(), 4);
+    assert_eq!(a.stats(REPO).unwrap().landed_total, 4);
+    assert_eq!((events.recv().await.unwrap().source, events.recv().await.unwrap().source), (other, x));
+    assert!(events.try_recv().is_err(), "heard of once");
+}
+
+/// It lands anew when that is what is meant: a change opened again after a revert, though one of its files was edited since; a push whose
+/// client saw it reverted; once the ref was set back; once the branch was deleted and made again; and on another branch.
+#[tokio::test]
+async fn a_commit_that_is_meant_again_lands_again() {
+    let (_d, a, root) = setup().await;
+    let other = commit(&a, REPO, Some(root), "other", vec![write("o.txt", "o\n")]).await;
+    a.land(REPO, "main", other).await.unwrap();
+    let x = commit(&a, REPO, Some(root), "x", vec![write("src/lib.rs", &edit(2, "X")), write("x.txt", "x\n")]).await;
+    let first = a.land(REPO, "main", x).await.unwrap();
+    let there = async |store: &code_store::Store| {
+        let lib = read(store, REPO, "main", "src/lib.rs").await.unwrap();
+        assert!(lib.contains("X 2\n"), "{lib}");
+        assert_eq!(read(store, REPO, "main", "x.txt").await.as_deref(), Some("x\n"));
+        lib
+    };
+    let plain = lines(30, |i| format!("line {i}"));
+
+    // A part of it was taken back. A push of it is no new wish; a change is.
+    let part = commit(&a, REPO, Some(first.changeset), "a part back", vec![delete("x.txt")]).await;
+    a.land(REPO, "main", part).await.unwrap();
+    assert!(a.land_for(REPO, "main", x, Asker::Push { saw: None }).await.unwrap().already);
+    // All of it was: a push means it, if its client can have seen that.
+    let revert = commit(&a, REPO, Some(part), "all back", vec![write("src/lib.rs", &plain)]).await;
+    a.land(REPO, "main", revert).await.unwrap();
+    let again = a.land_for(REPO, "main", x, Asker::Push { saw: Some(revert) }).await.unwrap();
+    assert!(!again.already && again.changeset != first.changeset);
+    there(&a).await;
+    let repeated = a.land_for(REPO, "main", x, Asker::Push { saw: Some(revert) }).await.unwrap();
+    assert_eq!((repeated.already, repeated.changeset), (true, again.changeset), "the answer is the last landing's");
+
+    // Reverted, and one of its files edited since: the same change lands with all it has.
+    let revert = commit(&a, REPO, Some(again.changeset), "back again", vec![write("src/lib.rs", &plain), delete("x.txt")]).await;
+    a.land(REPO, "main", revert).await.unwrap();
+    let edited = commit(&a, REPO, Some(revert), "edited", vec![write("src/lib.rs", &edit(20, "E"))]).await;
+    a.land(REPO, "main", edited).await.unwrap();
+    assert!(!a.land(REPO, "main", x).await.unwrap().already);
+    assert!(there(&a).await.contains("E 20\n"));
+
+    let push = Asker::Push { saw: None };
+    // Two that landed together and were reverted together: the second isn't as it was before it alone.
+    let head = a.get_ref(REPO, "main").unwrap().unwrap();
+    let y1 = commit(&a, REPO, Some(root), "y1", vec![write("y.txt", "1\n")]).await;
+    let y2 = commit(&a, REPO, Some(y1), "y2", vec![write("y.txt", "2\n")]).await;
+    let l = a.land_for(REPO, "main", y2, push).await.unwrap();
+    assert_eq!((l.previous, l.count), (Some(head), 2));
+    let revert = commit(&a, REPO, Some(l.changeset), "both back", vec![delete("y.txt")]).await;
+    a.land(REPO, "main", revert).await.unwrap();
+    let l = a.land_for(REPO, "main", y2, push).await.unwrap();
+    assert_eq!((l.already, l.count), (false, 2));
+    assert_eq!(read(&a, REPO, "main", "y.txt").await.as_deref(), Some("2\n"));
+
+    a.update_ref(REPO, "main", Expect::Any, Some(other)).await.unwrap();
+    assert!(!a.land_for(REPO, "main", x, push).await.unwrap().already);
+    there(&a).await;
+    a.update_ref(REPO, "main", Expect::Any, None).await.unwrap();
+    a.update_ref(REPO, "main", Expect::Absent, Some(other)).await.unwrap();
+    assert!(!a.land_for(REPO, "main", x, push).await.unwrap().already);
+    there(&a).await;
+    a.update_ref(REPO, "release", Expect::Absent, Some(other)).await.unwrap();
+    assert!(!a.land_for(REPO, "release", x, push).await.unwrap().already);
+}
+
+/// Commits on top of ones that landed rebased: only the new ones land, pushed or as a change. Sent again, the answer is the whole
+/// landing's.
+#[tokio::test]
+async fn what_is_on_top_of_a_rebased_landing_lands_alone() {
+    let (_d, a, root) = setup().await;
+    let push = Asker::Push { saw: None };
+    let other = commit(&a, REPO, Some(root), "other", vec![write("o.txt", "o\n")]).await;
+    a.land(REPO, "main", other).await.unwrap();
+    let s1 = commit(&a, REPO, Some(root), "s1", vec![write("s.txt", "1\n")]).await;
+    let s2 = commit(&a, REPO, Some(s1), "s2", vec![write("s.txt", "1\n2\n")]).await;
+    let l = a.land_for(REPO, "main", s2, push).await.unwrap();
+    let again = a.land_for(REPO, "main", s2, push).await.unwrap();
+    assert_eq!((again.already, again.changeset, again.git_commit, again.previous, again.count), (true, l.changeset, l.git_commit, Some(other), 2));
+    let s3 = commit(&a, REPO, Some(s2), "s3", vec![write("s.txt", "1\n2\n3\n")]).await;
+    let l = a.land_for(REPO, "main", s3, push).await.unwrap();
+    assert_eq!((l.already, l.count), (false, 1));
+    let s4 = commit(&a, REPO, Some(s3), "s4", vec![write("t.txt", "4\n")]).await;
+    let l = a.land_for(REPO, "main", s4, push).await.unwrap();
+    assert_eq!((l.already, l.count), (false, 1));
+    assert!(a.land_for(REPO, "main", s1, push).await.unwrap().already);
+    assert_eq!(read(&a, REPO, "main", "s.txt").await.as_deref(), Some("1\n2\n3\n"));
+    let log = a.log(REPO, &l.changeset, &Default::default()).unwrap();
+    assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["s4", "s3", "s2", "s1", "other", "initial"]);
+
+    // As a change: what is all there makes no empty copy.
+    let u1 = commit(&a, REPO, Some(root), "u1", vec![write("u.txt", "1\n")]).await;
+    a.land(REPO, "main", u1).await.unwrap();
+    let u2 = commit(&a, REPO, Some(u1), "u2", vec![write("v.txt", "2\n")]).await;
+    let l = a.land(REPO, "main", u2).await.unwrap();
+    assert_eq!((l.already, l.count), (false, 1));
 }
 
 /// Two landers on one ref, many concurrent landings through each: every landing succeeds,

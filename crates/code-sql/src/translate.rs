@@ -218,6 +218,33 @@ fn rewrite_inserts(sql: &str) -> Result<String> {
     Ok(out)
 }
 
+/// The table or index (`true`) that `stmt` makes if there's none of that name yet (`CREATE … IF NOT EXISTS`), as Postgres keeps it.
+pub fn made_if_missing(stmt: &str) -> Option<(bool, String)> {
+    let mut rest = stmt.trim_start();
+    while let Some(comment) = rest.strip_prefix("--") {
+        rest = comment.split_once('\n')?.1.trim_start();
+    }
+    let mut words = rest.split_whitespace();
+    let mut next = || words.next().map(str::to_ascii_uppercase);
+    if next()? != "CREATE" {
+        return None;
+    }
+    let mut what = next()?;
+    if what == "UNIQUE" {
+        what = next()?;
+    }
+    if !matches!(what.as_str(), "TABLE" | "INDEX") || [next()?, next()?, next()?] != ["IF", "NOT", "EXISTS"] {
+        return None;
+    }
+    let name = words.next()?.split('(').next()?;
+    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) if !quoted.contains('"') => Some(quoted.to_string()),
+        None if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Some(name.to_ascii_lowercase()),
+        _ => None,
+    };
+    Some((what == "INDEX", name?))
+}
+
 /// Translate a SQLite schema (`CREATE TABLE`/`CREATE INDEX` statements, PRAGMAs ignored) for
 /// Postgres. Returns the statements one by one.
 pub fn pg_ddl(ddl: &str) -> Result<Vec<String>> {
@@ -341,6 +368,18 @@ fn retype(code: &str, after_word: &mut bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_statement_makes_if_missing() {
+        let made = |s| made_if_missing(s);
+        let table = |n: &str| Some((false, n.to_string()));
+        assert_eq!(made("CREATE TABLE IF NOT EXISTS Kv (k TEXT)"), table("kv"));
+        assert_eq!(made("-- why\n-- so\n  create unique index if not exists kv_v\n ON kv (v)"), Some((true, "kv_v".to_string())));
+        assert_eq!(made("CREATE TABLE IF NOT EXISTS \"Order\"(id INTEGER)"), table("Order"));
+        for other in ["CREATE TABLE kv (k TEXT)", "CREATE INDEX kv_v ON kv (v)", "DROP INDEX IF EXISTS kv_v", "ALTER TABLE kv ADD COLUMN IF NOT EXISTS w BIGINT", "CREATE TABLE IF NOT EXISTS other.kv (k TEXT)", "-- only a comment", ""] {
+            assert_eq!(made(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn placeholders() {
