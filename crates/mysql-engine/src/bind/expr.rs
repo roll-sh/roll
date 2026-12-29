@@ -38,7 +38,12 @@ impl Binder<'_> {
             d.takes(e)?;
         }
         self.work.step(EXPRESSION)?;
-        walk::deeper(|| self.expr_here(e))
+        // What goes on with a text, a truth or a query of its own doesn't hand digits on.
+        let kept = self.types.kept;
+        self.types.kept = kept && params::hands_on(e);
+        let bound = walk::deeper(|| self.expr_here(e));
+        self.types.kept = kept;
+        bound
     }
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
@@ -135,6 +140,8 @@ impl Binder<'_> {
                         BinaryOp::Shl | BinaryOp::Shr => vec![self.expr(left)?, self.expr_as(right, &params::whole(false))?],
                         BinaryOp::BitOr | BinaryOp::BitAnd | BinaryOp::BitXor => { let (a, b) = self.pair(left, right)?; vec![a, b] }
                         BinaryOp::IntDiv => self.open_operands(&both, wanted, params::whole(false), By::First)?,
+                        // A quotient's digits are by those its operands have.
+                        BinaryOp::Div => self.keeping(true, |s| s.open_operands(&both, wanted, params::double(), By::First))?,
                         _ => self.open_operands(&both, wanted, params::double(), By::First)?,
                     };
                     self.types.call(operator(*op), args)?
@@ -463,8 +470,8 @@ impl Binder<'_> {
     #[allow(clippy::type_complexity)]
     fn cases(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], otherwise: Option<&ast::Expr>, wanted: Option<Type>) -> Bound<(Option<Expr>, Vec<(Expr, Expr)>, Option<Expr>)> {
         if !self.has_params {
-            let of = operand.map(|o| self.expr(o)).transpose()?;
-            let asked = |s: &mut Self, a| if operand.is_some() { s.expr(a) } else { s.truth(a) };
+            let of = operand.map(|o| self.keeping(false, |s| s.expr(o))).transpose()?;
+            let asked = |s: &mut Self, a| s.keeping(false, |s| if operand.is_some() { s.expr(a) } else { s.truth(a) });
             let made = whens.iter().map(|(a, b)| Ok((asked(self, a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
             return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
         }
@@ -474,10 +481,11 @@ impl Binder<'_> {
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
-            None => (None, whens.iter().map(|(a, _)| self.truth(a)).collect::<Bound<Vec<_>>>()?),
+            None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
             Some(o) => {
                 self.sits = self.judged(Sits::Among);
-                let mut all = self.operands(&std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect::<Vec<_>>(), text, By::First)?;
+                let list: Vec<_> = std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect();
+                let mut all = self.keeping(false, |s| s.operands(&list, text, By::First))?;
                 (Some(all.remove(0)), all)
             }
         };
@@ -730,7 +738,7 @@ impl Binder<'_> {
 
     /// `not`: of `NOT IN`. What a strict change makes of a text there that is no number, beside a column of numbers: MySQL
     /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
-    /// index, and always for `NOT IN`. 
+    /// index, and always for `NOT IN`.
     fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool, stands: Stands) -> Bound<Expr> {
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
@@ -751,10 +759,14 @@ impl Binder<'_> {
         // (A table of its own is made of one.)
         let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         // Of `= ANY` and `<> ALL`: see `digits`.
-        let (is_found, anew) = (op == Compare::Eq && !all, is_union || self.asks_anew());
+        // (What reads no row MySQL takes into the subquery, but not in the select list of a table. A parameter that has no type yet is one
+        // of these.)
+        let b = self.block();
+        let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
+        let (is_found, anew) = (op == Compare::Eq && !all, is_union || is_fixed || self.asks_anew());
         self.unwritten = is_found && anew;
         let (query, columns) = self.subquery(query)?;
-        let reads_only = self.only_reads();
+        let (reads_only, row_by_row) = (self.only_reads(), self.asks_anew());
         let its = &mut self.block().subqueries[query];
         // (A row by its key: that is a join.)
         let itself = stands == Stands::Itself && !its.query.gathers;
@@ -762,7 +774,7 @@ impl Binder<'_> {
         let hashed = joins && !its.query.by_key && reads_only;
         its.shown = is_found && !anew && !joins && (its.once || itself);
         if is_found && !its.shown && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
-            crate::digits::with_all(Arc::make_mut(&mut its.query));
+            crate::digits::with_all(Arc::make_mut(&mut its.query), is_fixed && itself && !row_by_row);
         }
         let as_text = is_found && !its.shown && !joins;
         let both = its.shown && itself && !crate::digits::is_from_apart(&its.query) && reads_only;
@@ -1003,7 +1015,7 @@ impl Binder<'_> {
         let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), grouping: vec![], distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
-        let found = typing::weighing(typing::column(n, ty, nullable), weight);
+        let found = typing::weighing(self.types.of_aggregate(typing::column(n, ty, nullable))?, weight);
         Ok(match own {
             Some(ty) => typing::weighing(Expr { nullable, ..self.types.cast(found, ty)? }, weight),
             None => found,

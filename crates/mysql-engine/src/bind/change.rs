@@ -127,9 +127,12 @@ impl Binder<'_> {
                 }
                 // Into whatever column a number goes, it goes as it was calculated, not rounded to what the query would show: a quotient has
                 // more digits than that.
-                self.kept_items = if matches!(q.body, ast::QueryBody::Select(_)) { columns.len() } else { 0 };
+                let at_once = matches!(q.body, ast::QueryBody::Select(_));
+                if at_once || matches!(q.body, ast::QueryBody::SetOperation(_)) {
+                    self.goes_into = GoesInto { types: columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()?, at_once };
+                }
                 let q = self.query(&q);
-                self.kept_items = 0;
+                self.goes_into = GoesInto::default();
                 let mut q = q?;
                 if q.counts.is_some() {
                     return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());

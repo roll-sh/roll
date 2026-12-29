@@ -83,7 +83,9 @@ impl Binder<'_> {
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         if let Some(w) = &q.with {
+            let into = std::mem::take(&mut self.goes_into);
             self.common(w, Some(q))?;
+            self.goes_into = into;
         }
         self.body(&q.body, &q.order_by, q.limit.as_ref(), &q.locking)
     }
@@ -160,11 +162,14 @@ impl Binder<'_> {
             QueryBody::SetOperation(s) => {
                 let mut reads = BTreeSet::new();
                 let mut arms = Vec::with_capacity(s.rest.len() + 1);
+                let into = std::mem::take(&mut self.goes_into);
                 for body in std::iter::once(&s.first).chain(s.rest.iter().map(|a| &a.body)) {
+                    self.goes_into = into.clone();
                     let (q, r) = self.body(body, &[], None, &[])?;
                     reads.extend(r);
                     arms.push(q);
                 }
+                self.goes_into = GoesInto::default();
                 let columns = one_shape(&mut arms, self.types)?;
                 let mut arms = arms.into_iter().map(Arc::new);
                 let first = arms.next().unwrap();
@@ -252,11 +257,13 @@ impl Binder<'_> {
         let depth = self.blocks.len();
         self.blocks.push(Block { select: true, ..Block::default() });
         let at = Resolved::key(s.span);
+        let into = self.goes_into.clone();
         let mut out = self.select_in(s, order, limit, locking, self.grouped.contains(&at));
         let mut b = self.blocks.pop().unwrap();
         if self.regroup.take_if(|at| *at == depth).is_some() {
             self.grouped.insert(at);
             self.blocks.push(Block { select: true, ..Block::default() });
+            self.goes_into = into;
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
@@ -265,7 +272,7 @@ impl Binder<'_> {
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
-        let kept_items = std::mem::take(&mut self.kept_items);
+        let goes_into = std::mem::take(&mut self.goes_into);
         let (exists, unwritten) = (std::mem::take(&mut self.exists), std::mem::take(&mut self.unwritten));
         self.block().unmerged = s.hints.iter().filter_map(|h| match h {
             ast::Hint::Other { name, args } if name == "NO_MERGE" => Some(args.clone()),
@@ -327,10 +334,11 @@ impl Binder<'_> {
 
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
-            self.types.kept = n < kept_items && params::is_sum(&i.ast);
-            let e = self.during("field list", phase, |b| b.expr(&i.ast)).map_err(|e| nth(e, n + 1, "SELECT list"));
-            self.types.kept = false;
-            let e = e?;
+            let into = goes_into.types.get(n);
+            let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once, |b| match into {
+                Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
+                _ => b.expr(&i.ast),
+            })).map_err(|e| nth(e, n + 1, "SELECT list"))?;
             if once_more && !walk::is_plain(&i.ast) && !window::has_window(&e) && !crate::bounds::doubles() {
                 self.block().made.push((n, phase, e.clone()));
             }
