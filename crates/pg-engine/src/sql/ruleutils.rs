@@ -2256,6 +2256,7 @@ impl Deparser<'_, '_> {
 /// The definition `d`, printed as Postgres prints its stored tree; an error when its table has no
 /// answer to a question of the printer's.
 pub fn def_text(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def, pretty: bool) -> crate::Result<String> {
+    let _looking = crate::sql::binder::look();
     use super::binder::decisions::take_missed;
     // (One that can't be told what it means: as it is.)
     if let Some(why) = untold(ctx, &d.uses) {
@@ -2361,6 +2362,7 @@ pub fn partition_constraint(
 
 /// The definition `d` bound as it is printed.
 pub fn def_tree(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def) -> Option<Expr> {
+    let _looking = crate::sql::binder::look();
     let (node, mode) = d.look_expr().ok()?.apart();
     let mut b = super::binder::Binder::new(ctx, vec![]);
     b.with_mode(mode, |b| Ok(bind_shown(b, place, &node))).0.ok()?
@@ -2453,6 +2455,7 @@ pub(crate) fn bind_expr_every_way<'b, 'a>(
 /// An expression already printed under the session's search path (what pg_attrdef.adbin shows), printed
 /// again.
 pub fn printed_expr(ctx: &ExecCtx, table: &std::sync::Arc<crate::catalog::Table>, shown: &str, pretty: bool) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     let mut b = super::binder::Binder::new(ctx, vec![]);
     let nodes = super::binder::ast::parse_written_exprs(shown).ok()?;
     let texts: Option<Vec<String>> = nodes.iter().map(|n| print_at(&mut b, ctx, Place::Key(table), n, pretty)).collect();
@@ -2619,7 +2622,7 @@ fn run_ways<'b, 'a>(
         // (No function runs for it: CREATE VIEW plans nothing. Nor is what was said of the text said again.)
         (b.skip_procs, b.nothing_runs) = (true, true);
         b.closed_bodies = mode.renames();
-        let (r, m) = ctx.unheard(|| b.with_mode(mode, way));
+        let (r, m) = ctx.unheard(|| super::binder::only_looking(|| b.with_mode(mode, way)));
         mode = m;
         if let Err(e) = r {
             if std::env::var_os("ROLL_SEAL_TRACE").is_some() {
@@ -2648,7 +2651,7 @@ fn run_ways<'b, 'a>(
                 let mut b = Binder::new(ctx, Vec::new());
                 b.cat = cat.clone();
                 (b.skip_procs, b.nothing_runs) = (true, true);
-                let _ = ctx.unheard(|| b.with_mode(d.stored(), way)).0;
+                let _ = ctx.unheard(|| super::binder::only_looking(|| b.with_mode(d.stored(), way))).0;
             }
             if take_missed().is_some() {
                 return Err(e);

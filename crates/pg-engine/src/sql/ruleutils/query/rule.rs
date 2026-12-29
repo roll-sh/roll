@@ -14,6 +14,7 @@ use std::sync::Arc;
 /// The rule's definition; `pretty`: pg_get_ruledef(oid, true) (fewer parentheses, the
 /// relation named as the search path shows it).
 pub(in crate::sql::ruleutils) fn rule_def(ctx: &ExecCtx, r: &Rule, pretty: bool) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     // Names resolve on the session's search path (pg_rules runs over pg_catalog's).
     let child = ctx.refreshed();
     let ctx = &child;
@@ -107,6 +108,7 @@ pub(in crate::sql::ruleutils) fn rule_def(ctx: &ExecCtx, r: &Rule, pretty: bool)
 
 /// The rule's condition and actions, each printed alone.
 pub(in crate::sql::ruleutils) fn rule_parts(ctx: &ExecCtx, r: &Rule) -> (Option<String>, Vec<String>) {
+    let _looking = crate::sql::binder::look();
     let cat = ctx.catalog();
     let table = cat.tables.get(&r.table).cloned().or_else(|| cat.views.get(&r.table).map(|v| v.as_table()));
     let mut b = Binder::new(ctx, vec![]);

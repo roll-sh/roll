@@ -107,6 +107,7 @@ impl Binder<'_, '_> {
     }
 
     pub(crate) fn bind_select_stmt(&mut self, s: &pb::SelectStmt) -> Result<(Plan, Vec<OutCol>)> {
+        let _looking = self.looking();
         crate::stack::guard(|| self.bind_select_stmt_here(s))
     }
 

@@ -278,6 +278,7 @@ pub(super) fn view_query(
     wrap: usize,
     rowtypes: Option<std::sync::Arc<Vec<(u32, i16, String, DataType)>>>,
 ) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     let mut b = Binder::new(ctx, vec![]);
     b.view_rowtypes = rowtypes;
     b.with_mode(mode, |b| Ok(view_query_in(b, ctx, &node, cols, pretty, wrap))).0.ok().flatten()

@@ -277,6 +277,7 @@ pub fn view_rowtype_cols(
     cat: &Arc<Catalog>,
     v: &super::ViewDef,
 ) -> Vec<(u32, i16, String, DataType)> {
+    let _looking = crate::sql::binder::look();
     let mut b = dep_binder(ctx, cat);
     if b.bind_view_query(v).is_err() {
         return Vec::new();
@@ -340,6 +341,7 @@ fn dedupe(refs: &mut Vec<Addr>) {
 
 /// The objects a definition refers to where it stands (unbindable: none).
 fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> Vec<Addr> {
+    let _looking = crate::sql::binder::look();
     let mut out = Vec::new();
     let mut b = dep_binder(ctx, cat);
     let Ok(mut e) = b.bind_own_def_at(place, d) else {
@@ -382,9 +384,12 @@ fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> 
 /// row, negative a system column).
 pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Vec<i16> {
     const WHOLE: usize = usize::MAX;
-    let mut b = Binder::new(ctx, Vec::new());
-    b.deparse = true;
-    let Ok(e) = b.bind_def_at(Place::Check(t), d) else { return Vec::new() };
+    let e = crate::sql::binder::only_looking(|| {
+        let mut b = Binder::new(ctx, Vec::new());
+        b.deparse = true;
+        b.bind_def_at(Place::Check(t), d)
+    });
+    let Ok(e) = e else { return Vec::new() };
     // (A field of it, `secret(t)` too, is the column.)
     let fields: Vec<usize> = t.live_columns().map(|(i, _)| i).collect();
     let e = e.transform(&mut |x| {
@@ -1937,6 +1942,7 @@ fn function_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &Arc<super::Function>,
 
 /// What a SQL-standard function body's statements use.
 pub fn sql_body_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &super::Function) -> Vec<Addr> {
+    let _looking = crate::sql::binder::look();
     let mut refs = Vec::new();
     if f.sql_body.is_none() {
         return refs;

@@ -25,6 +25,7 @@ impl Drop for Reset {
 
 /// `RETURN expr` (printed without indentation, as Postgres does) or `BEGIN ATOMIC … END`.
 pub(in crate::sql::ruleutils) fn function_body(ctx: &ExecCtx, f: &Function) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     let stmts = crate::sql::parse::parse_body(f).ok()?;
     let mut b = Binder::new(ctx, vec![]);
     b.with_mode(crate::sql::binder::decisions::Mode::of_body(f), |b| Ok(body_text(b, ctx, f, &stmts))).0.ok()?

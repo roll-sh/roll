@@ -1462,8 +1462,8 @@ impl Ddl<'_, '_> {
     /// automatically updatable (`view_query_is_auto_updatable`).
     fn check_option_allowed(&self, v: &ViewDef) -> Result<()> {
         let tmp = Arc::new(v.clone());
-        let mut b = crate::sql::binder::Binder::new(self.ctx, Vec::new());
-        if let Ok(Err((_, why))) = b.view_update_layer(&tmp, true, false, true) {
+        let layer = crate::sql::binder::only_looking(|| crate::sql::binder::Binder::new(self.ctx, Vec::new()).view_update_layer(&tmp, true, false, true));
+        if let Ok(Err((_, why))) = layer {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
                 "WITH CHECK OPTION is supported only on automatically updatable views",
@@ -4281,7 +4281,7 @@ impl Ddl<'_, '_> {
         // (It names its objects for good: prosqlbody holds their oids.)
         let f = if atomic {
             self.check_sql_function(&f)?;
-            self.ctx.unheard(|| self.store_body(f))?
+            self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_body(f)))?
         } else {
             f
         };

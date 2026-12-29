@@ -1937,8 +1937,25 @@ impl Binder<'_, '_> {
         let Some(dc) = self.domain_coerce(d)? else {
             return Ok(out);
         };
-        dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+        self.check_literal(&dc, v).map_err(|e| with_pos(e, loc))?;
         Ok(Expr::CoerceToDomain(Box::new(out), dc))
+    }
+
+    /// The checks of domain `dc` over `v`, the value of a literal, which PostgreSQL makes as it reads the literal: of what the
+    /// command itself has written, though that is only analyzed. In a stored definition that is looked at, it is the value it was.
+    pub(super) fn check_literal(&self, dc: &crate::sql::expr::DomainCoerce, v: &Value) -> Result<()> {
+        if self.nothing_runs || self.bound_before && (self.unplanned || self.deparse) {
+            return Ok(());
+        }
+        super::computing(|| {
+            // (Where it is bound to be shown, `dc` is too: bound again to be computed.)
+            if self.deparse {
+                let mut b = Binder::new(self.ctx, Vec::new());
+                b.cat = self.cat.clone();
+                return b.domain_coerce(dc.oid)?.map_or(Ok(()), |dc| dc.check(v, self.ctx));
+            }
+            dc.check(v, self.ctx)
+        })
     }
 
     /// The constraints values of a domain (or of an array of one) must meet (none, maybe:
@@ -2047,7 +2064,7 @@ impl Binder<'_, '_> {
         Ok(match e {
             Expr::Const(v, t) if v.is_null() => Expr::Const(v, t),
             Expr::Const(v, t) if literal.is_some() && !self.unplanned => {
-                c.check(&v, self.ctx).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                self.check_literal(&c, &v).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
                 Expr::Const(v, t)
             }
             e => Expr::CoerceToDomain(Box::new(e), c),
@@ -4628,7 +4645,7 @@ impl Binder<'_, '_> {
     /// unknown (`defer_fold`) gives, now that the arm is known to be simplified.
     fn check_deferred(&mut self, e: &Expr) -> Result<()> {
         // (In a statement the failures wait for its plan, `fold_failed`.)
-        if self.defer_fold || self.unplanned || self.deparse || self.fold_err.is_some() {
+        if self.defer_fold || self.unplanned || self.nothing_runs || self.deparse || self.fold_err.is_some() {
             return Ok(());
         }
         check_folds(e, self.ctx)

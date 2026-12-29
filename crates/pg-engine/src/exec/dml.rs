@@ -2972,7 +2972,7 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
             return Ok(fk_leaves(parent, cols, ctx).into_iter().filter(|(l, _)| cat.expansion(at.oid).contains(&l.oid)).collect());
         };
         let types: Vec<DataType> = part.cols.iter().map(|k| k.ty.clone()).collect();
-        let parts: Vec<Arc<Table>> = cat.partitions(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
+        let parts: Vec<Arc<Table>> = cat.partitions_in_order(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
         let found = {
             let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(&cat, &at));
             crate::catalog::partition::compared(Ok(crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)))?

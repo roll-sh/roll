@@ -833,7 +833,8 @@ pub struct PartLevel {
     pub unhashable: Vec<(usize, String)>,
     /// Its partitions are in the order builds before gave the key, not in the key type's
     /// (`Catalog::partition_old_order`): no comparison prunes them, they aren't in the key's
-    /// order one after the other, and equal keys may be in two of them.
+    /// order one after the other, and equal keys may be in two of them. So is a key whose order only a user's function
+    /// tells, where none may run (`binder::only_looking`).
     pub old_order: bool,
     /// When a hash key column's operator class has a made support function: the key as
     /// clauses name it (before hashing), for pruning.

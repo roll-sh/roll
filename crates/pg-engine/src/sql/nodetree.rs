@@ -30,6 +30,7 @@ use std::sync::{Arc, OnceLock};
 
 /// prosqlbody of `f`, when its statements are all ones this models.
 pub fn sql_body_tree(ctx: &ExecCtx, f: &Function) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     let stmts = crate::sql::parse::parse_body(f).ok()?;
     let mut b = Binder::new(ctx, vec![]);
     b.with_mode(crate::sql::binder::decisions::Mode::of_body(f), |b| Ok(body_tree(b, f, &stmts))).0.ok()?
@@ -88,6 +89,7 @@ pub fn view_rule_tree(
     query: &crate::catalog::Def,
     colnames: &[String],
 ) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     let (node, mode) = query.look().ok()?.apart();
     let mut b = Binder::new(ctx, vec![]);
     b.cat = cat.clone();
@@ -121,6 +123,7 @@ pub(crate) fn view_rule_tree_in(b: &mut Binder, node: &Node, colnames: &[String]
 /// pg_policy.polqual, pg_index.indexprs and indpred, pg_attrdef.adbin, pg_trigger.tgqual,
 /// pg_type.typdefaultbin, pg_proc.proargdefaults, ... None when it uses something this doesn't model.
 pub fn def_node_tree(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def) -> Option<String> {
+    let _looking = crate::sql::binder::look();
     let (n, mode) = d.look_expr().ok()?.apart();
     let mut b = Binder::new(ctx, vec![]);
     b.with_mode(mode, |b| Ok(tree_at(b, place, &n))).0.ok().flatten()

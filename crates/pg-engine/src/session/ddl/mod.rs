@@ -1696,6 +1696,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.binder().of_caller()
     }
 
+    /// `binder`, for what only looks at a definition (`only_looking`).
+    fn looking<R>(&self, f: impl FnOnce(&mut Binder<'c, 'a>) -> R) -> R {
+        crate::sql::binder::only_looking(|| f(&mut self.binder()))
+    }
+
     fn search_path(&self) -> &crate::catalog::names::SearchPath {
         &self.path
     }

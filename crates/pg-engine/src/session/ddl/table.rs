@@ -2303,8 +2303,6 @@ impl Ddl<'_, '_> {
                         if existing { r.map_err(Error::without_position)? } else { r? };
                     }
                     let expr = expr?;
-                    // (Planned to look at the rows, no sooner: a function it calls may not be ready to run here.)
-                    let bound = if existing && !not_valid && enforced { Some(self.bind_check(&t, &expr)?) } else { None };
                     let name = match name {
                         Some(n) => {
                             // (AddRelationNewConstraints: two of the statement's own.)
@@ -2331,8 +2329,9 @@ impl Ddl<'_, '_> {
                             self.constraint_name(&t, &refs, "check")
                         }
                     };
-                    if let Some(bound) = &bound {
-                        self.validate_check(&t, &name, bound)?;
+                    // (Planned to look at the rows, no sooner: a function it calls may not be ready to run here.)
+                    if existing && !not_valid && enforced {
+                        self.validate_check(&t, &name, &expr)?;
                     }
                     let oid = self.cat.alloc_oid();
                     let mut c = Constraint::new(
@@ -3021,7 +3020,7 @@ impl Ddl<'_, '_> {
 
     pub(super) fn bind_check(&self, t: &Table, d: &crate::catalog::Def) -> Result<Expr> {
         // (Errors in the stored text carry no position.)
-        let e = self.binder().bind_def_at(Place::Check(&Arc::new(t.clone())), d).map_err(|e| e.without_position())?;
+        let e = self.looking(|b| b.bind_def_at(Place::Check(&Arc::new(t.clone())), d)).map_err(|e| e.without_position())?;
         no_subquery(e)
     }
 
@@ -3038,29 +3037,51 @@ impl Ddl<'_, '_> {
         }
     }
 
-    /// The expression of generated column `idx` of `t`, as the statement leaves the table. (That alone: another definition of
-    /// the table that can't be read any more is no reason not to mend this one.)
+    /// The expression of generated column `idx` of `t`, as the statement leaves the table, to be computed by the statement. (That
+    /// alone: another definition of the table that can't be read any more is no reason not to mend this one.)
     fn generation_of(&self, t: &Arc<Table>, idx: usize) -> Result<Expr> {
         let c = &t.columns[idx];
         let d = c.generated.as_ref().ok_or_else(|| crate::error::internal("a generated column without its expression"))?;
-        let mut cat = self.cat.clone();
-        cat.put_table((**t).clone());
-        let cat = Arc::new(cat);
-        let ctx = self.names_over(self.ctx, &cat);
-        let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
-        b.cat = cat;
-        b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)
+        self.over_table(t, |b| b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d))
     }
 
-    /// What writes to `t` check and compute, as the statement leaves the table.
-    fn rules_of(&self, t: &Arc<Table>) -> Result<crate::sql::plan::TableRules> {
+    /// The default of column `idx` of `t`, its type's or its identity too, to be computed by the statement. (That alone, too.)
+    fn default_of(&self, t: &Arc<Table>, idx: usize) -> Result<Option<Expr>> {
+        let mut only = Table { oid: 0, partbound: None, partkey: None, pkey_index: None, indexes: Vec::new(), constraints: Vec::new(), ..(**t).clone() };
+        for (_, c) in only.columns.iter_mut().enumerate().filter(|(i, _)| *i != idx) {
+            c.dropped = true;
+        }
+        let mut rules = self.over_table(t, |b| b.table_rules(&Arc::new(only)))?;
+        // (Without a row as well: it is planned.)
+        rules.needs(idx)?;
+        Ok(rules.defaults[idx].take())
+    }
+
+    /// The checks that the values of column `idx` of `t` owe their domain, to be computed by the statement.
+    fn domain_checks_of(&self, t: &Arc<Table>, idx: usize) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>> {
+        let c = &t.columns[idx];
+        self.over_table(t, |b| match c.domain {
+            Some(d) => b.domain_coerce(d),
+            None => b.composite_coerce(&c.ty),
+        })
+    }
+
+    /// `f` with a binder whose catalog has `t` as the statement leaves it: for what the statement computes, as whoever gives it
+    /// (ExecPrepareExpr, which evaluates constant calls once and for all rows). Nothing else of the table is bound with it.
+    fn over_table<R>(&self, t: &Arc<Table>, f: impl FnOnce(&mut crate::sql::binder::Binder) -> R) -> R {
         let mut cat = self.cat.clone();
         cat.put_table((**t).clone());
         let cat = Arc::new(cat);
         let ctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
         b.cat = cat;
-        b.table_rules(t)
+        f(&mut b)
+    }
+
+    /// What writes to `t` check and compute, as the statement leaves the table: to look at. What of it the statement computes is
+    /// bound by itself (`default_of`, `run_check` ..).
+    fn rules_of(&self, t: &Arc<Table>) -> Result<crate::sql::plan::TableRules> {
+        crate::sql::binder::only_looking(|| self.over_table(t, |b| b.table_rules(t)))
     }
 
     /// `bind_check` of a CHECK as the statement wrote it, whose errors point into it.
@@ -3073,7 +3094,13 @@ impl Ddl<'_, '_> {
         b.coerce_bool_at(e, "CHECK", n)
     }
 
-    pub(super) fn validate_check(&self, t: &Table, name: &str, e: &Expr) -> Result<()> {
+    /// CHECK `d` of `t`, to be computed by the statement.
+    fn run_check(&self, t: &Arc<Table>, d: &crate::catalog::Def) -> Result<Expr> {
+        no_subquery(self.over_table(t, |b| b.bind_def_at(Place::Check(t), d)).map_err(|e| e.without_position())?)
+    }
+
+    pub(super) fn validate_check(&self, t: &Table, name: &str, d: &crate::catalog::Def) -> Result<()> {
+        let e = &self.run_check(&Arc::new(t.clone()), d)?;
         for r in self.scan_rows(t) {
             self.ctx.check()?;
             let (_, row) = r?;
@@ -6038,8 +6065,7 @@ impl Ddl<'_, '_> {
                 // (ATRewriteTable's domain constraint checks).
                 if t.columns[idx].domain.is_some() {
                     let nt = Arc::new(t.clone());
-                    let rules = self.rules_of(&nt)?;
-                    if let Some(Some(d)) = rules.domain_checks.get(idx) {
+                    if let Some(d) = self.domain_checks_of(&nt, idx)? {
                         for (_, row) in self.table_rows(&t)? {
                             d.check(row.get(idx).unwrap_or(&Value::Null), self.ctx)?;
                         }
@@ -6360,8 +6386,7 @@ impl Ddl<'_, '_> {
                 if !t.constraints[i].validated {
                     match t.constraints[i].kind.clone() {
                         ConstraintKind::Check { expr, .. } => {
-                            let e = self.bind_check(&t, &expr)?;
-                            self.validate_check(&t, &cmd.name, &e)?;
+                            self.validate_check(&t, &cmd.name, &expr)?;
                         }
                         ConstraintKind::ForeignKey {
                             columns,
@@ -6675,7 +6700,7 @@ impl Ddl<'_, '_> {
                         {
                             let e = self.bind_check(&t, expr)?;
                             if e.columns().contains(&idx) {
-                                self.validate_check(&t, &c.name, &e)?;
+                                self.validate_check(&t, &c.name, expr)?;
                             }
                         }
                     }
@@ -7121,7 +7146,8 @@ impl Ddl<'_, '_> {
             }
         }
         let nt = Arc::new(bindable);
-        let rules = self.rules_of(&nt)?;
+        let generated = nt.columns[idx].generated.is_some().then(|| self.generation_of(&nt, idx)).transpose()?;
+        let default = if generated.is_none() { self.default_of(&nt, idx)? } else { None };
         let has_rows = self.has_rows(old)?;
         // Postgres rewrites the table (rows or not) unless the value can be kept as the
         // column's missing value: for a stored generated column, a volatile default, or a
@@ -7138,14 +7164,14 @@ impl Ddl<'_, '_> {
             && (col.generated.is_some() && !col.virtual_gen
                 || col.identity.is_some()
                 || col.seq.is_some()
-                || rules.defaults[idx]
+                || default
                     .as_ref()
                     .is_some_and(|d| d.is_volatile())
                 || domain_checked)
         {
             self.rewrite_later(t.oid, 2);
         }
-        if let Some(g) = rules.generated[idx].clone() {
+        if let Some(g) = generated {
             // (A virtual one is computed when read: an expression failing for some row fails
             // only the queries reading it, `exec::dml::generated_value`.)
             let virt = t.columns[idx].virtual_gen;
@@ -7161,9 +7187,7 @@ impl Ddl<'_, '_> {
             }
             return Ok(());
         }
-        // (Without a row as well: it is planned.)
-        rules.needs(idx)?;
-        let Some(d) = rules.defaults[idx].clone() else {
+        let Some(d) = default else {
             if t.columns[idx].not_null && has_rows {
                 return Err(Error::new(
                     code::NOT_NULL_VIOLATION,
@@ -7480,9 +7504,11 @@ impl Ddl<'_, '_> {
         // the types of both as they were; `store_reprints` puts them back.)
         let reprint = |d: &mut Self, at: Reprint, def: &crate::catalog::Def, place: Place| -> bool {
             let print = || {
-                let mut b = d.binder();
-                b.deparse = true;
-                let e = b.bind_def_at(place, def).ok()?;
+                let look = |b: &mut crate::sql::binder::Binder| {
+                    b.deparse = true;
+                    b.bind_def_at(place, def)
+                };
+                let e = d.looking(look).ok()?;
                 if !e.columns().contains(&idx) || d.reprints.iter().any(|r| r.0 == at) {
                     return None;
                 }
@@ -7738,8 +7764,21 @@ impl Ddl<'_, '_> {
                     && matches!(&c.kind, ConstraintKind::Check { expr, .. } if crate::catalog::depend::check_columns(&ctx, &ta, expr).iter().any(|a| columns.iter().any(|&i| *a as usize == i + 1)))
             })
         };
-        let checks: Vec<_> = rules.checks.iter().filter(|(name, _)| on_them(name)).collect();
-        let domains: Vec<_> = columns.iter().filter_map(|&i| rules.domain_checks[i].as_ref().map(|d| (i, d))).collect();
+        // (To be computed now, each once more for that.)
+        let mut checks = Vec::new();
+        for (name, _) in rules.checks.iter().filter(|(name, _)| on_them(name)) {
+            let def = t.constraints.iter().find_map(|c| match &c.kind {
+                ConstraintKind::Check { expr, .. } if c.name == *name => Some(expr),
+                _ => None,
+            });
+            if let Some(d) = def {
+                checks.push((name.clone(), self.run_check(&ta, d)?));
+            }
+        }
+        let mut domains = Vec::new();
+        for &i in columns.iter().filter(|&&i| rules.domain_checks[i].is_some()) {
+            domains.extend(self.domain_checks_of(&ta, i)?.map(|d| (i, d)));
+        }
         if checks.is_empty() && domains.is_empty() {
             return Ok(());
         }
@@ -9101,7 +9140,7 @@ impl Ddl<'_, '_> {
         use crate::catalog::trigger_type as tt;
         let mut trigs = Vec::with_capacity(tables.len());
         for t in &tables {
-            trigs.push(self.binder().bound_triggers(t)?);
+            trigs.push(self.looking(|b| b.bound_triggers(t))?);
         }
         for (t, b) in tables.iter().zip(&trigs) {
             crate::exec::trigger::statement(b, t, true, tt::TRUNCATE, &[], self.ctx)?;
@@ -10039,7 +10078,7 @@ impl Ddl<'_, '_> {
                         let shown = crate::sql::ruleutils::def_text(self.ctx, Place::Key(old), e, false);
                         ast::parse_written_expr(shown.as_deref().unwrap_or(e.text())).ok()?
                     };
-                    self.binder().as_bound(|b| b.bind_over_table(t, &node, Clause::IndexExpr)).ok()
+                    self.looking(|b| b.as_bound(|b| b.bind_over_table(t, &node, Clause::IndexExpr))).ok()
                 };
                 let ty = |t: &Arc<Table>| self.bound_def(Place::Key(t), e).ok().or_else(|| written(t)).map(|e| e.ty());
                 (ty(old)?, ty(new)?)
@@ -10096,8 +10135,13 @@ impl Ddl<'_, '_> {
         Ok((!out.iter().zip(&ix.columns).all(|((o, coll), c)| *o == c.opclass && *coll == c.collation)).then_some(out))
     }
 
-    /// Stored definition `d` bound over the catalog as this statement has made it.
+    /// Stored definition `d` bound over the catalog as this statement has made it, for its type and what it may call: nothing runs.
     fn bound_def(&self, place: Place, d: &crate::catalog::Def) -> Result<Expr> {
+        crate::sql::binder::only_looking(|| self.planned_def(place, d))
+    }
+
+    /// `bound_def`, the calls that planning computes being computed: for the table's owner, in `as_owner`.
+    fn planned_def(&self, place: Place, d: &crate::catalog::Def) -> Result<Expr> {
         let cat = Arc::new(self.cat.clone());
         let over = self.over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&over, Vec::new());
@@ -10107,8 +10151,8 @@ impl Ddl<'_, '_> {
 
     /// ComputeIndexAttrs and CheckPredicate, of index `ix` of `t` made anew once every column of the statement has its new type:
     /// `ts + interval` depends on the session's time zone where `ts` is a timestamptz now.
-    fn index_stays_immutable(&self, t: &Table, ix: u32) -> Result<()> {
-        let Some(ix) = self.cat.index(ix) else { return Ok(()) };
+    fn index_stays_immutable(&mut self, t: &Table, ix: u32) -> Result<()> {
+        let Some(ix) = self.cat.index(ix).cloned() else { return Ok(()) };
         let exprs = ix.columns.iter().filter_map(|c| match &c.key {
             IndexKey::Expr(e) => Some((e, "expression")),
             _ => None,
@@ -10119,8 +10163,11 @@ impl Ddl<'_, '_> {
         }
         let ta = Arc::new(t.clone());
         for (d, what) in parts {
-            let e = self.bound_def(if what == "predicate" { Place::Predicate(&ta) } else { Place::Key(&ta) }, d)?;
-            if !e.is_immutable_after_planning() {
+            let place = if what == "predicate" { Place::Predicate(&ta) } else { Place::Key(&ta) };
+            // (A call that is a constant once it is computed may call anything itself: computed as the index's build does, by its owner.)
+            if !self.bound_def(place, d)?.is_immutable_after_planning()
+                && !self.as_owner(t.owner, |own| own.planned_def(place, d))?.is_immutable_after_planning()
+            {
                 return Err(Error::new(code::INVALID_OBJECT_DEFINITION, format!("functions in index {what} must be marked IMMUTABLE")));
             }
         }

@@ -1425,7 +1425,7 @@ fn key_expr(ctx: &ExecCtx, t: &Arc<crate::catalog::Table>, e: &Def, pretty: bool
 
 /// The collation, by name, key expression `e` of `t` derives: a key under it is shown without a COLLATE.
 fn derived_key_collation(ctx: &ExecCtx, t: &Arc<crate::catalog::Table>, e: &Def) -> String {
-    match crate::sql::binder::Binder::new(ctx, vec![]).def_key_collation(t, e) {
+    match crate::sql::binder::only_looking(|| crate::sql::binder::Binder::new(ctx, vec![]).def_key_collation(t, e)) {
         Ok(crate::sql::binder::KeyCollation::Of(c)) => c,
         _ => "default".into(),
     }

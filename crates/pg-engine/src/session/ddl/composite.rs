@@ -252,7 +252,7 @@ impl Ddl<'_, '_> {
                     // The stored (cooked) expression: its constants keep the types they got.
                     let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base, d.over()), c, false)?;
                     let node = crate::sql::binder::ast::parse_written_expr(&cooked)?;
-                    self.binder().as_bound(|b| b.bind_domain_check(&node, &new_base, d.over())).map_err(|e| e.without_position())?;
+                    self.looking(|b| b.as_bound(|b| b.bind_domain_check(&node, &new_base, d.over()))).map_err(|e| e.without_position())?;
                 }
             }
         }
@@ -391,7 +391,7 @@ impl Ddl<'_, '_> {
         let mut domain_deps: Vec<(u32, String)> = Vec::new();
         for d in &domains {
             for (name, sql) in &d.checks {
-                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base, d.over()), sql) else {
+                let Ok(e) = self.looking(|b| b.bind_def_at(Place::Domain(&d.base, d.over()), sql)) else {
                     continue;
                 };
                 let mut uses = false;
@@ -588,12 +588,8 @@ impl Ddl<'_, '_> {
             if !has_expr {
                 continue;
             }
-            let b = binder.get_or_insert_with(|| self.binder());
-            // (A lookup of the engine's own, which Postgres doesn't make: what the
-            // functions binding folds SET goes.)
-            let level = self.ctx.sess.settings.borrow_mut().push_nest();
-            let bixs = b.bound_indexes_all(t);
-            self.ctx.sess.settings.borrow_mut().subxact_leave(level, false);
+            // (A lookup of the engine's own, which Postgres doesn't make: of tables the statement has nothing to do with.)
+            let bixs = crate::sql::binder::only_looking(|| binder.get_or_insert_with(|| self.binder()).bound_indexes_all(t));
             let Ok(bixs) = bixs else {
                 continue;
             };

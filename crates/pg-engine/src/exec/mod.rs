@@ -2291,6 +2291,10 @@ impl<'a> ExecCtx<'a> {
     /// None: the call didn't return one value, or it failed: its error is the planning's, as
     /// in 18.6 (an EXPLAIN of the statement raises it), kept for `take_estimate_error`.
     pub fn estimate_call(&self, s: &Subquery) -> Option<Value> {
+        // (Nor in a planning that is for nothing to be run.)
+        if crate::sql::binder::looks_only() {
+            return None;
+        }
         let call = s.call.as_ref()?;
         if let Some(v) = call.est.get() {
             return v.clone();
@@ -2391,6 +2395,9 @@ impl<'a> ExecCtx<'a> {
 
     /// The rows of subquery `s` (its parameters, if any, evaluated over `row`).
     fn run_with_params(&self, s: &Subquery, row: &[Value], limit: Option<usize>) -> Result<Vec<Row>> {
+        if s.func.is_some() {
+            crate::sql::binder::may_compute_now()?;
+        }
         if s.params.is_empty() {
             return collect(&s.plan, self, limit);
         }

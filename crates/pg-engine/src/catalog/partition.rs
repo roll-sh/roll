@@ -180,6 +180,10 @@ fn call_comparator(f: u32, a: &Value, b: &Value) -> Option<Ordering> {
     crate::session::current::with_current(|ctx| {
         let cat = ctx.catalog();
         let func = cat.functions.get(&f)?.clone();
+        // (Nor is it where none may run. What is planned there isn't run, or rests on no order: `PartLevel::old_order`.)
+        if func.language != "c" && crate::sql::binder::looks_only() {
+            return None;
+        }
         let called = match func.language == "c" {
             true => {
                 let types: Vec<DataType> = func.args.iter().map(|x| x.1.clone()).collect();

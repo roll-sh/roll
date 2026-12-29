@@ -208,6 +208,9 @@ impl Binder<'_, '_> {
             .filter_map(|o| self.cat.table(o).and_then(|s| s.partbound.clone()))
             .collect();
         let colls = crate::catalog::partition::key_collations(&self.cat, parent);
+        let raw = self.raw_key(parent, t)?;
+        // (Where no function runs, a key compared or hashed by one that a user made is in no known order.)
+        let unasked = super::looks_only() && (raw.is_some() || colls.iter().flatten().any(|c| crate::catalog::partition::comparator_fn(c).is_some()));
         Ok(Some(PartLevel {
             strategy: key.strategy,
             key: self.partition_key(parent, t)?,
@@ -215,10 +218,10 @@ impl Binder<'_, '_> {
             bound,
             siblings,
             // (`partition::keeps_old_places`, the collations at hand.)
-            old_order: self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
+            old_order: unasked || self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
             colls,
             unhashable: crate::catalog::partition::unhashable(&self.cat, parent, &self.ctx.search_path),
-            raw: self.raw_key(parent, t)?,
+            raw,
             parent: parent.clone(),
         }))
     }

@@ -164,6 +164,7 @@ pub struct Analyzed {
     step: Step,
     /// Not a query bound only to be stored (`Binder::unplanned`): a merge join's keys are
     /// checked, and constants that failed to fold raise their errors.
+    /// (Nor evaluates its planning a call then: `planning`.)
     check_keys: bool,
     check_folds: bool,
     /// A DML statement's untyped parameter: raised after its planning's errors.
@@ -219,6 +220,10 @@ impl Analyzed {
 
     /// Plan the statement (again).
     pub fn plan(&self, ctx: &ExecCtx) -> Result<BoundQuery> {
+        planning(self.check_keys, || self.plan_here(ctx))
+    }
+
+    fn plan_here(&self, ctx: &ExecCtx) -> Result<BoundQuery> {
         // (Debug builds: the choice of a lone scan, the catalog and the sizes planning read,
         // for the checks below.)
         #[cfg(debug_assertions)]
@@ -258,7 +263,11 @@ impl Analyzed {
     }
 
     /// `plan`, once.
-    pub fn into_bound(mut self, ctx: &ExecCtx) -> Result<BoundQuery> {
+    pub fn into_bound(self, ctx: &ExecCtx) -> Result<BoundQuery> {
+        planning(self.check_keys, || self.into_bound_here(ctx))
+    }
+
+    fn into_bound_here(mut self, ctx: &ExecCtx) -> Result<BoundQuery> {
         let plan = std::mem::replace(&mut self.plan, Plan::One);
         // (Debug builds: the choice of a lone scan, the catalog and the sizes planning read,
         // for the checks below.)
@@ -1348,6 +1357,9 @@ pub(crate) const LATER: char = '\0';
 pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
     expr::unsettled(out);
     sublink::unsettled(out);
+    if ONLY_LOOKING.get() {
+        out.push("binder::ONLY_LOOKING");
+    }
 }
 
 /// A column of a composite type as a text knows it, and where it is now (None: dropped).
@@ -1384,6 +1396,48 @@ impl WasOf {
             }
             (_, v) => v,
         }
+    }
+}
+
+thread_local! {
+    static ONLY_LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, which looks at stored definitions (for the types and columns in them, to store or to print one) and computes none:
+/// what it binds runs no function, whoever makes the binder, the planner's own too. What it bound can be computed afterwards:
+/// its calls are calls still.
+pub(crate) fn only_looking<R>(f: impl FnOnce() -> R) -> R {
+    let _looking = look();
+    f()
+}
+
+/// `only_looking` while it is held.
+#[must_use = "it is over when the guard is dropped"]
+pub(crate) fn look() -> crate::scoped::CellGuard<bool> {
+    crate::scoped::set(&ONLY_LOOKING, true, "binder::ONLY_LOOKING")
+}
+
+/// `f`, which computes what the command itself has written, though that is only analyzed (`Binder::check_literal`).
+fn computing<R>(f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&ONLY_LOOKING, false, "binder::ONLY_LOOKING");
+    f()
+}
+
+/// The planning `f` of an analyzed statement that is to be run or not (`runs`).
+fn planning<R>(runs: bool, f: impl FnOnce() -> R) -> R {
+    if runs { f() } else { only_looking(f) }
+}
+
+/// Whether `only_looking` runs: for what can do without a function's value.
+pub(crate) fn looks_only() -> bool {
+    ONLY_LOOKING.get()
+}
+
+/// A function is about to run: an error under `only_looking`, whose rights it would run with being nobody's decision.
+pub(crate) fn may_compute_now() -> Result<()> {
+    match ONLY_LOOKING.get() {
+        true => Err(crate::error::internal("a function would run for a definition that is only looked at")),
+        false => Ok(()),
     }
 }
 
@@ -1465,8 +1519,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             unplanned_subs: Default::default(),
             defer_fold: false,
             defer_procs: false,
-            skip_procs: false,
-            nothing_runs: false,
+            skip_procs: ONLY_LOOKING.get(),
+            nothing_runs: ONLY_LOOKING.get(),
             call_row: Default::default(),
             procs: Procs::default(),
             proc_memo: None,
@@ -1838,7 +1892,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     pub(crate) fn fold_failed(&mut self, e: &Expr, err: crate::error::Error) -> Result<()> {
-        if self.unplanned {
+        if self.unplanned || self.nothing_runs {
             return Ok(());
         }
         match &mut self.fold_err {
@@ -1860,6 +1914,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     fn bind_statement_inner(&mut self, n: &pb::Node) -> Result<Analyzed> {
+        let _looking = self.looking();
         crate::stack::check()?;
         let _rls = optimize::begin_statement_rls();
         // (Row-level security applying to a table the statement names: its own quals
@@ -2012,8 +2067,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             param_domains: self.param_domains.clone(),
             cat: self.cat.clone(),
             step,
-            check_keys: !self.unplanned,
-            check_folds: !self.deparse && !self.unplanned,
+            check_keys: !self.unplanned && !self.nothing_runs,
+            check_folds: !self.deparse && !self.unplanned && !self.nothing_runs,
             untyped,
             plan_err: None,
             fold_err: Vec::new(),
@@ -2023,6 +2078,14 @@ impl<'b, 'a> Binder<'b, 'a> {
             procs: self.procs.clone(),
             as_planned: self.as_planned,
         }
+    }
+
+    /// A binder that runs nothing has the planner run nothing for it either, nor a partition's key be compared by a user's
+    /// function: held while it binds a statement or a query in one, whatever that asks on the way. That is one whose query is only
+    /// analyzed (`unplanned`), printed (`deparse`) or looked through for what it names (`deps`, `refs`), too.
+    pub(super) fn looking(&self) -> Option<crate::scoped::CellGuard<bool>> {
+        let runs = !(self.unplanned || self.nothing_runs || self.deparse || self.deps.is_some() || self.refs.is_some());
+        (!runs).then(|| crate::scoped::set(&ONLY_LOOKING, true, "binder::ONLY_LOOKING"))
     }
 
     /// The path names in what is being bound are looked up through.
@@ -2926,7 +2989,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                             && let Some(dc) = self.domain_coerce(d)?
                         {
                             for b in [&r.lower, &r.upper].into_iter().flatten() {
-                                dc.check(b, self.ctx).map_err(|e| ast::with_pos(e, loc))?;
+                                self.check_literal(&dc, b).map_err(|e| ast::with_pos(e, loc))?;
                             }
                         }
                         // A reg* literal of a stored definition names its object by oid.

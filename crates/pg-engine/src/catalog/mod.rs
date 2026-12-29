@@ -4681,8 +4681,8 @@ impl Catalog {
     /// left out too (ExecSetupPartitionTupleRouting includes detached partitions there).
     pub fn routing_partitions(&self, oid: u32) -> Vec<u32> {
         match &self.view {
-            Some(v) if v.routing_full => v.full.partitions(oid),
-            _ => self.partitions(oid),
+            Some(v) if v.routing_full => v.full.partitions_in_order(oid),
+            _ => self.partitions_in_order(oid),
         }
     }
 
@@ -4866,8 +4866,16 @@ impl Catalog {
 
     /// A table and all its descendants, breadth-first with each level in oid order (Postgres's
     /// find_all_inheritors), each once.
-    /// A partitioned table's partitions in bound order.
+    /// A partitioned table's partitions in bound order. No function is called for it: those of a key that a user's function
+    /// compares are in the order of the values themselves (`partitions_in_order` asks it).
     pub fn partitions(&self, oid: u32) -> Vec<u32> {
+        let _looking = crate::sql::binder::look();
+        self.partitions_in_order(oid)
+    }
+
+    /// `partitions` for a query, whose plan or rows may depend on the order: a comparison function of the key's is called, as
+    /// whoever runs the query.
+    pub fn partitions_in_order(&self, oid: u32) -> Vec<u32> {
         let mut parts: Vec<(u32, &PartBound)> = self
             .children(oid)
             .iter()
@@ -4888,16 +4896,22 @@ impl Catalog {
     }
 
     /// The tables a scan of `oid` reads, in plan order: inheritance children breadth-first,
-    /// partitions depth-first in bound order (Postgres's expand_inherited_rtentry).
-    pub fn expansion(&self, oid: u32) -> Vec<u32> {
+    /// partitions depth-first in bound order (Postgres's expand_inherited_rtentry). By `partitions_in_order`: for a query.
+    pub fn expansion_in_order(&self, oid: u32) -> Vec<u32> {
         if !self.tables.get(&oid).is_some_and(|t| t.partkey.is_some()) {
             return self.inheritors(oid);
         }
         let mut out = vec![oid];
-        for p in self.partitions(oid) {
-            out.extend(self.expansion(p));
+        for p in self.partitions_in_order(oid) {
+            out.extend(self.expansion_in_order(p));
         }
         out
+    }
+
+    /// `expansion_in_order` by `partitions`: no function is called.
+    pub fn expansion(&self, oid: u32) -> Vec<u32> {
+        let _looking = crate::sql::binder::look();
+        self.expansion_in_order(oid)
     }
 
     /// The partition-key ancestors of a partition, nearest first.

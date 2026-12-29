@@ -122,7 +122,7 @@ impl Ddl<'_, '_> {
             ));
         }
         // The rule names its objects for good (its tree holds their oids).
-        let (qual, actions) = self.ctx.unheard(|| self.store_rule(&table, (event, s.instead), s.where_clause.as_deref(), actions))?;
+        let (qual, actions) = self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_rule(&table, (event, s.instead), s.where_clause.as_deref(), actions)))?;
         let existing = self
             .cat
             .rules
@@ -248,6 +248,7 @@ impl Ddl<'_, '_> {
         }
         let cols = {
             let mut b = self.binder();
+            b.unplanned = true;
             b.bind_select_stmt(sel)?.1
         };
         let bad = |m: String| Error::new(code::INVALID_OBJECT_DEFINITION, m);

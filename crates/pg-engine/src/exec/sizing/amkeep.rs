@@ -214,13 +214,14 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
 }
 
 /// A clean close is ahead: the kept GIN models take the writes committed since they were last asked, as the next plan would
-/// have had them (`GinKept::follow`). Only indexes on columns: no function runs because the database closes.
+/// have had them (`GinKept::follow`). Only indexes on columns: no function runs because the database closes, nor to find
+/// those.
 pub fn catch_up(ctx: &ExecCtx) -> Result<()> {
     let (db, cat) = (&ctx.sess.db, ctx.catalog());
     for ix in cat.indexes.values().filter(|ix| ix.method == "gin") {
         let Some(st) = db.watch.state(ix.table, slot(ix.oid, true)) else { continue };
         let Some(t) = cat.tables.get(&ix.table) else { continue };
-        let indexes = crate::sql::binder::bound_indexes(t, ctx)?;
+        let indexes = crate::sql::binder::only_looking(|| crate::sql::binder::bound_indexes(t, ctx))?;
         let Some(bix) = indexes.iter().find(|b| b.index.oid == ix.oid).filter(|b| crate::session::maintain::columns_only(b)) else { continue };
         let mut g = st.lock();
         let Some(k) = g.downcast_mut::<GinKept>() else { continue };

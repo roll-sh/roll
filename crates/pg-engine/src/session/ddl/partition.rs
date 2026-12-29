@@ -797,7 +797,7 @@ impl Ddl<'_, '_> {
         bound: &PartBound,
         siblings: &[PartBound],
     ) -> Result<Option<Arc<Table>>> {
-        let types = self.binder().partition_types(parent);
+        let types = self.looking(|b| b.partition_types(parent));
         let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(
             &self.cat, parent,
         ));
