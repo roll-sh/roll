@@ -264,10 +264,15 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   here owns (spliced on to another node, or never past their first message). Tested with real
   clients by `redis-control/tests/cluster.rs::a_drain_hands_a_busy_database_over_losing_nothing`
   and `nosql-control/tests/cluster.rs::a_drain_hands_databases_over_with_nothing_lost`.
-- **Forwarding TCP** to a tenant's owner: `roll_edge::splice::splice(client, owner_url, signer,
-  hop, first_bytes)` opens an HTTP upgrade to the owner's `/internal/edge/splice` (HMAC-SHA256
-  over the hop and the time under the cluster secret, 60 s skew), writes the bytes already read,
-  then copies both ways. The owner hands the stream to the handler its product registered:
+- **Forwarding TCP** to a tenant's owner: `roll_edge::splice::connect(owner_url, signer, hop)`
+  opens an HTTP upgrade to the owner's `/internal/edge/splice` (HMAC-SHA256 over the hop and the
+  time under the cluster secret, 60 s skew); the product writes the bytes it already read, then
+  copies both ways. A node waits a bounded time for the owner: 1 s for the connection, 5 s for
+  the hop. Until then nothing of the client's was sent, so the product asks again who the owner
+  is, for about a lease, and then closes the connection; after the first byte it is never sent
+  to another. A connection that was passed on ends once the owner's node is gone
+  (`roll_cluster::Cluster::attach`: no member, and no answer from it, 11 to 14 s after it died),
+  and the client comes back. The owner hands the stream to the handler its product registered:
   Postgres's (the proxy, with the endpoint as named), Redis's, CQL's and Kafka's (`kafka`:
   spliced after SASL, the tenant is the stream the connection authenticated as, the server name
   carries the `host:port` the client was told). The route is on every cluster node's internal

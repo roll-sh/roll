@@ -62,7 +62,7 @@ impl StreamsFleet {
 struct NoSplice;
 
 impl stream_broker::fleet::Splicer for NoSplice {
-    fn splice(&self, _: &roll_cluster::Node, _: Box<dyn stream_broker::fleet::Io>, _: stream_broker::fleet::Hop) -> futures::future::BoxFuture<'static, std::io::Result<()>> {
+    fn connect(&self, _: &roll_cluster::Node, _: stream_broker::fleet::Hop) -> futures::future::BoxFuture<'static, std::io::Result<Box<dyn stream_broker::fleet::Io>>> {
         Box::pin(async { Err(std::io::Error::other("no Kafka connections in this test")) })
     }
 }
