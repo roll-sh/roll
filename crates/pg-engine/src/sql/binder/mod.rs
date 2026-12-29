@@ -356,7 +356,14 @@ impl Analyzed {
             }
             // (Planned level by level while it was analyzed: a join search that was ended leaves
             // a plan nobody may keep or show.)
-            Step::Planned => ctx.check_now()?,
+            Step::Planned => {
+                ctx.check_now()?;
+                // (A plan of ours that is wrong. A function's error isn't raised here: 18.6 plans a WITH nobody reads, a dead CASE
+                // branch or a view's column nobody asks for later or never.)
+                if let Some(e) = ctx.take_plan_fault() {
+                    return Err(e);
+                }
+            }
             Step::Select(t) => planned(&mut plan, t.lim, Some((t.pushed, t.own)))?,
             Step::Dml => {
                 planned(&mut plan, None, None)?;

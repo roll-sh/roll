@@ -50955,5 +50955,11 @@ after a wait for one of the query's tables the new table or materialized view wa
 
 **Wrong rows, silently**: `t LEFT JOIN (SELECT coalesce(p.c, 5) .. FROM p WHERE EXISTS (..)) ON ..` with p partitioned gave 5 for every row. The expression is a PlaceHolderVar computed at p's scan; the ordered scans of a partitioned
 table's members (`merged_paths`, `order_members`) were told what is needed above the scan only, so an index without c was read alone, and c was NULL. `given_by` asks for both, for the foreign scans and a partition-wise sub-plan too.
-The check meant to refuse such a plan (`uncovered`) set an error that nobody read where the level is planned while the statement is analyzed (`Step::Planned`), which is every join under a sub-select or an aggregate: it is read there now.
-Found by the farm (area nested), whose checked build asserts it. Golden a371_carried_up_column.
+
+The check meant to refuse such a plan (`uncovered`) was no help, see a371-73. Found by the farm (area nested), whose checked build asserts it. Golden a371_carried_up_column.
+
+### A wrong plan is refused wherever it is planned (a371-73)
+
+The planner's checks on its own plans (`uncovered`: an index-only scan without a column it gives; `misplaced`: a join that reads a column its input hasn't) set `est_error`, which isn't looked at where a level is planned while the
+statement is analyzed (`Step::Planned`): most joins under a sub-select or an aggregate ran the wrong plan. They set `plan_fault` now, looked at there too. It has to be apart from what a function raised as it was run for an estimate:
+that one mustn't be raised there (the parts of a statement 18.6 never plans: an unread WITH, a dead CASE branch, a view's column nobody reads), and as the first error it hid the planner's.
