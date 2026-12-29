@@ -152,13 +152,15 @@ fn unquote_ident(s: &str) -> String {
     }
 }
 
-/// Whether an index expression prints as a function call (no extra parentheses needed).
+/// `looks_like_function`: whether an expression prints as a function's call, which may stand in FROM as it is.
 pub fn looks_like_function(e: &Expr) -> bool {
     match e {
         // (A native SUBSCRIPT handler's fetch is a SubscriptingRef, not a call.)
         Expr::Call(def, ..) if def.oid == 0 && def.name == "subscript" => false,
+        // (A JsonExpr is one, a JsonConstructorExpr isn't.)
+        Expr::Call(def, ..) if crate::sql::func::sqljson::is_sqljson(def) => matches!(def.name, "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS"),
         Expr::Call(def, ..) => !is_operator(def.name),
-        Expr::NullIf(..) | Expr::SqlSyntax(_) | Expr::Coalesce(..) | Expr::MinMax(..) => true,
+        Expr::NullIf(..) | Expr::SqlSyntax(_) | Expr::Coalesce(..) | Expr::MinMax(..) | Expr::Xml(..) => true,
         _ => false,
     }
 }

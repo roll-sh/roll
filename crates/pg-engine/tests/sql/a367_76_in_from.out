@@ -1,0 +1,275 @@
+> create table t(a int)
+-- CREATE TABLE
+
+> insert into t values (1), (2)
+-- INSERT 0 2
+
+> create view v1 as select * from nullif(4, 5)
+-- CREATE VIEW
+
+> create view v2 as select * from json_object('a': 4)
+-- CREATE VIEW
+
+> create view v3 as select * from json_array(4, 2 returning jsonb) x
+-- CREATE VIEW
+
+> create view v4 as select * from json_scalar(4)
+-- CREATE VIEW
+
+> create view v5 as select * from json_serialize('{"a": 1}' returning text)
+-- CREATE VIEW
+
+> create view v6 as select * from json('{"a": 1}')
+-- CREATE VIEW
+
+> create view v7 as select * from json_value('{"a": 1}', '$.a' returning int)
+-- CREATE VIEW
+
+> create view v8 as select * from json_query('{"a": [1]}', '$.a') with ordinality
+-- CREATE VIEW
+
+> create view v9 as select * from json_exists('{"a": 1}', '$.a')
+-- CREATE VIEW
+
+> create view v10 as select * from json_array(select a from t order by a)
+-- CREATE VIEW
+
+> create view v11 as select * from t, rows from (nullif(t.a, 1), generate_series(1, 2)) f(n, g)
+-- CREATE VIEW
+
+> create view v12 as select * from treat(4 as int) f(n)
+-- CREATE VIEW
+
+> create view v13 as select * from t, rows from (treat(t.a as int), generate_series(1, 2)) f(n, g)
+-- CREATE VIEW
+
+> create view v14 as select * from xmlelement(name a, 4)
+-- CREATE VIEW
+
+> create view v15 as select * from t, xmlforest(t.a as f) with ordinality
+-- CREATE VIEW
+
+> create view v16 as select * from xmlconcat('<a/>'::xml, '<b/>'::xml)
+-- CREATE VIEW
+
+> create view v17 as select * from overlay('abc' placing 'x' from 2) with ordinality f(c, o)
+-- CREATE VIEW
+
+> create view v18 as select * from rows from (substring('abc' from 2 for 1), trim(both 'x' from 'xax'))
+-- CREATE VIEW
+
+> create function b1() returns setof int begin atomic select * from nullif(4, 5); end
+-- CREATE FUNCTION
+
+> create function b2() returns setof int begin atomic select * from json_value('{"a": 1}', '$.a' returning int); end
+-- CREATE FUNCTION
+
+> create function b3() returns bigint begin atomic select count(*) from json_object('a': 4), json_array(4), json_scalar(4), json('1'), json_serialize('1'), json_query('1', '$'), json_exists('1', '$'); end
+-- CREATE FUNCTION
+
+> select * from v1
+nullif:int4
+4
+-- SELECT 1
+
+> select * from v2
+json_object:json
+{"a" : 4}
+-- SELECT 1
+
+> select * from v3
+x:jsonb
+[4, 2]
+-- SELECT 1
+
+> select * from v4
+json_scalar:json
+4
+-- SELECT 1
+
+> select * from v5
+json_serialize:text
+{"a": 1}
+-- SELECT 1
+
+> select * from v6
+json:json
+{"a": 1}
+-- SELECT 1
+
+> select * from v7
+json_value:int4
+1
+-- SELECT 1
+
+> select * from v8
+json_query:jsonb | ordinality:int8
+[1] | 1
+-- SELECT 1
+
+> select * from v9
+json_exists:bool
+t
+-- SELECT 1
+
+> select * from v10
+json_array:json
+[1, 2]
+-- SELECT 1
+
+> select * from v11 order by 1, 3
+a:int4 | n:int4 | g:int4
+1 | NULL | 1
+1 | NULL | 2
+2 | 2 | 1
+2 | NULL | 2
+-- SELECT 4
+
+> select * from v12
+n:int4
+4
+-- SELECT 1
+
+> select * from v13 order by 1, 3
+a:int4 | n:int4 | g:int4
+1 | 1 | 1
+1 | NULL | 2
+2 | 2 | 1
+2 | NULL | 2
+-- SELECT 4
+
+> select * from v14
+xmlelement:xml
+<a>4</a>
+-- SELECT 1
+
+> select * from v15 order by 1
+a:int4 | xmlforest:xml | ordinality:int8
+1 | <f>1</f> | 1
+2 | <f>2</f> | 1
+-- SELECT 2
+
+> select * from v16
+xmlconcat:xml
+<a/><b/>
+-- SELECT 1
+
+> select * from v17
+c:text | o:int8
+axc | 1
+-- SELECT 1
+
+> select * from v18
+substring:text | btrim:text
+b | a
+-- SELECT 1
+
+> select b1(), b2(), b3()
+b1:int4 | b2:int4 | b3:int8
+4 | 1 | 1
+-- SELECT 1
+
+> select viewname, definition from pg_views where schemaname = 'public' order by length(viewname), viewname
+viewname:name | definition:text
+v1 |  SELECT "nullif"
+   FROM NULLIF(4, 5) "nullif"("nullif");
+v2 |  SELECT "json_object"
+   FROM CAST(JSON_OBJECT('a' : 4 RETURNING json) AS json) "json_object"("json_object");
+v3 |  SELECT x
+   FROM CAST(JSON_ARRAY(4, 2 RETURNING jsonb) AS jsonb) x(x);
+v4 |  SELECT "json_scalar"
+   FROM CAST(JSON_SCALAR(4) AS json) "json_scalar"("json_scalar");
+v5 |  SELECT "json_serialize"
+   FROM CAST(JSON_SERIALIZE('{"a": 1}'::text RETURNING text) AS text) "json_serialize"("json_serialize");
+v6 |  SELECT "json"
+   FROM CAST(JSON('{"a": 1}'::text) AS json) "json"("json");
+v7 |  SELECT "json_value"
+   FROM JSON_VALUE('{"a": 1}'::text, '$."a"' RETURNING integer) "json_value"("json_value");
+v8 |  SELECT "json_query",
+    ordinality
+   FROM JSON_QUERY('{"a": [1]}'::text, '$."a"' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES) WITH ORDINALITY "json_query"("json_query", ordinality);
+v9 |  SELECT "json_exists"
+   FROM JSON_EXISTS('{"a": 1}'::text, '$."a"') "json_exists"("json_exists");
+v10 |  SELECT "json_array"
+   FROM CAST(( SELECT JSON_ARRAYAGG(q.a RETURNING json) AS "json_arrayagg"
+           FROM ( SELECT t.a
+                   FROM t
+                  ORDER BY t.a) q(a)) AS json) "json_array"("json_array");
+v11 |  SELECT t.a,
+    f.n,
+    f.g
+   FROM t,
+    LATERAL ROWS FROM(NULLIF(t.a, 1), generate_series(1, 2)) f(n, g);
+v12 |  SELECT n
+   FROM CAST(4 AS integer) f(n);
+v13 |  SELECT t.a,
+    f.n,
+    f.g
+   FROM t,
+    LATERAL ROWS FROM(CAST(t.a AS integer), generate_series(1, 2)) f(n, g);
+v14 |  SELECT "xmlelement"
+   FROM XMLELEMENT(NAME a, 4) "xmlelement"("xmlelement");
+v15 |  SELECT t.a,
+    "xmlforest"."xmlforest",
+    "xmlforest".ordinality
+   FROM t,
+    LATERAL XMLFOREST(t.a AS f) WITH ORDINALITY "xmlforest"("xmlforest", ordinality);
+v16 |  SELECT "xmlconcat"
+   FROM XMLCONCAT('<a/>'::xml, '<b/>'::xml) "xmlconcat"("xmlconcat");
+v17 |  SELECT c,
+    o
+   FROM OVERLAY('abc'::text PLACING 'x'::text FROM 2) WITH ORDINALITY f(c, o);
+v18 |  SELECT "substring",
+    btrim
+   FROM ROWS FROM(SUBSTRING('abc'::text FROM 2 FOR 1), TRIM(BOTH 'x'::text FROM 'xax'::text)) "substring"("substring", btrim);
+-- SELECT 18
+
+> select pg_get_functiondef('b1'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b1()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT "nullif"."nullif"
+    FROM NULLIF(4, 5) "nullif"("nullif");
+END
+
+-- SELECT 1
+
+> select pg_get_functiondef('b2'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b2()
+ RETURNS SETOF integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT "json_value"."json_value"
+    FROM JSON_VALUE('{"a": 1}'::text, '$."a"' RETURNING integer) "json_value"("json_value");
+END
+
+-- SELECT 1
+
+> select pg_get_functiondef('b3'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b3()
+ RETURNS bigint
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT count(*) AS count
+    FROM CAST(JSON_OBJECT('a' : 4 RETURNING json) AS json) "json_object"("json_object"),
+     CAST(JSON_ARRAY(4 RETURNING json) AS json) "json_array"("json_array"),
+     CAST(JSON_SCALAR(4) AS json) "json_scalar"("json_scalar"),
+     CAST(JSON('1'::text) AS json) "json"("json"),
+     CAST(JSON_SERIALIZE('1'::text RETURNING text) AS text) "json_serialize"("json_serialize"),
+     JSON_QUERY('1'::text, '$' RETURNING jsonb WITHOUT WRAPPER KEEP QUOTES) "json_query"("json_query"),
+     JSON_EXISTS('1'::text, '$') "json_exists"("json_exists");
+END
+
+-- SELECT 1
+
+> do $$ declare v record; begin
+>   for v in select viewname, definition from pg_views where schemaname = 'public' loop
+>     execute format('create view again_%s as %s', v.viewname, v.definition);
+>     if pg_get_viewdef(('again_' || v.viewname)::regclass) <> v.definition then raise notice '% differs', v.viewname; end if;
+>   end loop; end $$
+-- DO
+

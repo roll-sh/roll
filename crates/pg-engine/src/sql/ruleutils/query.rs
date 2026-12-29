@@ -1740,7 +1740,12 @@ impl Deparser<'_, '_> {
         }
         self.buf.push_str("CAST(");
         self.expr(e, true)?;
-        self.buf.push_str(&format!(" AS {})", self.type_name(&e.ty())));
+        // (exprType: a value of a domain is of that.)
+        let ty = match e {
+            Expr::CoerceToDomain(_, d) if d.fields.is_empty() => self.cat.format_type(&e.ty(), Some(d.oid), &self.ctx.search_path),
+            _ => self.type_name(&e.ty()),
+        };
+        self.buf.push_str(&format!(" AS {ty})"));
         Some(())
     }
 
@@ -2518,7 +2523,12 @@ impl Deparser<'_, '_> {
                                         let Some((fdef, args)) =
                                             b.resolve_user_function(schema.as_deref(), name, fc)?
                                         else {
-                                            return Ok(());
+                                            // (A type's name called: a cast, as TREAT is too.)
+                                            let e = b.bind_expr(ast::function_of(&rf.functions[k]).ok_or_else(|| crate::error::internal("function in FROM"))?)?;
+                                            others.insert(calls.len(), e.clone());
+                                            calls.push((crate::sql::binder::const_srf(e.clone()).func, Vec::new(), e.ty()));
+                                            call_items.push(k);
+                                            continue;
                                         };
                                         calls.push((
                                             crate::sql::func::display_def(&fdef),
@@ -2558,6 +2568,12 @@ impl Deparser<'_, '_> {
                 if lateral {
                     self.buf.push_str("LATERAL ");
                 }
+                // (`OVERLAY(.. PLACING ..)` as it is written. Bound as the call it is, not as an expression: that asks more than
+                // definitions stored before have answers to.)
+                let written = |i: usize, call: Expr| match call_items.get(i).and_then(|k| items[*k].0.ok()) {
+                    Some(fc) if fc.funcformat == pb::CoercionForm::CoerceSqlSyntax as i32 => Expr::SqlSyntax(Box::new(call)),
+                    _ => call,
+                };
                 let all_unnest =
                     calls.len() > 1 && calls.iter().all(|c| c.0.name == "unnest" && c.1.len() == 1);
                 if multi_unnest || all_unnest {
@@ -2574,7 +2590,7 @@ impl Deparser<'_, '_> {
                 {
                     match others.get(&0) {
                         Some(e) => self.from_expr(e)?,
-                        None => self.expr(&Expr::Call(def.clone(), args.clone(), ret.clone()), false)?,
+                        None => self.expr(&written(0, Expr::Call(def.clone(), args.clone(), ret.clone())), false)?,
                     }
                 } else {
                     self.buf.push_str("ROWS FROM(");
@@ -2584,7 +2600,7 @@ impl Deparser<'_, '_> {
                         }
                         match others.get(&i) {
                             Some(e) => self.from_expr(e)?,
-                            None => self.expr(&Expr::Call(def, args, ret), false)?,
+                            None => self.expr(&written(i, Expr::Call(def, args, ret)), false)?,
                         }
                         let defs = &items[*call_items.get(i)?].3;
                         if !defs.is_empty() {
