@@ -44,7 +44,7 @@ export const stop = (endpoint: string, mark: string) =>
   api.query(endpoint, `select pg_catalog.pg_cancel_backend(pid) from pg_catalog.pg_stat_activity where pid <> pg_catalog.pg_backend_pid() and query like '${noted(mark)}%'`, { bound: { rows: 10, bytes: 1000, ms: 10_000 } });
 /** Its compute sleeps. What a page asks by itself doesn't wake it. */
 export const sleeping = (e: unknown) => e instanceof ApiError && e.status === 409 && e.code === "asleep";
-/** A compute's tables for somebody who pressed something for them, which wakes it. */
+/** A compute's tables for somebody who pressed something for them, which wakes it where they aren't known while it sleeps. */
 export async function tablesFor(endpoint: string) {
   try {
     return await api.schema(endpoint);
