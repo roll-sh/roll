@@ -160,6 +160,13 @@ impl Usage {
             gets: self.gets.swap(0, Ordering::Relaxed) as i64,
         }
     }
+
+    /// What was taken couldn't be recorded: it's counted next time.
+    fn put_back(&self, u: &UsageRow) {
+        for (n, was) in [(&self.bytes_in, u.bytes_in), (&self.bytes_out, u.bytes_out), (&self.records_in, u.records_in), (&self.requests, u.requests), (&self.puts, u.puts), (&self.gets, u.gets)] {
+            n.fetch_add(was as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Topic {
@@ -1198,12 +1205,18 @@ impl Broker {
                 && let Err(e) = self.store.add_usage(&s.id, &u)
             {
                 warn!(error = %e, "recording usage");
+                if code_sql::unavailable(&e) {
+                    s.usage.put_back(&u);
+                }
             }
         }
     }
 
     pub async fn sample_storage(&self) {
-        let remote = self.store.remote_bytes().unwrap_or_default();
+        let remote = match self.store.remote_bytes() {
+            Ok(r) => r,
+            Err(e) => return warn!(error = %e, "reading what is stored"),
+        };
         for s in self.served_streams() {
             let dirs: Vec<_> = s.topics().iter().map(|t| self.config.topic_dir(&t.id)).collect();
             let local = tokio::task::spawn_blocking(move || dirs.iter().map(|d| dir_size(d)).sum::<u64>()).await.unwrap_or(0);

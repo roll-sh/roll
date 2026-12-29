@@ -1406,10 +1406,11 @@ impl Control {
                 net_in: delta(cur.bytes_in, prev.bytes_in),
                 net_out: delta(cur.bytes_out, prev.bytes_out),
             };
-            seen.insert(id.clone(), cur);
+            // What isn't written is in the next sample.
             if s != (UsageSample { at, ..Default::default() }) {
                 self.store.record_usage(&id, &s)?;
             }
+            seen.insert(id.clone(), cur);
         }
         Ok(())
     }
