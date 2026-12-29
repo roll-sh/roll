@@ -1736,3 +1736,121 @@ s1: ALTER TABLE pt ADD z int
 s1: ROLLBACK
   s1 <- ok
 F1
+== what was bound writes to the table its search_path found, whatever that is at the Execute
+s1: CREATE SCHEMA o
+  s1 <- ok
+s1: CREATE TABLE o.t(id int PRIMARY KEY, a int)
+  s1 <- ok
+s1: INSERT INTO o.t VALUES (1,1)
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \parse i INSERT INTO t VALUES (7,7)
+  s1 <- ok
+s1: \parse u UPDATE t SET a=a+10 WHERE id=1
+  s1 <- ok
+s1: \parse d WITH x AS (DELETE FROM t WHERE id=7 RETURNING id) INSERT INTO t SELECT id+1, 8 FROM x
+  s1 <- ok
+s1: \bind i pi
+  s1 <- ok
+s1: \bind u pu
+  s1 <- ok
+s1: \bind d pd
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SET LOCAL search_path=o
+  s1 <- ok
+s1: CREATE TABLE o.mine(a int)
+  s1 <- ok
+s1: \execute pi
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: CREATE TABLE beside(a int)
+  s2 <- ok
+s1: \execute pu
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: \execute pd
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: INSERT INTO t VALUES (9,9)
+  s1 <- ok
+s1: SELECT * FROM o.t ORDER BY id
+  s1 <- 1|1 ; 9|9
+s1: COMMIT
+  s1 <- ok
+s1: DROP SCHEMA o CASCADE
+  s1 <- ok
+s1: DROP TABLE beside
+  s1 <- ok
+F21= 1|11 ; 8|8
+== its literals are read by the DateStyle of its Bind, and what is bound after the SET by that one
+s1: CREATE TABLE dd(d date)
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \parse i INSERT INTO dd VALUES ('01/02/2026')
+  s1 <- ok
+s1: \bind i one
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SET LOCAL datestyle='ISO, DMY'
+  s1 <- ok
+s1: \parse j INSERT INTO dd VALUES ('03/04/2026')
+  s1 <- ok
+s1: \bind j two
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SET LOCAL datestyle='ISO, MDY'
+  s1 <- ok
+s1: CREATE TABLE other(a int)
+  s1 <- ok
+s1: \execute two
+  s1 <- ok
+s1: \execute one
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SELECT * FROM dd ORDER BY d
+  s1 <- 2026-01-02 ; 2026-04-03
+s1: COMMIT
+  s1 <- ok
+s1: DROP TABLE dd, other
+  s1 <- ok
+F1
+== a function sets the search_path between the Bind and the Execute
+s1: CREATE SCHEMA o
+  s1 <- ok
+s1: CREATE TABLE o.t(id int PRIMARY KEY, a int)
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \parse i INSERT INTO t VALUES (7,7)
+  s1 <- ok
+s1: \bind i p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SELECT set_config('search_path', 'o', true)
+  s1 <- o
+s2: CREATE TABLE beside(a int)
+  s2 <- ok
+s1: \execute p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SELECT * FROM o.t
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: DROP SCHEMA o CASCADE
+  s1 <- ok
+s1: DROP TABLE beside
+  s1 <- ok
+F22= 1|1 ; 7|7
