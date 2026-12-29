@@ -117,7 +117,6 @@ impl<'a> Cx<'a> {
     pub async fn turn(&mut self) -> Result<()> {
         let place = self.killer.place();
         if place.is_long() {
-            self.step().await?;
             place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
         }
         Ok(())

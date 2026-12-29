@@ -42,6 +42,8 @@ struct Places(Mutex<Given>);
 struct Given {
     free: usize,
     came: u64,
+    /// So many wait. (Some may have gone meanwhile.)
+    wait: usize,
     /// Those who have one or wait for one.
     owners: HashMap<Arc<str>, Owner>,
 }
@@ -49,7 +51,6 @@ struct Given {
 #[derive(Default)]
 struct Owner {
     has: usize,
-    /// (Some may have gone meanwhile.)
     wait: VecDeque<(u64, oneshot::Sender<OnePlace>)>,
 }
 
@@ -77,6 +78,7 @@ impl Given {
             let Some(name) = next.map(|n| n.2.clone()) else { break };
             let o = self.owners.get_mut(&name).expect("just seen");
             let (_, told) = o.wait.pop_front().expect("just seen");
+            self.wait -= 1;
             match told.send(OnePlace { of: Some(of.clone()), owner: name.clone() }) {
                 Ok(()) => (o.has, self.free) = (o.has + 1, self.free - 1),
                 Err(mut place) => {
@@ -97,14 +99,14 @@ impl Given {
 
 impl Places {
     fn new(free: usize) -> Arc<Places> {
-        Arc::new(Places(Mutex::new(Given { free, came: 0, owners: HashMap::new() })))
+        Arc::new(Places(Mutex::new(Given { free, came: 0, wait: 0, owners: HashMap::new() })))
     }
 
     async fn one(self: &Arc<Self>, owner: &Arc<str>) -> OnePlace {
         let (told, hears) = oneshot::channel();
         {
             let mut g = self.0.lock().unwrap();
-            g.came += 1;
+            (g.came, g.wait) = (g.came + 1, g.wait + 1);
             let came = g.came;
             g.owners.entry(owner.clone()).or_default().wait.push_back((came, told));
             g.hand_out(self, owner);
@@ -151,6 +153,11 @@ impl Turns {
 
     pub fn of_node() -> Turns {
         Turns::of(PLACES_NODE)
+    }
+
+    /// Whether somebody waits for a place.
+    pub fn wanted(&self) -> bool {
+        self.places.0.lock().unwrap().wait > 0
     }
 }
 
