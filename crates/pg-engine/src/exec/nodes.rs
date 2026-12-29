@@ -595,33 +595,40 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let run = || {
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
+                    let again = |now: &ExecCtx, c: &crate::sql::plan::SqlFnCustom| -> Result<(Arc<Plan>, Arc<crate::sql::binder::perms::Perms>)> {
+                        let (p, o) = crate::plpgsql::sql_fn_again(now, ctx, c)?;
+                        // (The calling statement is planned for the columns there were: more
+                        // after those are left out, others can't be read.)
+                        let types = crate::sql::paths::analyzejoins::col_types;
+                        let (was, is) = (types(input), types(&p));
+                        if !is.starts_with(&was) {
+                            return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+                        }
+                        let p = match is.len() > was.len() {
+                            true => Arc::new(Plan::Project { input: p, exprs: was.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect() }),
+                            false => p,
+                        };
+                        Ok((p, Arc::new(o)))
+                    };
                     // (Planned per call: a custom plan, or the generic one bound here.)
                     let planned = match custom {
-                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?,
+                        // (As the function and what its body names are now: `SessionState::bodies_anew`.)
+                        Some(c) if *volatile && *scan && ctx.sess.bodies_anew.get() && perms.as_ref().is_none_or(|p| !p.over_this(ctx)) => {
+                            let func = ctx.with_catalog(|cat| cat.functions.get(&c.func.oid).cloned()).unwrap_or_else(|| c.func.clone());
+                            let c = crate::sql::plan::SqlFnCustom { func, ..c.clone() };
+                            Some(if ctx.names_stale() { again(&ctx.resynced(), &c)? } else { again(ctx, &c)? })
+                        }
+                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?.map(|(plan, own)| (plan, Arc::new(own))),
                         None => None,
                     };
                     let (plan, own) = match planned {
-                        Some((plan, own)) => (plan, Some(Arc::new(own))),
+                        Some((plan, own)) => (plan, Some(own)),
                         None => (input.clone(), perms.clone()),
                     };
                     let plan = match own {
                         Some(own) => {
                             let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |now| match custom {
-                                Some(c) => {
-                                    let (p, o) = crate::plpgsql::sql_fn_again(now, ctx, c)?;
-                                    // (The calling statement is planned for the columns there were: more
-                                    // after those are left out, others can't be read.)
-                                    let types = crate::sql::paths::analyzejoins::col_types;
-                                    let (was, is) = (types(input), types(&p));
-                                    if !is.starts_with(&was) {
-                                        return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
-                                    }
-                                    let p = match is.len() > was.len() {
-                                        true => Arc::new(Plan::Project { input: p, exprs: was.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect() }),
-                                        false => p,
-                                    };
-                                    Ok((p, Arc::new(o)))
-                                }
+                                Some(c) => again(now, c),
                                 // (A body run when called has no relations of its own.)
                                 None => Err(crate::error::internal("a function's statement that can't be bound again")),
                             })?;

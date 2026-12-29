@@ -2984,9 +2984,8 @@ impl Session {
                     // its relations as they are now, which 18.6 looks up as it starts, at the Execute: another session may have
                     // attached a partition, for which the Bind's locks don't make it wait.
                     // The body of an SQL function that isn't inlined is read when it is called: the plan with one read at the Bind
-                    // doesn't do where the settings are others now. (Where another session changed the catalog too, only for a volatile
-                    // function in FROM: to bind again would work out what 18.6 has folded at the Bind anew.)
-                    let read_otherwise = bq.procs.bodies && under.is_some() || bq.procs.from_volatile && !bq.perms.over_this(ctx);
+                    // doesn't do where the settings are others now. (Where another session changed the catalog: `SessionState::bodies_anew`.)
+                    let read_otherwise = bq.procs.bodies && under.is_some();
                     if bind_took.is_some() && (read_otherwise || bq.perms.own_since(ctx) || !bq.perms.over_this(ctx) && bq.plan.writes()) {
                         return Ok(None);
                     }
@@ -3009,6 +3008,7 @@ impl Session {
                         }
                     }
                 }
+                ctx.sess.bodies_anew.set(bind_took.is_some() && bq.procs.bodies && !bq.perms.over_this(ctx));
                 bq.check_perms(ctx)?;
                 let ae_instr = ae.as_ref().filter(|a| a.opts.analyze).map(|_| {
                     let i = std::rc::Rc::new(crate::exec::Instr::default());
@@ -3092,6 +3092,7 @@ impl Session {
                 }
                 Ok(Some(ctx.processed.get()))
             });
+            self.state.bodies_anew.set(false);
             if let Ok(None) = r {
                 // (Nothing ran: bound again over the catalog the locks found, then locked as
                 // that binding needs, as the loop above does.)

@@ -505,6 +505,9 @@ pub struct SessionState {
     /// While a portal's statement is planned again under the settings of its Bind: the bodies of the SQL functions it calls
     /// aren't read then but when they are called, under those there are at the Execute (`Session::planned_as_bound`).
     pub bodies_when_called: Cell<bool>,
+    /// While a portal runs whose Bind read another catalog than there is now: a volatile SQL function in FROM reads its body again as
+    /// it is called (`Plan::Context`), for that finds what is committed by then. The rest of the plan is the Bind's.
+    pub bodies_anew: Cell<bool>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -689,6 +692,7 @@ impl SessionState {
             in_use: RefCell::new(Vec::new()),
             portal_reads: RefCell::new(Vec::new()),
             bodies_when_called: Cell::new(false),
+            bodies_anew: Cell::new(false),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),

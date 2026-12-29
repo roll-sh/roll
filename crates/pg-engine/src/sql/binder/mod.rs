@@ -131,8 +131,6 @@ pub struct Procs {
     /// The plan has the body of an SQL function in it that PostgreSQL doesn't inline: read there when it is called, by the
     /// search_path and the settings of that moment (`SessionState::bodies_when_called`).
     pub bodies: bool,
-    /// One of those bodies is a volatile function's in FROM, which reads what others have committed until it is called.
-    pub from_volatile: bool,
 }
 
 /// The immutable PL/pgSQL calls a binding ran while planning: (function, the SECURITY DEFINER

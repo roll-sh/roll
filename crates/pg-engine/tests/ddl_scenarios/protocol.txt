@@ -1049,19 +1049,23 @@ s1: CREATE SCHEMA near
 s1: CREATE TABLE read_by(a int)
 s1: INSERT INTO read_by VALUES (1)
 s1: CREATE FUNCTION public.reads() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT a FROM read_by LIMIT 1'
+s1: CREATE FUNCTION public.folds() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a FROM read_by LIMIT 1'
 s1: SET search_path=near,public
 s1: BEGIN
 s1: \parse a SELECT * FROM public.reads()
 s1: \parse b SELECT public.reads()
+s1: \parse c SELECT x, public.folds(), r.a FROM public.reads() x, read_by r
 s1: \bind a pa
 s1: \bind b pb
+s1: \bind c pc
 s1: \sync
 s2: CREATE TABLE near.read_by AS SELECT 5 AS a
 s1: \execute pa
 s1: \execute pb
+s1: \execute pc
 s1: \sync
 s1: COMMIT
 s1: RESET search_path
 s1: DROP SCHEMA near CASCADE
 s1: DROP TABLE read_by
-s1: DROP FUNCTION public.reads
+s1: DROP FUNCTION public.reads, public.folds
