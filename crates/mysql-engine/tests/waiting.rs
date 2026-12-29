@@ -632,3 +632,69 @@ async fn one_whose_functions_never_fit_is_told_so() {
     assert!(said.starts_with("1041") && said.contains("too large"), "{said}");
     assert_eq!(run(&mut n.session(Some("test")).await, "SELECT f1(1)").await, "1\n");
 }
+
+/// Who has locks waits for a place as long as others get theirs. Six of whom one fits at a time, for most of a second each: the last ones
+/// wait for longer than the three seconds after which nothing seems to move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_locks_waits_as_long_as_the_queue_moves() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t; INSERT INTO u SELECT id + 2, n FROM u; INSERT INTO u SELECT id + 4, n FROM u").await, "");
+    let list = list(18_000);
+    let one = |i| format!("BEGIN; UPDATE u SET n = 7 WHERE id = {}; SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(0.8) = 0 AND n IN ({list}); COMMIT", i + 1);
+    let (said, took) = n.at_once(6, one).await;
+    println!("six with locks, one after the other: {took:.1?}");
+    assert_eq!(said, vec!["1\n"; 6], "after {took:?}");
+    assert!(took > Duration::from_secs(4), "they didn't wait for each other: {took:?}");
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "6\n");
+}
+
+/// But not for one who has the memory and waits for just these locks: then nothing moves, and it goes long before its ten seconds.
+/// Killed, or when its client has gone, it goes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_locks_goes_when_the_queue_stands() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t").await, "");
+    let list = list(18_000);
+    for ends in ["by itself", "killed", "its client goes"] {
+        let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        let id = run(&mut a, "BEGIN; UPDATE u SET n = 2 WHERE id = 1; SELECT CONNECTION_ID()").await;
+        // It has its list, and waits for the row.
+        let has = format!("UPDATE u SET n = n + 0 WHERE id = 1 AND n IN ({list})");
+        let has = tokio::spawn(async move { run(&mut b, &has).await });
+        let until = Instant::now() + Duration::from_secs(10);
+        while n.held() < 7 << 20 {
+            assert!(!has.is_finished() && Instant::now() < until, "it holds {} KB", n.held() >> 10);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = Instant::now();
+        let wants = format!("SELECT COUNT(*) FROM t WHERE n IN ({list})");
+        let waits = tokio::spawn(async move {
+            let said = run(&mut a, &wants).await;
+            let took = began.elapsed();
+            run(&mut a, "ROLLBACK").await;
+            (said, took)
+        });
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("Waiting for memory") {
+            assert!(!waits.is_finished() && began.elapsed() < Duration::from_secs(3), "it doesn't wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ended = Instant::now();
+        match ends {
+            "killed" => assert_eq!(run(&mut s, &format!("KILL QUERY {}", id.trim())).await, ""),
+            "its client goes" => waits.abort(),
+            _ => {}
+        }
+        // Whoever had the memory has the row then, and is through.
+        assert_eq!(has.await.unwrap(), "");
+        let stood = ended.elapsed();
+        println!("{ends}: everything stood still for {stood:.1?}");
+        match (ends, waits.await) {
+            ("by itself", Ok((said, took))) => assert!(said.starts_with("1041 ") && took > Duration::from_secs(3) && stood < Duration::from_secs(8), "{said} after {took:?}, {stood:?}"),
+            ("killed", Ok((said, _))) => assert!(said.starts_with("1317 ") && stood < Duration::from_secs(2), "{said}, {stood:?}"),
+            (_, gone) => assert!(gone.is_err_and(|e| e.is_cancelled()) && stood < Duration::from_secs(2), "{stood:?}"),
+        }
+    }
+    assert!(n.held() < 1 << 20, "{}", n.held());
+}
