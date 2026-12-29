@@ -136,6 +136,7 @@ impl IntoResponse for Error {
             // A write a read region's replica can't make (an `ask`'s approval, a consumed pass…):
             // the region's layer sends the request to the home, which can.
             Error::Db(code_sql::Error::ReadOnly(_)) => return crate::evaluate::to_home(),
+            Error::Db(e) if e.is_unavailable() => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             Error::Code(status, code, _) => (StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN), *code),
             Error::ApprovalRequired(a) => return (StatusCode::FORBIDDEN, Json(a.body())).into_response(),

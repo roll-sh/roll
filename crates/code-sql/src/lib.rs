@@ -37,8 +37,10 @@ pub mod group;
 mod pg;
 mod sqlite;
 pub mod translate;
+mod away;
 mod value;
 
+pub use away::{Patience, away_so_far, set_patience};
 pub use pg::{ConnectionLimit, blocking, in_recovery, limit_connections, lock, pg_config, read_only_server};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
@@ -65,6 +67,9 @@ pub enum Error {
     CommitUnknown(String),
     #[error("timed out after {0:?} waiting for a database connection")]
     PoolTimeout(Duration),
+    /// The database doesn't answer just now, or too many wait for it: nothing of this call was written ([`Patience`]).
+    #[error("{0}")]
+    Unavailable(String),
     /// A write on a read-only handle (a read region's replica): nothing ran. What's written goes
     /// to the home.
     #[error("this database is a read-only replica: {0}")]
@@ -74,6 +79,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// The database couldn't be asked: whoever asked may try again in a few seconds, and nothing else is wrong. (After
+    /// [`Error::CommitUnknown`] they look first.)
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Error::Unavailable(_) | Error::PoolTimeout(_))
+    }
+
     /// The SQLSTATE (Postgres) of a database error.
     pub fn code(&self) -> Option<&str> {
         match self {
@@ -113,7 +124,7 @@ impl Error {
             Error::Postgres(_) => self.code().is_some_and(|c| !["08", "40", "53", "57", "58"].iter().any(|class| c.starts_with(class))),
             Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => e.code == rusqlite::ErrorCode::ConstraintViolation || e.code == rusqlite::ErrorCode::Unknown,
             Error::Sqlite(_) | Error::NoRows | Error::Conversion(_) | Error::Other(_) => true,
-            Error::CommitUnknown(_) | Error::PoolTimeout(_) | Error::ReadOnly(_) => false,
+            Error::CommitUnknown(_) | Error::PoolTimeout(_) | Error::Unavailable(_) | Error::ReadOnly(_) => false,
         }
     }
 
@@ -122,15 +133,16 @@ impl Error {
         match self {
             Error::CommitUnknown(s) => Error::CommitUnknown(s.clone()),
             Error::PoolTimeout(d) => Error::PoolTimeout(*d),
+            Error::Unavailable(s) => Error::Unavailable(s.clone()),
             Error::ReadOnly(s) => Error::ReadOnly(s.clone()),
             e => Error::Other(e.to_string()),
         }
     }
 }
 
-/// Whether `e` says that no connection could be had: nothing ran, and it's to be tried again.
+/// Whether that is why `e` came to be ([`Error::is_unavailable`]).
 pub fn unavailable(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<Error>().is_some_and(|e| matches!(e, Error::PoolTimeout(_))))
+    e.chain().any(|c| c.downcast_ref::<Error>().is_some_and(Error::is_unavailable))
 }
 
 /// `query_row(…).optional()`: no row is `None`, not an error.
@@ -196,11 +208,13 @@ pub struct PgOptions {
     pub statement_timeout: Duration,
     /// Longest a caller waits for a free connection.
     pub acquire_timeout: Duration,
+    /// How long one waits for a server that says nothing.
+    pub patience: Patience,
 }
 
 impl Default for PgOptions {
     fn default() -> Self {
-        PgOptions { max_connections: 16, ca: None, statement_timeout: Duration::from_secs(60), acquire_timeout: Duration::from_secs(30) }
+        PgOptions { max_connections: 16, ca: None, statement_timeout: Duration::from_secs(60), acquire_timeout: Duration::from_secs(30), patience: away::patience() }
     }
 }
 

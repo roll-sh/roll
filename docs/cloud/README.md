@@ -93,6 +93,15 @@ reserves another session per process for leases and placement, so with queues it
 per supervised node. Health and the ready file use no SQL. Synchronous pool waits yield the
 Tokio worker so the health route can still run.
 
+**When it doesn't answer** (`code_sql::Patience`): a call that has waited a second, with no answer to any other either, has one asked
+whether the database is there: on a connection of its own, outside the cap, which has two seconds to log in and answer `SELECT 1`. After
+two in a row without an answer, about five seconds in all, whoever waits is let go, and nobody waits until it answers again: requests
+that need it get 503 with `Retry-After` (a write that was being committed is asked about afterwards, and whoever made it hears if that
+can't be told). It's asked again every second. **Any answer, on any connection, says that it's there**: one that is only slow refuses
+nobody. Besides, at most 256 calls wait at a time, and a statement is waited for ten seconds longer than it may take there (a minute).
+The log says when it begins and when it's over, and `SystemDatabaseAway` counts it ("Metrics"). `ROLL_SYSTEM_DB_SUSPECT_MS`, `_CHECK_MS`,
+`_AGAIN_MS`, `_WAITING` and `_BEYOND_MS` change these numbers.
+
 `DbBudget` sets per-pool ceilings. Either code pool may borrow a second session for an
 independent request while a query is slow. All pools compete for the same remaining slots.
 Use the direct Postgres endpoint. LISTEN, session advisory locks on write retries, schema
@@ -814,6 +823,8 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
+| `SystemDatabaseAway` | Milliseconds | `service` | of the last minute, how long the system database answered nobody on this node ("Shared state"), once a minute |
+| `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |

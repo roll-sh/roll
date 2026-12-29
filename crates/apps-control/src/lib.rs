@@ -204,6 +204,10 @@ pub enum Error {
 
 impl From<code_sql::Error> for Error {
     fn from(e: code_sql::Error) -> Self {
+        // (Said once in the log, by whoever noticed, and not for each request.)
+        if e.is_unavailable() {
+            return Error::Unavailable("roll's database doesn't answer just now; try again in a moment".into());
+        }
         Error::Db(db_failed("apps", &e))
     }
 }

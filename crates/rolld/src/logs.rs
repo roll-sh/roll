@@ -396,6 +396,33 @@ pub fn checkout_root(m: code_control::prepared::Metrics) {
     write_line(line("INFO", "metrics", "checkout", fields));
 }
 
+// ---- the system database ----
+
+/// Every minute from now on (JSON logs only): for how many seconds of it the system database didn't answer, and how many calls ended
+/// for that or were refused.
+pub fn watch_system_database(node: String) {
+    if !json_on() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut before = code_sql::away_so_far();
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let now = code_sql::away_so_far();
+            let mut f = Map::new();
+            f.insert("node".into(), node.clone().into());
+            f.insert("service".into(), SERVICE.into());
+            f.insert("SystemDatabaseAway".into(), (now.0 - before.0).into());
+            f.insert("SystemDatabaseRefused".into(), (now.1 - before.1).into());
+            f.insert("_aws".into(), emf(&[("SystemDatabaseAway", "Milliseconds"), ("SystemDatabaseRefused", "Count")], &[&["service"]]));
+            write_line(line("INFO", "metrics", "system database", f));
+            before = now;
+        }
+    });
+}
+
 // ---- roll sqlite and roll mysql ----
 
 /// What only an alarm tells anybody (docs/databases/README.md, "What to watch").
