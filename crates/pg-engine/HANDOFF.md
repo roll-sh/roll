@@ -49918,7 +49918,9 @@ and Execute is cured. Nothing is stored wrong. **A plan made again at the Execut
 `Portal::settings`, kept once another statement runs in between; `Session::planned_as_bound`): before, SET LOCAL search_path between the two and any DDL sent
 an INSERT to the other schema's table, and SET LOCAL datestyle read its literals as other days. Rights are asked of the role at the Execute, as in 18.6. The body of an SQL
 function that 18.6 doesn't inline goes by the settings of its call: a plan with one read into it at the Bind (`Procs::bodies`) is made again where the settings
-are others at the Execute, with those bodies left to their call (`SessionState::bodies_when_called`). Also open, older:
+are others at the Execute, or another session changed the catalog, with those bodies left to their call (`SessionState::bodies_when_called`). The written table's
+CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
+A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
 REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
 `parsed` (origin/wip/a371).

@@ -942,6 +942,9 @@ impl Binder<'_, '_> {
                                 })
                             })
                             .unwrap_or_else(|_| e.clone());
+                        if !sub.is_immutable() {
+                            return e.clone();
+                        }
                         match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
                             Ok(v) if !matches!(e, Expr::Col(..)) => Expr::Const(v, sub.ty()),
                             _ => e.clone(),
