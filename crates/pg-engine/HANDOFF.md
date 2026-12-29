@@ -42365,6 +42365,10 @@ the first statement that reads it, and the index's function runs there (cand/a36
 - **A write two views above a relation with rules skipped them**: a DO INSTEAD NOTHING on DELETE let the row be deleted. `through_view` (rewriteTargetView for such a view, in the parsed text) looked at
   the relation right under the view only (`ruled_under`). MERGE is refused however far down. One view above, the rules were left out without a word when RETURNING named
   columns the view has in another order.
+- **An action computes of the statement's new row only what it reads** (`RuleSource::for_reader`, `leave_unread`): 18.6 puts the statement's expression where the action has NEW.x (ReplaceVarsFromTargetList), so one it doesn't have isn't there. We
+  computed the whole row: a function in an unread column was called, and a WITH that only that read ran before the action where 18.6 runs it after it (nothing reads it), so another row version won. The query of an INSERT .. SELECT keeps what is volatile
+  in it, several rows of VALUES are computed whole. NEW.x of `SET (x, y) = (SELECT ..)` is refused. Golden a365_rule_unread. Open: what an action does read is computed for all rows before its first write, in 18.6 row by row (seen in the order of what
+  the functions log).
 - The rewritten statement keeps what the views say: the check options of all of them (`Binder::written_through`; they were lost), their defaults for a new row and for SET .. = DEFAULT, their names in
   RETURNING, ON CONFLICT and `excluded`. It reads the relation by the view's name and shows it as the view's query does (`ast::implicit_alias` with `shown`). ON CONFLICT is refused
   by the rules of the relation in the end, not by those of a view it goes through.
