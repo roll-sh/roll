@@ -89,6 +89,9 @@ OBJECTS: schema=public table=fp3 constraint=fk
 > INSERT INTO fp VALUES (2, 77), (13, 77)
 -- INSERT 0 2
 
+> ALTER TABLE fp ADD COLUMN s int REFERENCES fp
+ERROR 42704: there is no primary key for referenced table "fp"
+
 > DROP TABLE fp, fr
 -- DROP TABLE
 
