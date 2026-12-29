@@ -507,7 +507,11 @@ pub struct SessionState {
     pub bodies_when_called: Cell<bool>,
     /// While a portal runs whose Bind read another catalog than there is now: the body of an SQL function that isn't inlined is
     /// read again as it is called (`Plan::Context`), as in 18.6: it finds what there is by then. The rest of the plan is the Bind's.
-    pub bodies_anew: Cell<bool>,
+    /// (The version of the Bind's catalog.)
+    pub bodies_anew: Cell<Option<u64>>,
+    /// With it, in a later part of a portal: the catalog the transaction knew at the end of the first, if that is newer than the
+    /// Bind's. A running query keeps the functions it called.
+    pub knew: RefCell<Option<Option<Arc<crate::catalog::Catalog>>>>,
     /// With it: the portal's statement writes.
     pub anew_writes: Cell<bool>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
@@ -694,7 +698,8 @@ impl SessionState {
             in_use: RefCell::new(Vec::new()),
             portal_reads: RefCell::new(Vec::new()),
             bodies_when_called: Cell::new(false),
-            bodies_anew: Cell::new(false),
+            bodies_anew: Cell::new(None),
+            knew: RefCell::new(None),
             anew_writes: Cell::new(false),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),

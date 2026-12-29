@@ -1817,6 +1817,25 @@ impl<'a> ExecCtx<'a> {
         self.txn.borrow().bound(version)
     }
 
+    /// Function `f` of a portal's plan as it is by now, if another session has replaced it since the Bind and the transaction has heard
+    /// of that (`TxnState::heard_since`). None: `f`.
+    pub fn heard_function(&self, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
+        let Some(bound) = self.sess.bodies_anew.get() else { return Ok(None) };
+        let knew = self.sess.knew.borrow();
+        let txn = self.txn.borrow();
+        let Some(cat) = (match &*knew {
+            Some(knew) => knew.as_ref(),
+            None => txn.heard_since(bound),
+        }) else {
+            return Ok(None);
+        };
+        match cat.functions.get(&f.oid) {
+            Some(now) => Ok(Some(now.clone()).filter(|now| !Arc::ptr_eq(now, f))),
+            None if f.oid >= crate::catalog::FIRST_USER_OID => Err(crate::error::internal(format!("cache lookup failed for function {}", f.oid))),
+            None => Ok(None),
+        }
+    }
+
     /// `catalog().version`, without a reference to the catalog (`Txn::with_catalog`).
     pub fn catalog_version(&self) -> u64 {
         match &self.catalog_snapshot {

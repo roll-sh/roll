@@ -799,6 +799,8 @@ impl Database {
             relcache: Vec::new(),
             read_catalog: None,
             locked_at: 0,
+            heard_at: 0,
+            heard: None,
             locks_held: room.held,
             table_used: false,
             lock_journal: room.journal,
@@ -1442,6 +1444,11 @@ pub struct TxnState {
     /// The version of the catalog as the transaction was last granted a lock (or waited): what was
     /// read of a relation from one before that may be from before its lock (`Perms::over`).
     locked_at: u64,
+    /// The version of the catalog as it last locked a relation for a statement, one it holds already too, or waited: what it has
+    /// heard of others' DDL (`heard_since`).
+    heard_at: u64,
+    /// That catalog, where a later statement reads a newer one.
+    heard: Option<Arc<Catalog>>,
     /// Heavyweight locks held, by key and mode, with the subtransaction depth that took them.
     locks_held: hashbrown::HashMap<HeldLock, usize>,
     /// Something went to the lock manager's main table (a lock off the fast path, a row lock,
@@ -1972,7 +1979,8 @@ impl TxnState {
             // counts every session's statements write.)
             let rc = &self.read_catalog;
             if let Some(now) = self.db.with_catalog(|now| (!rc.as_ref().is_some_and(|rc| Arc::ptr_eq(rc, now))).then(|| now.clone())) {
-                self.read_catalog = Some(now);
+                // (Moved on without a lock: what it had heard of is the one before. Taken over, not counted once more.)
+                self.heard = self.read_catalog.replace(now).filter(|was| was.version == self.heard_at).or(self.heard.take());
             }
         }
         self.stmt_snapshot = needs_snapshot;
@@ -5187,6 +5195,7 @@ impl TxnState {
         if self.catalog.is_some() {
             self.follow()?;
             self.locked_at = self.catalog_version();
+            self.heard_at = self.locked_at;
             return Ok(());
         }
         if let Some(rc) = &self.read_catalog {
@@ -5198,8 +5207,22 @@ impl TxnState {
                 }
                 None => self.locked_at = rc.version,
             }
+            self.heard_at = self.locked_at;
         }
         Ok(())
+    }
+
+    /// A statement's relations are locked: it knows the catalog as it reads it.
+    #[inline]
+    pub fn hears(&mut self) {
+        self.heard_at = self.heard_at.max(self.catalog_version());
+    }
+
+    /// The catalog as of the transaction's last lock, if that is newer than `version`. (18.6 hears of what others have
+    /// committed whenever it takes a lock, AcceptInvalidationMessages, and calls the functions it knows until then.)
+    pub fn heard_since(&self, version: u64) -> Option<&Arc<Catalog>> {
+        let known = [&self.catalog, &self.read_catalog, &self.heard];
+        known.into_iter().flatten().find(|c| c.version == self.heard_at).filter(|_| self.heard_at > version)
     }
 
     /// The version of the catalog as the transaction was last granted a lock.
@@ -5529,6 +5552,7 @@ impl TxnState {
         self.undo_own_versions(self.catalog.as_ref().map(|c| c.version));
         // (Its versions are older ones again.)
         self.locked_at = self.locked_at.min(self.catalog_version());
+        self.heard_at = self.heard_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
         // The subtransaction and those under it abort; the savepoint starts a new one. (The ids
