@@ -7566,7 +7566,7 @@ impl Ddl<'_, '_> {
             let Some(ix) = self.cat.index(*ixo).cloned() else { continue };
             if let Some(classes) = self.classes_of_new_type(&ix, idx, &was, &now)? {
                 let mut nix = (*ix).clone();
-                nix.columns.iter_mut().zip(classes).for_each(|(c, o)| c.opclass = o);
+                nix.columns.iter_mut().zip(classes).for_each(|(c, new)| (c.opclass, c.collation) = new);
                 self.cat.put_index(nix);
             }
         }
@@ -9847,9 +9847,13 @@ impl Ddl<'_, '_> {
         let (from, to) = match &c.key {
             IndexKey::Column(k) if *k == idx => (old.columns[idx].ty.clone(), new.columns[idx].ty.clone()),
             IndexKey::Expr(e) if view_mentions(e.text(), &old.columns[idx].name) => {
-                // (Over the new type it may not mean what it did, before `store_reprints` has it say so: then as it is written.)
+                // (Over the new type it may not mean what it did, before `store_reprints` has it say so: then as it is printed, a
+                // literal with its type, which is what 18.6 reads again.)
                 let written = |t: &Arc<Table>| {
-                    let node = ast::parse_written_expr(e.text()).ok()?;
+                    let node = {
+                        let shown = crate::sql::ruleutils::def_text(self.ctx, Place::Key(old), e, false);
+                        ast::parse_written_expr(shown.as_deref().unwrap_or(e.text())).ok()?
+                    };
                     self.binder().as_bound(|b| b.bind_over_table(t, &node, Clause::IndexExpr)).ok()
                 };
                 let ty = |t: &Arc<Table>| self.bound_def(Place::Key(t), e).ok().or_else(|| written(t)).map(|e| e.ty());
@@ -9860,15 +9864,26 @@ impl Ddl<'_, '_> {
         (from != to || matches!(c.key, IndexKey::Column(_))).then_some((from, to))
     }
 
-    /// The operator classes of index `ix`'s columns as column `idx` turns from its type in `old` into the one in `new` (None: as they are).
-    /// The index is made again from its definition, which names no class that is its type's default one (get_opclass_name):
-    /// that becomes the new type's default. A class it names must take the new type (ComputeIndexAttrs).
-    fn classes_of_new_type(&self, ix: &crate::catalog::Index, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Result<Option<Vec<u32>>> {
+    /// The operator classes and collations of index `ix`'s columns as column `idx` turns from its type in `old` into the one in `new`
+    /// (None: as they are). The index is made again from its definition, which names no class that is its type's default one
+    /// (get_opclass_name) and no collation that is its key's own: they become the new type's and the key's new ones. A class or a
+    /// collation it names must go with the new type (ComputeIndexAttrs).
+    fn classes_of_new_type(&self, ix: &crate::catalog::Index, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Result<Option<Vec<(u32, Option<String>)>>> {
         let am = self.cat.access_method_by_name(&ix.method).map_or_else(|| system::access_method_oid(&ix.method), |a| a.oid);
-        let mut out: Vec<u32> = ix.columns.iter().map(|c| c.opclass).collect();
-        for (c, o) in ix.columns.iter().zip(&mut out) {
+        let mut out: Vec<(u32, Option<String>)> = ix.columns.iter().map(|c| (c.opclass, c.collation.clone())).collect();
+        for (c, (o, coll)) in ix.columns.iter().zip(&mut out) {
+            if match &c.key {
+                IndexKey::Column(k) => *k == idx,
+                IndexKey::Expr(e) => view_mentions(e.text(), &old.columns[idx].name),
+            } {
+                *coll = crate::sql::func::system::named_collation(self.ctx, old, c).map(str::to_string);
+            }
             let Some((from, to)) = &self.key_types(c, idx, old, new) else { continue };
             let shown = self.cat.format_type(&to.without_typmod(), None, self.search_path());
+            // (Its definition names a collation that isn't the key's own: nothing a type without one takes, before the class.)
+            if system::type_collation(to) == 0 && coll.is_some() {
+                return Err(Error::new(code::DATATYPE_MISMATCH, format!("collations are not supported by type {shown}")));
+            }
             let was = self.cat.default_opclass(am, from);
             let class = if c.opclass != 0 { c.opclass } else { was };
             // (With options it is named all the same.)
@@ -9893,7 +9908,7 @@ impl Ddl<'_, '_> {
             // (A made default class is recorded; Postgres's are implied.)
             *o = if self.cat.opclasses.contains_key(&now) { now } else { 0 };
         }
-        Ok((!out.iter().eq(ix.columns.iter().map(|c| &c.opclass))).then_some(out))
+        Ok((!out.iter().zip(&ix.columns).all(|((o, coll), c)| *o == c.opclass && *coll == c.collation)).then_some(out))
     }
 
     /// Stored definition `d` bound over the catalog as this statement has made it.

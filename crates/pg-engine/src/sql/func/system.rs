@@ -1470,6 +1470,18 @@ pub fn index_def(ctx: &ExecCtx, oid: u32, pretty: bool) -> Option<String> {
     ))
 }
 
+/// The collation the definition of an index of `t` names for its column `c`: not its key's own.
+pub(crate) fn named_collation<'x>(ctx: &ExecCtx, t: &Arc<crate::catalog::Table>, c: &'x crate::catalog::IndexColumn) -> Option<&'x str> {
+    let coll = c.collation.as_deref()?;
+    let oid = |name: &str| crate::types::collation::def_by_name(&ctx.catalog(), name).map_or(100, |d| d.oid);
+    let natural = match &c.key {
+        IndexKey::Column(i) => crate::catalog::system::column_collation(&t.columns[*i]),
+        IndexKey::Expr(e) => oid(&derived_key_collation(ctx, t, e)),
+    };
+    // (A made collation is another collation, even one copying the column's.)
+    (oid(coll) != natural).then_some(coll)
+}
+
 /// `USING method (keys) INCLUDE (...) NULLS NOT DISTINCT WITH (...) WHERE ...` of an index;
 /// `excl`: an exclusion constraint's operators, shown as `key WITH op`.
 fn index_body(
@@ -1491,18 +1503,8 @@ fn index_body(
                     (e, false) => format!("({e})"),
                 },
             };
-            if let Some(coll) = &c.collation {
-                let natural = match &c.key {
-                    IndexKey::Column(i) => crate::catalog::system::column_collation(&t.columns[*i]),
-                    IndexKey::Expr(e) => {
-                        crate::types::collation::def_by_name(&ctx.catalog(), &derived_key_collation(ctx, t, e)).map_or(100, |d| d.oid)
-                    }
-                };
-                // (A made collation is another collation, even one copying the column's.)
-                let oid = crate::types::collation::def_by_name(&ctx.catalog(), coll).map_or(100, |d| d.oid);
-                if oid != natural {
-                    s.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&ctx.catalog(), &ctx.search_path, coll)));
-                }
+            if let Some(coll) = named_collation(ctx, t, c) {
+                s.push_str(&format!(" COLLATE {}", crate::types::collation::shown(&ctx.catalog(), &ctx.search_path, coll)));
             }
             // With options, the class shows even when it is the default.
             let opts = !c.opclass_options.is_empty();
