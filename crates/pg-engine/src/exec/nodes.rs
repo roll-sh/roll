@@ -528,7 +528,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 // function has SET clauses or runs as its owner.)
                 let looks = || ctx.sess.knew.borrow().is_none() && (ctx.sess.anew_writes.get() || !func.config.is_empty() || func.security_definer);
                 let now = match func.language == "plpgsql" && ctx.sess.bodies_anew.get().is_some() && looks() {
-                    true => ctx.with_catalog(|cat| cat.functions.get(&func.oid).cloned()),
+                    true => ctx.with_catalog(|cat| cat.functions.get(&func.oid).map(|now| ctx.called_as(func, now))),
                     false => ctx.heard_function(func)?,
                 };
                 crate::plpgsql::call_function_coll(ctx, now.as_ref().unwrap_or(func), vals, coll.as_deref())?
@@ -582,9 +582,24 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             {
                 return Ok(Box::new(VecNode::new(Vec::new())));
             }
+            // (`SessionState::bodies_anew`: the body is planned again, what it names as that is now. Not of a function that 18.6 has
+            // folded into the plan.)
+            let anew = custom.as_deref().filter(|c| {
+                let folded = c.func.volatility == 'i' && !c.func.returns_set && c.arg_types.is_empty();
+                ctx.sess.bodies_anew.get().is_some() && !folded && perms.as_ref().is_none_or(|p| !p.over_this(ctx))
+            });
+            // (By the function as it is now, if the transaction has heard that it was replaced: with its rights and volatility.)
+            let heard = match anew {
+                Some(c) => ctx.heard_function(&c.func)?.map(|func| crate::sql::plan::SqlFnCustom { func, ..c.clone() }),
+                None => None,
+            };
+            let (definer, volatile) = match &heard {
+                Some(c) => (c.func.security_definer.then_some(c.func.owner), c.func.volatility == 'v'),
+                None => (*definer, *volatile),
+            };
             // (The statement is planned, its relations locked and its privileges checked as its owner, the
             // second time too; its arguments are values already.)
-            let as_owner = crate::plpgsql::DefinerGuard::of(ctx, *definer);
+            let as_owner = crate::plpgsql::DefinerGuard::of(ctx, definer);
             let pg_frame = sql_fn_frame(*scan);
             // auto_explain.log_nested_statements: the statement is an executor run of its
             // own in PostgreSQL (fmgr_sql's), its plan logged when it ends.
@@ -618,16 +633,11 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         Ok((p, Arc::new(o)))
                     };
                     // (Planned per call: a custom plan, or the generic one bound here.)
-                    let planned = match custom {
-                        // (`SessionState::bodies_anew`: the function as it was, what its body names as that is now.)
-                        // (Not of one that 18.6 has folded into the plan.)
-                        Some(c) if ctx.sess.bodies_anew.get().is_some() && !(c.func.volatility == 'i' && !c.func.returns_set && c.arg_types.is_empty()) && perms.as_ref().is_none_or(|p| !p.over_this(ctx)) => {
-                            let heard = ctx.heard_function(&c.func)?.map(|func| crate::sql::plan::SqlFnCustom { func, ..(**c).clone() });
-                            let c = heard.as_ref().unwrap_or(c);
-                            if ctx.names_stale() { again(&ctx.resynced(), c).map(Some) } else { again(ctx, c).map(Some) }
-                        }
-                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds.as_deref()).map(|made| made.map(|(plan, own)| (plan, Arc::new(own)))),
-                        None => Ok(None),
+                    let planned = match (heard.as_ref().or(anew), custom) {
+                        (Some(c), _) if ctx.names_stale() => again(&ctx.resynced(), c).map(Some),
+                        (Some(c), _) => again(ctx, c).map(Some),
+                        (None, Some(c)) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds.as_deref()).map(|made| made.map(|(plan, own)| (plan, Arc::new(own)))),
+                        (None, None) => Ok(None),
                     };
                     let failed = |e| Ok(Box::new(FailedNode(e)) as Box<dyn Node>);
                     let (plan, own) = match planned {
@@ -640,7 +650,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     };
                     let plan = match own {
                         Some(own) => {
-                            let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |now| match custom {
+                            let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |now| match heard.as_ref().or(custom.as_deref()) {
                                 Some(c) => again(now, c),
                                 // (A body run when called has no relations of its own.)
                                 None => Err(crate::error::internal("a function's statement that can't be bound again")),
@@ -656,7 +666,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         None => plan,
                     };
                     // A volatile SQL function's statement runs as a command of its own.
-                    if *volatile {
+                    if volatile {
                         snap = Some(ctx.fresh_snapshot());
                     }
                     let node = match &snap {
@@ -705,7 +715,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 run: kept,
                 pg_frame,
                 explain,
-                definer: *definer,
+                definer,
                 whole,
                 rest: None,
                 failed: None,

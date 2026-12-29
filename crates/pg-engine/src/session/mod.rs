@@ -3031,6 +3031,8 @@ impl Session {
                     }
                     ctx.sess.bodies_anew.set(bound_over.as_ref().filter(|_| moved).map(|c| c.version));
                     ctx.sess.anew_writes.set(moved && bq.plan.writes());
+                    let started = bound_over.as_ref().filter(|_| ctx.sess.anew_writes.get()).and_then(|c| ctx.txn.borrow().heard_since(c.version).cloned());
+                    ctx.sess.started.replace(started);
                     // (Over this catalog now: its own, for the plan may be a prepared statement's too, which looks its names up again.)
                     kept_over = stays.then(|| {
                         let p = (*bq.perms).clone();
@@ -3143,6 +3145,7 @@ impl Session {
                 Ok(Some(ctx.processed.get()))
             });
             self.state.bodies_anew.set(None);
+            self.state.started.replace(None);
             if let Ok(None) = r {
                 // (Nothing ran: bound again over the catalog the locks found, then locked as
                 // that binding needs, as the loop above does.)

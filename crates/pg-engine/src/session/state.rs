@@ -514,6 +514,9 @@ pub struct SessionState {
     pub knew: RefCell<Option<Option<Arc<crate::catalog::Catalog>>>>,
     /// With it: the portal's statement writes.
     pub anew_writes: Cell<bool>,
+    /// Of one that writes: the catalog the transaction knew as it started to run, if that is newer than the Bind's. 18.6 sets up its
+    /// functions then, a SELECT's at the Bind (`ExecCtx::called_as`).
+    pub started: RefCell<Option<Arc<crate::catalog::Catalog>>>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -701,6 +704,7 @@ impl SessionState {
             bodies_anew: Cell::new(None),
             knew: RefCell::new(None),
             anew_writes: Cell::new(false),
+            started: RefCell::new(None),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),
