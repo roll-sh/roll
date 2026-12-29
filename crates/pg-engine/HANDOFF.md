@@ -50699,3 +50699,11 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## Writes into parts of a column's parts compute each value once (agent 365, cand/a365-97, 2026-12-29)
+
+`INSERT INTO t (n.p.x, n.p.y) VALUES (f(), g())` called f twice, and stored its second value: the part `n.p` that `n.p.y` is written into was spelled out as an expression (a field of all that is written into `n` so far), beside that very expression as the base. Three parts deep the first call ran seven times. INSERT, UPDATE, ON CONFLICT and MERGE alike, and a function in a subscript of an element whose field is written.
+
+- `assign_path` gives a nested write `Expr::CaseTest` for what it changes, as transformAssignmentIndirection does, and `Expr::Assign` sets it to the part's old value (`reads_old`). The base is computed once. Nothing may build a nested write with a copy of its base.
+- An assignment's subscripts are computed before its value now, and a NULL one is refused before it (ExecInitSubscriptingRef's order).
+Golden a365_parts_once.
